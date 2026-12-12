@@ -1,0 +1,11 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    const block = cad.translate(cad.box(size: [40 mm, 30 mm, 20 mm]), z: 10 mm);
+    export const side = cad.hole(block, x: 5 mm, y: 10 mm, diameter: 4 mm, face: "+x", name: "side");
+    export const front = cad.hole(block, x: -8 mm, y: 12 mm, diameter: 5 mm, depth: 6 mm, face: "-y", name: "front");
+    export const under = cad.hole(block, x: 10 mm, y: 5 mm, diameter: 3 mm, face: "-z", name: "under");
+    export const back = cad.hole(side, x: 0 mm, y: 8 mm, diameter: 6 mm, counterbore: 10 mm, counterbore_depth: 2 mm, face: "+y", name: "back");
+    export const left = cad.hole(block, x: 0 mm, y: 10 mm, thread: "M4", depth: 8 mm, face: "-x", name: "tap");
+    export const row = cad.holes(block, at: [[-10 mm, 6 mm], [0 mm, 6 mm], [10 mm, 6 mm]], diameter: 3 mm, face: "-y", name: "m");
+    export const top = cad.hole(block, x: 0 mm, y: 0 mm, diameter: 8 mm, face: "+z", name: "top");
+} }

@@ -1,0 +1,6 @@
+module loads {
+    export @test module made {
+        import std.fea as fea;
+        export const turn = fea.spin(rpm: 1000 rpm, axis: [0, 0, 0]);
+    }
+}

@@ -1,0 +1,13 @@
+module machine {
+export @cad module parts {
+    import std.material as mat;
+    export const steel = mat.named("1018");
+    export const goo = mat.material(name: "goo", density: 1000 [kg/m^3]);
+}
+export @mechanics module spin {
+    import std.rotor as rot;
+    export const spool = rot.rotor(name: "spool", material: parts.steel, shafts: [rot.shaft(length: 300 mm, diameter: 30 mm)],
+        discs: [rot.disc(at: 400 mm, mass: 5 kg, polar: 0.05 [kg*m^2], diametral: 0.025 [kg*m^2])],
+        bearings: [rot.bearing(at: 0 mm, stiffness: 1e8 [N/m]), rot.bearing(at: 300 mm, stiffness: 1e8 [N/m])]);
+}
+}

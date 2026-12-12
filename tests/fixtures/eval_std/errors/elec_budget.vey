@@ -1,0 +1,12 @@
+@electrical
+module e {
+    import std.electrical as elec;
+    const pack = elec.battery(name: "pack", voltage: 7.4 V, capacity: 1000 [mA*h], max_current: 4 A);
+    const motor = elec.part(name: "motor", pins: [elec.pin(name: "vin", kind: "power_in", min: 6 V, max: 8.4 V, draw: 1.8 A), elec.pin(name: "gnd", kind: "ground")]);
+    const pump = elec.part(name: "pump", pins: [elec.pin(name: "vin", kind: "power_in", min: 6 V, max: 8.4 V, draw: 1.2 A), elec.pin(name: "gnd", kind: "ground")]);
+    const c = elec.circuit(parts: [pack, motor, pump], wires: [elec.wire(from: pack.pins.out, to: motor.pins.vin), elec.wire(from: pack.pins.out, to: pump.pins.vin),
+        elec.wire(from: pack.pins.gnd, to: motor.pins.gnd), elec.wire(from: pack.pins.gnd, to: pump.pins.gnd)]);
+    // the circuit passes, but a phase cannot have every other load draw 150% of its rating
+    export const b = elec.budget(circuit: c, source: pack.pins.out, phases: [
+        elec.phase(name: "drive", duration: 5 s, active: [motor], others: 0.1), elec.phase(name: "both", duration: 1 s, active: [motor], others: 1.5)]);
+}

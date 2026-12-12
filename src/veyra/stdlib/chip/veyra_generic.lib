@@ -1,0 +1,97 @@
+/* veyra_generic: a small illustrative standard-cell library for Veyra's chip flow (roadmap item 124).
+   NOT a real process: areas and delays are round numbers of a plausible order (a ~45 nm-class process) so the
+   flow (Yosys synthesis, ABC mapping, OpenSTA timing) runs without a PDK. Point chip.design(..., library:) at a
+   real process's Liberty file for real numbers. Delays are single values (scalar tables), not load-dependent. */
+library (veyra_generic) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  leakage_power_unit : "1nW";
+  capacitive_load_unit (1, pf);
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.1;
+  default_cell_leakage_power : 0.0;
+  default_fanout_load : 1.0;
+  default_inout_pin_cap : 0.002;
+  default_input_pin_cap : 0.002;
+  default_output_pin_cap : 0.0;
+  default_max_transition : 1.0;
+  slew_lower_threshold_pct_fall : 30.0;
+  slew_lower_threshold_pct_rise : 30.0;
+  slew_upper_threshold_pct_fall : 70.0;
+  slew_upper_threshold_pct_rise : 70.0;
+  input_threshold_pct_fall : 50.0;
+  input_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+
+  cell (INV_X1) {
+    area : 0.53; cell_leakage_power : 10.0;
+    pin (A) { direction : input; capacitance : 0.0017; }
+    pin (ZN) { direction : output; function : "!A";
+      timing () { related_pin : "A"; timing_sense : negative_unate;
+        cell_rise (scalar) { values ("0.020"); } cell_fall (scalar) { values ("0.015"); }
+        rise_transition (scalar) { values ("0.015"); } fall_transition (scalar) { values ("0.010"); } } }
+  }
+  cell (BUF_X1) {
+    area : 0.80; cell_leakage_power : 15.0;
+    pin (A) { direction : input; capacitance : 0.0010; }
+    pin (Z) { direction : output; function : "A";
+      timing () { related_pin : "A"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.035"); } cell_fall (scalar) { values ("0.035"); }
+        rise_transition (scalar) { values ("0.015"); } fall_transition (scalar) { values ("0.012"); } } }
+  }
+  cell (NAND2_X1) {
+    area : 0.80; cell_leakage_power : 15.0;
+    pin (A1) { direction : input; capacitance : 0.0016; }
+    pin (A2) { direction : input; capacitance : 0.0016; }
+    pin (ZN) { direction : output; function : "!(A1 & A2)";
+      timing () { related_pin : "A1"; timing_sense : negative_unate;
+        cell_rise (scalar) { values ("0.025"); } cell_fall (scalar) { values ("0.025"); }
+        rise_transition (scalar) { values ("0.020"); } fall_transition (scalar) { values ("0.015"); } }
+      timing () { related_pin : "A2"; timing_sense : negative_unate;
+        cell_rise (scalar) { values ("0.027"); } cell_fall (scalar) { values ("0.027"); }
+        rise_transition (scalar) { values ("0.020"); } fall_transition (scalar) { values ("0.015"); } } }
+  }
+  cell (NOR2_X1) {
+    area : 0.80; cell_leakage_power : 15.0;
+    pin (A1) { direction : input; capacitance : 0.0017; }
+    pin (A2) { direction : input; capacitance : 0.0017; }
+    pin (ZN) { direction : output; function : "!(A1 | A2)";
+      timing () { related_pin : "A1"; timing_sense : negative_unate;
+        cell_rise (scalar) { values ("0.035"); } cell_fall (scalar) { values ("0.020"); }
+        rise_transition (scalar) { values ("0.030"); } fall_transition (scalar) { values ("0.012"); } }
+      timing () { related_pin : "A2"; timing_sense : negative_unate;
+        cell_rise (scalar) { values ("0.037"); } cell_fall (scalar) { values ("0.021"); }
+        rise_transition (scalar) { values ("0.030"); } fall_transition (scalar) { values ("0.012"); } } }
+  }
+  cell (XOR2_X1) {
+    area : 1.60; cell_leakage_power : 30.0;
+    pin (A) { direction : input; capacitance : 0.0023; }
+    pin (B) { direction : input; capacitance : 0.0023; }
+    pin (Z) { direction : output; function : "A ^ B";
+      timing () { related_pin : "A"; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.055"); } cell_fall (scalar) { values ("0.055"); }
+        rise_transition (scalar) { values ("0.020"); } fall_transition (scalar) { values ("0.020"); } }
+      timing () { related_pin : "B"; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.055"); } cell_fall (scalar) { values ("0.055"); }
+        rise_transition (scalar) { values ("0.020"); } fall_transition (scalar) { values ("0.020"); } } }
+  }
+  cell (DFF_X1) {
+    area : 4.50; cell_leakage_power : 80.0;
+    ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; }
+    pin (D) { direction : input; capacitance : 0.0011;
+      timing () { related_pin : "CK"; timing_type : setup_rising;
+        rise_constraint (scalar) { values ("0.040"); } fall_constraint (scalar) { values ("0.040"); } }
+      timing () { related_pin : "CK"; timing_type : hold_rising;
+        rise_constraint (scalar) { values ("0.010"); } fall_constraint (scalar) { values ("0.010"); } } }
+    pin (CK) { direction : input; capacitance : 0.0009; clock : true; }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CK"; timing_type : rising_edge; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.090"); } cell_fall (scalar) { values ("0.085"); }
+        rise_transition (scalar) { values ("0.015"); } fall_transition (scalar) { values ("0.012"); } } }
+  }
+}

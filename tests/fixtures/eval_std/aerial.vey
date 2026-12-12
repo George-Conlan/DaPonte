@@ -1,0 +1,24 @@
+@mechanics module q {
+    import std.aerial as air;
+    const rotor = air.rotor(diameter: 127 mm, ct: 0.11, cp: 0.045, max_speed: 18000 rpm);
+    export const big_rotor = air.rotor(diameter: 10 inch, ct: 0.1, cp: 0.04, max_speed: 9000 rpm);
+    export const quad = air.multirotor(name: "5-inch quad", mass: 650 g, layout: "quad_x", arm: 110 mm, rotor: rotor);
+    export const hexa = air.multirotor(name: "hex lifter", mass: 3 kg, layout: "hex", arm: 400 mm, rotor: big_rotor, efficiency: 0.7, min_ratio: 1.8);
+    export const ok = air.check(quad);
+    export const ok2 = air.check(hexa);
+    export const hop = air.fly(quad, climb: 1 m, rate: 400 Hz, duration: 4 s);
+    export const slow = air.fly(quad, climb: 2 m, rate: 50 Hz, duration: 3 s);
+    export const lift = air.fly(hexa, climb: 0.5 m, rate: 250 Hz, duration: 2 s);
+    const motor = air.motor(kv: 2400 [rpm/V], resistance: 0.06 ohm, no_load: 1.2 A, max_current: 40 A);
+    export const m2 = air.motor(kv: 400 [rpm/V], resistance: 0.1 ohm, no_load: 0.5 A, max_current: 30 A);
+    export const esc = air.esc(max_current: 45 A);
+    export const power = air.power_check(quad, motor: motor, esc: esc, voltage: 14.8 V);
+    export const power2 = air.power_check(quad, motor: motor, voltage: 22.2 V);
+    export const power3 = air.power_check(hexa, motor: m2, esc: air.esc(max_current: 20 A), voltage: 22.2 V);
+    export const t2w = quad.thrust_to_weight;
+    export const share = quad.hover_share;
+    export const hp = hexa.hover_power;
+    export const reached = hop.reached;
+    export const settled = hop.settled;
+    export const crashed = slow.crashed;
+}

@@ -1,0 +1,7 @@
+// A component block has a size in every direction
+module t {
+export @test module air {
+    import std.cfd as cfd;
+    export const flat = cfd.block(center: [10 mm, 10 mm, 10 mm], size: [10 mm, 0 mm, 10 mm]);
+}
+}

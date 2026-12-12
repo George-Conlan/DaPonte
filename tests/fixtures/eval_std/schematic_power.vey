@@ -1,0 +1,146 @@
+// sch.system and sch.robot with a power circuit: the rails that feed the servos and the board
+// A small quadruped on a Raspberry Pi Pico (roadmap item 152): twelve hobby servos, each leg's inverse kinematics
+// solved on the board, and a computer sending foot positions.
+//
+//   python -m veyra eval  examples/quadruped_pico.vey     reach checks per leg, the stance, the device checks
+//   python -m veyra build examples/quadruped_pico.vey     the Pico's PlatformIO project and brain/quad_link.py
+//
+// From the computer: link.write(body.reach({"fl": (0.06, 0.094, -0.0325), "fr": ..., "bl": ..., "br": ...})).
+// Hobby servos have no position sensor: switch on with every joint at its zero (legs straight out to the side).
+// Masses are synthetic placeholders: replace them with measured(...) values.
+
+module quadruped_pico {
+    frame body;
+
+    export @mechanics module legs {
+        import std.mechanics as mech;
+        import std.kinematics as kin;
+        import std.ik as ik;
+
+        const servo = mech.motor(continuous: synthetic(0.15 [N*m]), peak: synthetic(0.25 [N*m]));
+
+        /// side: 1 for the left legs, -1 for the right (mirrored about the body's x axis)
+        fn leg(name: Text, x: Length, side: Scalar) -> Branch = kin.branch(name, mount: [x, side * 35 mm, 0 mm],
+            tool: [0 mm, side * 55 mm, 0 mm], joints: [
+                mech.revolute("hip", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -45 deg, upper: 45 deg,
+                              mass: synthetic(12 g), motor: servo),
+                mech.revolute("thigh", axis: "x", offset: [0 mm, side * 20 mm, 0 mm], lower: -80 deg, upper: 80 deg,
+                              mass: synthetic(15 g), com: [0 mm, side * 20 mm, 0 mm], motor: servo),
+                mech.revolute("shin", axis: "x", offset: [0 mm, side * 45 mm, 0 mm], lower: -150 deg, upper: 30 deg,
+                              mass: synthetic(10 g), com: [0 mm, side * 25 mm, 0 mm], motor: servo)]);
+
+        export const robot = kin.tree(base: body, body_mass: synthetic(250 g), branches: [
+            leg("fl", 60 mm, 1), leg("fr", 60 mm, -1), leg("bl", -60 mm, 1), leg("br", -60 mm, -1)]);
+
+        export const fl = ik.solver(robot, branch: "fl");
+        export const fr = ik.solver(robot, branch: "fr");
+        export const bl = ik.solver(robot, branch: "bl");
+        export const br = ik.solver(robot, branch: "br");
+        /// Each leg tracks its foot from where it last was (commands arrive at 50 Hz).
+        export const fl_tracks = ik.check(fl, samples: 300, spread: 10 deg);
+        export const br_tracks = ik.check(br, samples: 300, spread: 10 deg);
+        /// Standing: the front-left foot straight below its knee, 32.5 mm below the hip (knee up 30 deg).
+        export const stand = ik.solve(fl, target: [60 mm, 94 mm, -32.5 mm], seed: [0 deg, 20 deg, -100 deg]);
+    }
+
+    export @control(rate: 50 Hz, max_input_age: 200 ms) module gait {
+        import std.control as control;
+
+        export record Joints {
+            fl_hip: Angle; fl_thigh: Angle; fl_shin: Angle; fr_hip: Angle; fr_thigh: Angle; fr_shin: Angle;
+            bl_hip: Angle; bl_thigh: Angle; bl_shin: Angle; br_hip: Angle; br_thigh: Angle; br_shin: Angle;
+        }
+        export record State { at: Joints; }
+        export record Input { target: Joints; age: Time; }
+        export record Step { state: State; command: Joints; stale: Bool; }
+
+        export const initial = State(at: Joints(fl_hip: 0 deg, fl_thigh: 0 deg, fl_shin: 0 deg, fr_hip: 0 deg,
+            fr_thigh: 0 deg, fr_shin: 0 deg, bl_hip: 0 deg, bl_thigh: 0 deg, bl_shin: 0 deg, br_hip: 0 deg,
+            br_thigh: 0 deg, br_shin: 0 deg));
+        /// The brain plans the steps; the board follows (a hobby servo already limits its own speed).
+        export fn tick(state: State, input: Input) -> Step =
+            Step(state: State(at: input.target), command: input.target, stale: false);
+        export fn on_stale(state: State) -> Step = Step(state: state, command: state.at, stale: true);
+        export const artifact = control.controller();
+    }
+
+    export @device module board {
+        import std.driver as drv;
+        import std.device as device;
+        import std.firmware as fw;
+
+        export const mg90 = drv.pwm_servo(name: "MG90S", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg],
+                                          rate: 50 Hz);
+        export const system = device.system(robot: legs.robot, faults: device.fault_policy(disconnected: "stop",
+            stale: "hold", rejected: "hold", driver_error: "stop"), bindings: [
+            device.bind(joint: "fl.hip", actuator: mg90, channel: 0, zero: 0 deg),
+            device.bind(joint: "fl.thigh", actuator: mg90, channel: 1, zero: 0 deg),
+            device.bind(joint: "fl.shin", actuator: mg90, channel: 2, zero: 60 deg),
+            device.bind(joint: "fr.hip", actuator: mg90, channel: 3, zero: 0 deg),
+            device.bind(joint: "fr.thigh", actuator: mg90, channel: 4, zero: 0 deg),
+            device.bind(joint: "fr.shin", actuator: mg90, channel: 5, zero: -60 deg, direction: -1),
+            device.bind(joint: "bl.hip", actuator: mg90, channel: 6, zero: 0 deg),
+            device.bind(joint: "bl.thigh", actuator: mg90, channel: 7, zero: 0 deg),
+            device.bind(joint: "bl.shin", actuator: mg90, channel: 8, zero: 60 deg),
+            device.bind(joint: "br.hip", actuator: mg90, channel: 9, zero: 0 deg),
+            device.bind(joint: "br.thigh", actuator: mg90, channel: 10, zero: 0 deg),
+            device.bind(joint: "br.shin", actuator: mg90, channel: 11, zero: -60 deg, direction: -1)]);
+        /// Servo signals on GP2..GP13; power the servos from a 5 V supply, not the Pico.
+        export const pico = fw.body(name: "quad", board: "pico", controller: gait.artifact, system: system,
+            pins: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], ik: [legs.fl, legs.fr, legs.bl, legs.br]);
+    }
+
+
+    export @electrical module power {
+        import std.electrical as elec;
+        export const pack = elec.battery(name: "2S pack", voltage: 7.4 V, capacity: 2200 [mA*h], max_current: 30 A);
+        export const bec = elec.converter(name: "6 V BEC", input_min: 6 V, input_max: 26 V, output: 6 V,
+                                          max_current: 15 A, efficiency: 0.9);
+        export const reg = elec.converter(name: "5 V regulator", input_min: 6.5 V, input_max: 24 V, output: 5 V,
+                                          max_current: 1 A, efficiency: 0.85);
+        export const pico = elec.part(name: "Pico", pins: [
+            elec.pin(name: "vsys", kind: "power_in", min: 1.8 V, max: 5.5 V, draw: 50 mA),
+            elec.pin(name: "gnd", kind: "ground"), elec.pin(name: "gp2", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp3", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp4", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp5", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp6", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp7", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp8", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp9", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp10", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp11", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp12", kind: "signal_out", level: 3.3 V), elec.pin(name: "gp13", kind: "signal_out", level: 3.3 V)]);
+        fn servo(label: Text) -> ElectricalPart = elec.part(name: label, pins: [
+            elec.pin(name: "vplus", kind: "power_in", min: 4.8 V, max: 6.6 V, draw: 1 A),
+            elec.pin(name: "gnd", kind: "ground"),
+            elec.pin(name: "signal", kind: "signal_in", max: 5.5 V, min_high: 2.5 V)]);
+        export const s2 = servo("servo 2");
+        export const s3 = servo("servo 3");
+        export const s4 = servo("servo 4");
+        export const s5 = servo("servo 5");
+        export const s6 = servo("servo 6");
+        export const s7 = servo("servo 7");
+        export const s8 = servo("servo 8");
+        export const s9 = servo("servo 9");
+        export const s10 = servo("servo 10");
+        export const s11 = servo("servo 11");
+        export const s12 = servo("servo 12");
+        export const s13 = servo("servo 13");
+        export const circuit = elec.circuit(parts: [pack, bec, reg, pico, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13], wires: [
+            elec.wire(from: pack.pins.out, to: bec.pins.vin), elec.wire(from: pack.pins.gnd, to: bec.pins.gnd),
+            elec.wire(from: pack.pins.out, to: reg.pins.vin), elec.wire(from: pack.pins.gnd, to: reg.pins.gnd),
+            elec.wire(from: reg.pins.out, to: pico.pins.vsys), elec.wire(from: reg.pins.gnd, to: pico.pins.gnd),
+            elec.wire(from: pico.pins.gp2, to: s2.pins.signal), elec.wire(from: bec.pins.out, to: s2.pins.vplus), elec.wire(from: bec.pins.gnd, to: s2.pins.gnd),
+            elec.wire(from: pico.pins.gp3, to: s3.pins.signal), elec.wire(from: bec.pins.out, to: s3.pins.vplus), elec.wire(from: bec.pins.gnd, to: s3.pins.gnd),
+            elec.wire(from: pico.pins.gp4, to: s4.pins.signal), elec.wire(from: bec.pins.out, to: s4.pins.vplus), elec.wire(from: bec.pins.gnd, to: s4.pins.gnd),
+            elec.wire(from: pico.pins.gp5, to: s5.pins.signal), elec.wire(from: bec.pins.out, to: s5.pins.vplus), elec.wire(from: bec.pins.gnd, to: s5.pins.gnd),
+            elec.wire(from: pico.pins.gp6, to: s6.pins.signal), elec.wire(from: bec.pins.out, to: s6.pins.vplus), elec.wire(from: bec.pins.gnd, to: s6.pins.gnd),
+            elec.wire(from: pico.pins.gp7, to: s7.pins.signal), elec.wire(from: bec.pins.out, to: s7.pins.vplus), elec.wire(from: bec.pins.gnd, to: s7.pins.gnd),
+            elec.wire(from: pico.pins.gp8, to: s8.pins.signal), elec.wire(from: bec.pins.out, to: s8.pins.vplus), elec.wire(from: bec.pins.gnd, to: s8.pins.gnd),
+            elec.wire(from: pico.pins.gp9, to: s9.pins.signal), elec.wire(from: bec.pins.out, to: s9.pins.vplus), elec.wire(from: bec.pins.gnd, to: s9.pins.gnd),
+            elec.wire(from: pico.pins.gp10, to: s10.pins.signal), elec.wire(from: bec.pins.out, to: s10.pins.vplus), elec.wire(from: bec.pins.gnd, to: s10.pins.gnd),
+            elec.wire(from: pico.pins.gp11, to: s11.pins.signal), elec.wire(from: bec.pins.out, to: s11.pins.vplus), elec.wire(from: bec.pins.gnd, to: s11.pins.gnd),
+            elec.wire(from: pico.pins.gp12, to: s12.pins.signal), elec.wire(from: bec.pins.out, to: s12.pins.vplus), elec.wire(from: bec.pins.gnd, to: s12.pins.gnd),
+            elec.wire(from: pico.pins.gp13, to: s13.pins.signal), elec.wire(from: bec.pins.out, to: s13.pins.vplus), elec.wire(from: bec.pins.gnd, to: s13.pins.gnd)]);
+    }
+    export @electrical module wiring {
+        import std.schematic as sch;
+        export const quad = sch.robot(board.pico, name: "quad_wiring", title: "Quadruped wiring",
+                                      power: power.circuit);
+        export const sheet = sch.system(board.pico, name: "quad_system", title: "Quadruped", power: power.circuit);
+        export const bare = sch.system(board.pico, name: "quad_bare");
+        export const rules = sch.check(quad);
+        export const kicad = sch.erc(quad);
+    }
+}

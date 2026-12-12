@@ -1,0 +1,19 @@
+module dev {
+    frame base;
+    export @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("elbow", axis: "y", offset: [200 mm, 0 mm, 0 mm], lower: -80 deg, upper: 80 deg)
+        ], tool: [150 mm, 0 mm, 0 mm]);
+    }
+    export @device module bus {
+        import std.driver as drv;
+        import std.device as device;
+        export const mg996r = drv.pwm_servo(name: "MG996R", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg], rate: 50 Hz);
+        export const shoulder = device.bind(joint: "shoulder", actuator: mg996r, channel: 0, zero: 0 deg);
+        export const elbow = device.bind(joint: "elbow", actuator: mg996r, channel: 0, zero: 20 deg);
+        export const faults = device.fault_policy(disconnected: "stop", stale: "hold", rejected: "stop", driver_error: "stop");
+        export const system = device.system(robot: m.arm, bindings: [shoulder, elbow], faults: faults);
+    }
+}

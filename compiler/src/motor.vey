@@ -1,0 +1,368 @@
+/// std.motor worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_motor.py and motor.py work
+/// it out: a permanent-magnet synchronous machine in the d-q frame, its torque-speed envelope (MTPA below base
+/// speed, field weakening above, the current angle searched on a grid), efficiency at the lowest-current operating
+/// point, the inverter check, a machine's cross-section and its magnetic FEA (magnetics.py: the section meshed by
+/// the CAD worker's Gmsh, the field solved by the numeric worker's LAPACK).
+module motor {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+    import self.nav as nav;
+    import std.io as io;
+
+    const pi = 3.141592653589793;
+    const unlimited = 1.0e308;
+    const rpm = 60.0 / (2.0 * 3.141592653589793);
+
+    fn fail(message: Text) -> mech.Out = mech.fail("MOTOR_INVALID", message);
+
+    fn q(x: Scalar, unit: Text, kind: Text) -> val.Value = match units.parse(unit) {
+        some(u) => val.number(val.Q(val.scalar(x), dim: u.dim, kind: kind, unit: some(u))),
+        none => val.number(val.scalar(x)),
+    };
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn n_arg(a: Map<Text, val.Value>, k: Text, otherwise: Scalar) -> Scalar = mech.q_arg(a, k, val.scalar(otherwise)).n;
+
+    fn g4(x: Scalar) -> Text = val.g_sig(x, 4);
+
+    fn verdict(ok: Bool, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: if ok { "pass" } else { "fail" }, message: message));
+
+    fn pw(x: Scalar, y: Scalar) -> Scalar = if x == 0.0 { 0.0 } else { exp(y * ln(x)) };
+
+    // ---------------------------------------------------------------- the machine (motor.py)
+
+    /// name; pole pairs, flux, Ld, Lq, resistance, max current, iron, drag.
+    export record Pmsm { name: Text; p: Array<Scalar>; }
+
+    fn torque(m: Pmsm, i_d: Scalar, i_q: Scalar) -> Scalar = 1.5 * m.p[0] * (m.p[1] * i_q + (m.p[2] - m.p[3]) * i_d * i_q);
+
+    fn voltage(m: Pmsm, i_d: Scalar, i_q: Scalar, wm: Scalar) -> Scalar {
+        const we = m.p[0] * wm;
+        return nav.py_hypot(m.p[4] * i_d - we * m.p[3] * i_q, m.p[4] * i_q + we * (m.p[2] * i_d + m.p[1]));
+    }
+
+    fn losses(m: Pmsm, i_d: Scalar, i_q: Scalar, wm: Scalar) -> Scalar {
+        const psi = nav.py_hypot(m.p[2] * i_d + m.p[1], m.p[3] * i_q);
+        return 1.5 * m.p[4] * (i_d * i_d + i_q * i_q) + m.p[6] * pw(abs(wm), 1.5) * psi * psi + m.p[7] * abs(wm);
+    }
+
+    fn gamma_at(k: Int, n: Int) -> Scalar = pi / 2.0 + (pi / 2.0) * (0.0 + k) / (0.0 + n - 1);
+
+    /// [torque, i_d, i_q] of the most torque at mechanical speed wm within the voltage limit vmax.
+    export fn max_torque(m: Pmsm, wm: Scalar, vmax: Scalar) -> Array<Scalar> {
+        const n = 721;
+        var best = [0.0, 0.0, 0.0];
+        const dead = voltage(m, 0.0, 0.0, wm) > vmax;
+        for k in 0..n {
+            const g = gamma_at(k, n);
+            const c = mech.r_cos(g);
+            const s = mech.r_sin(g);
+            const full = voltage(m, m.p[5] * c, m.p[5] * s, wm) > vmax;
+            if !(full && dead) {
+                var lo = 0.0;
+                var hi = m.p[5];
+                if full {
+                    for it in 0..60 {
+                        const mid = 0.5 * (lo + hi);
+                        if voltage(m, mid * c, mid * s, wm) <= vmax { lo = mid; } else { hi = mid; }
+                    }
+                }
+                const mag = if full { lo } else { hi };
+                const t = torque(m, mag * c, mag * s);
+                if t > best[0] { best = [t, mag * c, mag * s]; }
+            }
+        }
+        return best;
+    }
+
+    /// The lowest-current [i_d, i_q] giving `t` at speed wm within both limits (empty: none).
+    fn operating_point(m: Pmsm, t: Scalar, wm: Scalar, vmax: Scalar) -> Array<Scalar> {
+        const n = 721;
+        var best: Array<Scalar> = [];
+        for k in 0..n {
+            const g = gamma_at(k, n);
+            const c = mech.r_cos(g);
+            const s = mech.r_sin(g);
+            const a = 1.5 * m.p[0] * (m.p[2] - m.p[3]) * c * s;
+            const b = 1.5 * m.p[0] * m.p[1] * s;
+            const disc = b * b + 4.0 * a * t;
+            const linear = abs(a) < 1.0e-15;
+            const roots = if linear { if b > 0.0 { [t / b] } else { [] } }
+                else if disc < 0.0 { [] }
+                else { [r for r in [(-b + sqrt(disc)) / (2.0 * a), (-b - sqrt(disc)) / (2.0 * a)] if r >= 0.0] };
+            if len(roots) > 0 {
+                const mag = if len(roots) == 1 { roots[0] } else { min(roots[0], roots[1]) };
+                if mag <= m.p[5] * (1.0 + 1.0e-9) && voltage(m, mag * c, mag * s, wm) <= vmax * (1.0 + 1.0e-9) {
+                    if len(best) == 0 || mag < nav.py_hypot(best[0], best[1]) { best = [mag * c, mag * s]; }
+                }
+            }
+        }
+        return best;
+    }
+
+    fn base_speed(m: Pmsm, vmax: Scalar) -> Scalar {
+        const mt = max_torque(m, 0.0, unlimited);
+        var lo = 0.0;
+        var hi = 1.0e6;
+        for it in 0..200 {
+            const mid = 0.5 * (lo + hi);
+            if voltage(m, mt[1], mt[2], mid) <= vmax { lo = mid; } else { hi = mid; }
+        }
+        return lo;
+    }
+
+    fn vmax_of(dc: Scalar) -> Scalar = dc / sqrt(3.0);
+
+    fn pmsm_value(m: Pmsm) -> val.Value =
+        val.thing("Pmsm", "Pmsm(" + m.name + ": " + text(floor(m.p[0])) + " pole pairs, " + val.g_text(m.p[1] * 1000.0) + " mWb, Ld " + val.g_text(m.p[2] * 1000.0) + " mH, Lq "
+                  + val.g_text(m.p[3] * 1000.0) + " mH, " + val.g_text(m.p[5]) + " A)",
+                  put(put(val.no_values, "@name", words(m.name)), "@p", val.Value.seq(items: [num(x) for x in m.p])));
+
+    export fn pmsm_of(v: val.Value) -> Pmsm = Pmsm(name: val.text_value(val.member_of(v, "@name")), p: [val.q_of(x).n for x in val.items_of(val.member_of(v, "@p"))]);
+
+    fn envelope(m: Pmsm, dc: Scalar, top: Scalar) -> val.Value {
+        const n = 16;
+        const vm = vmax_of(dc);
+        const base = base_speed(m, vm);
+        var ws: Array<Scalar> = [];
+        var ts: Array<Scalar> = [];
+        var pmax = 0.0;
+        for k in 0..n + 1 {
+            const w = top * (0.0 + k) / (0.0 + n);
+            const t = max_torque(m, max(w, 1.0e-6), vm)[0];
+            ws = ws + [w];
+            ts = ts + [t];
+            if k == 0 || w * t > pmax { pmax = w * t; }
+        }
+        const table = join([val.fixed_text(ws[k] * rpm, 0) + " rpm " + g4(ts[k]) + " N*m" for k in [0, 4, 8, 12, 16]], ", ");
+        const rep = m.name + " on " + val.g_text(dc) + " V DC: peak " + g4(ts[0]) + " N*m to base speed " + val.g_sig(base * rpm, 5) + " rpm, most power " + g4(pmax / 1000.0)
+            + " kW; " + table + "; d-q model with constant inductances, current limit " + val.g_text(m.p[5]) + " A peak, voltage limit V_dc / sqrt(3)";
+        return val.thing("MotorEnvelope", "MotorEnvelope(" + rep + ")",
+                         put(put(put(put(val.no_values, "peak_torque", q(ts[0], "N*m", "")), "base_speed", q(base, "rpm", "angular_velocity")), "max_power", q(pmax, "kW", "")),
+                             "report", words(rep)));
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    fn efficiency(m: Pmsm, t: Scalar, w: Scalar, dc: Scalar) -> mech.Out {
+        const op = operating_point(m, t, w, vmax_of(dc));
+        const p_out = t * w;
+        return if len(op) == 0 { fail(g4(t) + " N*m at " + val.g_sig(w * rpm, 5) + " rpm is outside the motor's envelope on " + val.g_text(dc) + " V") }
+            else if p_out <= 0.0 { mech.gave(num(0.0)) }
+            else { mech.gave(num(p_out / (p_out + losses(m, op[0], op[1], w)))) };
+    }
+
+    fn inverter_check(m: Pmsm, a: Map<Text, val.Value>, dc: Scalar) -> mech.Out {
+        const ic = n_arg(a, "inverter_current", 0.0);
+        const dv = n_arg(a, "device_voltage", 0.0);
+        const top = n_arg(a, "max_speed", 0.0);
+        const emf = sqrt(3.0) * m.p[1] * m.p[0] * top;
+        const problems = (if m.p[5] > ic { ["the motor's " + val.g_text(m.p[5]) + " A peak exceeds the inverter's " + val.g_text(ic) + " A"] } else { [] })
+            + (if dc > 0.8 * dv { [val.g_text(dc) + " V DC leaves less than 20% margin below the " + val.g_text(dv) + " V devices for switching overshoot"] } else { [] })
+            + (if emf > dc { ["at " + val.g_sig(top * rpm, 5) + " rpm the back-EMF (" + g4(emf) + " V line-to-line peak) exceeds the " + val.g_text(dc)
+                              + " V DC link: if the inverter stops switching the motor charges the battery uncontrolled (plan an active short circuit or limit the speed)"] } else { [] });
+        const msg = "inverter " + val.g_text(ic) + " A on " + val.g_text(dv) + " V devices, motor " + val.g_text(m.p[5]) + " A, DC " + val.g_text(dc) + " V, back-EMF at top speed " + g4(emf) + " V";
+        return verdict(len(problems) == 0, if len(problems) > 0 { join(problems, "; ") } else { msg });
+    }
+
+    fn section(a: Map<Text, val.Value>) -> mech.Out {
+        const pp = n_arg(a, "pole_pairs", 0.0);
+        const slots = n_arg(a, "slots", 0.0);
+        const outer = n_arg(a, "outer", 0.0);
+        const bore = n_arg(a, "bore", 0.0);
+        const depth = n_arg(a, "slot_depth", 0.0);
+        const width = n_arg(a, "slot_width", 0.0);
+        const gap = n_arg(a, "airgap", 0.0);
+        const magnet = n_arg(a, "magnet", 0.0);
+        const arc = n_arg(a, "magnet_arc", 0.85);
+        const br = n_arg(a, "remanence", 0.0);
+        const yoke = bore - gap - magnet;
+        return if !(0.0 < yoke && bore + depth < outer && width > 0.0 && gap > 0.0 && 0.0 < arc && arc <= 1.0 && br > 0.0 && floor(slots) % 3 == 0 && pp >= 1.0) {
+                fail("the section does not fit: the rotor yoke, magnets, gap, slots and stator back must all have room, the magnet arc in (0, 1], and the slot count a multiple of three") }
+            else { mech.gave(val.thing("MotorSection", "MotorSection(" + text(2 * floor(pp)) + " poles, " + text(floor(slots)) + " slots, bore " + val.g_text(bore * 2000.0) + " mm, gap "
+                                       + val.g_text(gap * 1000.0) + " mm, magnets " + val.g_text(magnet * 1000.0) + " mm at " + val.g_text(br) + " T)",
+                                       put(val.no_values, "@m", val.Value.seq(items: [num(x) for x in [0.0 + floor(pp), 0.0 + floor(slots), outer, bore, depth, width, gap, magnet, arc, br,
+                                                                                                    n_arg(a, "magnet_mu_r", 1.05), 0.0 + floor(n_arg(a, "turns", 0.0)), n_arg(a, "length", 0.0),
+                                                                                                    if slotless(a) { 1.0 } else { 0.0 }]])))) };
+    }
+
+    fn slotless(a: Map<Text, val.Value>) -> Bool = match mech.arg(a, "slotless") { val.Value.flag(b) => b, _ => false };
+
+    // ---------------------------------------------------------------- magnetic FEA of a cross-section (magnetics.py)
+
+    /// The workers: the CAD worker meshes the section, the numeric worker solves its field; files go in the work folder.
+    record Workers { cad: Text; num: Text; work: Text; }
+
+    /// What one solve reads from the field: the three phases' flux linkages, the torque, the gap's radial flux
+    /// density (95th percentile) and the iron's (99th); or a failure.
+    record Solve { psi: Array<Scalar>; torque: Scalar; gap: Scalar; iron: Scalar; code: Text; message: Text; }
+
+    fn ex(x: Scalar) -> Text = text(x, exact: true);
+
+    fn escaped(path: Text) -> Text = join(split(join(split(join(split(path, "%"), "%25"), " "), "%20"), ";"), "%3B");
+
+    fn ask(worker: Text, request: Text) -> Array<Text> = match io.run(worker, args: [request], limit: 900 s) {
+        ok(r) => [x for x in split(trim(r.output), " ") if x != ""],
+        err(why) => ["fail", "MOTOR_INVALID", "the worker could not run: " + why],
+    };
+
+    fn word_num(ws: Array<Text>, k: Int) -> Scalar = if k < len(ws) { match parse_number(ws[k]) { some(x) => x, none => 0.0 } } else { 0.0 };
+
+    fn broken(ws: Array<Text>, code: Text, message: Text) -> Solve = Solve(psi: [], torque: 0.0, gap: 0.0, iron: 0.0, code: code, message: message);
+
+    fn failure_of(ws: Array<Text>) -> Solve =
+        broken(ws, if len(ws) > 1 { ws[1] } else { "MOTOR_INVALID" }, join([ws[k] for k in 2..len(ws)], " "));
+
+    /// The field at a rotor angle (mechanical, rad) with the phase currents given (magnetics.py's solve).
+    fn solved(w: Workers, m: Array<Scalar>, size: Scalar, angle: Scalar, i: Array<Scalar>) -> Solve {
+        const path = escaped(w.work + "/motor-section.txt");
+        const meshed = ask(w.cad, "motor " + path + " " + ex(size) + " " + ex(angle) + " " + join([ex(m[k]) for k in 0..9], " ") + " " + ex(m[13]));
+        const got = if len(meshed) > 0 && meshed[0] == "motor" {
+                ask(w.num, "magnet " + path + " " + join([ex(x) for x in m], " ") + " " + ex(angle) + " " + join([ex(x) for x in i], " ")) } else { meshed };
+        return if len(got) > 7 && got[0] == "magnet" { Solve(psi: [word_num(got, 1), word_num(got, 2), word_num(got, 3)], torque: word_num(got, 4), gap: word_num(got, 5), iron: word_num(got, 6), code: "", message: "") }
+            else if len(got) > 0 && got[0] == "fail" { failure_of(got) }
+            else { broken(got, "MOTOR_INVALID", "the magnetic field could not be solved") };
+    }
+
+    fn currents(i_d: Scalar, i_q: Scalar, theta_d: Scalar) -> Array<Scalar> =
+        [i_d * mech.r_cos(theta_d - k * (2.0 * pi / 3.0)) - i_q * mech.r_sin(theta_d - k * (2.0 * pi / 3.0)) for k in 0..3];
+
+    /// (d, q) of three phase quantities, amplitude-invariant, the d axis at electrical angle theta_d.
+    fn park(abc: Array<Scalar>, theta_d: Scalar) -> Array<Scalar> {
+        const k = 2.0 * pi / 3.0;
+        return [2.0 / 3.0 * (abc[0] * mech.r_cos(theta_d) + abc[1] * mech.r_cos(theta_d - k) + abc[2] * mech.r_cos(theta_d + k)),
+                -2.0 / 3.0 * (abc[0] * mech.r_sin(theta_d) + abc[1] * mech.r_sin(theta_d - k) + abc[2] * mech.r_sin(theta_d + k))];
+    }
+
+    fn g_or_nan(x: Scalar, digits: Int) -> Text = if x != x { "nan" } else { val.g_sig(x, digits) };
+
+    fn qd(x: Scalar, unit: Text) -> val.Value = match units.parse(unit) {
+        some(u) => val.number(val.Q(val.scalar(x), dim: u.dim, kind: "", unit: none)),
+        none => num(x),
+    };
+
+    /// Flux linkage over an electrical period with no current (its fundamental gives the magnet flux and the
+    /// back-EMF constant, the torque the same sweep finds is cogging); then torque and ripple with q-axis current
+    /// over a sixth of a period; then the d- and q-axis inductances at the aligned position (magnetics.py's analyze).
+    fn analyze(a: Map<Text, val.Value>, w: Workers) -> mech.Out {
+        const m = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "section"), "@m"))];
+        const current = n_arg(a, "current", 0.0);
+        const n = floor(n_arg(a, "positions", 6.0));
+        const size = n_arg(a, "mesh", max(m[3] / 8.0, 0.002));
+        return if w.cad == "" || w.num == "" || w.work == "" { mech.fail("NOT_EVALUATED", "std.motor.analyze needs the CAD and numeric workers and a work folder in the evaluator in Veyra") }
+            else if n < 4 || size <= 0.0 { fail("at least 4 rotor positions and a positive mesh size") }
+            else { analyzed(m, current, n, size, w) };
+    }
+
+    fn analyzed(m: Array<Scalar>, current: Scalar, n: Int, size: Scalar, w: Workers) -> mech.Out {
+        const p = m[0];
+        const period = 2.0 * pi / p;
+        var psis: Array<Scalar> = [];
+        var cog: Array<Scalar> = [];
+        var bpeak = 0.0;
+        var gap = 0.0;
+        var bad = broken([], "", "");
+        var first = broken([], "", "");
+        for k in 0..n {
+            if bad.code == "" {
+                const f = solved(w, m, size, k * period / n, [0.0, 0.0, 0.0]);
+                if f.code != "" { bad = f; } else {
+                    if k == 0 { first = f; }
+                    psis = psis + [f.psi[0]];
+                    cog = cog + [f.torque];
+                    bpeak = max(bpeak, f.iron);
+                    gap = max(gap, f.gap);
+                }
+            }
+        }
+        var c = 0.0;
+        var s = 0.0;
+        for k in 0..len(psis) { c = c + psis[k] * mech.r_cos(2.0 * pi * k / len(psis)); }
+        for k in 0..len(psis) { s = s + psis[k] * mech.r_sin(2.0 * pi * k / len(psis)); }
+        c = c * 2.0 / len(psis);
+        s = s * 2.0 / len(psis);
+        const amp = nav.py_hypot(c, s);
+        const ph = val.r_atan2(s, c);
+        var torques: Array<Scalar> = [];
+        for k in 0..n {
+            if bad.code == "" {
+                const th = k * (pi / (3.0 * p)) / n;
+                const f = solved(w, m, size, th, currents(0.0, current, p * th - ph));
+                if f.code != "" { bad = f; } else { torques = torques + [f.torque]; }
+            }
+        }
+        const dd = if bad.code == "" && current > 0.0 { solved(w, m, size, 0.0, currents(current, 0.0, -ph)) } else { first };
+        const qq = if bad.code == "" && dd.code == "" && current > 0.0 { solved(w, m, size, 0.0, currents(0.0, current, -ph)) } else { first };
+        const failed = if bad.code != "" { bad } else if dd.code != "" { dd } else { qq };
+        return if failed.code != "" { mech.fail(failed.code, failed.message) }
+            else { mech.gave(analysis(m, current, size, amp, cog, torques, gap, bpeak,
+                                      if current > 0.0 { (park(dd.psi, -ph)[0] - park(first.psi, -ph)[0]) / current } else { sqrt(-1.0) },
+                                      if current > 0.0 { (park(qq.psi, -ph)[1] - park(first.psi, -ph)[1]) / current } else { sqrt(-1.0) })) };
+    }
+
+    fn analysis(m: Array<Scalar>, current: Scalar, size: Scalar, amp: Scalar, cog: Array<Scalar>, torques: Array<Scalar>, gap: Scalar, bpeak: Scalar, ld: Scalar, lq: Scalar) -> val.Value {
+        var total = 0.0;
+        for x in torques { total = total + x; }
+        const mean_t = total / len(torques);
+        const ripple = if mean_t != 0.0 { (biggest(torques) - least(torques)) / abs(mean_t) } else { sqrt(-1.0) };
+        const cogging = (biggest(cog) - least(cog)) / 2.0;
+        const ke = m[0] * amp;
+        const rep = text(2 * floor(m[0])) + "-pole, " + text(floor(m[1])) + "-slot section, " + val.g_text(m[12] * 1000.0) + " mm long: phase flux linkage "
+            + g_or_nan(amp * 1000.0, 4) + " mWb, back-EMF constant " + g_or_nan(ke, 4) + " V*s/rad, " + g_or_nan(mean_t, 4) + " N*m average at "
+            + val.g_text(current) + " A (ripple " + (if ripple != ripple { "nan" } else { val.fixed_text(ripple * 100.0, 0) }) + "%), cogging " + g_or_nan(cogging * 1000.0, 3) + " mN*m, Ld "
+            + g_or_nan(ld * 1000.0, 4) + " mH, Lq " + g_or_nan(lq * 1000.0, 4) + " mH, air gap " + g_or_nan(gap, 3) + " T, iron peak "
+            + g_or_nan(bpeak, 3) + " T" + (if bpeak > 1.6 { " (saturating)" } else { "" }) + "; 2D magnetostatic FEA "
+            + "(vector potential, nonlinear iron with an approximate steel curve), " + val.g_text(size * 1000.0) + " mm mesh, no end effects, skew, eddy currents or iron losses";
+        var members = put(put(put(val.no_values, "flux", q(amp, "mWb", "")), "ke", qd(ke, "Wb")), "torque", q(mean_t, "N*m", ""));
+        members = put(put(put(members, "ripple", num(ripple)), "cogging", q(cogging, "N*m", "")), "ld", q(ld, "mH", ""));
+        members = put(put(put(members, "lq", q(lq, "mH", "")), "gap_flux", qd(gap, "T")), "iron_peak", qd(bpeak, "T"));
+        members = put(put(members, "report", words(rep)), "@fea", val.Value.seq(items: [num(x) for x in [m[0], amp, ld, lq]]));
+        return val.thing("MagneticAnalysis", "MagneticAnalysis(" + rep + ")", members);
+    }
+
+    fn biggest(xs: Array<Scalar>) -> Scalar {
+        var out = xs[0];
+        for x in xs { if x > out { out = x; } }
+        return out;
+    }
+
+    fn least(xs: Array<Scalar>) -> Scalar {
+        var out = xs[0];
+        for x in xs { if x < out { out = x; } }
+        return out;
+    }
+
+    /// A machine from an analysis: its flux and inductances (it must have been analysed with current).
+    fn from_fea(a: Map<Text, val.Value>) -> mech.Out {
+        const r = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "analysis"), "@fea"))];
+        return if !(len(r) == 4 && r[2] > 0.0 && r[3] > 0.0) { fail("the analysis has no inductances: analyse it with a current above zero") }
+            else { mech.gave(pmsm_value(Pmsm(name: mech.text_arg(a, "name", ""), p: [r[0], r[1], r[2], r[3], n_arg(a, "resistance", 0.0), n_arg(a, "max_current", 0.0), 0.0, 0.0]))) };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>, cad: Text, num_worker: Text, work: Text) -> mech.Out {
+        const ld = n_arg(a, "ld", 0.0);
+        const made = Pmsm(name: mech.text_arg(a, "name", ""), p: [0.0 + floor(n_arg(a, "pole_pairs", 0.0)), n_arg(a, "flux", 0.0), ld, n_arg(a, "lq", ld), n_arg(a, "resistance", 0.0),
+                                                                n_arg(a, "max_current", 0.0), n_arg(a, "iron", 0.0), n_arg(a, "drag", 0.0)]);
+        const m = pmsm_of(mech.arg(a, "motor"));
+        const dc = n_arg(a, "dc_voltage", 0.0);
+        return if op == "pmsm" {
+                if made.p[0] < 1.0 || made.p[1] <= 0.0 || made.p[2] <= 0.0 || made.p[3] <= 0.0 || made.p[4] < 0.0 || made.p[5] <= 0.0 {
+                    fail("pole pairs, flux, inductances and current limit are positive; resistance is not negative") }
+                else { mech.gave(pmsm_value(made)) }
+            }
+            else if op == "section" { section(a) }
+            else if op == "analyze" { analyze(a, Workers(cad: cad, num: num_worker, work: work)) }
+            else if op == "from_fea" { from_fea(a) }
+            else if dc <= 0.0 { fail("the DC voltage is positive") }
+            else if op == "envelope" {
+                if n_arg(a, "max_speed", 0.0) <= 0.0 { fail("max_speed is positive") } else { mech.gave(envelope(m, dc, n_arg(a, "max_speed", 0.0))) }
+            }
+            else if op == "torque_at" { mech.gave(q(max_torque(m, max(n_arg(a, "speed", 0.0), 1.0e-6), vmax_of(dc))[0], "N*m", "")) }
+            else if op == "efficiency" { efficiency(m, n_arg(a, "torque", 0.0), n_arg(a, "speed", 0.0), dc) }
+            else { inverter_check(m, a, dc) };
+    }
+}

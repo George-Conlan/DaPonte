@@ -1,0 +1,33 @@
+@mechanics module b {
+    import std.battery as bat;
+    export const cell = bat.cell(name: "21700 NMC", chemistry: "nmc", capacity: 5 Ah, nominal: 3.65 V,
+                                 resistance: 20 mohm, mass: 70 g, max_current: 20 A);
+    export const lfp = bat.cell(name: "LFP prism", chemistry: "lfp", capacity: 100 Ah, nominal: 3.2 V,
+                                resistance: 0.5 mohm, mass: 2 kg, max_current: 300 A, min_voltage: 2.6 V);
+    export const own = bat.cell(name: "own", chemistry: "nmc", capacity: 3 Ah, nominal: 3.6 V, resistance: 30 mohm,
+                                mass: 48 g, max_current: 10 A, soc_points: [0, 0.5, 1], ocv_points: [3.0 V, 3.7 V, 4.2 V],
+                                activation: 30000);
+    export const pack = bat.pack(cell, series: 96, parallel: 46, overhead: 1.4);
+    export const small = bat.pack(own, series: 4, parallel: 2);
+    export const big = bat.pack(lfp, series: 16, parallel: 1);
+    export const v = pack.voltage;
+    export const e = pack.energy;
+    export const c = pack.capacity;
+    export const m = pack.mass;
+    export const r = pack.resistance;
+    export const n = pack.cells;
+    export const rep = small.report;
+    export const sprint = bat.load(pack, power: 150 kW, soc: 0.3, temperature: -10 degC);
+    export const cruise = bat.load(pack, power: 20 kW, soc: 0.8);
+    export const regen = bat.load(pack, power: -60 kW, soc: 0.95, temperature: 40 degC);
+    export const too_much = bat.load(small, power: 2 kW, soc: 0.1);
+    export const cur = sprint.current;
+    export const volt = sprint.voltage;
+    export const sag = sprint.sag;
+    export const heat = sprint.heat;
+    export const maxp = sprint.max_power;
+    export const ok = sprint.ok;
+    export const bad_cur = too_much.current;
+    export const lf = bat.load(big, power: 15 kW, soc: 0.5);
+    export const lf2 = bat.load(big, power: 3 kW, soc: 0.02, temperature: 0 degC);
+}

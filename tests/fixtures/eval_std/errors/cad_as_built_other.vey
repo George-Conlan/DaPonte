@@ -1,0 +1,8 @@
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    const p = cad.hole(cad.box(size: [40 mm, 30 mm, 6 mm]), x: 5 mm, y: 0 mm, diameter: 6 mm, name: "bore");
+    const q = cad.hole(cad.box(size: [40 mm, 30 mm, 6 mm]), x: 5 mm, y: 0 mm, diameter: 6 mm, name: "pin");
+    export const m = cad.as_built(p, feature: q.features.pin, x: 5.1 mm, source: "x");
+}
+}

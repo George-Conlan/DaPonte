@@ -1,0 +1,22 @@
+@cad module p {
+    import std.cad as cad;
+    import std.material as mat;
+    export const al = mat.named("6061-t6");
+    export const steel = mat.named("1018");
+    export const resin = mat.material(name: "resin", density: 1.1 [g/cm^3] ± 0.05 [g/cm^3], stiffness: 2.5 GPa, colour: "#08225a", finish: "matte");
+    export const rho = mat.density(al);
+    export const e = mat.stiffness(steel);
+    export const y = mat.strength(al);
+    const bar = cad.box(size: [100 mm, 30 mm, 6 mm]);
+    export const part = mat.assign(cad.hole(bar, x: 30 mm, y: 0 mm, diameter: 10 mm, name: "bore"), al);
+    export const m = mat.mass(part);
+    export const drilled = cad.hole(part, x: -30 mm, y: 0 mm, diameter: 5 mm, name: "b2");
+    export const m2 = mat.mass(drilled);
+    export const props = mat.properties(mat.assign(cad.box(size: [10 mm, 20 mm, 30 mm]), steel));
+    export const pm = props.mass;
+    export const at_corner = mat.inertia_at(props, [5 mm, 10 mm, 15 mm]);
+    export const ixx = at_corner.ixx;
+    export const t = mat.inertia(ixx: 0.02 [kg*m^2], iyy: 0.03 [kg*m^2], izz: 0.04 [kg*m^2]);
+    export const link = mat.props(mass: 1.5 kg, com: [0 mm, 0 mm, 50 mm], inertia: t);
+    export const rm = mat.mass(mat.assign(cad.box(size: [10 mm, 10 mm, 10 mm]), resin));
+}

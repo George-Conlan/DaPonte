@@ -1,0 +1,35 @@
+// Component data for a pan-tilt camera turret. Synthetic numbers (spec 2.1).
+
+module specs {
+    export enum Source { synthetic, datasheet, measured }
+    export enum Mount { tripod, desk, ceiling }
+
+    export record Servo {
+        stall: Torque;
+        speed: AngularVelocity;
+        data: Source;
+    }
+
+    export record Camera {
+        mass: Mass;
+        lens_offset: Length;   // lens centre in front of the tilt axis
+        data: Source;
+    }
+
+    export const pan_servo  = Servo(stall: torque(1.2 [N*m]), speed: 300 [deg/s], data: Source.synthetic);
+    export const tilt_servo = Servo(stall: torque(0.25 [N*m]), speed: 400 [deg/s], data: Source.synthetic);
+    export const camera     = Camera(mass: 0.180 kg, lens_offset: 35 mm ± 0.5 mm, data: Source.synthetic);
+
+    export const mount = Mount.desk;
+
+    // Mast height depends on the mount: ceiling mounts hang lower.
+    export const mast_height = if mount == Mount.ceiling { 40 mm } else { 70 mm ± 0.2 mm };
+
+    // Required pan speed to follow a person walking 1.5 m/s at 2 m.
+    fn tracking_rate(speed: LinearSpeed, distance: Length) -> AngularVelocity =
+        speed / distance * 1 rad;
+    export const needed_pan_rate = tracking_rate(1.5 [m/s], 2 m);
+    export const pan_fast_enough = needed_pan_rate < pan_servo.speed;
+
+    export const all_real = camera.data == Source.measured && pan_servo.data == Source.measured;
+}

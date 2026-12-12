@@ -1,0 +1,162 @@
+/// std.grip: end effectors, written in Veyra (roadmap item 168; first in Python, item 158). Suction cups, friction
+/// jaw grippers, tool changers and tendon-driven fingers.
+///
+/// Suction. A cup holds with the pressure difference across its area: F = dp A per cup (dp the vacuum below ambient,
+/// A the cup's area). Grippers are rated by the load case (the vacuum makers' design guidance): lifting a flat part
+/// straight up, F = m (g + a) S with S = 1.5; pulling it sideways, F = m (g + a / mu) S; holding it on a vertical
+/// surface by friction, F = m (g + a) S / mu with S = 2. A porous part, a curved one or a worn cup loses grip: the
+/// safety factor is there for that, and `leak:` (a share of the vacuum lost) lowers dp. Evacuation: a pump of flow Q
+/// draws a volume V (cups and hoses) down to dp in t = (V / Q) ln(p0 / (p0 - dp)), isothermal.
+///
+/// Jaws. Two jaws hold a part by friction: each must press F = m (g + a) S / (2 mu), S = 2 unless given.
+///
+/// Tool changers. The coupling carries the tool and the part: their weight and inertia, F = m (g + a), and the moment
+/// of that force about the coupling face at the centre of mass's offset, M = F d; both against the changer's ratings.
+///
+/// Fingers. A tendon over a pulley of radius r at each joint turns the finger with torque T r at each joint; friction
+/// along the route takes a share, T_out = T_in e^(-mu theta) for theta of wrap (the capstan equation). The fingertip's
+/// force follows from the joint torques through the finger's Jacobian, f = J^-T tau, by least squares for more joints
+/// than two: the force the finger presses with when the tip is blocked.
+module grip {
+    const g = 9.80665 [m/s^2];
+    const ambient = 101325 Pa;
+    const pi = 3.141592653589793;
+
+    fn mark(ok: Bool) -> Text = if ok { "✓" } else { "✗" };
+    fn n4(f: Force) -> Text = text(f, unit: "N", significant: 4);
+
+    export record Suction {
+        diameter: Length; count: Int; vacuum: Pressure; friction: Scalar; leak: Scalar;
+        holding: Force;   // the cups' total pull straight off a flat face
+    }
+
+    export fn suction(diameter: Length, vacuum: Pressure, count: Int = 1, friction: Scalar = 0.5,
+                      leak: Scalar = 0.0) -> Suction {
+        require(diameter > 0 mm && count >= 1 && vacuum > 0 Pa && vacuum < ambient && leak >= 0 && leak < 1,
+                "a cup's diameter and count must be positive, its vacuum between 0 and ambient (101 kPa), and leak a "
+                + "share from 0 up to 1", code: "GRIPPER_INVALID");
+        return Suction(diameter: diameter, count: count, vacuum: vacuum, friction: friction, leak: leak,
+                       holding: vacuum * (1 - leak) * pi * diameter * diameter / 4 * count);
+    }
+
+    export fn suction_check(cups: Suction, mass: Mass, accel: Acceleration = 0 [m/s^2], load: Text = "flat",
+                            safety: Option<Scalar> = none) -> TestResult {
+        require(load == "flat" || load == "sideways" || load == "vertical",
+                "load is one of: flat, sideways, vertical", code: "GRIPPER_INVALID");
+        const s = match safety { some(x) => x, none => if load == "vertical" { 2.0 } else { 1.5 } };
+        const need = if load == "flat" { mass * (g + accel) * s } else { if load == "sideways" {
+            mass * (g + accel / cups.friction) * s } else { mass * (g + accel) * s / cups.friction } };
+        const how = if load == "flat" { "lifted flat" } else { if load == "sideways" {
+            "moved sideways (friction holds the side load)" } else { "held on a vertical face by friction" } };
+        return verdict(cups.holding >= need, text(mass, unit: "kg", significant: 6) + " " + how + " at "
+                       + text(accel, unit: "m/s^2", significant: 6) + ": needs " + n4(need) + " (safety "
+                       + text(s, significant: 6) + "), the cups hold " + n4(cups.holding) + " ("
+                       + text(cups.holding / need, digits: 2) + "x); friction " + text(cups.friction, significant: 6)
+                       + ", steady vacuum");
+    }
+
+    /// How long a pump of `flow` takes to draw `volume` (cups and hoses) down to the cups' vacuum.
+    export fn evacuation(cups: Suction, flow: VolumeFlow, volume: Volume) -> Time {
+        require(flow > 0 [m^3/s] && volume > 0 [m^3], "flow and volume must be positive", code: "GRIPPER_INVALID");
+        return volume / flow * ln(ambient / (ambient - cups.vacuum));
+    }
+
+    export fn jaw_check(mass: Mass, friction: Scalar, force: Force, accel: Acceleration = 0 [m/s^2],
+                        safety: Scalar = 2.0) -> TestResult {
+        require(friction > 0, "friction must be positive", code: "GRIPPER_INVALID");
+        const need = mass * (g + accel) * safety / (2 * friction);
+        return verdict(force >= need, "each jaw must press " + n4(need) + " to hold "
+                       + text(mass, unit: "kg", significant: 6) + " at " + text(accel, unit: "m/s^2", significant: 6)
+                       + " by friction " + text(friction, significant: 6) + " (safety " + text(safety, significant: 6)
+                       + "); it presses " + n4(force));
+    }
+
+    export record Changer { payload: Mass; moment: Torque; }
+
+    export fn changer(payload: Mass, moment: Torque) -> Changer {
+        require(payload > 0 kg && moment > 0 [N*m], "a changer's payload and moment ratings must be positive",
+                code: "GRIPPER_INVALID");
+        return Changer(payload: payload, moment: moment);
+    }
+
+    export fn changer_check(changer: Changer, tool: Mass, offset: Length, part: Mass = 0 kg,
+                            accel: Acceleration = 0 [m/s^2]) -> TestResult {
+        const m = tool + part;
+        const force = m * (g + accel);
+        const moment = force * offset;
+        const ok_p = m <= changer.payload;
+        const ok_m = moment <= changer.moment;
+        const ok = ok_p && ok_m;
+        return verdict(ok, "tool changer at " + text(accel, unit: "m/s^2", significant: 6) + ": "
+                       + (if ok { "pass" } else { "fail" })
+                       + " (worst case: the acceleration in line with gravity)\n  " + mark(ok_p) + " "
+                       + text(m, unit: "kg", significant: 6) + " carried of "
+                       + text(changer.payload, unit: "kg", significant: 6) + "\n  " + mark(ok_m) + " "
+                       + text(moment, unit: "N*m", significant: 4) + " at the coupling (" + n4(force) + " at "
+                       + text(offset, unit: "mm", significant: 6) + ") of "
+                       + text(changer.moment, unit: "N*m", significant: 6));
+    }
+
+    export record Finger { links: Array<Length>; pulleys: Array<Length>; }
+
+    export fn finger(links: Array<Length>, pulleys: Array<Length>) -> Finger {
+        var shortest = 1 m;
+        for x in links + pulleys { if x < shortest { shortest = x; } }
+        require(len(links) == len(pulleys) && len(links) > 0 && shortest > 0 mm,
+                "one pulley per link, all lengths positive", code: "GRIPPER_INVALID");
+        return Finger(links: links, pulleys: pulleys);
+    }
+
+    export record FingerForce {
+        tip_force: Force;         // the tip's push when it is blocked
+        torques: Array<Torque>;   // at each joint
+        delivered: Force;         // the tendon's pull at the joints, after friction
+        tension: Force;           // the pull at the motor
+        lost: Scalar;             // the share friction takes
+    }
+
+    export fn finger_force(finger: Finger, q: Array<Angle>, tension: Force, wrap: Angle = 0 deg,
+                           friction: Scalar = 0.0) -> FingerForce {
+        const n = len(finger.links);
+        require(len(q) == n, "q has " + text(len(q)) + " angles; the finger has " + text(n) + " joints",
+                code: "GRIPPER_INVALID");
+        const delivered = tension * exp(-friction * radians(wrap));
+        var torques: Array<Torque> = [];
+        for r in finger.pulleys { torques = torques + [torque(delivered * r)]; }
+        // the planar Jacobian, column i: the tip's motion per radian at joint i
+        var jx: Array<Length> = [];
+        var jy: Array<Length> = [];
+        for i in 0..n {
+            var x = 0 mm;
+            var y = 0 mm;
+            for k in i..n {
+                var th = 0 deg;
+                for t in 0..k + 1 { th = th + q[t]; }
+                x = x - finger.links[k] * sin(th);
+                y = y + finger.links[k] * cos(th);
+            }
+            jx = jx + [x];
+            jy = jy + [y];
+        }
+        // least squares: (J J^T) f = J tau
+        var a = 0 [m^2];
+        var b = 0 [m^2];
+        var c = 0 [m^2];
+        var r0 = 0 [N*m^2];
+        var r1 = 0 [N*m^2];
+        for i in 0..n {
+            a = a + jx[i] * jx[i];
+            b = b + jx[i] * jy[i];
+            c = c + jy[i] * jy[i];
+            r0 = r0 + jx[i] * torques[i];
+            r1 = r1 + jy[i] * torques[i];
+        }
+        const det = a * c - b * b;
+        require(abs(det) > 0.000000000000000001 [m^4], "the finger is straight (singular): its tip cannot press "
+                                                      + "in this pose", code: "GRIPPER_INVALID");
+        const fx = (c * r0 - b * r1) / det;
+        const fy = (a * r1 - b * r0) / det;
+        return FingerForce(tip_force: sqrt(fx * fx + fy * fy), torques: torques, delivered: delivered,
+                           tension: tension, lost: if tension > 0 N { 1 - delivered / tension } else { 0.0 });
+    }
+}

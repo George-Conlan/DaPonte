@@ -1,0 +1,15 @@
+@navigate module navigate_fx {
+    frame lab;
+    import std.map as map;
+    import std.navigate as nav;
+    // a wall across the room with a gap at the top, and a pillar
+    export const floor = map.grid(frame: lab, resolution: 50 mm, size: [4 m, 3 m], revision: "lab-2026-11",
+        obstacles: [map.box(center: point(2 m, 1.1 m, 0 m, frame: lab), size: [0.2 m, 2.2 m]),
+                    map.box(center: point(3 m, 2.2 m, 0 m, frame: lab), size: [0.3 m, 0.3 m])]);
+    export const base = nav.base(name: "rover", wheel_radius: 40 mm, track: 200 mm, max_speed: 0.4 [m/s],
+                                 max_turn: 120 [deg/s], footprint: 150 mm, localization: "wheel odometry, 2% drift");
+    export const r = nav.route(floor, base, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(3.5 m, 0.5 m, 0 m, frame: lab));
+    export const run = match r { ok(route) => nav.drive(route, base).time, err(why) => 0 s };
+    export const blocked = nav.route(floor, base, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(2 m, 1 m, 0 m, frame: lab));
+    export const short = nav.route(floor, base, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(1.5 m, 2.5 m, 0 m, frame: lab));
+}

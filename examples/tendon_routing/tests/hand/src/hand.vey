@@ -1,0 +1,13 @@
+// Conformance test for the tendon extension: needs `veyra extension activate tendon` first.
+module hand {
+    frame palm;
+    export @mechanics module finger {
+        import tendon.routing as tr;
+        import tendon;
+        export const flexor = tr.route(through: [point(0 mm, 0 mm, 0 mm, frame: palm),
+                                                 point(0 mm, 40 mm, 2 mm, frame: palm),
+                                                 point(0 mm, 70 mm, 10 mm, frame: palm)], max_bend: 30 deg);
+        export const length = flexor.length;
+        export const stretch = tr.stretch(flexor, tension: 20 N, stiffness: tendon.dyneema_05_ea);
+    }
+}

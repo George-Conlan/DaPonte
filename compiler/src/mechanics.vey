@@ -1,0 +1,692 @@
+/// std.mechanics worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_mechanics.py works it
+/// out: serial arms from a fixed base, their joints and actuators, forward kinematics and gravity torques on
+/// quantities (link tolerances carry through), and inverse kinematics, a numerical solver on nominal values.
+///
+/// A chain: joint i sits at its `offset` in the previous link's frame and turns about its axis ("x", "y" or "z"
+/// of that frame) when revolute, slides along it when prismatic, or neither when fixed. Each link may carry a
+/// point mass at `com` in its own frame; the tool point is `tool` in the last link's frame.
+module mechanics {
+    import self.units as units;
+    import self.values as val;
+    import self.pyrandom as pyr;
+    import self.urdf as urdf;
+
+    /// What an operation gives: a value, or the error that stops the evaluation (`code` not "").
+    export record Out { v: val.Value; code: Text; message: Text; }
+
+    export fn gave(v: val.Value) -> Out = Out(v: v, code: "", message: "");
+
+    export fn fail(code: Text, message: Text) -> Out = Out(v: val.Value.empty, code: code, message: message);
+
+    /// Where a failure's message ends and its help begins.
+    export const help_mark = "\nhelp: ";
+
+    /// A failure with help, shown under its message.
+    export fn fail_help(code: Text, message: Text, help: Text) -> Out = Out(v: val.Value.empty, code: code, message: message + help_mark + help);
+
+    /// Between a failure's message and its notes, each after one (the evaluator renders them as `= note:` lines).
+    export const note_mark = "\nnote: ";
+    /// The notes and help Python gives with an inverse-kinematics failure, added where it becomes an error.
+    export fn ik_said(code: Text) -> Text =
+        if code == "IK_UNREACHABLE" { note_mark + "this is a proven bound: the sum of all link offsets and the tool offset" }
+        else if code == "SOLVER_INCONCLUSIVE" { note_mark + "this result does not establish that the target is unreachable (spec 9.3)"
+            + help_mark + "try a seed close to the expected pose, relax the target, or check the joint limits" }
+        else { "" };
+
+    /// A failure with notes, and help when `help` is not empty.
+    export fn fail_noted(code: Text, message: Text, notes: Array<Text>, help: Text) -> Out =
+        Out(v: val.Value.empty, code: code, message: message + join([note_mark + n for n in notes], "") + (if help == "" { "" } else { help_mark + help }));
+
+    export const ik_tolerance = 0.0001;
+    const axis_weight = 0.1;
+    export const axis_tolerance = 0.05 * 3.141592653589793 / 180.0;
+    const length_dim = units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+    const mass_dim = units.Dim(m: 0, kg: 1, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+    const accel_dim = units.Dim(m: 1, kg: 0, s: -2, a: 0, k: 0, mol: 0, cd: 0);
+
+    export fn length_q(x: Scalar) -> val.Q = val.Q(val.scalar(x), dim: length_dim);
+
+    export fn shown_q(q: val.Q, unit: Text) -> val.Q = val.Q(q, unit: units.lookup(unit));
+
+    export fn degrees_of(x: Scalar) -> Scalar = x * (180.0 / 3.141592653589793);
+
+    // ---------------------------------------------------------------- reading the arguments
+
+    export fn arg(a: Map<Text, val.Value>, name: Text) -> val.Value = match get(a, name) { some(v) => v, none => val.Value.empty };
+
+    export fn given(a: Map<Text, val.Value>, name: Text) -> Bool = has(a, name);
+
+    export fn q_arg(a: Map<Text, val.Value>, name: Text, otherwise: val.Q) -> val.Q = match get(a, name) { some(v) => val.q_of(v), none => otherwise };
+
+    export fn qs_arg(a: Map<Text, val.Value>, name: Text) -> Array<val.Q> = [val.q_of(x) for x in val.items_of(arg(a, name))];
+
+    export fn text_arg(a: Map<Text, val.Value>, name: Text, otherwise: Text) -> Text = match get(a, name) { some(v) => val.text_value(v), none => otherwise };
+
+    export fn robot_of(v: val.Value) -> val.Robot = match v {
+        val.Value.robot(r) => r,
+        _ => val.Robot(base: "", base_name: "", joints: [], tool: [], tool_axis: "z", base_radius: 0.0),
+    };
+
+    export fn joint_of(v: val.Value) -> val.Joint = match v {
+        val.Value.joint(j) => j,
+        _ => val.Joint(name: "", kind: "fixed", axis: "z", offset: [], lower: val.zero_q, upper: val.zero_q, mass: val.zero_q, com: [], radius: 0.0, motor: [], gear: [], inertia: [], zero: 0.0),
+    };
+
+    export fn motor_of(v: val.Value) -> Array<val.Motor> = match v { val.Value.motor(m) => [m], _ => [] };
+
+    export fn gear_of(v: val.Value) -> Array<val.Gear> = match v { val.Value.gear(g) => [g], _ => [] };
+
+    export fn movable(r: val.Robot) -> Array<val.Joint> = [j for j in r.joints if j.kind != "fixed"];
+
+    /// Joint values aligned with every joint: a fixed joint gets none (here: zero, never read).
+    fn expand(r: val.Robot, q: Array<val.Q>) -> Array<val.Q> {
+        var out: Array<val.Q> = [];
+        var k = 0;
+        for j in r.joints {
+            if j.kind == "fixed" { out = out + [val.zero_q]; }
+            else {
+                out = out + [q[k]];
+                k = k + 1;
+            }
+        }
+        return out;
+    }
+
+    export fn expand_n(r: val.Robot, q: Array<Scalar>) -> Array<Scalar> = [x.n for x in expand(r, [val.scalar(y) for y in q])];
+
+    // ---------------------------------------------------------------- the operations
+
+    /// One operation of std.mechanics, its arguments by name (mech.q's joint values are given in `a` too).
+    export fn call(op: Text, a: Map<Text, val.Value>) -> Out =
+        if op == "revolute" || op == "prismatic" || op == "fixed" { joint(op, a) }
+        else if op == "motor" { motor(a) }
+        else if op == "transmission" { transmission(a) }
+        else if op == "chain" { gave(val.Value.robot(r: val.Robot(base: frame_q(arg(a, "base")), base_name: frame_name(arg(a, "base")),
+            joints: [joint_of(v) for v in val.items_of(arg(a, "joints"))], tool: qs_arg(a, "tool"),
+            tool_axis: text_arg(a, "tool_axis", "z"), base_radius: q_arg(a, "base_radius", val.zero_q).n))) }
+        else if op == "max_reach" { gave(val.number(shown_q(length_q(max_reach(robot_of(arg(a, "robot")))), "mm"))) }
+        else if op == "q" { gave(val.Value.seq(items: [arg(a, n) for n in [j.name for j in movable(robot_of(arg(a, "robot")))]])) }
+        else if op == "fk" { fk_out(robot_of(arg(a, "robot")), qs_arg(a, "q")) }
+        else if op == "gravity_torques" { torques_out(robot_of(arg(a, "robot")), qs_arg(a, "q"), a) }
+        else if op == "torque_check" { torque_check(robot_of(arg(a, "robot")), qs_arg(a, "q"), a) }
+        else if op == "tool_axis" { tool_axis(robot_of(arg(a, "robot")), qs_arg(a, "q")) }
+        else if op == "ik" || op == "try_ik" || op == "ik_found" || op == "aim" { solved(op, robot_of(arg(a, "robot")), a) }
+        else if op == "workspace" { workspace(robot_of(arg(a, "robot")), floor(q_arg(a, "samples", val.zero_q).n), floor(q_arg(a, "seed", val.zero_q).n),
+            text_arg(a, "method", "worst_case_linear")) }
+        else { fail("NOT_EVALUATED", "mech." + op + " is not worked out by the evaluator in Veyra yet") };
+
+    /// How far a tool coordinate may stray under a tolerance method (0 when it has no tolerance).
+    fn half_band(c: val.Q, method: Text) -> Scalar {
+        const r = val.analyze(c.c);
+        return if len(c.c) == 0 { 0.0 } else if method == "worst_case_linear" { max(abs(r.wc_lower), abs(r.wc_upper)) } else { r.rss };
+    }
+
+    /// Seeded random configurations within the joint limits (Python's random.Random(seed).uniform per joint):
+    /// the reach extents and the largest tool-position tolerance band. Sampled, so it says how.
+    fn workspace(robot: val.Robot, samples: Int, seed: Int, method: Text) -> Out {
+        const ms = movable(robot);
+        var g = pyr.seeded(seed);
+        var far = 0.0;
+        var low = 0.0;
+        var high = 0.0;
+        var best = 0.0;
+        var best_q: Array<val.Q> = [];
+        for n in 0..(if 1 <= samples && samples <= 20000 { samples } else { 0 }) {
+            var q: Array<val.Q> = [];
+            for j in ms {
+                const d = pyr.uniform(g, j.lower.n, j.upper.n);
+                g = d.g;
+                q = q + [if j.kind == "revolute" { val.Q(val.scalar(d.x), kind: "angle") } else { length_q(d.x) }];
+            }
+            const tip = walk(robot, q).tip;
+            var ss = 0.0;
+            for c in tip { ss = ss + c.n * c.n; }
+            far = max(far, sqrt(ss));
+            low = if n == 0 { tip[2].n } else { min(low, tip[2].n) };
+            high = if n == 0 { tip[2].n } else { max(high, tip[2].n) };
+            var hh = 0.0;
+            for c in tip {
+                const h = half_band(c, method);
+                hh = hh + h * h;
+            }
+            const dev = sqrt(hh);
+            if n == 0 || dev > best {
+                best = dev;
+                best_q = q;
+            }
+        }
+        const cover = text(samples) + " seeded random configurations (seed " + text(seed) + ") uniformly within the joint limits, " + method
+            + " per axis; sampled, not exhaustive: extremes may lie between samples";
+        const reach = shown_q(length_q(far), "mm");
+        const bound = shown_q(length_q(max_reach(robot)), "mm");
+        const worst = shown_q(length_q(best), "mm");
+        const shown = "Workspace(" + text(samples) + " samples: reach " + val.fmt_quantity(reach, true) + " (bound " + val.fmt_quantity(bound, true)
+            + "), worst band " + val.fmt_quantity(worst, true) + ")";
+        return if !(1 <= samples && samples <= 20000) { fail("EVAL_BUDGET_EXCEEDED", "samples must be between 1 and 20000, found " + text(samples)) }
+            else { gave(val.thing("Workspace", shown, ["samples": val.number(val.Q(val.scalar(0.0 + samples))), "max_reach": val.number(reach),
+                "reach_bound": val.number(bound), "lowest": val.number(shown_q(length_q(low), "mm")), "highest": val.number(shown_q(length_q(high), "mm")),
+                "worst_deviation": val.number(worst), "worst_at": val.Value.seq(items: [val.number(x) for x in best_q]),
+                "coverage": val.Value.words(t: cover)])) };
+    }
+
+    export fn frame_q(v: val.Value) -> Text = match v { val.Value.frame(q) => q, _ => "" };
+
+    export fn frame_name(v: val.Value) -> Text = match v { val.Value.frame(name) => name, _ => "" };
+
+    fn joint(op: Text, a: Map<Text, val.Value>) -> Out {
+        const name = text_arg(a, "name", "");
+        const lower = q_arg(a, "lower", val.zero_q);
+        const upper = q_arg(a, "upper", val.zero_q);
+        const zero3 = [length_q(0.0), length_q(0.0), length_q(0.0)];
+        // a link: is mass properties (std.material), or a link worked out from a part (link_from), which holds them
+        const link = arg(a, "link");
+        const props = match link { val.Value.thing(cls) => if cls == "Link" { val.member_of(link, "props") } else { link }, _ => link };
+        const linked = given(a, "link");
+        return if op != "fixed" && lower.n > upper.n { fail("JOINT_LIMIT", "joint '" + name + "': lower limit is above the upper limit") }
+            else { gave(val.Value.joint(j: val.Joint(name: name, kind: op, axis: text_arg(a, "axis", "z"), offset: qs_arg(a, "offset"),
+                                                     lower: lower, upper: upper,
+                                                     mass: if linked { val.q_of(val.member_of(props, "mass")) } else { q_arg(a, "mass", val.Q(val.scalar(0.0), dim: mass_dim)) },
+                                                     com: if linked { [val.q_of(c) for c in val.items_of(val.member_of(props, "com"))] } else if given(a, "com") { qs_arg(a, "com") } else { zero3 },
+                                                     radius: q_arg(a, "radius", val.zero_q).n,
+                                                     motor: motor_of(arg(a, "motor")), gear: gear_of(arg(a, "transmission")),
+                                                     inertia: if linked { [val.q_of(x).n for x in val.items_of(val.member_of(val.member_of(props, "inertia"), "@m"))] } else { [] },
+                                                     zero: 0.0))) };
+    }
+
+    /// mech.from_urdf: the chain a URDF describes (`read`, as the checker read it), as urdf_import.to_robot makes it:
+    /// lengths shown in mm, each link's mass, centre of mass and inertia; the tool, given in the tip link's own axes,
+    /// turned into the base's as the links were.
+    export fn from_urdf(a: Map<Text, val.Value>, read: urdf.Read) -> Out {
+        const shown = [shown_q(length_q(x), "mm") for x in [0.0]];
+        const joints = [val.Joint(name: j.name, kind: j.kind, axis: j.axis, offset: [shown_q(length_q(c), "mm") for c in j.offset],
+                                  lower: limit_q(j.kind, j.lower), upper: limit_q(j.kind, j.upper), mass: val.Q(val.scalar(j.mass), dim: mass_dim),
+                                  com: [shown_q(length_q(c), "mm") for c in j.com], radius: 0.0, motor: [], gear: [], inertia: j.inertia, zero: 0.0)
+                        for j in read.joints];
+        const tool = if given(a, "tool") { [shown_q(length_q(c), "mm") for c in urdf.mv(read.turn, [q.n for q in qs_arg(a, "tool")])] }
+                     else { [shown[0], shown[0], shown[0]] };
+        return if !read.known || read.error != "" { fail("NOT_EVALUATED", "mech.from_urdf of this file is not worked out by the evaluator in Veyra yet") }
+            else { gave(val.Value.robot(r: val.Robot(base: frame_q(arg(a, "base")), base_name: frame_name(arg(a, "base")), joints: joints,
+                                                     tool: tool, tool_axis: "z", base_radius: 0.0))) };
+    }
+
+    fn limit_q(kind: Text, x: Scalar) -> val.Q = if kind == "revolute" { val.Q(val.scalar(x), kind: "angle") } else { shown_q(length_q(x), "mm") };
+
+    /// A transmission that changes nothing: direct drive, no loss.
+    export fn plain_gear() -> val.Gear = val.Gear(ratio: 1.0, efficiency: 1.0, back: [], sign: 1, kind: "", rated: 0.0, peak: 0.0, stiffness: 0.0, backlash: 0.0, given: [],
+                                                  life: 0.0, rated_speed: 0.0);
+
+    fn motor(a: Map<Text, val.Value>) -> Out {
+        const cont = q_arg(a, "continuous", val.zero_q);
+        const peak = [val.q_of(arg(a, "peak")) for k in 0..1 if given(a, "peak")];
+        const speed = [val.q_of(arg(a, "max_speed")) for k in 0..1 if given(a, "max_speed")];
+        return if cont.n <= 0.0 || (len(peak) > 0 && peak[0].n < cont.n) {
+                fail("ACTUATOR_INVALID", "a motor's continuous torque must be positive, and its peak torque at least the continuous one") }
+            else { gave(val.Value.motor(m: val.Motor(continuous: cont, peak: peak, max_speed: speed))) };
+    }
+
+    fn transmission(a: Map<Text, val.Value>) -> Out {
+        const ratio = q_arg(a, "ratio", val.zero_q).n;
+        const eff = q_arg(a, "efficiency", val.zero_q).n;
+        const back = [val.q_of(arg(a, "back_efficiency")).n for k in 0..1 if given(a, "back_efficiency")];
+        const sign = if given(a, "sign") { val.q_of(arg(a, "sign")).i } else { 1 };
+        const back_ok = len(back) == 0 || (back[0] >= 0.0 && back[0] <= 1.0);
+        return if ratio <= 0.0 || !(eff > 0.0 && eff <= 1.0) || !back_ok || !(sign == 1 || sign == -1) {
+                fail("ACTUATOR_INVALID", "a transmission needs ratio > 0, 0 < efficiency <= 1, 0 <= back_efficiency <= 1 and sign 1 or -1") }
+            else { gave(val.Value.gear(g: val.Gear(plain_gear(), ratio: ratio, efficiency: eff, back: back, sign: sign))) };
+    }
+
+    // ---------------------------------------------------------------- kinematics on quantities
+
+    const zero_len = val.Q(val.scalar(0.0), dim: length_dim);
+    const identity = [val.one_q, val.zero_q, val.zero_q, val.zero_q, val.one_q, val.zero_q, val.zero_q, val.zero_q, val.one_q];
+
+    fn unit_axis(axis: Text) -> Array<val.Q> = [if a == axis { val.one_q } else { val.zero_q } for a in ["x", "y", "z"]];
+
+    fn add3(a: Array<val.Q>, b: Array<val.Q>) -> Array<val.Q> = [val.qadd(a[k], b[k]) for k in 0..3];
+
+    /// Where each joint is and how its link is turned, in the base frame.
+    record Place { origin: Array<val.Q>; r: Array<val.Q>; }
+
+    record Walk { places: Array<Place>; tip: Array<val.Q>; }
+
+    fn walk(robot: val.Robot, q: Array<val.Q>) -> Walk {
+        var origin = [zero_len, zero_len, zero_len];
+        var r = identity;
+        var places: Array<Place> = [];
+        const vs = expand(robot, q);
+        for k in 0..len(robot.joints) {
+            const j = robot.joints[k];
+            origin = add3(origin, val.rot_apply(r, j.offset));
+            // a calibrated zero offset (std.measure) is added to the joint's value
+            const v = if j.zero != 0.0 && j.kind != "fixed" { val.qadd(vs[k], zero_q(j)) } else { vs[k] };
+            if j.kind == "revolute" { r = val.rot_compose(val.rot_axis(j.axis, v), r); }
+            else if j.kind == "prismatic" { origin = add3(origin, val.rot_apply(r, [val.qmul(c, v) for c in unit_axis(j.axis)])); }
+            places = places + [Place(origin: origin, r: r)];
+        }
+        return Walk(places: places, tip: add3(origin, val.rot_apply(r, robot.tool)));
+    }
+
+    export fn g4(x: Scalar) -> Text = val.g_sig(x, 4);
+
+    fn shown_value(j: val.Joint, x: Scalar) -> Text = if j.kind == "revolute" { g4(degrees_of(x)) + "°" } else { g4(x * 1000.0) + " mm" };
+
+    /// The first joint value outside its limits, as the error it is ("" when all are within).
+    export fn limits(robot: val.Robot, q: Array<val.Q>) -> Out {
+        const ms = movable(robot);
+        const bad = [k for k in 0..min(len(ms), len(q)) if !(ms[k].lower.n - 0.000000000001 <= q[k].n && q[k].n <= ms[k].upper.n + 0.000000000001)];
+        return if len(bad) == 0 { gave(val.Value.empty) }
+            else { fail("JOINT_LIMIT", "joint '" + ms[bad[0]].name + "' at " + shown_value(ms[bad[0]], q[bad[0]].n) + " is outside its limits ["
+                        + shown_value(ms[bad[0]], ms[bad[0]].lower.n) + ", " + shown_value(ms[bad[0]], ms[bad[0]].upper.n) + "]") };
+    }
+
+    fn fk_out(robot: val.Robot, q: Array<val.Q>) -> Out {
+        const lim = limits(robot, q);
+        return if lim.code != "" { lim } else { gave(val.Value.vec(geo: "Point", frame: robot.base, fname: robot.base_name, xyz: walk(robot, q).tip)) };
+    }
+
+    fn cross(a: Array<val.Q>, b: Array<val.Q>) -> Array<val.Q> =
+        [val.qsub(val.qmul(a[1], b[2]), val.qmul(a[2], b[1])), val.qsub(val.qmul(a[2], b[0]), val.qmul(a[0], b[2])),
+         val.qsub(val.qmul(a[0], b[1]), val.qmul(a[1], b[0]))];
+
+    fn dot(a: Array<val.Q>, b: Array<val.Q>) -> val.Q = val.q_sum([val.qmul(a[k], b[k]) for k in 0..3]);
+
+    /// The torque (force, for a slide) each joint's actuator gives to hold the pose against gravity.
+    export fn gravity_torques(robot: val.Robot, q: Array<val.Q>, payload: Array<val.Q>) -> Array<val.Q> {
+        const w = walk(robot, q);
+        const g = [val.Q(val.scalar(0.0), dim: accel_dim), val.Q(val.scalar(0.0), dim: accel_dim), val.Q(val.scalar(-9.80665), dim: accel_dim)];
+        const points = [add3(w.places[k].origin, val.rot_apply(w.places[k].r, robot.joints[k].com)) for k in 0..len(robot.joints)] + [w.tip for p in payload];
+        const masses = [j.mass for j in robot.joints] + payload;
+        var out: Array<val.Q> = [];
+        for i in 0..len(robot.joints) {
+            const j = robot.joints[i];
+            if j.kind != "fixed" {
+                const axis = val.rot_apply(w.places[i].r, unit_axis(j.axis));
+                var total = val.zero_q;
+                for k in i..len(points) {
+                    const force = [val.qmul(masses[k], c) for c in g];
+                    const along = if j.kind == "prismatic" { dot(axis, force) }
+                        else { dot(axis, cross([val.qsub(points[k][c], w.places[i].origin[c]) for c in 0..3], force)) };
+                    total = if k == i { along } else { val.qadd(total, along) };
+                }
+                out = out + [val.qneg(total)];
+            }
+        }
+        return out;
+    }
+
+    fn payload_of(a: Map<Text, val.Value>) -> Array<val.Q> = [val.q_of(arg(a, "payload")) for k in 0..1 if given(a, "payload")];
+
+    fn torques_out(robot: val.Robot, q: Array<val.Q>, a: Map<Text, val.Value>) -> Out {
+        const lim = limits(robot, q);
+        const ts = gravity_torques(robot, q, payload_of(a));
+        const ms = movable(robot);
+        return if lim.code != "" { lim }
+            else { gave(val.Value.seq(items: [val.number(val.Q(ts[k], kind: if ms[k].kind == "revolute" { "torque" } else { "" }, unit: val.no_unit)) for k in 0..len(ts)])) };
+    }
+
+    /// The farthest the tool can be from the base origin (m): every link offset and the tool offset end to end.
+    export fn max_reach(robot: val.Robot) -> Scalar {
+        var total = 0.0;
+        for j in robot.joints { total = total + norm_n(j.offset); }
+        return total + norm_n(robot.tool);
+    }
+
+    fn norm_n(v: Array<val.Q>) -> Scalar {
+        var s = 0.0;
+        for c in v { s = s + c.n * c.n; }
+        return sqrt(s);
+    }
+
+    // ---------------------------------------------------------------- the torque check (spec 9.4)
+
+    /// The range a value may take under a tolerance method.
+    export fn band(q: val.Q, method: Text) -> Array<Scalar> {
+        const r = val.analyze(q.c);
+        return if len(q.c) == 0 { [q.n, q.n] }
+            else if method == "rss" { [q.n + r.shift - r.rss, q.n + r.shift + r.rss] }
+            else { [q.n + r.wc_lower, q.n + r.wc_upper] };
+    }
+
+    export record Line { status: Text; text: Text; }
+
+    fn torque_check(robot: val.Robot, q: Array<val.Q>, a: Map<Text, val.Value>) -> Out {
+        const lim = limits(robot, q);
+        const duty = text_arg(a, "duty", "continuous");
+        const method = text_arg(a, "method", "worst_case_linear");
+        const needed = gravity_torques(robot, q, payload_of(a));
+        const ms = movable(robot);
+        const lines = [checked_joint(ms[k], needed[k], duty, method) for k in 0..len(ms)];
+        const statuses = [x.status for x in lines];
+        const overall = if any([s == "fail" for s in statuses]) { "fail" } else if any([s == "unknown" for s in statuses]) { "unknown" } else { "pass" };
+        const head = "torque check (" + duty + " duty, " + method + "): " + overall + "; assumes a static pose, rigid links and the stated transmission losses";
+        return if lim.code != "" { lim }
+            else { gave(val.Value.verdict(status: overall, message: join([head] + ["  " + x.text for x in lines], "\n"))) };
+    }
+
+    fn checked_joint(j: val.Joint, tau: val.Q, duty: Text, method: Text) -> Line {
+        const req = band(tau, method);
+        const req_hi = max(abs(req[0]), abs(req[1]));
+        const req_lo = if req[0] <= 0.0 && 0.0 <= req[1] { 0.0 } else { min(abs(req[0]), abs(req[1])) };
+        const motor_t = [if duty == "continuous" { [m.continuous] } else { m.peak } for m in j.motor];
+        const gear = match first(j.gear) { some(g) => g, none => plain_gear() };
+        return if j.kind == "prismatic" { Line(status: "unknown", text: "? " + j.name + ": needs " + g4(req_hi) + " N along its slide; no force-actuator model for slides yet") }
+            else if len(j.motor) == 0 && req_hi < 0.000000000001 { Line(status: "pass", text: "✓ " + j.name + ": carries no gravity load in this pose") }
+            else if len(j.motor) == 0 { Line(status: "unknown", text: "? " + j.name + ": needs " + g4(req_hi) + " N·m but has no motor model (unknown, not a pass)") }
+            else if len(motor_t[0]) == 0 { Line(status: "unknown", text: "? " + j.name + ": the motor has no peak torque value") }
+            else { held(j, req_hi, req_lo, motor_t[0][0], gear, duty, method) };
+    }
+
+    fn held(j: val.Joint, req_hi: Scalar, req_lo: Scalar, motor_t: val.Q, gear: val.Gear, duty: Text, method: Text) -> Line {
+        const have = band(val.qmul(motor_t, val.scalar(gear.ratio * gear.efficiency)), method);
+        const status = if req_hi <= have[0] { "pass" } else if req_lo > have[1] { "fail" } else { "unknown" };
+        const mark = if status == "pass" { "✓" } else if status == "fail" { "✗" } else { "?" };
+        const via = duty + " " + g4(motor_t.n) + " N·m × ratio " + val.g_text(gear.ratio) + " × efficiency " + val.g_text(gear.efficiency);
+        return Line(status: status, text: mark + " " + j.name + ": needs " + g4(req_hi) + " N·m, has " + g4(have[0]) + " N·m (" + via + ")");
+    }
+
+    // ---------------------------------------------------------------- kinematics on nominal numbers (the solver)
+
+    export fn r_sin(x: Scalar) -> Scalar = sin(x * 1 rad);
+    export fn r_cos(x: Scalar) -> Scalar = cos(x * 1 rad);
+    export fn r_acos(x: Scalar) -> Scalar = radians(acos(x));
+
+    /// A 3x3 matrix, row by row.
+    export fn rot_n(axis: Text, a: Scalar) -> Array<Scalar> {
+        const c = r_cos(a);
+        const s = r_sin(a);
+        return if axis == "x" { [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c] }
+            else if axis == "y" { [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }
+            else { [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0] };
+    }
+
+    fn row(n: Int) -> Int = if n < 3 { 0 } else if n < 6 { 1 } else { 2 };
+
+    /// Three numbers added as Python's sum() adds them (std_mechanics' _mm and _mv sum their products).
+    export fn sum3(a: Scalar, b: Scalar, c: Scalar) -> Scalar = val.py_sum([a, b, c]);
+
+    export fn mm(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> =
+        [sum3(a[3 * row(n)] * b[n % 3], a[3 * row(n) + 1] * b[3 + n % 3], a[3 * row(n) + 2] * b[6 + n % 3]) for n in 0..9];
+
+    export fn mv(a: Array<Scalar>, v: Array<Scalar>) -> Array<Scalar> = [sum3(a[3 * i] * v[0], a[3 * i + 1] * v[1], a[3 * i + 2] * v[2]) for i in 0..3];
+
+    /// A joint's value with its calibrated zero offset added (std_mechanics.advance adds it to every joint that moves).
+    export fn zeroed(j: val.Joint, v: Scalar) -> Scalar = if j.kind != "fixed" { v + j.zero } else { v };
+
+    /// A joint's zero offset as a quantity: an angle for a revolute joint, a length for a slide.
+    fn zero_q(j: val.Joint) -> val.Q = if j.kind == "revolute" { val.Q(val.scalar(j.zero), kind: "angle") } else { length_q(j.zero) };
+
+    export fn axis_n(axis: Text) -> Array<Scalar> = if axis == "x" { [1.0, 0.0, 0.0] } else if axis == "y" { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+
+    export fn plus3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+
+    /// The tool point, the tool axis, and the last link's rotation (base <- link), on nominal numbers.
+    export record Pose { tip: Array<Scalar>; axis: Array<Scalar>; r: Array<Scalar>; }
+
+    export fn pose(robot: val.Robot, q: Array<Scalar>) -> Pose {
+        var origin = [0.0, 0.0, 0.0];
+        var r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        const vs = expand_n(robot, q);
+        for k in 0..len(robot.joints) {
+            const j = robot.joints[k];
+            origin = plus3(origin, mv(r, [c.n for c in j.offset]));
+            const v = zeroed(j, vs[k]);
+            if j.kind == "revolute" { r = mm(r, rot_n(j.axis, v)); }
+            else if j.kind == "prismatic" { origin = plus3(origin, mv(r, [c * v for c in axis_n(j.axis)])); }
+        }
+        return Pose(tip: plus3(origin, mv(r, [c.n for c in robot.tool])), axis: mv(r, axis_n(robot.tool_axis)), r: r);
+    }
+
+    fn unit_n(v: Array<Scalar>) -> Array<Scalar> {
+        const n = sqrt(0.0 + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        return if n > 0.000000000000001 { [v[0] / n, v[1] / n, v[2] / n] } else { [0.0, 0.0, 0.0] };
+    }
+
+    fn clamp1(x: Scalar) -> Scalar = max(-1.0, min(1.0, x));
+
+    fn angle_between(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        const ua = unit_n(a);
+        const ub = unit_n(b);
+        return r_acos(clamp1(0.0 + ua[0] * ub[0] + ua[1] * ub[1] + ua[2] * ub[2]));
+    }
+
+    /// The angle of the rotation taking `ra` to `rb`.
+    fn rotation_angle(ra: Array<Scalar>, rb: Array<Scalar>) -> Scalar {
+        var tr = 0.0;
+        for i in 0..3 { for k in 0..3 { tr = tr + ra[3 * k + i] * rb[3 * k + i]; } }
+        return r_acos(clamp1((tr - 1.0) / 2.0));
+    }
+
+    /// What the solver is asked: any of a target point, a tool axis, a point to aim the tool at, an orientation
+    /// (each as a list, empty when not asked).
+    export record Goal { target: Array<Scalar>; axis: Array<Scalar>; aim: Array<Scalar>; orient: Array<Scalar>; }
+
+    export fn minus3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+    /// The stacked error of the goal's constraints (all in metres).
+    fn residual(robot: val.Robot, q: Array<Scalar>, goal: Goal) -> Array<Scalar> {
+        const p = pose(robot, q);
+        var r: Array<Scalar> = [];
+        if len(goal.target) > 0 { r = r + minus3(goal.target, p.tip); }
+        if len(goal.axis) > 0 { r = r + [axis_weight * x for x in minus3(goal.axis, p.axis)]; }
+        if len(goal.aim) > 0 { r = r + [axis_weight * x for x in minus3(unit_n(minus3(goal.aim, p.tip)), p.axis)]; }
+        if len(goal.orient) > 0 { r = r + [axis_weight * x for x in turn_error(p.r, goal.orient)]; }
+        return r;
+    }
+
+    /// Half the sum of the cross products of matching axes (current x desired).
+    fn turn_error(cur: Array<Scalar>, want: Array<Scalar>) -> Array<Scalar> {
+        var e = [0.0, 0.0, 0.0];
+        for i in 0..3 {
+            const c = [cur[i], cur[3 + i], cur[6 + i]];
+            const d = [want[i], want[3 + i], want[6 + i]];
+            const cr = [c[1] * d[2] - c[2] * d[1], c[2] * d[0] - c[0] * d[2], c[0] * d[1] - c[1] * d[0]];
+            e = [e[k] + 0.5 * cr[k] for k in 0..3];
+        }
+        return e;
+    }
+
+    /// The position error (m) and the axis, aim or orientation error (rad).
+    export record Miss { pos: Scalar; ang: Scalar; }
+
+    export fn distance_n(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        const d = minus3(a, b);
+        return sqrt(0.0 + d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    }
+
+    fn missed(robot: val.Robot, q: Array<Scalar>, goal: Goal) -> Miss {
+        const p = pose(robot, q);
+        const pos = if len(goal.target) > 0 { distance_n(goal.target, p.tip) } else { 0.0 };
+        const a1 = if len(goal.axis) > 0 { angle_between(goal.axis, p.axis) } else { 0.0 };
+        const a2 = if len(goal.aim) > 0 { max(a1, angle_between(minus3(goal.aim, p.tip), p.axis)) } else { a1 };
+        const a3 = if len(goal.orient) > 0 { max(a2, rotation_angle(p.r, goal.orient)) } else { a2 };
+        return Miss(pos: pos, ang: a3);
+    }
+
+    fn met(m: Miss) -> Bool = m.pos < ik_tolerance && m.ang < axis_tolerance;
+
+    /// Gaussian elimination with partial pivoting for a small square system (all zeros when singular).
+    fn solve_linear(a: Array<Array<Scalar>>, b: Array<Scalar>) -> Array<Scalar> {
+        const n = len(b);
+        var m = [a[r] + [b[r]] for r in 0..n];
+        var singular = false;
+        for col in 0..n {
+            if !singular {
+                var piv = col;
+                for r in col + 1..n { if abs(m[r][col]) > abs(m[piv][col]) { piv = r; } }
+                const top = m[piv];
+                m = [if r == col { top } else if r == piv { m[col] } else { m[r] } for r in 0..n];
+                if abs(m[col][col]) < 0.000000000000001 { singular = true; }
+                else {
+                    const pivot_row = m[col];
+                    m = [if r == col { m[r] } else { eliminated(m[r], pivot_row, m[r][col] / pivot_row[col]) } for r in 0..n];
+                }
+            }
+        }
+        return if singular { [0.0 for r in 0..n] } else { [m[r][n] / m[r][r] for r in 0..n] };
+    }
+
+    fn eliminated(row_: Array<Scalar>, pivot: Array<Scalar>, f: Scalar) -> Array<Scalar> = [row_[k] - f * pivot[k] for k in 0..len(row_)];
+
+    fn clip(x: Scalar, lo: Scalar, hi: Scalar) -> Scalar = min(max(x, lo), hi);
+
+    export record Tried { q: Array<Scalar>; miss: Miss; }
+
+    /// Damped least squares from one starting point, within the joint limits.
+    export fn solve_from(robot: val.Robot, seed: Array<Scalar>, goal: Goal) -> Tried {
+        const ms = movable(robot);
+        const lo = [j.lower.n for j in ms];
+        const hi = [j.upper.n for j in ms];
+        const n = len(ms);
+        const h = 0.000001;
+        const damping = 0.001;
+        var q = [clip(seed[k], lo[k], hi[k]) for k in 0..n];
+        var going = true;
+        for iteration in 0..400 {
+            if going && met(missed(robot, q, goal)) { going = false; }
+            if going {
+                const err = residual(robot, q, goal);
+                const m = len(err);
+                var columns: Array<Array<Scalar>> = [];
+                for k in 0..n {
+                    const rp = residual(robot, [if c == k { q[c] + h } else { q[c] } for c in 0..n], goal);
+                    const rm = residual(robot, [if c == k { q[c] - h } else { q[c] } for c in 0..n], goal);
+                    columns = columns + [[-(rp[r] - rm[r]) / (2.0 * h) for r in 0..m]];
+                }
+                const jac = [[columns[k][r] for k in 0..n] for r in 0..m];
+                const a = [[row_dot(jac[r], jac[c]) + (if r == c { damping * damping } else { 0.0 }) for c in 0..m] for r in 0..m];
+                const y = solve_linear(a, err);
+                var dq: Array<Scalar> = [];
+                for k in 0..n {
+                    var s = 0.0;
+                    for r in 0..m { s = s + jac[r][k] * y[r]; }
+                    dq = dq + [s];
+                }
+                var step = 0.0;
+                for d in dq { step = max(step, abs(d)); }
+                const scaled = if step > 0.3 { [d * 0.3 / step for d in dq] } else { dq };
+                q = [clip(q[k] + scaled[k], lo[k], hi[k]) for k in 0..n];
+            }
+        }
+        return Tried(q: q, miss: missed(robot, q, goal));
+    }
+
+    fn row_dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(a) { s = s + a[k] * b[k]; }
+        return s;
+    }
+
+    export record Solved { q: Array<Scalar>; code: Text; message: Text; }
+
+    /// General inverse kinematics. Only the reach bound proves a target unreachable; any other failure is
+    /// inconclusive (spec 9.3).
+    export fn solve(robot: val.Robot, seed: Array<Scalar>, goal: Goal) -> Solved {
+        const dist = if len(goal.target) > 0 { sqrt(0.0 + goal.target[0] * goal.target[0] + goal.target[1] * goal.target[1] + goal.target[2] * goal.target[2]) } else { 0.0 };
+        const bound = max_reach(robot);
+        const ms = movable(robot);
+        const lo = [j.lower.n for j in ms];
+        const hi = [j.upper.n for j in ms];
+        const seeds = (if len(seed) > 0 { [seed] } else { [] }) + [[(lo[k] + hi[k]) / 2.0 for k in 0..len(ms)]]
+            + [[lo[k] + f * (hi[k] - lo[k]) for k in 0..len(ms)] for f in [0.25, 0.75, 0.1, 0.9, 0.4, 0.6]];
+        var best = Tried(q: [], miss: Miss(pos: 0.0, ang: 0.0));
+        var best_score = 0.0;
+        var found: Array<Array<Scalar>> = [];
+        if len(goal.target) == 0 || dist <= bound + ik_tolerance {
+            for s in seeds {
+                if len(found) == 0 {
+                    const t = solve_from(robot, s, goal);
+                    const score = t.miss.pos + axis_weight * t.miss.ang;
+                    if len(best.q) == 0 || score < best_score {
+                        best = t;
+                        best_score = score;
+                    }
+                    if met(t.miss) { found = [t.q]; }
+                }
+            }
+        }
+        const parts = (if len(goal.target) > 0 { ["position off by " + val.g_sig(best.miss.pos * 1000.0, 3) + " mm"] } else { [] })
+            + (if (len(goal.axis) > 0 || len(goal.aim) > 0) && len(goal.orient) == 0 { ["tool axis off by " + val.g_sig(degrees_of(best.miss.ang), 3) + "°"] } else { [] })
+            + (if len(goal.orient) > 0 { ["orientation off by " + val.g_sig(degrees_of(best.miss.ang), 3) + "°"] } else { [] });
+        return if len(goal.target) > 0 && dist > bound + ik_tolerance {
+                Solved(q: [], code: "IK_UNREACHABLE", message: "target is " + g4(dist * 1000.0) + " mm from the base origin, beyond the arm's maximum reach of " + g4(bound * 1000.0) + " mm") }
+            else if len(found) > 0 { Solved(q: found[0], code: "", message: "") }
+            else { Solved(q: [], code: "SOLVER_INCONCLUSIVE", message: "inverse kinematics did not converge; best attempt: " + join(parts, ", ") + " after " + text(len(seeds)) + " starting points") };
+    }
+
+    fn xyz_n(v: val.Value) -> Array<Scalar> = match v { val.Value.vec(xyz) => [c.n for c in xyz], _ => [] };
+
+    fn rot_n_of(v: val.Value) -> Array<Scalar> = match v { val.Value.rot(m) => [c.n for c in m], _ => [] };
+
+    /// Solver output typed per joint: angles shown in degrees, slides in millimetres.
+    fn joint_values(robot: val.Robot, q: Array<Scalar>) -> val.Value {
+        const ms = movable(robot);
+        return val.Value.seq(items: [val.number(if ms[k].kind == "revolute" { val.Q(val.scalar(q[k]), kind: "angle", unit: units.lookup("deg")) }
+                                                 else { shown_q(length_q(q[k]), "mm") }) for k in 0..len(ms)]);
+    }
+
+    fn solved(op: Text, robot: val.Robot, a: Map<Text, val.Value>) -> Out {
+        const seed = if given(a, "seed") && op != "ik_found" { [x.n for x in qs_arg(a, "seed")] } else { [] };
+        const goal = if op == "aim" { Goal(target: [], axis: [], aim: xyz_n(arg(a, "at")), orient: []) }
+            else { Goal(target: xyz_n(arg(a, "target")), axis: if given(a, "axis") { xyz_n(arg(a, "axis")) } else { [] },
+                        aim: [], orient: if given(a, "orientation") { rot_n_of(arg(a, "orientation")) } else { [] }) };
+        const both = len(goal.axis) > 0 && len(goal.orient) > 0;
+        const s = if both { Solved(q: [], code: "MOTION_INVALID", message: "give either axis: or orientation:, not both" + help_mark + "orientation: already fixes the tool axis") } else { solve(robot, seed, goal) };
+        return if op == "ik_found" { gave(val.Value.flag(b: s.code == "")) }
+            else if op == "try_ik" && (s.code == "IK_UNREACHABLE" || s.code == "SOLVER_INCONCLUSIVE") { gave(val.Value.res(ok: false, inner: val.Value.words(t: s.code + ": " + s.message))) }
+            else if s.code != "" { fail(s.code, s.message + ik_said(s.code)) }
+            else if op == "try_ik" { gave(val.Value.res(ok: true, inner: joint_values(robot, s.q))) }
+            else { gave(joint_values(robot, s.q)) };
+    }
+
+    fn tool_axis(robot: val.Robot, q: Array<val.Q>) -> Out {
+        const lim = limits(robot, q);
+        return if lim.code != "" { lim }
+            else { gave(val.Value.vec(geo: "Direction", frame: robot.base, fname: robot.base_name, xyz: [val.scalar(c) for c in pose(robot, [x.n for x in q]).axis])) };
+    }
+
+    export fn set1(xs: Array<Scalar>, i: Int, v: Scalar) -> Array<Scalar> = [if k == i { v } else { xs[k] } for k in 0..len(xs)];
+
+    fn swap_rows(rows: Array<Array<Scalar>>, i: Int, j: Int) -> Array<Array<Scalar>> =
+        [if k == i { rows[j] } else if k == j { rows[i] } else { rows[k] } for k in 0..len(rows)];
+
+    fn put_row(rows: Array<Array<Scalar>>, i: Int, row: Array<Scalar>) -> Array<Array<Scalar>> =
+        [if k == i { row } else { rows[k] } for k in 0..len(rows)];
+
+    /// Solves a x = b by LU with partial pivoting (the multiplier taken with the pivot's reciprocal, as dgetf2),
+    /// then the two triangles (as dgetrs); empty when a pivot is zero.
+    export fn lu_solve(a0: Array<Array<Scalar>>, b0: Array<Scalar>) -> Array<Scalar> {
+        const n = len(a0);
+        var a = a0;
+        var b = b0;
+        var singular = false;
+        for c in 0..n {
+            var p = c;
+            for r in c + 1..n { if abs(a[r][c]) > abs(a[p][c]) { p = r; } }
+            if p != c {
+                a = swap_rows(a, c, p);
+                b = [if k == c { b[p] } else if k == p { b[c] } else { b[k] } for k in 0..n];
+            }
+            if a[c][c] == 0.0 { singular = true; }
+            else {
+                const inv = 1.0 / a[c][c];
+                const ac = a[c];
+                for r in c + 1..n {
+                    const l = a[r][c] * inv;
+                    if l != 0.0 {
+                        const ar = a[r];
+                        a = put_row(a, r, [if j == c { l } else if j > c { ar[j] - l * ac[j] } else { ar[j] } for j in 0..n]);
+                        b = set1(b, r, b[r] - l * b[c]);
+                    }
+                }
+            }
+        }
+        for step in 0..n {
+            const r = n - 1 - step;
+            if !singular {
+                const x = b[r] / a[r][r];
+                b = [if i == r { x } else if i < r { b[i] - x * a[i][r] } else { b[i] } for i in 0..n];
+            }
+        }
+        return if singular { [] } else { b };
+    }
+}

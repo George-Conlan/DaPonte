@@ -1,0 +1,18 @@
+module toolclash {
+export @cad module parts {
+    import std.cad as cad;
+    const block = cad.extrude(cad.rect(60 mm, 30 mm), 12 mm);
+    const h1 = cad.hole(block, x: -20 mm, y: 0 mm, diameter: 6 mm, name: "left");
+    export const holed = cad.hole(h1, x: 0 mm, y: 0 mm, diameter: 12 mm, name: "bore");
+    export const plain = block;
+    export const poly = cad.pocket(block, cad.polygon([[0 mm, 0 mm], [10 mm, 0 mm], [0 mm, 10 mm]]), name: "wedge", depth: 2 mm);
+}
+export @fabricate(process: cnc) module mill {
+    import std.cnc as cnc;
+    const router = cnc.machine(name: "router", travel: [300 mm, 300 mm, 60 mm], max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+    const st = cnc.stock_for(parts.holed, margin: 4 mm, material: "6061");
+    const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2, spindle: 18000 rpm, feed: 600 [mm/min]);
+    const dr6 = cnc.drill_bit(number: 3, diameter: 6 mm, spindle: 3000 rpm, feed: 120 [mm/min]);
+    export const j = cnc.job(part: parts.holed, stock: st, machine: router, steps: [cnc.drill(parts.holed.features.left, dr6), cnc.helical_bore(parts.holed.features.bore, cnc.end_mill(number: 3, diameter: 4 mm, flutes: 2, spindle: 9000 rpm, feed: 300 [mm/min]))]);
+}
+}

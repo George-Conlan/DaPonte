@@ -1,0 +1,37 @@
+module print_demo {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        export const block = mat.assign(cad.extrude(cad.rect(40 mm, 20 mm), 10 mm), mat.named("petg"));
+        const post = cad.extrude(cad.rect(10 mm, 20 mm), 20 mm);
+        const bar = cad.translate(cad.extrude(cad.rect(60 mm, 20 mm), 5 mm), z: 20 mm);
+        export const tee = cad.union(post, bar);
+        export const holed = cad.cut(cad.box([30 mm, 30 mm, 8 mm]), cad.cylinder(radius: 5 mm, height: 20 mm));
+    }
+    @fabricate(process: print3d) module prints {
+        import std.print3d as p3;
+        const mk4 = p3.printer(name: "bench printer", bed: [250 mm, 210 mm, 220 mm], nozzle: 0.4 mm);
+        const petg = p3.settings(material: "PETG", layer: 0.2 mm, walls: 3, infill: 0.25);
+        const pla = p3.settings(material: "PLA", layer: 0.12 mm, supports: true);
+        export const block = p3.job(part: parts.block, printer: mk4, settings: petg);
+        export const tee = p3.job(part: parts.tee, printer: mk4, settings: petg);
+        export const tee_steep = p3.job(part: parts.tee, printer: mk4, settings: pla, max_overhang: 60 deg);
+        export const holed = p3.job(part: parts.holed, printer: mk4, settings: pla);
+        export const area = tee.overhang_area;
+        export const report = tee.report;
+    }
+    @fabricate(process: laser) module cuts {
+        import std.laser as laser;
+        export const k40 = laser.cutter(name: "K40", bed: [300 mm, 200 mm], kerf: 0.15 mm);
+        export const ply = laser.sheet(size: [300 mm, 200 mm], thickness: 3 mm, material: "birch plywood");
+    }
+    import std.bom as bom;
+    export const list = bom.list(name: "printed", items: [bom.printed("block", job: prints.block, count: 2), bom.item("glue", count: 1, each: 3)]);
+    export const block = prints.block;
+    export const tee = prints.tee;
+    export const tee_steep = prints.tee_steep;
+    export const holed = prints.holed;
+    export const area = prints.area;
+    export const k40 = cuts.k40;
+    export const ply = cuts.ply;
+}

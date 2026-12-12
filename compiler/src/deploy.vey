@@ -1,0 +1,309 @@
+/// std.deploy worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_deploy.py works it out:
+/// driver requirements, bundles (what is intended: the controller, the robot model's revision, the bindings, the
+/// calibration and the driver versions it needs, identified by a hash of its manifest) and targets (what is
+/// installed), and whether a bundle fits a target. The robot's revision hashes the same fingerprint Python's
+/// value_key gives, so both evaluators name the same revision.
+module deploy {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.nav as nav;
+    import self.sha256 as sha;
+    import self.checker as checker;
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    // ---------------------------------------------------------------- versions (deps.py)
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn digits(t: Text) -> Bool = len(t) > 0 && all([is_digit(t[k]) for k in 0..len(t)]);
+
+    fn space(c: Text) -> Bool = c == " " || code(c) == 9 || code(c) == 10 || code(c) == 13;
+
+    fn trim(t: Text) -> Text {
+        var lo = 0;
+        var hi = len(t);
+        for k in 0..len(t) { if lo == k && space(t[k]) { lo = k + 1; } }
+        for k in 0..len(t) {
+            const j = len(t) - 1 - k;
+            if hi == j + 1 && j >= lo && space(t[j]) { hi = j; }
+        }
+        return slice(t, lo, hi);
+    }
+
+    fn whole(t: Text) -> Int {
+        var n = 0;
+        for k in 0..len(t) { n = n * 10 + (code(t[k]) - 48); }
+        return n;
+    }
+
+    /// An exact version, major.minor.patch with an optional -pre or +build (empty when malformed).
+    fn version(t0: Text) -> Array<Int> {
+        const t = trim(t0);
+        var cut = len(t);
+        for k in 0..len(t) { if cut == len(t) && (t[k] == "-" || t[k] == "+") { cut = k; } }
+        const parts = split(slice(t, 0, cut), ".");
+        return if len(parts) == 3 && all([digits(p) for p in parts]) { [whole(p) for p in parts] } else { [] };
+    }
+
+    /// A partial version: 1, 1.2 or 1.2.3 (empty when malformed).
+    fn partial(t0: Text) -> Array<Int> {
+        const parts = split(trim(t0), ".");
+        return if len(parts) >= 1 && len(parts) <= 3 && all([digits(p) for p in parts]) { [whole(p) for p in parts] } else { [] };
+    }
+
+    record Req { op: Text; v: Array<Int>; }
+
+    const ops = [">=", "<=", "^", "~", "=", ">", "<"];
+
+    fn op_of(t: Text) -> Text {
+        var out = "";
+        for o in ops { if out == "" && len(t) >= len(o) && slice(t, 0, len(o)) == o { out = o; } }
+        return out;
+    }
+
+    /// A requirement: '^1.2', '~1.2.3', '=1.2.3', '>=1.0, <2.0' or a bare '1.2' (^1.2); none when malformed.
+    fn requirement(t: Text) -> Option<Array<Req>> {
+        var out: Array<Req> = [];
+        var ok = true;
+        for part0 in split(t, ",") {
+            const part = trim(part0);
+            const op = op_of(part);
+            const rest = slice(part, len(op), len(part));
+            const v = partial(rest);
+            if len(part) == 0 || len(v) == 0 || len(trim(rest)) == 0 { ok = false; } else { out = out + [Req(op: if op == "" { "^" } else { op }, v: v)]; }
+        }
+        return if ok && len(out) > 0 { some(out) } else { none };
+    }
+
+    /// -1, 0 or 1 as a is before, the same as or after b (lexicographic).
+    fn cmp(a: Array<Int>, b: Array<Int>) -> Int {
+        var out = 0;
+        for k in 0..min(len(a), len(b)) { if out == 0 && a[k] != b[k] { out = if a[k] < b[k] { -1 } else { 1 }; } }
+        return if out != 0 { out } else if len(a) < len(b) { -1 } else if len(a) > len(b) { 1 } else { 0 };
+    }
+
+    fn head(a: Array<Int>, n: Int) -> Array<Int> = [a[k] for k in 0..min(n, len(a))];
+
+    fn meets(v: Array<Int>, r: Req) -> Bool {
+        const full = r.v + [0 for k in len(r.v)..3];
+        const c = cmp(v, full);
+        const n = min(len(r.v), 2);
+        return if r.op == "=" { c == 0 }
+            else if r.op == ">=" { c >= 0 } else if r.op == ">" { c > 0 } else if r.op == "<=" { c <= 0 } else if r.op == "<" { c < 0 }
+            else if r.op == "^" {
+                c >= 0 && (if full[0] > 0 || len(r.v) == 1 { v[0] == full[0] } else if full[1] > 0 || len(r.v) == 2 { cmp(head(v, 2), head(full, 2)) == 0 } else { c == 0 })
+            }
+            else { c >= 0 && cmp(head(v, n), head(full, n)) == 0 };
+    }
+
+    fn satisfies(version_text: Text, req_text: Text) -> Bool {
+        const v = version(version_text);
+        return match requirement(req_text) { some(rs) => len(v) == 3 && all([meets(v, r) for r in rs]), none => false };
+    }
+
+    // ---------------------------------------------------------------- the robot's revision (std_cad.revision)
+
+    fn py_str(t: Text) -> Text = val.py_repr(t);
+
+    fn tuple_of(parts: Array<Text>) -> Text = if len(parts) == 1 { "(" + parts[0] + ",)" } else { "(" + join(parts, ", ") + ")" };
+
+    fn dim_key(q: val.Q) -> Text = tuple_of([text(q.dim.m), text(q.dim.kg), text(q.dim.s), text(q.dim.a), text(q.dim.k), text(q.dim.mol), text(q.dim.cd)]);
+
+    /// A quantity's fingerprint as Python's repr(value_key(q)) writes it: its tolerance sources sorted by label,
+    /// each with its (low, high) contribution.
+    fn q_key(q: val.Q) -> Text =
+        tuple_of(["'Q'", if q.whole { text(q.i) } else { nav.py_float(q.n) }, dim_key(q), if q.kind == "" { "None" } else { py_str(q.kind) },
+                  if len(q.c) == 0 { "()" } else { tuple_of([tuple_of([py_str(k), tuple_of([nav.py_float(band_of(q, k).lo), nav.py_float(band_of(q, k).hi)])]) for k in sorted_texts(keys(q.c))]) }]);
+
+    fn band_of(q: val.Q, k: Text) -> val.Band = match get(q.c, k) { some(b) => b, none => val.Band(lo: 0.0, hi: 0.0) };
+
+    fn joint_key(j: val.Joint) -> Text =
+        tuple_of(["'joint'", py_str(j.name), py_str(j.axis), tuple_of([q_key(c) for c in j.offset]), q_key(j.lower), q_key(j.upper), q_key(j.mass), tuple_of([q_key(c) for c in j.com])]);
+
+    fn num_key(q: val.Q) -> Text = if q.whole { text(q.i) } else { nav.py_float(q.n) };
+
+    fn branch_key(b: val.Branch) -> Text =
+        tuple_of([tuple_of([py_str(b.name), py_str(b.parent), tuple_of([nav.py_float(x) for x in b.mount]),
+                            tuple_of([tuple_of([nav.py_float(b.rotate[3 * i + k]) for k in 0..3]) for i in 0..3]),
+                            tuple_of([py_str(j.name) for j in b.joints]), tuple_of([num_key(c) for c in b.tool])]),
+                  tuple_of([joint_key(j) for j in b.joints])]);
+
+    /// A branching robot's fingerprint (TreeVal.veyra_key, as value_key wraps an extension value's).
+    export fn tree_key(t: val.Tree) -> Text = tuple_of(["'extension'", "'TreeVal'", tuple_of(["'tree'", tuple_of([branch_key(b) for b in t.branches])])]);
+
+    export fn robot_key(r: val.Robot) -> Text =
+        tuple_of(["'robot'", py_str(r.base_name), tuple_of([joint_key(j) for j in r.joints]), tuple_of([q_key(c) for c in r.tool])]);
+
+    // ---------------------------------------------------------------- the bundle's manifest, as json.dumps(sort_keys=True)
+
+    fn hex4(n: Int) -> Text {
+        const h = "0123456789abcdef";
+        return h[shift_right(n, 12) % 16] + h[shift_right(n, 8) % 16] + h[shift_right(n, 4) % 16] + h[n % 16];
+    }
+
+    /// A text as json.dumps writes it (ASCII only: others as \uXXXX, surrogate pairs above the BMP).
+    export fn json_str(t: Text) -> Text {
+        var out = "\"";
+        for k in 0..len(t) {
+            const c = t[k];
+            const n = code(c);
+            out = out + (if c == "\"" { "\\\"" } else if c == "\\" { "\\\\" } else if n == 10 { "\\n" } else if n == 13 { "\\r" } else if n == 9 { "\\t" }
+                else if n == 8 { "\\b" } else if n == 12 { "\\f" } else if n < 32 || (n > 126 && n < 65536) { "\\u" + hex4(n) }
+                else if n >= 65536 { "\\u" + hex4(55296 + shift_right(n - 65536, 10)) + "\\u" + hex4(56320 + (n - 65536) % 1024) } else { c });
+        }
+        return out + "\"";
+    }
+
+    export record Pair { key: Text; json: Text; }
+
+    fn sorted_pairs(ps: Array<Pair>) -> Array<Pair> = [match first([p for p in ps if p.key == k]) { some(p) => p, none => Pair(key: k, json: "null") } for k in checker.sorted_texts([p.key for p in ps])];
+
+    export fn obj(ps: Array<Pair>) -> Text = "{" + join([json_str(p.key) + ": " + p.json for p in sorted_pairs(ps)], ", ") + "}";
+
+    export fn jf(x: Scalar) -> Text = nav.py_float(x);
+
+    const events = ["disconnected", "stale", "rejected", "driver_error"];
+
+    fn manifest(name: Text, ctl: val.Value, system: val.Value, robot_rev: Text, calibration: Text, drivers: Array<val.Value>) -> Text {
+        const age = val.member_of(ctl, "@max_age");
+        const age_json = match age { val.Value.opt(present, inner) => if present { jf(val.q_of(inner[0]).n) } else { "null" }, _ => "null" };
+        const stale = match val.member_of(ctl, "@on_stale") { val.Value.flag(b) => b, _ => false };
+        const c = obj([Pair(key: "module", json: json_str(t_of(ctl, "@module"))), Pair(key: "rate_hz", json: jf(val.q_of(val.member_of(ctl, "rate")).n)),
+                       Pair(key: "revision", json: json_str(t_of(ctl, "revision"))), Pair(key: "max_input_age_s", json: age_json),
+                       Pair(key: "on_stale", json: if stale { "true" } else { "false" })]);
+        const bindings = "[" + join([obj([Pair(key: "joint", json: json_str(t_of(b, "joint"))), Pair(key: "actuator", json: json_str(t_of(val.member_of(b, "actuator"), "name"))),
+                                          Pair(key: "driver", json: json_str(t_of(val.member_of(b, "actuator"), "driver"))),
+                                          Pair(key: "channel", json: text(val.q_of(val.member_of(b, "channel")).i)),
+                                          Pair(key: "direction", json: text(nav.trunc(val.q_of(val.member_of(b, "direction")).n))),
+                                          Pair(key: "zero_deg", json: jf(mech.degrees_of(val.q_of(val.member_of(b, "zero")).n)))])
+                                     for b in val.items_of(val.member_of(system, "bindings"))], ", ") + "]";
+        const faults = val.member_of(system, "faults");
+        const policy = obj([Pair(key: e, json: json_str(t_of(faults, e))) for e in events]);
+        const drv = obj([Pair(key: t_of(d, "kind"), json: json_str(t_of(d, "version"))) for d in drivers]);
+        return obj([Pair(key: "schema", json: json_str("veyra.deploy-bundle/1")), Pair(key: "name", json: json_str(name)), Pair(key: "controller", json: c),
+                    Pair(key: "robot_revision", json: json_str(robot_rev)), Pair(key: "bindings", json: bindings), Pair(key: "fault_policy", json: policy),
+                    Pair(key: "calibration", json: json_str(calibration)), Pair(key: "drivers", json: drv)]);
+    }
+
+    // ---------------------------------------------------------------- std.deploy
+
+    fn driver_list(ds: Array<val.Value>) -> Text = join([t_of(d, "kind") + " " + t_of(d, "version") for d in ds], ", ");
+
+    fn sorted_texts(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !among(out, x) { out = out + [x]; } }
+        return checker.sorted_texts(out);
+    }
+
+    /// The first driver version that does not parse ("" when all do): a requirement in a bundle, a version in a target.
+    fn bad_version(ds: Array<val.Value>, bundle: Bool) -> Text {
+        var out = "";
+        for d in ds {
+            const ok = if bundle { match requirement(t_of(d, "version")) { some(_) => true, none => false } } else { len(version(t_of(d, "version"))) == 3 };
+            if out == "" && !ok {
+                out = t_of(d, "kind") + " driver version '" + t_of(d, "version") + "' must be "
+                    + (if bundle { "a requirement such as \"^1.2\"" } else { "an exact version such as \"1.3.0\" (what is installed)" });
+            }
+        }
+        return out;
+    }
+
+    fn bundle(a: Map<Text, val.Value>) -> mech.Out {
+        const name = mech.text_arg(a, "name", "");
+        const ctl = mech.arg(a, "controller");
+        const system = mech.arg(a, "system");
+        const ds = val.items_of(mech.arg(a, "drivers"));
+        const kinds = [t_of(d, "kind") for d in ds];
+        const bv = bad_version(ds, true);
+        const needed = sorted_texts([t_of(val.member_of(b, "actuator"), "driver") for b in val.items_of(val.member_of(system, "bindings")) if !among(kinds, t_of(val.member_of(b, "actuator"), "driver"))]);
+        const robot = val.member_of(system, "@robot");
+        const rev = match robot { val.Value.robot(r) => slice(sha.hex(robot_key(r)), 0, 12), val.Value.tree(t) => slice(sha.hex(tree_key(t)), 0, 12), _ => "" };
+        const id = slice(sha.hex(manifest(name, ctl, system, rev, mech.text_arg(a, "calibration", ""), ds)), 0, 16);
+        const rep = name + " (" + id + "): controller " + t_of(ctl, "@module") + " rev " + t_of(ctl, "revision") + " at " + val.g_text(val.q_of(val.member_of(ctl, "rate")).n)
+            + " Hz; robot rev " + rev + "; " + text(len(val.items_of(val.member_of(system, "bindings")))) + " bindings; calibration " + mech.text_arg(a, "calibration", "")
+            + "; drivers " + driver_list(ds);
+        return if any([among(slice_t(kinds, k), kinds[k]) for k in 0..len(kinds)]) { mech.fail("DEPLOY_INVALID", "each driver kind is listed once") }
+            else if bv != "" { mech.fail("DEPLOY_INVALID", bv) }
+            else if len(needed) > 0 { mech.fail("DEPLOY_DRIVER_MISSING", "bundle " + name + " uses " + join(needed, ", ") + " actuators but names no driver version for them" + mech.help_mark + join(["deploy.driver(\"" + k + "\", version: \"^1.0\")" for k in needed], ", ")) }
+            else { mech.gave(val.thing("DeployBundle", "DeployBundle(" + rep + ")", put(put(put(put(put(put(put(val.no_values, "report", words(rep)), "id", words(id)), "@name", words(name)),
+                "@robot", words(rev)), "@calibration", words(mech.text_arg(a, "calibration", ""))), "@drivers", val.Value.seq(items: ds)),
+                "@manifest", words(manifest(name, ctl, system, rev, mech.text_arg(a, "calibration", ""), ds))))) };
+    }
+
+    fn slice_t(xs: Array<Text>, n: Int) -> Array<Text> = [xs[k] for k in 0..n];
+
+    fn target(a: Map<Text, val.Value>) -> mech.Out {
+        const name = mech.text_arg(a, "name", "");
+        const ds = val.items_of(mech.arg(a, "drivers"));
+        const kinds = [t_of(d, "kind") for d in ds];
+        const bv = bad_version(ds, false);
+        const rep = name + " on " + mech.text_arg(a, "board", "") + ": robot rev " + mech.text_arg(a, "robot_revision", "") + ", calibration "
+            + mech.text_arg(a, "calibration", "") + ", drivers " + driver_list(ds);
+        return if any([among(slice_t(kinds, k), kinds[k]) for k in 0..len(kinds)]) { mech.fail("DEPLOY_INVALID", "each driver kind is listed once") }
+            else if bv != "" { mech.fail("DEPLOY_INVALID", bv) }
+            else { mech.gave(val.thing("DeployTarget", "DeployTarget(" + rep + ")", put(put(put(put(put(put(val.no_values, "report", words(rep)), "@name", words(name)),
+                "@robot", words(mech.text_arg(a, "robot_revision", ""))), "@calibration", words(mech.text_arg(a, "calibration", ""))), "@drivers", val.Value.seq(items: ds)),
+                "@board", words(mech.text_arg(a, "board", ""))))) };
+    }
+
+    fn compatible(b: val.Value, t: val.Value) -> mech.Out {
+        const bn = t_of(b, "@name");
+        const tn = t_of(t, "@name");
+        const have = val.items_of(val.member_of(t, "@drivers"));
+        var found: Array<Text> = [];
+        if t_of(b, "@robot") != t_of(t, "@robot") {
+            found = found + ["bundle " + bn + " is for robot model revision " + t_of(b, "@robot") + ", but " + tn + " was built from revision " + t_of(t, "@robot")];
+        }
+        if t_of(b, "@calibration") != t_of(t, "@calibration") {
+            found = found + ["bundle " + bn + " needs calibration " + t_of(b, "@calibration") + ", but " + tn + " has " + t_of(t, "@calibration") + " installed"];
+        }
+        for d in val.items_of(val.member_of(b, "@drivers")) {
+            const k = t_of(d, "kind");
+            const got = [t_of(h, "version") for h in have if t_of(h, "kind") == k];
+            if len(got) == 0 { found = found + [tn + " has no " + k + " driver installed (bundle needs " + t_of(d, "version") + ")"]; }
+            else if !satisfies(got[len(got) - 1], t_of(d, "version")) { found = found + [tn + " has " + k + " driver " + got[len(got) - 1] + ", but bundle " + bn + " needs " + t_of(d, "version")]; }
+        }
+        return mech.gave(if len(found) > 0 { val.Value.res(ok: false, inner: words(join(found, "; "))) }
+            else { val.Value.res(ok: true, inner: words(bn + " (" + t_of(b, "id") + ") fits " + tn)) });
+    }
+
+    /// A member of a bundle or target, as text ("@name", "@board", "@manifest", "id").
+    export fn fact(v: val.Value, name: Text) -> Text = t_of(v, name);
+
+    /// Every mismatch between what a bundle needs and what a target has installed, [code, message] each, as
+    /// std_deploy.problems finds them for `veyra deploy`.
+    export fn problems(b: val.Value, t: val.Value) -> Array<Array<Text>> {
+        const bn = t_of(b, "@name");
+        const tn = t_of(t, "@name");
+        const have = val.items_of(val.member_of(t, "@drivers"));
+        var found: Array<Array<Text>> = [];
+        if t_of(b, "@robot") != t_of(t, "@robot") {
+            found = found + [["DEPLOY_ROBOT_MISMATCH", "bundle " + bn + " is for robot model revision " + t_of(b, "@robot") + ", but " + tn + " was built from revision " + t_of(t, "@robot")]];
+        }
+        if t_of(b, "@calibration") != t_of(t, "@calibration") {
+            found = found + [["DEPLOY_CALIBRATION_MISMATCH", "bundle " + bn + " needs calibration " + t_of(b, "@calibration") + ", but " + tn + " has " + t_of(t, "@calibration") + " installed"]];
+        }
+        for d in val.items_of(val.member_of(b, "@drivers")) {
+            const k = t_of(d, "kind");
+            const got = [t_of(h, "version") for h in have if t_of(h, "kind") == k];
+            if len(got) == 0 { found = found + [["DEPLOY_DRIVER_MISSING", tn + " has no " + k + " driver installed (bundle needs " + t_of(d, "version") + ")"]]; }
+            else if !satisfies(got[len(got) - 1], t_of(d, "version")) { found = found + [["DEPLOY_DRIVER_INCOMPATIBLE", tn + " has " + k + " driver " + got[len(got) - 1] + ", but bundle " + bn + " needs " + t_of(d, "version")]]; }
+        }
+        return found;
+    }
+
+    /// One operation of std.deploy.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "driver" {
+            mech.gave(val.thing("DriverReq", "Driver(" + mech.text_arg(a, "kind", "") + " " + mech.text_arg(a, "version", "") + ")",
+                                put(put(val.no_values, "kind", words(mech.text_arg(a, "kind", ""))), "version", words(mech.text_arg(a, "version", "")))))
+        }
+        else if op == "bundle" { bundle(a) }
+        else if op == "target" { target(a) }
+        else { compatible(mech.arg(a, "bundle"), mech.arg(a, "target")) };
+}

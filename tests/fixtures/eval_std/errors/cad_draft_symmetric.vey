@@ -1,0 +1,6 @@
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const p = cad.extrude(cad.circle(10 mm), 10 mm, draft: 10 deg, symmetric: true);
+}
+}

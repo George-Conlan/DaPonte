@@ -1,0 +1,26 @@
+module machine {
+export @cad module parts {
+    import std.material as mat;
+    export const steel = mat.named("1018");
+    export const goo = mat.material(name: "goo", density: 1000 [kg/m^3]);
+}
+export @mechanics module spin {
+    import std.rotor as rot;
+    export const s1 = rot.shaft(length: 300 mm, diameter: 30 mm);
+    export const s2 = rot.shaft(length: 200 mm, diameter: 30 mm, bore: 10 mm);
+    export const wheel = rot.disc(at: 500 mm, mass: 5 kg, polar: 0.05 [kg*m^2], diametral: 0.025 [kg*m^2]);
+    export const b1 = rot.bearing(at: 0 mm, stiffness: 1e8 [N/m]);
+    export const b2 = rot.bearing(at: 300 mm, stiffness: 1e8 [N/m], stiffness_y: 5e7 [N/m], damping: 200 [N*s/m]);
+    export const spool = rot.rotor(name: "spool", material: parts.steel, shafts: [s1, s2], discs: [wheel], bearings: [b1, b2]);
+    export const coarse = rot.rotor(name: "coarse", material: parts.steel, shafts: [s1, s2], discs: [wheel], bearings: [b1, b2], elements: 3);
+    export const diagram = rot.campbell(spool, max_speed: 20000 rpm, orders: [1, 2]);
+    export const plain = rot.campbell(coarse, max_speed: 9000 rpm);
+    export const few = rot.campbell(coarse, max_speed: 30000 rpm, orders: [0.5, 1, 3], modes: 3, steps: 20);
+    export const crit = diagram.criticals;
+    export const first = diagram.first;
+    export const rep = plain.report;
+    export const clear = rot.critical_check(diagram, operating: [8000 rpm, 12000 rpm], margin: 0.15);
+    export const hit = rot.critical_check(diagram, operating: [2000 rpm, 3000 rpm]);
+    export const short = rot.critical_check(plain, operating: [8000 rpm, 12000 rpm]);
+}
+}

@@ -1,0 +1,46 @@
+module t {
+frame base;
+
+@mechanics module m {
+    import std.mechanics as mech;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 50 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm),
+        mech.revolute("b", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg, radius: 8 mm),
+        mech.revolute("c", axis: "y", offset: [150 mm, 0 mm, 0 mm], lower: -150 deg, upper: 150 deg, radius: 6 mm)
+    ], tool: [120 mm, 0 mm, 0 mm], base_radius: 20 mm);
+    export const flat = mech.chain(base: base, joints: [
+        mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm),
+        mech.revolute("b", axis: "z", offset: [100 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm),
+        mech.revolute("c", axis: "z", offset: [100 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm)
+    ], tool: [100 mm, 0 mm, 0 mm]);
+}
+@motion module mo {
+    import std.motion as motion;
+    export const wall = motion.keepout(center: point(x: 250 mm, y: 0 mm, z: 100 mm, frame: base), size: [40 mm, 400 mm, 400 mm], margin: 5 mm);
+    export const table = motion.keepout(center: point(x: 0 mm, y: 0 mm, z: -50 mm, frame: base), size: [800 mm, 800 mm, 100 mm], ignore: ["pedestal"]);
+    export const far = motion.keepout(center: point(x: 2000 mm, y: 0 mm, z: 0 mm, frame: base), size: [100 mm, 100 mm, 100 mm]);
+    export const p = motion.joint_path(m.arm, start: [0 deg, -30 deg, 20 deg], goal: [90 deg, -60 deg, 60 deg], duration: 2 s, max_speed: 60 [deg/s]);
+    export const tip = motion.tool_at(p, 0.5 s);
+    export const gap = motion.min_clearance(p, table);
+    export const gap_wall = motion.min_clearance(p, wall, step: 20 ms);
+    export const ok = motion.clear_of(p, wall);
+    export const r = motion.collision_check(p, zones: [table, wall]);
+    export const r2 = motion.collision_check(p, self_collision: true);
+    export const unreachable = motion.keepout_reach(m.arm, far);
+    export const v = motion.verify(p, [table]);
+    export const timed = motion.retime(p, max_speed: 90 [deg/s], max_accel: 200 [deg/s^2], max_jerk: 2000 [deg/s^3]);
+    export const top_speed = motion.peak_speed(timed);
+    export const top_accel = motion.peak_accel(timed);
+    export const linear_speed = motion.peak_speed(p);
+    export const straight = motion.line(m.arm, start: [0 deg, -30 deg, 20 deg], to: point(x: 200 mm, y: 60 mm, z: 120 mm, frame: base), duration: 1 s, spacing: 5 mm);
+    export const bent = motion.straightness(p);
+    export const flat_line = motion.straightness(straight, samples: 50);
+    export const line_peak = motion.peak_speed(straight);
+    export const line_timed = motion.retime(straight, max_speed: 90 [deg/s], max_accel: 200 [deg/s^2]);
+    export const replay = motion.joint_waypoints(m.arm, waypoints: [[0 deg, 0 deg, 0 deg], [10 deg, -10 deg, 10 deg], [20 deg, -20 deg, 40 deg]], times: [0 s, 0.5 s, 1.5 s]);
+    export const replay_at = motion.tool_at(replay, 1 s);
+    const fold = motion.joint_path(m.flat, start: [0 deg, 0 deg, 0 deg], goal: [0 deg, 150 deg, 150 deg], duration: 1 s);
+    export const fold_check = motion.collision_check(fold, self_collision: true);
+    export const fold_free = motion.collision_check(fold, self_collision: false);
+}
+}

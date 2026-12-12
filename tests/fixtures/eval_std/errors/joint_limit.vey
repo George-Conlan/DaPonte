@@ -1,0 +1,7 @@
+@mechanics
+module bad {
+    import std.mechanics as mech;
+    frame base;
+    export const robot = mech.chain(base: base, joints: [mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -10 deg, upper: 10 deg)], tool: [100 mm, 0 mm, 0 mm]);
+    export const tip = mech.fk(robot, [20 deg]);
+}

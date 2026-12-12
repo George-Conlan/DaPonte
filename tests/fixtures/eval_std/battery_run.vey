@@ -1,0 +1,26 @@
+@mechanics module b {
+    import std.battery as bat;
+    import std.vehicle as veh;
+    export const cell = bat.cell(name: "21700 NMC", chemistry: "nmc", capacity: 5 Ah, nominal: 3.65 V,
+                                 resistance: 20 mohm, mass: 70 g, max_current: 20 A);
+    export const pack = bat.pack(cell, series: 96, parallel: 46, overhead: 1.4);
+    export const tiny = bat.pack(cell, series: 96, parallel: 2);
+    export const car = veh.vehicle(name: "ev", mass: 2000 kg, wheelbase: 2.9 m, cg_height: 0.5 m, front_share: 0.5,
+                                   track: 1.6 m, drag_area: 0.6 [m^2], rolling: 0.01, tyre: veh.tyre(), drive: "rear",
+                                   power: 200 kW);
+    export const cruise = veh.cycle(name: "cruise", times: [0 s, 3600 s], speeds: [100 [km/h], 100 [km/h]]);
+    export const town = veh.cycle(name: "town", times: [0 s, 10 s, 40 s, 55 s, 70 s, 90 s, 120 s],
+                                  speeds: [0 [km/h], 50 [km/h], 50 [km/h], 0 [km/h], 0 [km/h], 70 [km/h], 0 [km/h]]);
+    export const d = veh.drive(car, cruise, kind: "electric");
+    export const dt = veh.drive(car, town, kind: "electric", auxiliary: 1500 W);
+    export const trip = bat.run(pack, d, soc: 0.9);
+    export const hot = bat.run(pack, dt, soc: 0.5, coolant: 40 degC, conductance: 0.2 [W/K]);
+    export const weak = bat.run(tiny, dt, soc: 0.3);
+    export const flat = bat.run(tiny, d, soc: 0.9);
+    export const soc = trip.soc_end;
+    export const vmin = hot.min_voltage;
+    export const peak = hot.peak_temperature;
+    export const heat = trip.heat;
+    export const ok = weak.ok;
+    export const rep = flat.report;
+}

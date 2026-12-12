@@ -1,0 +1,11 @@
+// A steady run needs at least 20 iterations
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const block = cad.box(size: [40 mm, 30 mm, 20 mm]);
+}
+export @test module aero {
+    import std.cfd as cfd;
+    export const flow = cfd.external(part: parts.block, speed: 15 [m/s], mesh: 6 mm, levels: 1, iterations: 10);
+}
+}

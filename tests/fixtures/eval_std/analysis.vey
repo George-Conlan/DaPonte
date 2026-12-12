@@ -1,0 +1,17 @@
+module afx {
+export @cad module parts {
+    import std.material as mat;
+    export const al = mat.named("6061-t6");
+    export const steel = mat.material(name: "mild steel", density: 7.85 [g/cm^3], stiffness: 200 GPa ± 5 GPa);
+}
+export @test module checks {
+    import std.analysis as an;
+    export const d = an.beam_deflection(length: 200 mm, width: 20 mm, height: 5 mm, material: parts.al, load: 10 N);
+    export const s = an.beam_stress(length: 200 mm, width: 20 mm, height: 5 mm, load: 10 N);
+    export const tol = an.beam_deflection(length: 200 mm, width: 20 mm, height: 5 mm ± 0.1 mm, material: parts.al, load: 10 N);
+    export const mid = an.beam_deflection(length: 1 m, width: 40 mm, height: 80 mm, material: parts.steel, load: 2 kN ± 100 N, support: "simply_supported");
+    export const mid_s = an.beam_stress(length: 1 m, width: 40 mm, height: 80 mm, load: 2 kN, support: "simply_supported");
+    export const ok = an.at_most(d, 5 mm, method: "worst_case_linear");
+    export const fits = an.margin(required: s, available: 276 MPa, at_least: 1.5, method: "rss");
+}
+}

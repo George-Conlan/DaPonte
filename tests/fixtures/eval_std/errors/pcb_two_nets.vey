@@ -1,0 +1,6 @@
+// One port over pads on two nets is a mapping this version does not support.
+module pcbn { export @electrical module board {
+    import std.pcb as pcb;
+    const ctrl = pcb.load_snapshot(file: "pcb/snapshot/snapshot.json");
+    export const view = pcb.electrical_view(ctrl, ports: [pcb.port("both", component: "J1", pads: ["1", "3"])], revision: "map-2");
+} }

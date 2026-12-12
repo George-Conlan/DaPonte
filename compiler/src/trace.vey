@@ -1,0 +1,241 @@
+/// Run logs read back, and `veyra diff` (spec 16.7): a model trace against a recording, joint by joint, as
+/// runlog.py reads a log and teach.py compares two.
+///
+/// A run log (schema veyra.run-log/1) is a JSON header line, then one JSON record a line: a sample of a stream
+/// ({"s": name, "seq": n, "t": seconds, "v": value}) or an interval with no data ({"s": name, "missing_from": t0,
+/// "missing_to": t1, "reason": ...}).
+module trace {
+    import std.io as io;
+    import self.json as json;
+    import self.values as values;
+
+    /// A stream's samples: their times and values, the intervals with no data (from, to, why), and how many
+    /// records were lost (sequence numbers skipped).
+    export record Stream { name: Text; times: Array<Scalar>; values: Array<Scalar>; gaps: Array<Gap>; lost: Int; last_seq: Int; }
+
+    export record Gap { from: Scalar; to: Scalar; reason: Text; }
+
+    /// A log: its header, its streams by name, and whether its last line was cut off.
+    export record Log { header: json.Value; streams: Map<Text, Stream>; truncated: Bool; }
+
+    /// What reading or comparing found wrong: its code, message and help; or "deferred" for a header that is
+    /// not JSON (Python's message quotes its JSON parser).
+    export record Problem { code: Text; message: Text; help: Text; }
+
+    const schema = "veyra.run-log/1";
+    const kinds = ["measured", "commanded", "estimated", "simulated"];
+
+    export fn file_name(path: Text) -> Text {
+        const parts = split(join(split(path, "\\"), "/"), "/");
+        return parts[len(parts) - 1];
+    }
+
+    fn at(v: json.Value, name: Text) -> Option<json.Value> = json.field(v, name);
+
+    fn text_at(v: json.Value, name: Text) -> Text = match at(v, name) { some(x) => json.text_of(x), none => "" };
+
+    fn num(v: Option<json.Value>) -> Scalar = match v { some(x) => match x { json.Value.number(n) => n, _ => 0.0 }, none => 0.0 };
+
+    /// repr() of a value that may be missing, as Python writes it in a message.
+    fn repr_of(v: Option<json.Value>) -> Text = match v {
+        none => "None",
+        some(x) => match x { json.Value.string(t) => "'" + t + "'", json.Value.null_value => "None", _ => json.canonical(x) },
+    };
+
+    /// The lines of a file as Python's readlines gives them (each keeps its line break).
+    fn kept_lines(t: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var start = 0;
+        for i in 0..len(t) {
+            if t[i] == "\n" { out = out + [slice(t, start, i + 1)]; start = i + 1; }
+        }
+        return if start < len(t) { out + [slice(t, start, len(t))] } else { out };
+    }
+
+    /// The log at `path`, read whole (runlog.read).
+    export fn read(path: Text) -> Result<Log, Problem> {
+        const name = file_name(path);
+        const content = match io.read_text(path) { ok(t) => t, err(_) => "" };
+        const lines = kept_lines(content);
+        const header = if len(lines) > 0 { json.parse(lines[0]) } else { none };
+        return match header {
+            none => err(Problem(code: "deferred", message: "", help: "")),
+            some(h) => header_checked(path, name, h, lines),
+        };
+    }
+
+    fn header_checked(path: Text, name: Text, h: json.Value, lines: Array<Text>) -> Result<Log, Problem> {
+        const streams = json.items_of(match at(h, "streams") { some(x) => x, none => json.Value.array(items: []) });
+        const clocks = [json.text_of(c) for c in json.items_of(match at(h, "clocks") { some(x) => x, none => json.Value.array(items: []) })];
+        const bad_kind = [s for s in streams if !any([text_at(s, "kind") == k for k in kinds])];
+        const bad_clock = [s for s in streams if !any([text_at(s, "clock") == c for c in clocks])];
+        const stream_order = [text_at(s, "name") for s in streams];
+        return if text_at(h, "schema") != schema { err(Problem(code: "RECORD_INVALID", message: name + " has schema " + repr_of(at(h, "schema")) + "; this build reads " + schema, help: "")) }
+            else if len(streams) > 0 && (len(bad_kind) > 0 || len(bad_clock) > 0) && first_bad(streams, kinds, clocks) != "" { err(Problem(code: "RECORD_INVALID", message: first_bad(streams, kinds, clocks), help: "")) }
+            else if match at(h, "revisions") { some(_) => false, none => true } { err(Problem(code: "RECORD_INVALID", message: name + " does not record the revisions it ran with", help: "")) }
+            else { records_read(name, h, stream_order, lines) };
+    }
+
+    /// The first stream whose kind or clock is wrong, as runlog.read_header says it.
+    fn first_bad(streams: Array<json.Value>, ks: Array<Text>, clocks: Array<Text>) -> Text {
+        var out = "";
+        for s in streams {
+            if out == "" && !any([text_at(s, "kind") == k for k in ks]) { out = "stream " + text_at(s, "name") + ": kind must be one of " + join(ks, ", "); }
+            if out == "" && !any([text_at(s, "clock") == c for c in clocks]) { out = "stream " + text_at(s, "name") + " uses clock " + repr_of(at(s, "clock")) + ", which the log does not declare"; }
+        }
+        return out;
+    }
+
+    /// How far reading the records has got: the streams so far, what is wrong ("" for nothing), whether the last
+    /// line was cut off, and whether reading has stopped.
+    record Reading { streams: Map<Text, Stream>; problem: Text; truncated: Bool; stop: Bool; }
+
+    fn records_read(name: Text, h: json.Value, order: Array<Text>, lines: Array<Text>) -> Result<Log, Problem> {
+        var streams: Map<Text, Stream> = [:];
+        for n in order { streams = put(streams, n, Stream(name: n, times: [], values: [], gaps: [], lost: 0, last_seq: -1)); }
+        var r = Reading(streams: streams, problem: "", truncated: false, stop: false);
+        for k in 1..len(lines) {
+            if !r.stop && trim(lines[k]) != "" { r = line_read(r, name, k, lines[k], k == len(lines) - 1); }
+        }
+        return if r.problem != "" { err(Problem(code: "RECORD_INVALID", message: r.problem, help: "")) } else { ok(Log(header: h, streams: r.streams, truncated: r.truncated)) };
+    }
+
+    fn stopped(r: Reading, problem: Text) -> Reading = Reading(r, problem: problem, stop: true);
+
+    /// One record line (the k-th line, from 0) read into the streams.
+    fn line_read(r: Reading, name: Text, k: Int, line: Text, last: Bool) -> Reading = match json.parse(line) {
+        none => if last && !ends_with(line, "\n") { Reading(r, truncated: true, stop: true) } else { stopped(r, name + " line " + text(k + 1) + " is not a JSON record") },
+        some(rec) => match get(r.streams, text_at(rec, "s")) {
+            none => stopped(r, name + " line " + text(k + 1) + ": stream " + repr_of(at(rec, "s")) + " is not in the header"),
+            some(s) => if match at(rec, "missing_from") { some(_) => true, none => false } {
+                    Reading(r, streams: put(r.streams, s.name, Stream(s, gaps: s.gaps + [Gap(from: num(at(rec, "missing_from")), to: num(at(rec, "missing_to")), reason: text_at(rec, "reason"))]))) }
+                else { sample_read(r, name, k, s, rec) },
+        },
+    };
+
+    fn sample_read(r: Reading, name: Text, k: Int, s: Stream, rec: json.Value) -> Reading {
+        const seq = floor(num(at(rec, "seq")));
+        return if seq <= s.last_seq { stopped(r, name + " line " + text(k + 1) + ": " + s.name + " sequence " + text(seq) + " goes backwards") }
+            else { Reading(r, streams: put(r.streams, s.name, Stream(s, times: s.times + [num(at(rec, "t"))], values: s.values + [num(at(rec, "v"))],
+                                                                       lost: s.lost + seq - s.last_seq - 1, last_seq: seq))) };
+    }
+
+    /// A value of the log's revisions (none when it does not give it).
+    fn revision(l: Log, key: Text) -> Option<Text> = match json.path(l.header, ["revisions", key]) {
+        some(x) => some(match x { json.Value.string(t) => t, _ => json.canonical(x) }),
+        none => none,
+    };
+
+    fn or_mark(x: Option<Text>, fallback: Text) -> Text = match x { some(t) => t, none => fallback };
+
+    /// Linear interpolation of a stream at t, held at its ends (teach._interp).
+    export fn interp(times: Array<Scalar>, vs: Array<Scalar>, t: Scalar) -> Scalar {
+        var lo = 0;
+        var hi = len(times) - 1;
+        for step in 0..64 {
+            if hi - lo > 1 {
+                const mid = floor((lo + hi) / 2);
+                if times[mid] <= t { lo = mid; } else { hi = mid; }
+            }
+        }
+        return if t <= times[0] { vs[0] } else if t >= times[len(times) - 1] { vs[len(vs) - 1] }
+            else { vs[lo] + (t - times[lo]) / (times[hi] - times[lo]) * (vs[hi] - vs[lo]) };
+    }
+
+    /// The shift of b against a (s) that matches them best, least squares over a grid of 1 ms within 0.2 s.
+    fn lag_of(ta: Array<Scalar>, va: Array<Scalar>, tb: Array<Scalar>, vb: Array<Scalar>) -> Scalar {
+        var best = 1.0e308;
+        var found = 0.0;
+        for k0 in 0..401 {
+            const shift = (k0 - 200) * 0.001;
+            var e = 0.0;
+            var n = 0;
+            for i in 0..len(ta) {
+                const ts = ta[i] + shift;
+                if tb[0] <= ts && ts <= tb[len(tb) - 1] {
+                    const d = va[i] - interp(tb, vb, ts);
+                    e = e + d * d;
+                    n = n + 1;
+                }
+            }
+            if n > 0 && e / n < best - 1.0e-15 { best = e / n; found = shift; }
+        }
+        return found;
+    }
+
+    /// One joint compared: ok, exceeds, missing in model or recording, or gap (with what is missing).
+    export record JointDiff { joint: Text; status: Text; max_abs: Scalar; rms: Scalar; lag: Scalar; note: Text; }
+
+    /// The joints of two logs compared (teach.diff), with the lines that head the table; a revision mismatch
+    /// unless `cross` allows it.
+    /// What `veyra diff` writes, and whether every joint is within the tolerance.
+    export record Compared { lines: Array<Text>; all_ok: Bool; }
+
+    export fn compared(model: Log, rec: Log, tol: Scalar, cross: Bool) -> Result<Compared, Problem> {
+        var head: Array<Text> = [];
+        var problem = Problem(code: "", message: "", help: "");
+        for pair in [["model", "robot model"], ["controller", "controller"]] {
+            const a = revision(model, pair[0]);
+            const b = revision(rec, pair[0]);
+            const differ = match a { some(x) => match b { some(y) => x != y, none => false }, none => false };
+            if differ && problem.code == "" {
+                if !cross {
+                    problem = Problem(code: "MODEL_REVISION_MISMATCH", message: "the two traces come from different " + pair[1] + " revisions (" + or_mark(a, "") + " vs " + or_mark(b, "")
+                                      + "), so their difference would mix two designs", help: "compare traces of the same revision, or pass --cross-revision (labelled)");
+                } else { head = head + ["CROSS-REVISION COMPARISON: " + pair[1] + " " + or_mark(a, "") + " vs " + or_mark(b, "")]; }
+            }
+        }
+        head = head + ["model rev " + or_mark(revision(model, "model"), "?") + " · controller " + or_mark(revision(model, "controller"), "?") + " · calibration "
+                       + or_mark(revision(rec, "calibration"), or_mark(revision(model, "calibration"), "?")),
+                       "alignment: first sample of each log (t = 0); lag is estimated per joint by least-squares shift"];
+        var names: Map<Text, Bool> = [:];
+        for l in [model, rec] { for n in keys(l.streams) { if starts_with(n, "q_") { names = put(names, slice(n, 2, len(n)), true); } } }
+        var rows: Array<JointDiff> = [];
+        for j in json.sorted_texts(keys(names)) { rows = rows + [joint_diff(j, get(model.streams, "q_" + j), get(rec.streams, "q_" + j), tol)]; }
+        return if problem.code != "" { err(problem) } else { ok(Compared(lines: rendered(rows, head, tol), all_ok: all([r.status == "ok" for r in rows]))) };
+    }
+
+    fn joint_diff(j: Text, sa: Option<Stream>, sb: Option<Stream>, tol: Scalar) -> JointDiff {
+        const a = match sa { some(x) => x, none => Stream(name: "", times: [], values: [], gaps: [], lost: 0, last_seq: -1) };
+        const b = match sb { some(x) => x, none => Stream(name: "", times: [], values: [], gaps: [], lost: 0, last_seq: -1) };
+        return if len(a.times) == 0 { JointDiff(joint: j, status: "missing in model", max_abs: 0.0, rms: 0.0, lag: 0.0, note: "") }
+            else if len(b.times) == 0 { JointDiff(joint: j, status: "missing in recording", max_abs: 0.0, rms: 0.0, lag: 0.0, note: "") }
+            else { measured(j, a, b, tol) };
+    }
+
+    fn measured(j: Text, a: Stream, b: Stream, tol: Scalar) -> JointDiff {
+        const ta = [t - a.times[0] for t in a.times];
+        const tb = [t - b.times[0] for t in b.times];
+        const d = [abs(a.values[i] - interp(tb, b.values, ta[i])) for i in 0..len(ta) if ta[i] <= tb[len(tb) - 1]];
+        const mx = if len(d) > 0 { max(d) } else { 0.0 };
+        const rms = if len(d) > 0 { sqrt(sum([x * x for x in d]) / len(d)) } else { 0.0 };
+        const gaps = b.gaps + a.gaps;
+        return JointDiff(joint: j, status: if len(gaps) > 0 { "gap" } else if mx <= tol { "ok" } else { "exceeds" }, max_abs: mx, rms: rms,
+                         lag: lag_of(ta, a.values, tb, b.values),
+                         note: join(["no data " + values.g_text(g.from) + ".." + values.g_text(g.to) + " s (" + g.reason + ")" for g in gaps], "; "));
+    }
+
+    fn padded_left(t: Text, n: Int) -> Text = join([" " for k in len(t)..n], "") + t;
+
+    fn padded_right(t: Text, n: Int) -> Text = t + join([" " for k in len(t)..n], "");
+
+    /// math.degrees and math.radians, to the last bit.
+    fn degrees(x: Scalar) -> Scalar = x * 57.29577951308232;
+
+    export fn radians(x: Scalar) -> Scalar = x * 0.017453292519943295;
+
+    /// The table `veyra diff` writes (teach.render_diff).
+    fn rendered(rows: Array<JointDiff>, head: Array<Text>, tol: Scalar) -> Array<Text> {
+        var lines = head + ["", padded_right("joint", 12) + " " + padded_left("max |Δposition|", 16) + " " + padded_left("RMS Δ", 9) + " " + padded_left("lag", 9) + "   status"];
+        for r in rows {
+            if starts_with(r.status, "missing") {
+                lines = lines + [padded_right(r.joint, 12) + " " + padded_left("-", 16) + " " + padded_left("-", 9) + " " + padded_left("-", 9) + "   ✗ " + r.status + " (not a zero difference)"];
+            } else {
+                const mark = if r.status == "ok" { "✓" } else if r.status == "exceeds" { "✗ exceeds tolerance " + values.g_text(degrees(tol)) + "°" } else { "✗ " + r.note };
+                lines = lines + [padded_right(r.joint, 12) + " " + padded_left(values.g_sig(degrees(r.max_abs), 3), 15) + "° " + padded_left(values.g_sig(degrees(r.rms), 3), 8) + "° "
+                                 + padded_left(values.g_sig(r.lag * 1000.0, 3), 6) + " ms   " + mark];
+            }
+        }
+        return lines + ["", "hypotheses: not computed in this version (they need model parameter sensitivities); diff never changes model parameters"];
+    }
+}

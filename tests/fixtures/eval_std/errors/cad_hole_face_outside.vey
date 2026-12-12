@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const h = cad.hole(cad.box(size: [40 mm, 30 mm, 20 mm]), x: 50 mm, y: 0 mm, diameter: 2 mm, face: "+x", name: "h");
+} }

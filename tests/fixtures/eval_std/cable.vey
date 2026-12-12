@@ -1,0 +1,24 @@
+@mechanics module c {
+    import std.cable as cab;
+    import std.mechanics as mech;
+    export const cam = cab.robot(anchors: [[0 m, 0 m, 10 m], [20 m, 0 m, 10 m], [20 m, 15 m, 10 m], [0 m, 15 m, 10 m]],
+                                 mass: 12 kg, tension: [20 N, 2000 N], drum: 50 mm);
+    export const reach = cab.lengths(cam, at: [10 m, 7.5 m, 4 m]);
+    export const pulls = cab.tensions(cam, at: [10 m, 7.5 m, 4 m], accel: [1 [m/s^2], 0 [m/s^2], 0 [m/s^2]]);
+    export const corner = cab.tensions(cam, at: [1 m, 1 m, 9.9 m], load: [0 N, 0 N, -500 N]);
+    export const field = cab.workspace(cam, from: [2 m, 2 m, 1 m], to: [18 m, 13 m, 8 m], samples: 4);
+    export const wide = cab.workspace(cam, from: [0.5 m, 0.5 m, 1 m], to: [19.5 m, 14.5 m, 9.9 m], samples: 3);
+    export const ts = pulls.tensions;
+    export const top = pulls.max_tension;
+    export const feas = corner.feasible;
+    const motor = mech.motor(continuous: 0.5 [N*m], peak: 1.5 [N*m], max_speed: 3000 [deg/s]);
+    export const winch = cab.winch_check(cam, at: [10 m, 7.5 m, 4 m], motor: motor, ratio: 20);
+    export const winch2 = cab.winch_check(cam, at: [10 m, 7.5 m, 9 m], motor: motor, ratio: 10, efficiency: 0.8);
+    export const plat = cab.robot(anchors: [[0 m, 0 m, 3 m], [2 m, 0 m, 3 m], [2 m, 2 m, 3 m], [0 m, 2 m, 3 m],
+                                            [0 m, 0 m, 0 m], [2 m, 0 m, 0 m], [2 m, 2 m, 0 m], [0 m, 2 m, 0 m]],
+                                  attachments: [[-0.1 m, -0.1 m, 0.1 m], [0.1 m, -0.1 m, 0.1 m], [0.1 m, 0.1 m, 0.1 m], [-0.1 m, 0.1 m, 0.1 m],
+                                                [-0.1 m, -0.1 m, -0.1 m], [0.1 m, -0.1 m, -0.1 m], [0.1 m, 0.1 m, -0.1 m], [-0.1 m, 0.1 m, -0.1 m]],
+                                  mass: 5 kg, tension: [10 N, 500 N]);
+    export const plen = cab.lengths(plat, at: [1 m, 1 m, 1.5 m], yaw: 10 deg);
+    export const pt = cab.tensions(plat, at: [1 m, 1 m, 1.5 m], roll: 5 deg);
+}

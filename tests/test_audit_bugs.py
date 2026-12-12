@@ -1,0 +1,137 @@
+"""The bugs the whole-language audit of 2026-11-30 found (roadmap item 179), each with the input that showed it.
+
+Each case is run by both compilers, the one written in Veyra and Python's (--python): where one crashed with a
+traceback, both now give the same diagnostic, with the same exit code."""
+
+import contextlib
+import io
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import helpers  # noqa: F401
+
+from veyra import native
+from veyra.cli import main as cli_main
+
+
+def module(expr: str) -> str:
+    return "module t {\n    export const x = " + expr + ";\n}\n"
+
+
+# 179a: a Python exception where a diagnostic belongs (the core language)
+CRASHES = {
+    "subnormal_divisor": (module("1 / 1e-320"), "NUMERIC_NONFINITE"),
+    "exp_overflow": (module("exp(1000)"), "NUMERIC_NONFINITE"),
+    "huge_power": (module("2 ^ 1000000"), "a number of 301030 digits"),
+    "recursion_150": ("module t {\n    fn down(n: Int) -> Int = if n == 0 { 0 } else { 1 + down(n - 1) };\n"
+                      "    export const x = down(150);\n}\n", "x = 150"),
+    "recursion_250": ("module t {\n    fn down(n: Int) -> Int = if n == 0 { 0 } else { 1 + down(n - 1) };\n"
+                      "    export const x = down(250);\n}\n", "EVAL_BUDGET_EXCEEDED"),
+    "member_reads_itself": ("module t {\n    record R {\n        a: Int;\n        fn loop(self) -> Int = self.loop + 1;\n"
+                            "    }\n    export const x = R(a: 1).loop;\n}\n", "EVAL_BUDGET_EXCEEDED"),
+    "unit_exponent": (module("0.03 [g/cm^1e308]"), "a unit exponent must be between -12 and 12"),
+    "parentheses_400": (module("(" * 400 + "1" + ")" * 400), "x = 1"),
+    "parentheses_2000": (module("(" * 2000 + "1" + ")" * 2000), "brackets nest more than 1000 deep here"),
+    "signs_2000": (module("-" * 2000 + "1"), "more than 1000 signs in a row here"),
+    "sum_5000": (module(" + ".join(['"a"'] * 5000)), "x = '" + "a" * 20),
+    "ifs_300": (module("".join("if true { " for _ in range(300)) + "1" + " } else { 0 }" * 300), "x = 1"),
+    "modules_485": ("".join("module m%d {\n" % i for i in range(485)) + "export const x = 1;\n" + "}\n" * 485,
+                    "no exported constants"),
+}
+
+
+# 179d-1/2, 179g-1/5, 179h-12: what the lexers accepted silently
+LEXED = {
+    "too_large": (module("1e400"), "the number 1e400 is too large"),
+    "too_small": (module("1e-400"), "the number 1e-400 is too small"),
+    "zero_is_zero": (module("0e-400"), "x = 0"),
+    "unknown_escape": (module('"\\q"'), "unknown escape \\q in a text"),
+    "carriage_return": (module('len("a\\rb")'), "x = 3"),
+    "named_character": (module('code("\\u{e9}")'), "x = 233"),
+    "nul": (module('len(split("a\\u{0}b", "\\u{0}"))'), "x = 2"),
+    "surrogate": (module('"\\u{D800}"'), "a \\u{...} escape names a character"),
+}
+
+
+# 179c: wrong results
+WRONG = {
+    "round_below_half": (module("round(0.49999999999999994)"), "x = 0"),
+    "round_half_away": (module("round(-2.5)"), "x = -3"),
+    "difference_in_degC": (module('text(5 delta_K, unit: "degC")'), "x = '5 K'"),
+    "difference_in_degF": (module('text(5 delta_K, unit: "degF")'), "x = '9 delta_degF'"),
+    "absolute_in_degF": (module('text(20 degC, unit: "degF")'), "x = '68 degF'"),
+    "exact_equality": (module("100 mm + 200 mm == 300 mm"), "warning[QUANTITY_EQUALITY_EXACT]"),
+    "equal_to_zero": (module("0 mm == 300 mm - 300 mm"), "x = true"),
+    "abs_of_least_int": (module("abs(-9223372036854775807 - 1)"), "the exact result would be 9223372036854775808"),
+    "below_absolute_zero": (module("-1 K"), "a temperature below absolute zero (0 K)"),
+    "below_absolute_zero_degC": (module("-300 degC"), "a temperature below absolute zero (0 K)"),
+    "cold_but_possible": (module("-200 degC"), "x = -200 degC"),
+    "hex_number": (module("0x10"), "Veyra has no 0x numbers"),
+    "exponent_without_digits": (module("1e"), "an exponent needs digits after the e"),
+    "signed_exponent_without_digits": (module("1e+ 2"), "an exponent needs digits after the e"),
+    "trailing_point": (module("1."), "a number cannot end with a point"),
+}
+
+
+def run(argv: list) -> tuple:
+    o, e = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+        code = cli_main(argv)
+    return code, o.getvalue(), e.getvalue()
+
+
+class Crashes(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def both(self, argv: list) -> tuple:
+        """What Python says, and what the compiler written in Veyra says (None when it is not here)."""
+        py = run(argv + ["--python"])
+        try:
+            native.compiler()
+        except (native.NativeUnavailable, native.NotCompiled):
+            return py, None
+        return py, run(argv)
+
+    def test_each_crash_is_a_diagnostic_in_both_compilers(self):
+        for name, (source, said) in (CRASHES | LEXED | WRONG).items():
+            with self.subTest(name):
+                f = self.dir / (name + ".vey")
+                f.write_text(source, encoding="utf-8")
+                py, ours = self.both(["eval", str(f)])
+                self.assertIn(said, py[1] + py[2])
+                self.assertNotIn("Traceback", py[2])
+                if ours is not None:
+                    self.assertEqual(ours, py)
+
+    def test_an_unknown_code_is_named_as_one(self):
+        """179h-5: `veyra explain NOPE` said the package declares no entry."""
+        py, ours = self.both(["explain", "NOPE"])
+        self.assertEqual(py[0], 1)
+        self.assertIn("NOPE is not a Veyra diagnostic code", py[2])
+        if ours is not None:
+            self.assertEqual(ours, py)
+
+    def test_a_source_that_cannot_be_read_is_named(self):
+        (self.dir / "folder").mkdir()
+        (self.dir / "utf16.vey").write_bytes("module t {}".encode("utf-16"))
+        cases = [(["eval", str(self.dir / "missing.vey")], "missing.vey: no such file or folder"),
+                 (["check", str(self.dir / "folder")], "folder is a folder; give a .vey file"),
+                 (["impact", str(self.dir / "folder"), "x"], "folder is a folder; give a .vey file"),
+                 (["eval", str(self.dir / "utf16.vey")], "utf16.vey is not UTF-8 text (byte 0)")]
+        for argv, said in cases:
+            with self.subTest(argv[0]):
+                py, ours = self.both(argv)
+                self.assertEqual(py[0], 1)
+                self.assertIn(said, py[2])
+                if ours is not None:
+                    self.assertEqual(ours, py)
+
+
+if __name__ == "__main__":
+    unittest.main()

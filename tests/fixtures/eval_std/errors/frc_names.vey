@@ -1,0 +1,7 @@
+@mechanics module f {
+    import std.frc as frc;
+    const kraken = frc.motor("kraken_x60");
+    const a1 = frc.arm(kraken, ratio: 100, mass: 6 kg, com: 0.45 m);
+    const a2 = frc.arm(kraken, ratio: 50, mass: 2 kg, com: 0.45 m);
+    export const code = frc.constants(name: "Constants", arms: [a1, a2]);
+}

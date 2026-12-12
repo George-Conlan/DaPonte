@@ -1,0 +1,6 @@
+module t {
+@cad module p {
+    import std.cad as cad;
+    const s = cad.round_corners(cad.circle(10 mm), radius: 1 mm);
+}
+}

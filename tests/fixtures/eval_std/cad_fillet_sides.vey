@@ -1,0 +1,14 @@
+// Fillets on a part's outside (convex) edges and on its inside (concave) corners: a tray and a stepped block
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    const tray = cad.pocket(cad.extrude(cad.rect(40 mm, 30 mm), 10 mm), cad.rect(20 mm, 10 mm), name: "tray", depth: 4 mm);
+    export const outside = cad.fillet(tray, edges: "convex", radius: 1 mm);
+    export const inside = cad.fillet(tray, edges: "concave", radius: 1 mm);
+    export const kept = outside.features.tray.depth;
+    const step = cad.union(cad.box(size: [40 mm, 20 mm, 10 mm]), cad.translate(cad.box(size: [20 mm, 20 mm, 10 mm]), x: -10 mm, z: 10 mm));
+    export const rounded = cad.fillet(step, edges: "convex", radius: 2 mm);
+    export const coved = cad.chamfer(step, edges: "concave", size: 1.5 mm);
+    export const v = cad.volume(rounded);
+}
+}

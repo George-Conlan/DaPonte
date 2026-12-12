@@ -1,0 +1,33 @@
+// std.pcb: a board snapshot loaded and checked, its ports mapped and bound, its rule checks judged, and the
+// board, an opening for its connector and the clearance of its components in a lid worked out with the CAD worker.
+module pcbs {
+    export @electrical module board {
+        import std.pcb as pcb;
+        export const ctrl = pcb.load_snapshot(file: "pcb/snapshot/snapshot.json");
+        export const cur = ctrl.currency;
+        export const rev = ctrl.revision;
+        export const thick = ctrl.thickness;
+        export const id = ctrl.board_id;
+        export const tx = pcb.port("uart_tx", component: "J1", pads: ["2"]);
+        export const view = pcb.electrical_view(ctrl, ports: [pcb.port("vbus", component: "J1", pads: ["1"]), tx,
+                                                              pcb.port("cap", component: "C3", pads: ["2"])], revision: "map-1");
+        export const mapping = view.revision;
+        export const bound = pcb.binding(view, port: "uart_tx", mcu: "U2", pad: "1", signal: "GPIO17");
+        export const strict = pcb.require_checks(ctrl, ["drc", "erc", "parity", "lvs"], policy: "required");
+        export const loose = pcb.require_checks(ctrl, ["erc", "parity"], policy: "exploratory");
+        export const clean = pcb.require_checks(ctrl, ["erc"], policy: "required");
+        export const low = pcb.clearance(ctrl, case.low_lid);
+        export const high = pcb.clearance(ctrl, case.high_lid);
+    }
+
+    export @cad module case {
+        import std.cad as cad;
+        export const brd = cad.board(board.ctrl);
+        export const h2 = brd.features.H2;
+        export const port_hole = cad.opening(board.ctrl, "J1", facing: "+x", width: 10 mm, height: 7 mm, depth: 5 mm);
+        export const under = cad.opening(board.ctrl, "U2", facing: "-y", width: 6 mm, height: 2 mm, depth: 4 mm, offset: 1.5 mm);
+        export const low_lid = cad.translate(cad.box(size: [100 mm, 70 mm, 2 mm]), x: 40 mm, y: 25 mm, z: 6 mm);
+        export const high_lid = cad.translate(cad.box(size: [100 mm, 70 mm, 2 mm]), x: 40 mm, y: 25 mm, z: 30 mm);
+        export const post = cad.translate(cad.cylinder(radius: 3 mm, height: 6 mm), x: brd.features.H2.x, y: brd.features.H2.y);
+    }
+}

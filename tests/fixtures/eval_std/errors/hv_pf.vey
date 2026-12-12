@@ -1,0 +1,6 @@
+module he {
+export @test module checks {
+    import std.hv as hv;
+    export const x = hv.inverter_loss(hv.inverter(name: "x", device: "mosfet", on_resistance: 2 mohm, switching_energy: 1 mJ, ref_voltage: 600 V, ref_current: 200 A, frequency: 10 kHz, max_current: 500 A, device_voltage: 1200 V), power: 30 kW, dc_voltage: 400 V, power_factor: 1.2);
+}
+}

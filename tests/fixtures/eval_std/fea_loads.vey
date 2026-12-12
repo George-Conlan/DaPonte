@@ -1,0 +1,19 @@
+// std.fea's loads, temperatures and point forces, as values
+module loads {
+    export @test module made {
+        import std.fea as fea;
+        export const tip = fea.force(on: "+x", force: [0 N, 12.5 N, -50 N]);
+        export const twist = fea.moment(on: "+x 10 mm", moment: [1.5 [N*m], 0 [N*m], 0 [N*m]]);
+        export const weight = fea.gravity([0 [m/s^2], -9.81 [m/s^2], 0 [m/s^2]]);
+        export const squeeze = fea.pressure(on: "top", pressure: 2.5 MPa);
+        export const warm = fea.heat(15 W);
+        export const turn = fea.spin(rpm: 3000 rpm, axis: [0, 0, 2], center: [10 mm, 0 mm, 0 mm]);
+        export const plain_turn = fea.spin(rpm: 1200 rpm);
+        export const hot = fea.temperature(on: "-x", value: 120 degC);
+        export const push = fea.point_force(at: [120 mm, 20 mm], force: [0 N, -1000 N]);
+        export const life = fea.creep_life(stress: 300 MPa, temperature: 900 K, alloy: "inconel-718");
+        export const life_ti = fea.creep_life(stress: 150 MPa, temperature: 700 K, alloy: "ti-6al-4v");
+        export const crushed = fea.creep_life(stress: 3000 MPa, temperature: 900 K, alloy: "ti-6al-4v");
+        export const idle = fea.creep_life(stress: 10 MPa, temperature: 900 K, alloy: "ti-6al-4v");
+    }
+}

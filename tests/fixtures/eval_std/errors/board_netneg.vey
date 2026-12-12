@@ -1,0 +1,6 @@
+module t {
+@electrical module m {
+    import std.board as brd;
+export const n = brd.net("A", current: -1 A);
+}
+}

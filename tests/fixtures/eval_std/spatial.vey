@@ -1,0 +1,31 @@
+module spatial_demo {
+    frame base;
+    frame tool;
+    clock board;
+    clock laptop;
+
+    export const q = quaternion(w: 2, x: 0, y: 0, z: 0, normalize: true);
+    export const q2 = quaternion(0.7071067811865476, 0, 0, 0.7071067811865476);
+    export const r = q2.to_rotation();
+    export const back = (rot_x(30 deg).then(rot_y(-50 deg)).then(rot_z(170 deg))).to_quaternion();
+    export const round = back.to_rotation().to_quaternion();
+    export const e = euler(convention: "zyx-intrinsic", angles: [30 deg, 20 deg, 10 deg]);
+    export const e2 = euler(convention: "zyz-intrinsic", angles: [90 deg, 90 deg, 0 deg]);
+    export const p = transform(from: tool, to: base, rotation: r, translation: vector(0 mm, 0 mm, 0 mm, frame: base)).apply(point(1 m, 0 m, 0 m, frame: tool));
+
+    export const w = wrench(force: [0 N, 0 N, -10 N], moment: [0 [N*m], 0 [N*m], 0 [N*m]], about: point(1 m, 0 m, 0 m, frame: base));
+    export const moved = w.moved_to(point(0 m, 0 m, 0 m, frame: base));
+    export const both = moved + moved;
+    export const f = both.force[2];
+    export const tw = twist(angular: [0 [rad/s], 0 [rad/s], 1 [rad/s]], linear: [0 [m/s], 0 [m/s], 0 [m/s]], about: point(0 m, 0 m, 0 m, frame: base));
+
+    export const t0 = timestamp(12.5 s, clock: board);
+    export const t1 = timestamp(12.52 s, clock: board);
+    export const gap = t1 - t0;
+    export const later = t0 + 1 s;
+    export const cm = clock_map(from: board, to: laptop, offset: 1 s);
+    export const on_laptop = cm.apply(t0);
+    export const undo = cm.inverse();
+    export const reading = measurement(value: 31.5 deg, at: t0, sensor: "shoulder encoder", calibration: "cal-2026-11-02", sigma: 0.2 deg);
+    export const age = reading.age(t1);
+}

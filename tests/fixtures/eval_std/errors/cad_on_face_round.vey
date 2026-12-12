@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const s = cad.extrude(cad.on_face(cad.circle(2 mm), cad.cylinder(radius: 10 mm, height: 5 mm), face: "+x"), 1 mm);
+} }

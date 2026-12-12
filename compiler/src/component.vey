@@ -1,0 +1,99 @@
+/// std.component in the evaluator written in Veyra (roadmap item 178k), as src/veyra/std_component.py works it out:
+/// one component and its coordinated views (design, collision, mechanical, electrical) with the invariants checked
+/// when it is built: the collision view approximates this design revision, a mechanical view computed from the
+/// design has the design's mass, and every parameter is inside its supported and calibrated ranges.
+module component {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.cad as cad;
+    import self.material as material;
+
+    const views = ["design", "collision", "mechanical", "electrical"];
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn flag(b: Bool) -> val.Value = val.Value.flag(b: b);
+
+    fn mechanical(a: Map<Text, val.Value>) -> mech.Out {
+        const given = mech.arg(a, "props");
+        const props = match given { val.Value.thing(cls) => if cls == "Link" { val.member_of(given, "props") } else { given }, _ => given };
+        const source = val.text_value(mech.arg(a, "source"));
+        return mech.gave(val.thing("MechView", "MechView(" + source + ")", ["@props": props, "@source": words(source)]));
+    }
+
+    fn param(a: Map<Text, val.Value>) -> mech.Out {
+        const name = val.text_value(mech.arg(a, "name"));
+        const lo = mech.arg(a, "min");
+        const hi = mech.arg(a, "max");
+        const cal = val.items_of(mech.arg(a, "calibrated"));
+        return if val.q_of(lo).n > val.q_of(hi).n { mech.fail("COMPONENT_PARAMETER_OUT_OF_RANGE", name + ": min is above max") }
+            else { mech.gave(val.thing("ComponentParam", "Param(" + name + ")",
+                ["@name": words(name), "@value": mech.arg(a, "value"), "@min": lo, "@max": hi, "@calibrated": val.Value.seq(items: cal),
+                 "@extrapolate": flag(match mech.arg(a, "extrapolate") { val.Value.flag(b) => b, _ => false })])) };
+    }
+
+    fn n_of(v: val.Value) -> Scalar = val.q_of(v).n;
+
+    /// The first broken invariant of a component (code and message), or none.
+    record Broken { code: Text; message: Text; }
+
+    fn param_problem(name: Text, p: val.Value) -> Broken {
+        const v = n_of(val.member_of(p, "@value"));
+        const cal = val.items_of(val.member_of(p, "@calibrated"));
+        const pname = val.text_value(val.member_of(p, "@name"));
+        const outside_cal = len(cal) == 2 && !(n_of(cal[0]) <= v && v <= n_of(cal[1]));
+        return if !(n_of(val.member_of(p, "@min")) <= v && v <= n_of(val.member_of(p, "@max"))) {
+                Broken(code: "COMPONENT_PARAMETER_OUT_OF_RANGE", message: name + ": " + pname + " is outside the library's supported range" + mech.help_mark + "use a value inside the declared bounds") }
+            else if outside_cal && !extrapolates(p) {
+                Broken(code: "COMPONENT_PARAMETER_OUT_OF_RANGE", message: name + ": " + pname + " is outside the range its models were calibrated for, so they would be extrapolated" + mech.help_mark + "stay inside the calibrated range, or allow it with extrapolate: true") }
+            else { Broken(code: "", message: "") };
+    }
+
+    fn extrapolates(p: val.Value) -> Bool = match val.member_of(p, "@extrapolate") { val.Value.flag(b) => b, _ => false };
+
+    fn define(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const name = val.text_value(mech.arg(a, "name"));
+        const rev = val.text_value(mech.arg(a, "revision"));
+        const present = [v for v in views if mech.given(a, v)];
+        const has_design = mech.given(a, "design");
+        const design_rev = if has_design { cad.revision(cad.part_of(mech.arg(a, "design"))) } else { "" };
+        const coll_rev = if mech.given(a, "collision") { val.text_value(val.member_of(mech.arg(a, "collision"), "source_revision")) } else { "" };
+        const mv = mech.arg(a, "mechanical");
+        const from_design = mech.given(a, "mechanical") && val.text_value(val.member_of(mv, "@source")) == "design";
+        const has_material = has_design && len(cad.part_of(mech.arg(a, "design")).material) > 0;
+        const expect = if from_design && has_material { material.call("properties", ["part": mech.arg(a, "design")], worker) } else { mech.gave(val.Value.empty) };
+        const want = if expect.code == "" && from_design && has_material { n_of(val.member_of(expect.v, "mass")) } else { 0.0 };
+        const got = if from_design { n_of(val.member_of(val.member_of(mv, "@props"), "mass")) } else { 0.0 };
+        const ps = val.items_of(mech.arg(a, "params"));
+        const problems = [b for b in [param_problem(name, p) for p in ps] if b.code != ""];
+        const labels = [val.text_value(val.member_of(p, "@name")) + " extrapolated beyond its calibrated range" for p in ps if outside_calibrated(p)];
+        const report = name + " " + rev + ": views " + (if len(present) > 0 { join(present, ", ") } else { "none" }) + (if len(labels) > 0 { "; " + join(labels, "; ") } else { "" });
+        return if mech.given(a, "collision") && has_design && coll_rev != design_rev {
+                mech.fail("COMPONENT_INVARIANT_VIOLATED", "the collision view of " + name + " was made from design revision " + coll_rev + ", but the component's design is revision " + design_rev + mech.help_mark + "rebuild the collision view from this component's design") }
+            else if from_design && !has_design { mech.fail("COMPONENT_INVARIANT_VIOLATED", name + "'s mechanical view says it was computed from the design, but the component has no design view") }
+            else if from_design && !has_material { mech.fail("COMPONENT_INVARIANT_VIOLATED", name + "'s design has no material, so a mechanical view computed from it cannot be checked") }
+            else if expect.code != "" { expect }
+            else if from_design && abs(want - got) > 0.000000001 * max(1.0, abs(want)) {
+                mech.fail("COMPONENT_INVARIANT_VIOLATED", name + "'s mechanical view says it was computed from the design, but its mass is " + val.g_sig(got, 6) + " kg and the design's is " + val.g_sig(want, 6) + " kg" + mech.help_mark + "if it was weighed, say source: \"measured\"") }
+            else if len(problems) > 0 { mech.fail(problems[0].code, problems[0].message) }
+            else { mech.gave(val.thing("Component", "Component(" + report + ")", members(a, present, report, name))) };
+    }
+
+    fn members(a: Map<Text, val.Value>, present: Array<Text>, report: Text, name: Text) -> Map<Text, val.Value> {
+        var m: Map<Text, val.Value> = ["report": words(report), "@name": words(name)];
+        for v in present { m = put(m, v, mech.arg(a, v)); }
+        return m;
+    }
+
+    fn outside_calibrated(p: val.Value) -> Bool {
+        const v = n_of(val.member_of(p, "@value"));
+        const cal = val.items_of(val.member_of(p, "@calibrated"));
+        return len(cal) == 2 && !(n_of(cal[0]) <= v && v <= n_of(cal[1]));
+    }
+
+    /// One operation of std.component; worker: the CAD worker (a design's mass properties).
+    export fn call(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
+        if op == "mechanical" { mechanical(a) } else if op == "param" { param(a) } else if op == "define" { define(a, worker) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.component." + op + " is not worked out by the evaluator in Veyra yet") };
+}

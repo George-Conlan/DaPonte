@@ -1,0 +1,28 @@
+// Printable brackets. Hole positions are measured from the part's centre.
+
+module parts {
+    import self.specs as specs;
+
+    export const bore = 8 mm + 0.015 mm - 0 mm tol;   // bearing seat
+
+    export @cad module brackets {
+        import std.cad as cad;
+
+        // Base plate: square with a centre bore for the pan shaft and four mounting holes.
+        const plate = cad.fillet_edges(cad.box(size: [80 mm, 80 mm, 6 mm]), radius: 6 mm);
+        const p1 = cad.hole(plate, x: 0 mm, y: 0 mm, diameter: bore, name: "pan_bore");
+        const p2 = cad.hole(p1, x: 30 mm, y: 30 mm, diameter: 4 mm, name: "mount_a");
+        const p3 = cad.hole(p2, x: -30 mm, y: 30 mm, diameter: 4 mm, name: "mount_b");
+        const p4 = cad.hole(p3, x: 30 mm, y: -30 mm, diameter: 4 mm, name: "mount_c");
+        export const base_plate = cad.hole(p4, x: -30 mm, y: -30 mm, diameter: 4 mm, name: "mount_d");
+
+        // Tilt yoke arm: a bar whose length follows the mast height.
+        const yoke_bar = cad.box(size: [specs.mast_height + 20 mm, 16 mm, 5 mm]);
+        const y1 = cad.hole(yoke_bar, x: -specs.mast_height / 2, y: 0 mm, diameter: bore, name: "pan_end");
+        export const yoke = cad.hole(y1, x: specs.mast_height / 2, y: 0 mm, diameter: bore, name: "tilt_end");
+
+        export const pla = 1240 [kg/m^3];
+        export const yoke_mass = cad.mass(yoke, density: pla);
+        export const tilt_axis_height = yoke.features.tilt_end.x - yoke.features.pan_end.x;
+    }
+}

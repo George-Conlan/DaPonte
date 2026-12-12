@@ -1,0 +1,5 @@
+module order {
+    import std.engine as eng;
+    export const e = eng.engine(name: "x", bore: 80 mm, stroke: 90 mm, rod: 140 mm, reciprocating: 400 g, banks: [0 deg], spacing: 90 mm,
+        cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg), eng.cylinder(2, bank: 0, pin: 180 deg)], firing_order: [1, 1]);
+}

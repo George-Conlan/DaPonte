@@ -1,0 +1,57 @@
+"""The diagnostic code registry, the source and the spec must agree (spec 17.1)."""
+
+import re
+import unittest
+from pathlib import Path
+
+import helpers  # noqa: F401
+
+from veyra.diagnostic_codes import CODES, PLANNED
+
+ROOT = Path(__file__).resolve().parents[1]
+CODE = r"[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+"
+# quoted UPPER_SNAKE names that are not diagnostics: environment variables, a tool's end-of-run marker, cell names
+NOT_CODES = {"EDGE_SETS", "VEYRA_CACHE", "VEYRA_SLICER", "VEYRA_HOME", "VEYRA_DONE", "VEYRA_EVAL", "VEYRA_RUN", "VEYRA_NO_GUI", "VEYRA_HLR_INLINE", "CLKBUF_X2", "CLKBUF_X3",
+             "PWR_FLAG"}  # KiCad's power-flag symbol
+
+
+def codes_in_source() -> set[str]:
+    found: set[str] = set()
+    for f in (ROOT / "src" / "veyra").glob("*.py"):
+        if f.name == "diagnostic_codes.py":
+            continue
+        found |= set(re.findall(rf'"({CODE})"', f.read_text(encoding="utf-8")))
+    for f in (ROOT / "src" / "veyra" / "stdlib").glob("*.vey"):  # the standard library written in Veyra
+        found |= set(re.findall(rf'code: "({CODE})"', f.read_text(encoding="utf-8")))
+    return found - NOT_CODES
+
+
+def codes_in_spec() -> set[str]:
+    text = (ROOT / "Veyra_Unified_Robotics_Specification.md").read_text(encoding="utf-8")
+    return set(re.findall(rf"`({CODE})`", text)) - NOT_CODES
+
+
+class DiagnosticCodes(unittest.TestCase):
+    def test_every_emitted_code_is_registered(self):
+        missing = codes_in_source() - set(CODES)
+        self.assertEqual(missing, set(), "add these to CODES in diagnostic_codes.py with a meaning")
+
+    def test_every_spec_code_is_registered_or_planned(self):
+        missing = codes_in_spec() - set(CODES) - set(PLANNED)
+        self.assertEqual(missing, set())
+
+    def test_registered_codes_are_really_emitted(self):
+        stale = set(CODES) - codes_in_source()
+        self.assertEqual(stale, set(), "these codes are registered but nothing emits them")
+
+    def test_planned_codes_are_not_already_emitted(self):
+        done = set(PLANNED) & codes_in_source()
+        self.assertEqual(done, set(), "move these from PLANNED to CODES")
+
+    def test_meanings_are_written(self):
+        for code, text in CODES.items():
+            self.assertTrue(text.endswith(".") and len(text) > 15, code)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+module robot {
+clock board;
+@sensor module joint {
+    import std.sensor as sensor;
+    import std.estimate as est;
+    const enc = sensor.define(name: "encoder", range: [-10 rad, 10 rad], clock: board, rate: 100 Hz, calibration: "enc-1");
+    const e_log = sensor.recording(enc, file: "est_enc.csv", column: "angle_rad");
+    export const k = est.kalman(streams: [e_log], model: "constant", process_noise: 0.1 [rad/s]);
+}
+}

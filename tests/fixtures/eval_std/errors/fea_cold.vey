@@ -1,0 +1,11 @@
+module bar {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        export const bar = mat.assign(cad.box(size: [60 mm, 10 mm, 10 mm]), mat.material(name: "plain", density: 2 [g/cm^3], stiffness: 70 GPa, poisson: 0.3));
+    }
+    export @test module check {
+        import std.fea as fea;
+        export const t = fea.thermal(part: parts.bar, temperatures: [fea.temperature(on: "-x", value: 100 degC)], mesh: 6 mm);
+    }
+}

@@ -1,0 +1,38 @@
+@electrical
+module e {
+    import std.electrical as elec;
+    export const supply = elec.part(name: "supply", pins: [elec.pin(name: "out", kind: "power_out", voltage: 6 V, max_current: 5 A), elec.pin(name: "gnd", kind: "ground")]);
+    export const servo = elec.part(name: "servo", pins: [elec.pin(name: "vplus", kind: "power_in", min: 4.8 V, max: 6.6 V, draw: 1.5 A),
+        elec.pin(name: "gnd", kind: "ground"), elec.pin(name: "signal", kind: "signal_in", max: 5.5 V, min_high: 2.5 V)]);
+    export const w = elec.wire(from: supply.pins.out, to: servo.pins.vplus);
+    export const j1 = elec.connector(name: "J1", family: "JST-XH", gender: "receptacle", contacts: 3, rating: 3 A);
+    export const j2 = elec.connector(name: "J2", family: "JST-XH", gender: "plug", contacts: 3, rating: 3 A);
+    export const m = elec.mate(a: j1, b: j2);
+    export const k = elec.contact(connector: j1, number: 1);
+    export const cb = elec.cable(name: "lead", from: j1, to: j2, map: [[1, 1], [2, 2]], rating: 2 A);
+    export const reg = elec.converter(name: "reg", input_min: 7 V, input_max: 20 V, output: 5 V, max_current: 3 A);
+    export const bat = elec.battery(name: "pack", voltage: 7.4 V, capacity: 2200 [mA*h], max_current: 20 A);
+    export const ph = elec.phase(name: "move", duration: 4 s, active: [servo]);
+    export const c = elec.circuit(parts: [bat, servo, reg], wires: [elec.wire(from: bat.pins.out, to: reg.pins.vin),
+        elec.wire(from: reg.pins.out, to: servo.pins.vplus), elec.wire(from: bat.pins.gnd, to: reg.pins.gnd), elec.wire(from: reg.pins.gnd, to: servo.pins.gnd)]);
+    export const ld = elec.load(circuit: c, source: bat.pins.out);
+    export const b = elec.budget(circuit: c, source: bat.pins.out, phases: [ph, elec.phase(name: "rest", duration: 6 s, active: [reg], others: 0.2)]);
+    export const bp = b.peak;
+    export const ba = b.average;
+    export const bc = b.cycle;
+    export const be = b.energy;
+    export const br = b.runtime;
+    export const rep = b.report;
+    // a harness: J1 mated to J2, a lead from J2 to J3; the link enters at J1 contact 1 and comes out at J3 contact 2
+    const j3 = elec.connector(name: "J3", family: "Dupont", gender: "plug", contacts: 3, rating: 1 A);
+    const lead = elec.cable(name: "lead2", from: j2, to: j3, map: [[1, 2], [2, 1], [3, 3]], rating: 2 A);
+    const psu = elec.part(name: "psu", pins: [elec.pin(name: "out", kind: "power_out", voltage: 5 V, max_current: 3 A), elec.pin(name: "gnd", kind: "ground")]);
+    const mcu = elec.part(name: "mcu", pins: [elec.pin(name: "vin", kind: "power_in", min: 4.5 V, max: 5.5 V, draw: 0.3 A),
+        elec.pin(name: "io", kind: "signal_out", level: 3.3 V), elec.pin(name: "gnd", kind: "ground")]);
+    export const harness = elec.circuit(parts: [psu, mcu, servo], wires: [
+        elec.link(from: psu.pins.out, to: mcu.pins.vin, enter: elec.contact(connector: j1, number: 1), exit: elec.contact(connector: j3, number: 2)),
+        elec.wire(from: psu.pins.out, to: servo.pins.vplus), elec.wire(from: psu.pins.gnd, to: mcu.pins.gnd), elec.wire(from: mcu.pins.gnd, to: servo.pins.gnd),
+        elec.wire(from: mcu.pins.io, to: servo.pins.signal)], mates: [m], cables: [lead]);
+    export const psu_load = elec.load(circuit: harness, source: psu.pins.out);
+    export const ways = [w, elec.wire(from: mcu.pins.io, to: servo.pins.signal)];
+}

@@ -1,0 +1,33 @@
+module t {
+
+export @cad module parts {
+    import std.cad as cad;
+    const bar = cad.box(size: [100 mm, 30 mm, 6 mm]);
+    export const plate = cad.hole(bar, x: 30 mm, y: 0 mm, diameter: 10 mm + 0.015 mm - 0 mm tol, name: "bore");
+    export const rounded = cad.fillet_edges(cad.box(size: [80 mm, 40 mm, 6 mm]), radius: 5 mm);
+    export const ell = cad.extrude(cad.polygon([[-30 mm, -20 mm], [30 mm, -20 mm], [30 mm, 0 mm], [0 mm, 0 mm], [0 mm, 20 mm], [-30 mm, 20 mm]]), 5 mm);
+    export const thick = cad.box(size: [60 mm, 40 mm, 8 mm]);
+}
+
+export @fabricate(process: cnc) module mill {
+    import std.cnc as cnc;
+    const router = cnc.machine(name: "test router", travel: [300 mm, 300 mm, 60 mm],
+                               max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+    const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2);
+    const em3 = cnc.end_mill(number: 2, diameter: 3 mm, flutes: 2, spindle: 20000 rpm, feed: 500 [mm/min]);
+
+    export const plain = cnc.job(part: parts.plate, stock: cnc.stock(size: [110 mm, 40 mm, 6 mm], material: "aluminium"), machine: router,
+                                 steps: [cnc.helical_bore(hole: parts.plate.features.bore, tool: em6, spindle: 18000 rpm, feed: 600 [mm/min], pitch: 0.5 mm),
+                                         cnc.profile(tool: em3, depth_per_pass: 1 mm)]);
+    export const tabbed = cnc.job(part: parts.plate, stock: cnc.stock(size: [110 mm, 40 mm, 6 mm], material: "aluminium"), machine: router,
+                                  steps: [cnc.profile(tool: em3, depth_per_pass: 1 mm, finish: 0.3 mm, tabs: 2)]);
+    export const four = cnc.job(part: parts.rounded, stock: cnc.stock(size: [90 mm, 50 mm, 6 mm], material: "aluminium"), machine: router,
+                                steps: [cnc.profile(tool: em3, depth_per_pass: 1.5 mm, tabs: 4, tab_width: 4 mm, tab_height: 1.5 mm)]);
+    export const inside = cnc.job(part: parts.ell, stock: cnc.stock(size: [70 mm, 50 mm, 5 mm], material: "aluminium"), machine: router,
+                                  steps: [cnc.profile(tool: em3, depth_per_pass: 1 mm, finish: 0.2 mm)]);
+    export const flipped = cnc.job(part: parts.thick, stock: cnc.stock(size: [70 mm, 50 mm, 10 mm], material: "aluminium"), machine: router,
+                                   steps: [cnc.face(tool: em6, spindle: 18000 rpm, feed: 800 [mm/min]), cnc.flip(),
+                                           cnc.face(tool: em6, spindle: 18000 rpm, feed: 800 [mm/min]), cnc.profile(tool: em3, depth_per_pass: 2 mm, tabs: 2)]);
+}
+
+}

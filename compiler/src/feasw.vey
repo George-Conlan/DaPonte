@@ -1,0 +1,253 @@
+/// An FEA result as a SolidWorks assembly (`veyra view ... --solidworks` on an fea.static study or an fea.map), as
+/// src/veyra/fea_solidworks.py makes it.
+///
+/// SolidWorks shows stress plots only through its Simulation add-in, which a student licence may lack, so Veyra brings
+/// the plot in as geometry: each studied part's outer surface, split into colour bands by the field (von Mises stress),
+/// every band a mesh body coloured as `veyra view` colours it, on one scale for the whole map. Each band is a part
+/// named for its range ("upper_arm 0.28-0.35 MPa"), so the feature tree is the legend; the parts with no study come in
+/// grey. The bands are the solver's own surface mesh cut along the iso-lines between bands (the field taken as linear
+/// along each triangle's edges), so a band's edge is the contour itself, not the mesh's zigzag; a band of fewer than
+/// four triangles joins its neighbour, since SolidWorks' STL import hangs on a one-triangle mesh, and zero-area
+/// triangles are left out, which it can hang on too.
+///
+/// Each band is written as a binary STL, and the SolidWorks driver (runtime/veyra_solidworks.cs, as sworks.vey
+/// builds and runs it) imports each as a part, colours it, and places them all in an assembly at the origin: they are
+/// already in assembly coordinates.
+module feasw {
+    import std.io as io;
+    import self.values as val;
+    import self.fea as fea;
+    import self.pack as pack;
+    import self.sworks as sworks;
+
+    /// The page's ramp, blue to red, and the grey of a part with no study.
+    const stops = [[0.18, 0.27, 0.62], [0.13, 0.52, 0.86], [0.15, 0.72, 0.62], [0.55, 0.82, 0.30], [0.98, 0.82, 0.20],
+                   [0.96, 0.45, 0.14], [0.80, 0.10, 0.12]];
+    const grey = [0.42, 0.44, 0.48];
+    const min_triangles = 4;
+
+    /// One study: its name (an instance's id, or "part") and its field, placed.
+    export record Studied { name: Text; f: fea.Field; }
+
+    /// A part with no study: its instance's id and its mesh's positions (base64 float32, view.plain's).
+    export record Context { name: Text; pos: Text; }
+
+    /// A colour along the ramp, t from 0 to 1.
+    export fn ramp(t0: Scalar) -> Array<Scalar> {
+        const t = min(1.0, max(0.0, t0)) * (len(stops) - 1);
+        const i = min(len(stops) - 2, val.whole_part(t));
+        const f = t - i;
+        return [stops[i][k] + (stops[i + 1][k] - stops[i][k]) * f for k in 0..3];
+    }
+
+    // ---------------------------------------------------------------- the bands
+
+    /// A corner of a polygon: where it is, and the field there.
+    record Corner { p: Array<Scalar>; v: Scalar; }
+
+    record Tri { a: Array<Scalar>; b: Array<Scalar>; c: Array<Scalar>; }
+
+    /// A polygon cut at v = level, the field linear along each edge (Sutherland-Hodgman): the part at or above the
+    /// level, or below it.
+    fn clip(poly: Array<Corner>, level: Scalar, keep_above: Bool) -> Array<Corner> {
+        var out: Array<Corner> = [];
+        const n = len(poly);
+        for i in 0..n {
+            const a = poly[i];
+            const b = poly[(i + 1) % n];
+            const a_in = if keep_above { a.v >= level } else { a.v < level };
+            const b_in = if keep_above { b.v >= level } else { b.v < level };
+            if a_in { out = out + [a]; }
+            if a_in != b_in {
+                const t = (level - a.v) / (b.v - a.v);
+                out = out + [Corner(p: [a.p[k] + t * (b.p[k] - a.p[k]) for k in 0..3], v: level)];
+            }
+        }
+        return out;
+    }
+
+    fn cross(t: Tri) -> Array<Scalar> {
+        const u = [t.b[k] - t.a[k] for k in 0..3];
+        const w = [t.c[k] - t.a[k] for k in 0..3];
+        return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    }
+
+    /// Twice the triangle's area, squared.
+    fn area2(t: Tri) -> Scalar {
+        const n = cross(t);
+        return n[0] ^ 2 + n[1] ^ 2 + n[2] ^ 2;
+    }
+
+    /// A band of one part: its name, the band (the middle of those it took in), its range, and its triangles.
+    export record Band { name: Text; band: Scalar; lo: Scalar; hi: Scalar; tris: Array<Tri>; }
+
+    /// The bands of every part, the top of the scale and the field's unit; or why there are none.
+    export record Banded { bands: Array<Band>; top: Scalar; unit: Text; why: Text; }
+
+    fn stress_of(f: fea.Field) -> Array<fea.NodeField> = [x for x in f.fields if x.key == "stress"];
+
+    /// Each surface triangle cut into the bands it spans, on a scale from 0 to the largest node value of all.
+    export fn bands(parts: Array<Studied>, count: Int) -> Banded {
+        const missing = [p for p in parts if len(stress_of(p.f)) == 0];
+        var top = 0.0;
+        var unit = "";
+        for p in parts {
+            if len(stress_of(p.f)) > 0 {
+                const nf = stress_of(p.f)[0];
+                unit = nf.unit;
+                for x in nf.values { if x > top { top = x; } }
+            }
+        }
+        const scale = if top == 0.0 { 1.0 } else { top };
+        var out: Array<Band> = [];
+        for p in parts { if len(stress_of(p.f)) > 0 { out = out + part_bands(p, stress_of(p.f)[0].values, scale, count); } }
+        return if len(missing) > 0 { Banded(bands: [], top: 0.0, unit: "", why: "the study of " + missing[0].name + " has no stress field (it has: "
+                                                                                 + join([x.key for x in missing[0].f.fields], ", ") + ")") }
+            else { Banded(bands: out, top: scale, unit: unit, why: "") };
+    }
+
+    fn point(xyz: Array<Scalar>, i: Int) -> Array<Scalar> = [xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]];
+
+    fn band_of(v: Scalar, top: Scalar, count: Int) -> Int = min(count - 1, val.whole_part(v / top * count));
+
+    fn part_bands(p: Studied, vals: Array<Scalar>, top: Scalar, count: Int) -> Array<Band> {
+        const none_yet: Array<Tri> = [];
+        var groups = [none_yet for k in 0..count];
+        const tris = p.f.tris;
+        for k in 0..floor(len(tris) / 3) {
+            const corners = [Corner(p: point(p.f.xyz, tris[3 * k + j]), v: vals[tris[3 * k + j]]) for j in 0..3];
+            const lo_b = band_of(min(corners[0].v, min(corners[1].v, corners[2].v)), top, count);
+            const hi_b = band_of(max(corners[0].v, max(corners[1].v, corners[2].v)), top, count);
+            if lo_b == hi_b { groups = put_in(groups, lo_b, [Tri(a: corners[0].p, b: corners[1].p, c: corners[2].p)]); }
+            else {
+                for band in lo_b..hi_b + 1 {  // the part of the triangle in each band, cut along the iso-lines
+                    const above = if band > 0 { clip(corners, band * top / count, true) } else { corners };
+                    const poly = if band < count - 1 { clip(above, (band + 1) * top / count, false) } else { above };
+                    var cut: Array<Tri> = [];
+                    for i in 1..len(poly) - 1 {
+                        const t = Tri(a: poly[0].p, b: poly[i].p, c: poly[i + 1].p);
+                        if area2(t) > 1e-12 { cut = cut + [t]; }
+                    }
+                    if len(cut) > 0 { groups = put_in(groups, band, cut); }
+                }
+            }
+        }
+        // SolidWorks' STL import hangs on a mesh of one triangle: a band of fewer than min_triangles joins the band
+        // below it (whose range then reaches up to cover it), or above it when it is the lowest
+        var merged: Array<Band> = [];
+        for band in 0..count {
+            const g = groups[band];
+            if len(g) > 0 {
+                const n = len(merged);
+                if n > 0 && (len(g) < min_triangles || len(merged[n - 1].tris) < min_triangles) {
+                    merged = [merged[i] for i in 0..n - 1] + [Band(merged[n - 1], hi: 0.0 + band, tris: merged[n - 1].tris + g)];
+                } else {
+                    merged = merged + [Band(name: p.name, band: 0.0 + band, lo: 0.0 + band, hi: 0.0 + band, tris: g)];
+                }
+            }
+        }
+        // lo and hi hold the lowest and highest band until here
+        return [Band(name: b.name, band: (b.lo + b.hi) / 2, lo: b.lo * top / count, hi: (b.hi + 1) * top / count, tris: b.tris) for b in merged];
+    }
+
+    fn put_in(groups: Array<Array<Tri>>, k: Int, more: Array<Tri>) -> Array<Array<Tri>> =
+        [if i == k { groups[i] + more } else { groups[i] } for i in 0..len(groups)];
+
+    // ---------------------------------------------------------------- STL files
+
+    /// A binary STL of the triangles (mm), zero-area ones left out: SolidWorks' STL import can hang on them.
+    fn stl_bytes(triangles: Array<Tri>) -> Array<Int> {
+        const kept = [t for t in triangles if area2(t) > 1e-12];
+        const head = "veyra fea band";
+        var out = [code(head[i]) for i in 0..len(head)] + [32 for i in len(head)..80] + pack.le_bytes(len(kept), 4);
+        for t in kept {
+            const n = cross(t);
+            const ln0 = sqrt(n[0] ^ 2 + n[1] ^ 2 + n[2] ^ 2);
+            const ln = if ln0 == 0.0 { 1.0 } else { ln0 };
+            const words = [n[0] / ln, n[1] / ln, n[2] / ln] + t.a + t.b + t.c;
+            for x in words { out = out + pack.le_bytes(pack.f32_bits(x), 4); }
+            out = out + [0, 0];
+        }
+        return out;
+    }
+
+    /// The centre of the STL's box (mm), its corners as float32: SolidWorks' import moves the mesh so this is its
+    /// origin.
+    fn stl_centre(triangles: Array<Tri>) -> Array<Scalar> {
+        const kept = [t for t in triangles if area2(t) > 1e-12];
+        const big = 1e308 * 10.0;
+        var lo = [big, big, big];
+        var hi = [-big, -big, -big];
+        for t in kept {
+            for p in [t.a, t.b, t.c] {
+                const q = [pack.f32(p[k]) for k in 0..3];
+                lo = [min(lo[k], q[k]) for k in 0..3];
+                hi = [max(hi[k], q[k]) for k in 0..3];
+            }
+        }
+        return [(lo[k] + hi[k]) / 2 for k in 0..3];
+    }
+
+    /// A plain part's triangles from its mesh's positions (nine float32 numbers a triangle).
+    fn context_tris(pos: Text) -> Array<Tri> {
+        const bs = pack.decoded(pos);
+        const xs = [pack.f32_value(bs[4 * i] + shift_left(bs[4 * i + 1], 8) + shift_left(bs[4 * i + 2], 16) + shift_left(bs[4 * i + 3], 24))
+                    for i in 0..floor(len(bs) / 4)];
+        return [Tri(a: [xs[9 * j], xs[9 * j + 1], xs[9 * j + 2]], b: [xs[9 * j + 3], xs[9 * j + 4], xs[9 * j + 5]],
+                    c: [xs[9 * j + 6], xs[9 * j + 7], xs[9 * j + 8]]) for j in 0..floor(len(xs) / 9)];
+    }
+
+    /// A name as a file name: each run of other characters than letters, digits, space and . _ ( ) - made one "_".
+    fn safe(name: Text) -> Text {
+        var out = "";
+        var run = false;
+        for i in 0..len(name) {
+            const c = code(name[i]);
+            const fine = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || name[i] == " " || name[i] == "."
+                || name[i] == "_" || name[i] == "(" || name[i] == ")" || name[i] == "-";
+            if fine { out = out + name[i]; run = false; }
+            else if !run { out = out + "_"; run = true; }
+        }
+        return out;
+    }
+
+    fn replaced(t: Text, a: Text, b: Text) -> Text = join(split(t, a), b);
+
+    fn num(x: Scalar) -> Text = text(x, exact: true);
+
+    /// What --solidworks says and the files written; `code` is 1 when it failed, with the error in `why`.
+    export record Done { lines: Array<Text>; files: Array<Text>; why: Text; }
+
+    /// The bands written as STLs in `folder`, with the plain parts, and SolidWorks asked to make the assembly
+    /// `asm_path` of them (and a picture, preview.jpg); `runtime` holds the driver's source, `work` a folder for it.
+    export fn to_solidworks(parts: Array<Studied>, context: Array<Context>, count: Int, folder: Text, asm_path: Text, runtime: Text, work: Text) -> Done {
+        const b = bands(parts, count);
+        const made = b.why == "" && match io.make_dir(folder) { ok(_) => true, err(_) => false };
+        const old = match io.list(folder) { ok(names) => [n for n in names if ends_with(n, ".stl") || ends_with(n, ".STL")], err(_) => [] };
+        for n in old { const gone = match io.remove(folder + "/" + n) { ok(_) => true, err(_) => false }; }
+        var legend = [text(count) + " bands of stress from 0 to " + val.g_sig(b.top, 4) + " " + b.unit + ", one scale for every part"];
+        var plan: Array<Text> = [];
+        var wrote = made;
+        for x in b.bands {
+            const label = safe(replaced(x.name + " " + val.g_sig(x.lo, 3) + "-" + val.g_sig(x.hi, 3) + " " + b.unit, "/", " per "));
+            const path = folder + "/" + label + ".stl";
+            wrote = wrote && match io.write_bytes(path, stl_bytes(x.tris)) { ok(_) => true, err(_) => false };
+            const rgb = ramp((x.band + 0.5) / count);
+            const c = stl_centre(x.tris);
+            plan = plan + [join(["stl", path] + [num(v) for v in rgb + c], "\t")];
+            legend = legend + [label + ": " + text(len(x.tris)) + " triangles"];
+        }
+        for ctx in context {
+            const tris = context_tris(ctx.pos);
+            const path = folder + "/" + safe(ctx.name) + ".stl";
+            wrote = wrote && match io.write_bytes(path, stl_bytes(tris)) { ok(_) => true, err(_) => false };
+            plan = plan + [join(["stl", path] + [num(v) for v in grey + stl_centre(tris)], "\t")];
+        }
+        const said = if b.why != "" || !wrote { [] } else { sworks.bands_driven(asm_path, folder + "/preview.jpg", plan, runtime, work) };
+        const fails = [slice(x, 7, len(x)) for x in said if starts_with(x, "@@fail ")];
+        return if b.why != "" { Done(lines: [], files: [], why: b.why) }
+            else if !wrote { Done(lines: legend, files: [], why: "could not write the band STLs in " + folder) }
+            else if len(fails) > 0 { Done(lines: legend, files: [], why: fails[0]) }
+            else { Done(lines: legend, files: [slice(x, 8, len(x)) for x in said if starts_with(x, "@@wrote ")], why: "") };
+    }
+}

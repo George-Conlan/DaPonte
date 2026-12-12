@@ -1,0 +1,17 @@
+module rc {
+export @cad module p {
+    import std.cad as cad;
+    export const a = cad.extrude(cad.round_corners(cad.rect(40 mm, 20 mm), radius: 5 mm), 3 mm);
+    export const b = cad.extrude(cad.round_corners(cad.rect(30 mm, 30 mm, x: 10 mm, y: -5 mm), radius: 2 mm), 4 mm);
+    export const c = cad.extrude(cad.round_corners(cad.polygon(points: [[0 mm, 0 mm], [25 mm, 0 mm], [30 mm, 15 mm], [12 mm, 28 mm], [-5 mm, 14 mm]]), radius: 3 mm), 5 mm);
+    export const d = cad.extrude(cad.round_corners(cad.outline(start: [0 mm, 0 mm], segments: [cad.line(to: [30 mm, 0 mm]), cad.line(to: [30 mm, 10 mm]), cad.line(to: [10 mm, 25 mm])]), radius: 2 mm), 2 mm);
+    export const e = cad.extrude(cad.round_corners(cad.outline(start: [0 mm, 0 mm], segments: [cad.line(to: [30 mm, 0 mm]), cad.tangent(to: [30 mm, 20 mm]), cad.line(to: [0 mm, 20 mm])]), radius: 3 mm), 1 mm);
+    export const f = cad.extrude(cad.on(cad.round_corners(cad.rect(40 mm, 20 mm), radius: 5 mm), plane: "xz", at: 5 mm), 10 mm);
+    export const g = cad.round_corners(cad.rect(10 mm, 6 mm), radius: 1 mm);
+    export const va = cad.volume(a);
+    export const vc = cad.volume(c);
+    export const vd = cad.volume(d);
+    export const ve = cad.volume(e);
+    export const vf = cad.volume(f);
+}
+}

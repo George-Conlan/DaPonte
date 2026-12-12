@@ -1,0 +1,6 @@
+module t {
+@electrical module m {
+    import std.board as brd;
+export const f = brd.header(pins: 5, rows: 2);
+}
+}

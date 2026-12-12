@@ -1,0 +1,8 @@
+module ce {
+export @test module checks {
+    import std.composite as comp;
+    export const ply = comp.carbon();
+    export const skin = comp.laminate(ply, angles: [0 deg, 90 deg]);
+    export const x = comp.check(skin, nx: 0 [N/mm]);
+}
+}

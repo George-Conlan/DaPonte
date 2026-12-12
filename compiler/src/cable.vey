@@ -1,0 +1,402 @@
+/// std.cable worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_cable.py works it out:
+/// cable-driven parallel robots. Tensions are a particular solution plus the balance's null space, cut by the
+/// tension limits to a polytope whose vertices are enumerated (their centroid is the answer); very redundant rigs
+/// fall back to Dykstra's projections. Cables are stiff and taut; the workspace is sampled.
+module cable {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const g = 9.80665;
+    const force_dim = val.dm(1, 1, -2, 0, 0);
+    const length_dim = val.dm(1, 0, 0, 0, 0);
+
+    record Rig { anchors: Array<Array<Scalar>>; attachments: Array<Array<Scalar>>; six: Bool; mass: Scalar; lo: Scalar; hi: Scalar;
+                 drum: Scalar; has_drum: Bool; }
+
+    record Solved { t: Array<Scalar>; ok: Bool; resid: Scalar; code: Text; message: Text; }
+
+    fn coords(v: val.Value) -> Array<Scalar> = if val.is_vec(v) { [c.n for c in val.vec_of(v)] } else { [val.q_of(c).n for c in val.items_of(v)] };
+
+    fn points_of(v: val.Value) -> Array<Array<Scalar>> = [coords(p) for p in val.items_of(v)];
+
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(a) { s = s + a[k] * b[k]; }
+        return s;
+    }
+
+    fn highest(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x > m { m = x; } }
+        return m;
+    }
+
+    fn rot(roll: Scalar, pitch: Scalar, yaw: Scalar) -> Array<Array<Scalar>> {
+        const cr = mech.r_cos(roll);
+        const sr = mech.r_sin(roll);
+        const cp = mech.r_cos(pitch);
+        const sp = mech.r_sin(pitch);
+        const cy = mech.r_cos(yaw);
+        const sy = mech.r_sin(yaw);
+        return [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                [-sp, cp * sr, cp * cr]];
+    }
+
+    fn with_row(m: Array<Array<Scalar>>, i: Int, r: Array<Scalar>) -> Array<Array<Scalar>> = [if k == i { r } else { m[k] } for k in 0..len(m)];
+
+    fn row_minus(a: Array<Scalar>, f: Scalar, b: Array<Scalar>) -> Array<Scalar> = [a[k] - f * b[k] for k in 0..len(a)];
+
+    record Lin { x: Array<Scalar>; ok: Bool; }
+
+    /// Gauss-Jordan with partial pivoting; not ok when a pivot is below 1e-14.
+    fn solve(a: Array<Array<Scalar>>, b: Array<Scalar>) -> Lin {
+        const n = len(a);
+        var m = [a[i] + [b[i]] for i in 0..n];
+        var ok = true;
+        for c in 0..n {
+            if ok {
+                var p = c;
+                for r in c + 1..n { if abs(m[r][c]) > abs(m[p][c]) { p = r; } }
+                if abs(m[p][c]) < 1e-14 { ok = false; }
+                else {
+                    const row_c = m[p];
+                    const row_p = m[c];
+                    m = with_row(with_row(m, c, row_c), p, row_p);
+                    for r in 0..n {
+                        if r != c {
+                            const f = m[r][c] / m[c][c];
+                            m = with_row(m, r, row_minus(m[r], f, m[c]));
+                        }
+                    }
+                }
+            }
+        }
+        return Lin(x: if ok { [m[i][n] / m[i][i] for i in 0..n] } else { [] }, ok: ok);
+    }
+
+    fn turned(r: Array<Array<Scalar>>, p: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> =
+        [p[i] + (0.0 + r[i][0] * b[0] + r[i][1] * b[1] + r[i][2] * b[2]) for i in 0..3];
+
+    fn points(rig: Rig, p: Array<Scalar>, rpy: Array<Scalar>) -> Array<Array<Scalar>> {
+        const r = rot(rpy[0], rpy[1], rpy[2]);
+        return if !rig.six { [p for a in rig.anchors] } else { [turned(r, p, b) for b in rig.attachments] };
+    }
+
+    fn distance(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+
+    fn lengths(rig: Rig, p: Array<Scalar>, rpy: Array<Scalar>) -> Array<Scalar> {
+        const pts = points(rig, p, rpy);
+        return [distance(rig.anchors[i], pts[i]) for i in 0..len(pts)];
+    }
+
+    record Structure { a: Array<Array<Scalar>>; ok: Bool; }
+
+    fn pick(cols: Array<Array<Scalar>>, k: Int) -> Array<Scalar> = [c[k] for c in cols];
+
+    /// Rows of the balance (3 forces, then 3 moments for a platform): column i is cable i's pull per newton.
+    fn structure(rig: Rig, p: Array<Scalar>, rpy: Array<Scalar>) -> Structure {
+        const pts = points(rig, p, rpy);
+        var cols: Array<Array<Scalar>> = [];
+        var ok = true;
+        for i in 0..len(rig.anchors) {
+            const q = pts[i];
+            const d = [rig.anchors[i][k] - q[k] for k in 0..3];
+            const n = sqrt(dot(d, d));
+            if n < 1e-9 { ok = false; }
+            const u = if n < 1e-9 { d } else { [x / n for x in d] };
+            const r = [q[k] - p[k] for k in 0..3];
+            cols = cols + [if rig.six { u + [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]] } else { u }];
+        }
+        return Structure(a: if ok { [pick(cols, k) for k in 0..len(cols[0])] } else { [] }, ok: ok);
+    }
+
+    fn wrench(rig: Rig, load: Array<Scalar>, accel: Array<Scalar>) -> Array<Scalar> {
+        const w = [rig.mass * accel[0] - load[0], rig.mass * accel[1] - load[1], rig.mass * (accel[2] + g) - load[2]];
+        return if rig.six { w + [-0.0, -0.0, -0.0] } else { w };
+    }
+
+    fn aat_row(a: Array<Array<Scalar>>, r: Int) -> Array<Scalar> = [dot(a[r], a[c]) for c in 0..len(a)];
+
+    fn gram(a: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [aat_row(a, r) for r in 0..len(a)];
+
+    fn back(a: Array<Array<Scalar>>, y: Array<Scalar>, k: Int) -> Scalar {
+        var s = 0.0;
+        for i in 0..len(a) { s = s + a[i][k] * y[i]; }
+        return s;
+    }
+
+    record Con { g: Array<Scalar>; h: Scalar; }
+
+    fn basis_row(basis: Array<Array<Scalar>>, i: Int) -> Array<Scalar> = [b[i] for b in basis];
+
+    fn singular() -> Solved = Solved(t: [], ok: false, resid: 0.0, code: "CABLE_SINGULAR", message: "the cables cannot hold the platform in every direction here (they all pass through one point or lie in one plane)");
+
+    fn at_anchor() -> Solved = Solved(t: [], ok: false, resid: 0.0, code: "CABLE_INVALID", message: "the platform is at an anchor: that cable has no direction");
+
+    fn tensions(rig: Rig, p: Array<Scalar>, rpy: Array<Scalar>, load: Array<Scalar>, accel: Array<Scalar>) -> Solved {
+        const st = structure(rig, p, rpy);
+        return if !st.ok { at_anchor() } else { tensions_for(rig, st.a, wrench(rig, load, accel)) };
+    }
+
+    fn tensions_for(rig: Rig, a: Array<Array<Scalar>>, w: Array<Scalar>) -> Solved {
+        const m = len(rig.anchors);
+        const d = len(a);
+        const aat = gram(a);
+        const ys = solve(aat, w);
+        return if !ys.ok { singular() } else { from_particular(rig, a, w, aat, [back(a, ys.x, k) for k in 0..m]) };
+    }
+
+    fn from_particular(rig: Rig, a: Array<Array<Scalar>>, w: Array<Scalar>, aat: Array<Array<Scalar>>, tp: Array<Scalar>) -> Solved {
+        const m = len(rig.anchors);
+        const d = len(a);
+        // an orthonormal basis of the null space: each unit vector projected off the row space, Gram-Schmidt
+        var basis: Array<Array<Scalar>> = [];
+        for j in 0..m {
+            if len(basis) < m - d {
+                const yy = solve(aat, [a[i][j] for i in 0..d]).x;
+                var v = [(if k == j { 1.0 } else { 0.0 }) - back(a, yy, k) for k in 0..m];
+                for b in basis {
+                    const dt = dot(v, b);
+                    v = [v[k] - dt * b[k] for k in 0..m];
+                }
+                const nv = sqrt(dot(v, v));
+                if nv > 1e-9 { basis = basis + [[x / nv for x in v]]; }
+            }
+        }
+        const k = len(basis);
+        const scale = max(1.0, highest([abs(x) for x in w]));
+        const tol = 1e-9 * max(scale, rig.hi);
+        var cons: Array<Con> = [];
+        for i in 0..m {
+            const row = basis_row(basis, i);
+            cons = cons + [Con(g: row, h: rig.hi - tp[i]), Con(g: [-x for x in row], h: tp[i] - rig.lo)];
+        }
+        return if k == 0 { fixed_rig(rig, tp, tol) } else { vertices(rig, a, w, tp, basis, cons, tol) };
+    }
+
+    fn fixed_rig(rig: Rig, tp: Array<Scalar>, tol: Scalar) -> Solved {
+        const ok = all([rig.lo - tol <= x && x <= rig.hi + tol for x in tp]);
+        return Solved(t: [min(max(x, rig.lo), rig.hi) for x in tp], ok: ok,
+                      resid: if ok { 0.0 } else { highest([max(max(rig.lo - x, x - rig.hi), 0.0) for x in tp]) }, code: "", message: "");
+    }
+
+    fn combinations(n: Int, k: Int) -> Scalar {
+        var c = 1.0;
+        for i in 0..k { c = c * (n - i) / (i + 1); }
+        return c;
+    }
+
+    fn vertices(rig: Rig, a: Array<Array<Scalar>>, w: Array<Scalar>, tp: Array<Scalar>, basis: Array<Array<Scalar>>, cons: Array<Con>, tol: Scalar) -> Solved {
+        const k = len(basis);
+        const n = len(cons);
+        const count = combinations(n, k);
+        return if count > 50000.0 { dykstra(rig, a, w) } else { enumerated(rig, a, w, tp, basis, cons, tol, count) };
+    }
+
+    fn enumerated(rig: Rig, a: Array<Array<Scalar>>, w: Array<Scalar>, tp: Array<Scalar>, basis: Array<Array<Scalar>>, cons: Array<Con>, tol: Scalar, count: Scalar) -> Solved {
+        const k = len(basis);
+        const n = len(cons);
+        var idx = [i for i in 0..k];
+        var verts: Array<Array<Scalar>> = [];
+        for t in 0..val.whole_part(count) {
+            const sv = solve([cons[i].g for i in idx], [cons[i].h for i in idx]);
+            if sv.ok && all([dot(c.g, sv.x) <= c.h + tol for c in cons]) { verts = verts + [sv.x]; }
+            // the next combination in lexicographic order
+            var at = -1;
+            for back_i in 0..k { const i = k - 1 - back_i; if at < 0 && idx[i] != i + n - k { at = i; } }
+            if at >= 0 {
+                const base = idx[at] + 1;
+                idx = [if j < at { idx[j] } else { base + (j - at) } for j in 0..k];
+            }
+        }
+        return if len(verts) > 0 { centroid(rig, tp, basis, verts) } else { short_of(rig, a, w, tol) };
+    }
+
+    fn short_of(rig: Rig, a: Array<Array<Scalar>>, w: Array<Scalar>, tol: Scalar) -> Solved {
+        const s = dykstra(rig, a, w);
+        return Solved(t: s.t, ok: false, resid: max(s.resid, tol), code: "", message: "");
+    }
+
+    fn centroid(rig: Rig, tp: Array<Scalar>, basis: Array<Array<Scalar>>, verts: Array<Array<Scalar>>) -> Solved {
+        const k = len(basis);
+        const c = [sum_of([v[j] for v in verts]) / len(verts) for j in 0..k];
+        return Solved(t: [tp[i] + dot(basis_row(basis, i), c) for i in 0..len(tp)], ok: true, resid: 0.0, code: "", message: "");
+    }
+
+    fn residual(a: Array<Array<Scalar>>, x: Array<Scalar>, w: Array<Scalar>) -> Array<Scalar> = [dot(a[i], x) - w[i] for i in 0..len(a)];
+
+    fn dykstra(rig: Rig, a: Array<Array<Scalar>>, w: Array<Scalar>) -> Solved {
+        const m = len(rig.anchors);
+        const aat = gram(a);
+        const scale = max(1.0, highest([abs(x) for x in w]));
+        const mid = (rig.lo + rig.hi) / 2.0;
+        var x = [mid for i in 0..m];
+        var pa = [0.0 for i in 0..m];
+        var pb = [0.0 for i in 0..m];
+        var done = false;
+        for it in 0..20000 {
+            if !done {
+                const xa = [x[k] + pa[k] for k in 0..m];
+                const yy = solve(aat, residual(a, xa, w)).x;
+                const y = [xa[k] - back(a, yy, k) for k in 0..m];
+                pa = [x[k] + pa[k] - y[k] for k in 0..m];
+                const z = [min(max(y[k] + pb[k], rig.lo), rig.hi) for k in 0..m];
+                pb = [y[k] + pb[k] - z[k] for k in 0..m];
+                const stop = highest([abs(x[k] - z[k]) for k in 0..m]) < 1e-10 * scale;
+                x = z;
+                done = stop;
+            }
+        }
+        const r = residual(a, x, w);
+        const resid = sqrt(dot(r, r));
+        return Solved(t: x, ok: resid <= 1e-6 * scale, resid: resid, code: "", message: "");
+    }
+
+    // ---------------------------------------------------------------- values
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn flat(ps: Array<Array<Scalar>>) -> val.Value {
+        var out: Array<val.Value> = [];
+        for p in ps { out = out + [num(p[0]), num(p[1]), num(p[2])]; }
+        return val.Value.seq(items: out);
+    }
+
+    fn unflat(v: val.Value) -> Array<Array<Scalar>> {
+        const xs = [val.q_of(x).n for x in val.items_of(v)];
+        return [[xs[3 * i], xs[3 * i + 1], xs[3 * i + 2]] for i in 0..val.whole_part(0.0 + len(xs) / 3)];
+    }
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn rig_of(v: val.Value) -> Rig = Rig(anchors: unflat(val.member_of(v, "anchors")), attachments: unflat(val.member_of(v, "attachments")),
+        six: val.bool_of(val.member_of(v, "six")), mass: n_of(v, "mass"), lo: n_of(v, "lo"), hi: n_of(v, "hi"), drum: n_of(v, "drum"),
+        has_drum: val.bool_of(val.member_of(v, "has_drum")));
+
+    fn rig_value(r: Rig) -> val.Value {
+        const shown = "CableRobot(" + text(len(r.anchors)) + " cables, " + (if r.six { "6-DOF platform" } else { "point platform" }) + ", "
+            + val.g_text(r.mass) + " kg; tensions " + val.g_text(r.lo) + ".." + val.g_text(r.hi) + " N)";
+        return val.thing("CableRobot", shown, ["anchors": flat(r.anchors), "attachments": flat(r.attachments), "six": val.Value.flag(b: r.six),
+            "mass": num(r.mass), "lo": num(r.lo), "hi": num(r.hi), "drum": num(r.drum), "has_drum": val.Value.flag(b: r.has_drum),
+            "report": val.Value.words(t: shown)]);
+    }
+
+    fn force(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: force_dim));
+
+    fn tensions_value(s: Solved, r: Rig) -> val.Value {
+        const ts = join([mech.g4(x) for x in s.t], ", ");
+        const shown = if s.ok { "CableTensions([" + ts + "] N, all within " + val.g_text(r.lo) + ".." + val.g_text(r.hi) + " N)" }
+            else { "CableTensions(not feasible: no tensions within " + val.g_text(r.lo) + ".." + val.g_text(r.hi) + " N balance this pose ("
+                + val.g_sig(s.resid, 3) + " N short); closest [" + ts + "] N)" };
+        return val.thing("CableTensions", shown, ["feasible": val.Value.flag(b: s.ok), "tensions": val.Value.seq(items: [force(x) for x in s.t]),
+            "max_tension": force(highest(s.t)), "report": val.Value.words(t: shown)]);
+    }
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("CABLE_INVALID", message);
+
+    fn vec_arg(a: Map<Text, val.Value>, name: Text) -> Array<Scalar> = if mech.given(a, name) { coords(mech.arg(a, name)) } else { [0.0, 0.0, 0.0] };
+
+    fn robot(a: Map<Text, val.Value>) -> mech.Out {
+        const anchors = points_of(mech.arg(a, "anchors"));
+        const six = mech.given(a, "attachments");
+        const att = if six { points_of(mech.arg(a, "attachments")) } else { [] };
+        const ts = mech.qs_arg(a, "tension");
+        const tl = ts[0].n;
+        const th = ts[1].n;
+        const need = if six { 7 } else { 4 };
+        const mass = val.q_of(mech.arg(a, "mass")).n;
+        return if !all([len(p) == 3 for p in anchors + att]) { invalid("every anchor and attachment is a point [x, y, z]") }
+            else if six && len(att) != len(anchors) { invalid("one attachment per anchor (cable)") }
+            else if len(anchors) < need { invalid("a " + (if len(att) > 0 { "platform" } else { "point" }) + " held only by pulling cables needs at least "
+                + text(need) + " of them (one more than its degrees of freedom), or gravity's help and " + text(need - 1) + " for a hanging robot") }
+            else if !(0.0 <= tl && tl < th) || mass <= 0.0 { invalid("tension is [least, most] with 0 <= least < most, and mass positive") }
+            else { mech.gave(rig_value(Rig(anchors: anchors, attachments: att, six: six, mass: mass, lo: tl, hi: th,
+                drum: mech.q_arg(a, "drum", val.scalar(0.0)).n, has_drum: mech.given(a, "drum")))) };
+    }
+
+    fn solved_out(s: Solved, r: Rig) -> mech.Out = if s.code != "" { mech.fail(s.code, s.message) } else { mech.gave(tensions_value(s, r)) };
+
+    /// One operation of std.cable, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        return if op == "robot" { robot(a) } else { on_rig(op, a) };
+    }
+
+    fn on_rig(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const rig = rig_of(mech.arg(a, "robot"));
+        const rpy = [mech.q_arg(a, "roll", val.scalar(0.0)).n, mech.q_arg(a, "pitch", val.scalar(0.0)).n, mech.q_arg(a, "yaw", val.scalar(0.0)).n];
+        return if op == "lengths" { mech.gave(val.Value.seq(items: [val.number(val.Q(val.scalar(x), dim: length_dim)) for x in lengths(rig, coords(mech.arg(a, "at")), rpy)])) }
+            else if op == "tensions" { solved_out(tensions(rig, coords(mech.arg(a, "at")), rpy, vec_arg(a, "load"), vec_arg(a, "accel")), rig) }
+            else if op == "workspace" { workspace(rig, a) }
+            else { winch_check(rig, a, rpy) };
+    }
+
+    fn workspace(rig: Rig, a: Map<Text, val.Value>) -> mech.Out {
+        const lo = coords(mech.arg(a, "from"));
+        const hi = coords(mech.arg(a, "to"));
+        const n = if mech.given(a, "samples") { val.whole_part(val.q_of(mech.arg(a, "samples")).n) } else { 5 };
+        return if n < 2 || lo[0] >= hi[0] || lo[1] >= hi[1] || lo[2] >= hi[2] { invalid("from must be below to on every axis, with at least 2 samples") }
+            else { sampled(rig, a, lo, hi, n) };
+    }
+
+    fn sampled(rig: Rig, a: Map<Text, val.Value>, lo: Array<Scalar>, hi: Array<Scalar>, n: Int) -> mech.Out {
+        const load = vec_arg(a, "load");
+        var bad: Array<Array<Scalar>> = [];
+        var total = 0;
+        var worst = 0.0;
+        var code = "";
+        var message = "";
+        for i in 0..n {
+            for j in 0..n {
+                for k in 0..n {
+                    if code == "" {
+                        const s = [i, j, k];
+                        const p = [lo[c] + (hi[c] - lo[c]) * s[c] / (n - 1) for c in 0..3];
+                        total = total + 1;
+                        const t = tensions(rig, p, [0.0, 0.0, 0.0], load, [0.0, 0.0, 0.0]);
+                        if t.code != "" { code = t.code; message = t.message; }
+                        else {
+                            worst = max(worst, highest(t.t));
+                            if !t.ok { bad = bad + [p]; }
+                        }
+                    }
+                }
+            }
+        }
+        return if code != "" { mech.fail(code, message) }
+            else if len(bad) > 0 { verdict("fail", text(len(bad)) + " of " + text(total) + " sampled points cannot be held with tensions in "
+                + val.g_text(rig.lo) + ".." + val.g_text(rig.hi) + " N; first at [" + join([val.g_sig(x, 3) for x in bad[0]], ", ")
+                + "] m (static; sampled, not proven between samples)") }
+            else { verdict("pass", "all " + text(total) + " sampled points held statically, the highest tension " + mech.g4(worst) + " N (of "
+                + val.g_text(rig.hi) + " N; sampled, not proven between samples)") };
+    }
+
+    fn winch_check(rig: Rig, a: Map<Text, val.Value>, rpy: Array<Scalar>) -> mech.Out {
+        const s = if rig.has_drum { tensions(rig, coords(mech.arg(a, "at")), rpy, vec_arg(a, "load"), vec_arg(a, "accel")) } else { at_anchor() };
+        return if !rig.has_drum { invalid("the robot needs drum: (the winch drum's radius) to size its motors") }
+            else if s.code != "" { mech.fail(s.code, s.message) }
+            else if !s.ok { verdict("fail", "no tensions in range hold this pose (" + val.g_sig(s.resid, 3) + " N short): no winch can") }
+            else { sized(rig, a, s) };
+    }
+
+    fn sized(rig: Rig, a: Map<Text, val.Value>, s: Solved) -> mech.Out {
+        const eff = mech.q_arg(a, "efficiency", val.scalar(0.9)).n;
+        const top = highest(s.t);
+        const need = top * rig.drum / (val.q_of(mech.arg(a, "ratio")).n * eff);
+        const motors = mech.motor_of(mech.arg(a, "motor"));
+        const cont = motors[0].continuous.n;
+        const peak = if len(motors[0].peak) > 0 { motors[0].peak[0].n } else { cont };
+        const note = if need <= cont { " continuously" } else if need <= peak { " in bursts only (above continuous)" } else { "" };
+        return verdict(if need <= peak { "pass" } else { "fail" }, "the busiest winch pulls " + mech.g4(top) + " N on a " + val.g_text(rig.drum * 1000.0)
+            + " mm drum: its motor needs " + val.g_sig(need, 3) + " N·m" + note + " (continuous " + val.g_text(cont) + ", peak " + val.g_text(peak) + " N·m)");
+    }
+}

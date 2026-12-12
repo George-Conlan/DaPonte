@@ -1,0 +1,4 @@
+module t {
+    import std.aircraft as ac;
+    const a = ac.naca("2412", reynolds: 5000);
+}

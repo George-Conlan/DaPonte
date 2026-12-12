@@ -1,0 +1,179 @@
+/// Python's random.Random, for the evaluator in Veyra (item 178k): the Mersenne Twister (MT19937) seeded from an
+/// Int as Python seeds it (init_by_array of the seed's 32-bit words), random() from two draws (53 bits) and
+/// uniform(a, b) = a + (b - a) * random(), so a seeded sample here is the sample Python takes.
+///
+/// Words are 32-bit, held in Ints and kept below 2^32 by bit_and; a product of two words is formed from 16-bit
+/// halves so it never passes 2^63.
+module pyrandom {
+    const mask = 4294967295;
+    const n = 624;
+    const m = 397;
+
+    /// The generator's state: 624 words, the next one to give, and gauss()'s second value while it is kept.
+    export record Gen { mt: Array<Int>; index: Int; spare: Array<Scalar>; }
+
+    /// (a * b) mod 2^32 for two 32-bit words.
+    fn mul32(a: Int, b: Int) -> Int {
+        const lo = bit_and(b, 65535);
+        const hi = shift_right(b, 16);
+        return bit_and(a * lo + shift_left(bit_and(a * hi, 65535), 16), mask);
+    }
+
+    fn init_genrand(s: Int) -> Array<Int> {
+        var mt = [bit_and(s, mask)];
+        for i in 1..n {
+            const prev = mt[i - 1];
+            mt = mt + [bit_and(mul32(1812433253, bit_xor(prev, shift_right(prev, 30))) + i, mask)];
+        }
+        return mt;
+    }
+
+    fn set(xs: Array<Int>, i: Int, v: Int) -> Array<Int> = [if k == i { v } else { xs[k] } for k in 0..len(xs)];
+
+    /// The 32-bit words of a non-negative Int, least significant first ([0] for 0).
+    fn words(s: Int) -> Array<Int> {
+        var out: Array<Int> = [];
+        var x = s;
+        for _ in 0..3 {
+            if x > 0 || len(out) == 0 {
+                out = out + [bit_and(x, mask)];
+                x = shift_right(x, 32);
+            }
+        }
+        return out;
+    }
+
+    /// random.Random(seed) for an Int seed.
+    export fn seeded(seed: Int) -> Gen {
+        const key = words(abs(seed));
+        var mt = init_genrand(19650218);
+        var i = 1;
+        var j = 0;
+        for _ in 0..max(n, len(key)) {
+            const prev = mt[i - 1];
+            mt = set(mt, i, bit_and(bit_xor(mt[i], mul32(bit_xor(prev, shift_right(prev, 30)), 1664525)) + key[j] + j, mask));
+            i = i + 1;
+            j = j + 1;
+            if i >= n {
+                mt = set(mt, 0, mt[n - 1]);
+                i = 1;
+            }
+            if j >= len(key) { j = 0; }
+        }
+        for _ in 0..n - 1 {
+            const prev = mt[i - 1];
+            mt = set(mt, i, bit_and(bit_xor(mt[i], mul32(bit_xor(prev, shift_right(prev, 30)), 1566083941)) - i, mask));
+            i = i + 1;
+            if i >= n {
+                mt = set(mt, 0, mt[n - 1]);
+                i = 1;
+            }
+        }
+        return Gen(mt: set(mt, 0, 2147483648), index: n, spare: []);
+    }
+
+    fn mixed(a: Int, b: Int) -> Int {
+        const y = bit_or(bit_and(a, 2147483648), bit_and(b, 2147483647));
+        return bit_xor(shift_right(y, 1), if bit_and(y, 1) == 1 { 2567483615 } else { 0 });
+    }
+
+    /// The next 624 words.
+    fn twist(old: Array<Int>) -> Array<Int> {
+        var new: Array<Int> = [];
+        for k in 0..n - m { new = new + [bit_xor(old[k + m], mixed(old[k], old[k + 1]))]; }
+        for k in n - m..n - 1 { new = new + [bit_xor(new[k + m - n], mixed(old[k], old[k + 1]))]; }
+        return new + [bit_xor(new[m - 1], mixed(old[n - 1], new[0]))];
+    }
+
+    export record Drawn { g: Gen; v: Int; }
+
+    /// One 32-bit word, tempered.
+    export fn next32(g: Gen) -> Drawn {
+        const mt = if g.index >= n { twist(g.mt) } else { g.mt };
+        const at = if g.index >= n { 0 } else { g.index };
+        var y = mt[at];
+        y = bit_xor(y, shift_right(y, 11));
+        y = bit_xor(y, bit_and(shift_left(y, 7), 2636928640));
+        y = bit_xor(y, bit_and(shift_left(y, 15), 4022730752));
+        y = bit_xor(y, shift_right(y, 18));
+        return Drawn(g: Gen(g, mt: mt, index: at + 1), v: bit_and(y, mask));
+    }
+
+    export record Number { g: Gen; x: Scalar; }
+
+    /// random(): a float in [0, 1) from 53 random bits.
+    export fn random(g: Gen) -> Number {
+        const a = next32(g);
+        const b = next32(a.g);
+        return Number(g: b.g, x: ((0.0 + shift_right(a.v, 5)) * 67108864.0 + (0.0 + shift_right(b.v, 6))) * (1.0 / 9007199254740992.0));
+    }
+
+    /// gauss(mu, sigma): two values from two draws (Box-Muller), the second kept for the next call.
+    export fn gauss(g: Gen, mu: Scalar, sigma: Scalar) -> Number {
+        const kept = len(g.spare) > 0;
+        const a = if kept { Number(g: g, x: 0.0) } else { random(g) };
+        const b = if kept { a } else { random(a.g) };
+        const x2pi = a.x * (2.0 * 3.141592653589793);
+        const g2rad = if kept { 0.0 } else { sqrt(-2.0 * ln(1.0 - b.x)) };
+        return if kept { Number(g: Gen(g, spare: []), x: mu + g.spare[0] * sigma) }
+            else { Number(g: Gen(b.g, spare: [sin(x2pi * 1 rad) * g2rad]), x: mu + cos(x2pi * 1 rad) * g2rad * sigma) };
+    }
+
+    /// uniform(lo, hi).
+    export fn uniform(g: Gen, lo: Scalar, hi: Scalar) -> Number {
+        const r = random(g);
+        return Number(g: r.g, x: lo + (hi - lo) * r.x);
+    }
+
+    fn bit_length(v: Int) -> Int {
+        var k = 0;
+        for i in 0..63 { if shift_right(v, i) > 0 { k = i + 1; } }
+        return k;
+    }
+
+    /// _randbelow(n) for 0 < n < 2^32: k random bits (the top of one word) until one is below n.
+    export fn below(g: Gen, n: Int) -> Drawn {
+        const k = bit_length(n);
+        var cur = g;
+        var r = 0;
+        var done = false;
+        for tries in 0..2000 {
+            if !done {
+                const d = next32(cur);
+                cur = d.g;
+                const v = shift_right(d.v, 32 - k);
+                if v < n { r = v; done = true; }
+            }
+        }
+        return Drawn(g: cur, v: r);
+    }
+
+    export record Pair2 { g: Gen; a: Int; b: Int; }
+
+    /// sample(range(n), 2) as Python 3.11+ takes it: from a pool when n is at most 21, else by rejection.
+    export fn sample2(g: Gen, n: Int) -> Pair2 {
+        const d1 = below(g, n);
+        return if n <= 21 { pooled(d1, n) } else { rejected(d1, n) };
+    }
+
+    fn pooled(d1: Drawn, n: Int) -> Pair2 {
+        const d2 = below(d1.g, n - 1);
+        // the pool after the first draw: its slot d1.v holds the last element, n - 1
+        const second = if d2.v == d1.v { n - 1 } else { d2.v };
+        return Pair2(g: d2.g, a: d1.v, b: second);
+    }
+
+    fn rejected(d1: Drawn, n: Int) -> Pair2 {
+        var cur = d1.g;
+        var b = d1.v;
+        var done = false;
+        for tries in 0..2000 {
+            if !done {
+                const d = below(cur, n);
+                cur = d.g;
+                if d.v != d1.v { b = d.v; done = true; }
+            }
+        }
+        return Pair2(g: cur, a: d1.v, b: b);
+    }
+}

@@ -1,0 +1,18 @@
+module g {
+frame palm;
+export @mechanics module hand {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    export const gripper = kin.tree(base: palm, branches: [
+        kin.branch("a", mount: [0 mm, 20 mm, 0 mm], joints: [mech.revolute("j", axis: "z", offset: [0 mm, 0 mm, 0 mm],
+                   lower: -45 deg, upper: 45 deg, motor: mech.motor(continuous: 0.5 [N*m]))], tool: [50 mm, 0 mm, 0 mm]),
+        kin.branch("b", mount: [0 mm, -20 mm, 0 mm], joints: [mech.revolute("j", axis: "z", offset: [0 mm, 0 mm, 0 mm],
+                   lower: -45 deg, upper: 45 deg, motor: mech.motor(continuous: 0.5 [N*m]))], tool: [50 mm, 0 mm, 0 mm]),
+        kin.branch("c", mount: [30 mm, 0 mm, 10 mm], joints: [mech.revolute("j", axis: "y", offset: [0 mm, 0 mm, 0 mm],
+                   lower: -45 deg, upper: 45 deg, motor: mech.motor(continuous: 0.3 [N*m]))], tool: [0 mm, 0 mm, -40 mm])
+    ]);
+    const open = [0 deg, 0 deg];
+    export const c = kin.grip_check(gripper, [0 deg, 0 deg, 0 deg], fingers: ["a", "b", "c"], mass: 300 g, friction: 0.6);
+    export const f = kin.grip_force(gripper, [0 deg, 0 deg, 10 deg], "c", toward: point(0 mm, 0 mm, 0 mm, frame: palm));
+}
+}

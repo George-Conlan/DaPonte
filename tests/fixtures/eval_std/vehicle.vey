@@ -1,0 +1,59 @@
+module vehicle_fx {
+    import std.vehicle as veh;
+    import std.engine as eng;
+
+    export const grippy = veh.tyre(grip: 1.1, rated_load: 5000 N);
+    export const car = veh.vehicle(name: "hatch", mass: 1500 kg, wheelbase: 2.7 m, cg_height: 0.5 m,
+                                   front_share: 0.55, track: 1.55 m, drag_area: 0.65 [m^2], rolling: 0.012,
+                                   tyre: veh.tyre(), drive: "rear", power: 110 kW);
+    export const launch = veh.accelerate(car, to: 100 [km/h]);
+    export const launch_t = launch.time;
+    export const v_max = veh.top_speed(car);
+    export const v_hill = veh.top_speed(car, grade: 0.08);
+    export const stop = veh.braking(car, from: 100 [km/h]);
+    export const feel = veh.handling(car, speed: 80 [km/h]);
+    export const k = feel.understeer;
+    export const vc = feel.characteristic_speed;
+    export const steep = car.max_grade;
+    export const ride = veh.quarter_car(sprung: 375 kg, unsprung: 40 kg, spring: 25 [N/mm], damper: 1500 [N*s/m],
+                                        tyre_rate: 200 [N/mm]);
+    export const corner = veh.wheel_loads(car, lateral: 0.9, longitudinal: -0.3);
+    export const tipping = veh.wheel_loads(car, lateral: 1.8);
+    export const fl = corner.front_left;
+
+    export const fwd = veh.vehicle(name: "van", mass: 2200 kg, wheelbase: 3.0 m, cg_height: 0.7 m, front_share: 0.62, track: 1.7 m,
+                                   drag_area: 0.9 [m^2], rolling: 0.014, tyre: grippy, drive: "front", power: 90 kW, max_force: 6000 N,
+                                   yaw_inertia: 3500 [kg*m^2], mass_factor: 1.08);
+    export const fwd_launch = veh.accelerate(fwd, to: 80 [km/h], grade: 0.05);
+    export const fwd_feel = veh.handling(fwd, speed: 120 [km/h]);
+    export const oversteer = veh.handling(veh.vehicle(name: "tail", mass: 1200 kg, wheelbase: 2.4 m, cg_height: 0.45 m, front_share: 0.38,
+                                   track: 1.5 m, drag_area: 0.6 [m^2], rolling: 0.012, tyre: veh.tyre(rated_load: 2500 N), drive: "all", power: 200 kW), speed: 200 [km/h]);
+
+    export const town = veh.cycle(name: "town", times: [0 s, 10 s, 30 s, 40 s, 55 s, 60 s, 90 s, 100 s],
+                                  speeds: [0 [km/h], 30 [km/h], 50 [km/h], 0 [km/h], 0 [km/h], 60 [km/h], 60 [km/h], 0 [km/h]]);
+    export const ev = veh.drive(car, town, kind: "electric");
+    export const ev_range = veh.range(ev, battery: 60 kWh);
+    export const ice = veh.drive(fwd, town, kind: "fuel", fuel: "diesel");
+    export const ice_range = veh.range(ice, tank: 70 L);
+    export const ice_l = ice.fuel_volume;
+    export const per_km = ev.energy_per_km;
+    export const sprint = veh.cycle(name: "sprint", times: [0 s, 3 s, 6 s], speeds: [0 [km/h], 100 [km/h], 100 [km/h]]);
+    export const missed = veh.drive(fwd, sprint, kind: "electric", efficiency: 0.9, regen: 0.3, auxiliary: 500 W);
+
+    const v8 = eng.engine(name: "5.7 V8", bore: 101.6 mm, stroke: 88.4 mm, rod: 154.9 mm,
+        reciprocating: 850 g, banks: [-45 deg, 45 deg], spacing: 111.8 mm,
+        cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg), eng.cylinder(2, bank: 1, pin: 0 deg),
+                    eng.cylinder(3, bank: 0, pin: 90 deg), eng.cylinder(4, bank: 1, pin: 90 deg),
+                    eng.cylinder(5, bank: 0, pin: 270 deg), eng.cylinder(6, bank: 1, pin: 270 deg),
+                    eng.cylinder(7, bank: 0, pin: 180 deg), eng.cylinder(8, bank: 1, pin: 180 deg)],
+        firing_order: [1, 3, 7, 8, 6, 2, 4, 5]);
+    export const map = veh.engine_map(v8, compression: 10.5, redline: 6000 rpm);
+    export const box = veh.gearbox(ratios: [2.66, 1.78, 1.3, 1.0, 0.74, 0.5], final: 3.42, wheel_radius: 0.33 m);
+    export const train = veh.powertrain(map, box);
+    export const muscle = veh.vehicle(name: "coupe", mass: 1600 kg, wheelbase: 2.7 m, cg_height: 0.5 m, front_share: 0.52, track: 1.6 m,
+                                      drag_area: 0.7 [m^2], rolling: 0.012, tyre: veh.tyre(), drive: "rear", powertrain: train);
+    export const muscle_launch = veh.accelerate(muscle, to: 100 [km/h]);
+    export const muscle_top = veh.top_speed(muscle);
+    export const cruise = veh.drive(muscle, town, kind: "fuel");
+    export const tq = map.peak_torque;
+}

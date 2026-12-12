@@ -1,0 +1,12 @@
+// Each drawing in a set has its own name
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const block = cad.box([60 mm, 40 mm, 30 mm]);
+}
+export @cad module sheets {
+    import std.drawing as drw;
+    export const a = drw.blueprint(parts.block, name: "block");
+    export const set = drw.drawing_set([a, a], name: "twice");
+}
+}

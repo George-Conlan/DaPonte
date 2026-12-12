@@ -1,0 +1,43 @@
+module robot {
+frame base;
+clock board;
+export @mechanics module m {
+    import std.mechanics as mech;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg),
+        mech.revolute("elbow", axis: "y", offset: [150 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg)
+    ], tool: [120 mm, 0 mm, 0 mm]);
+}
+export @motion module mo {
+    import std.motion as motion;
+    export const reach = motion.joint_path(m.arm, start: [0 deg, 0 deg], goal: [30 deg, -20 deg], duration: 1 s);
+    export const smooth = motion.retime(reach, max_speed: 60 [deg/s], max_accel: 200 [deg/s^2]);
+}
+export @motion module played {
+    import std.replay as replay;
+    export const run = replay.load(m.arm, file: "plot_run.csv");
+}
+export @sensor module imu {
+    import std.sensor as sensor;
+    const pitch = sensor.define(name: "IMU", range: [-90 deg, 90 deg], clock: board, rate: 10 Hz, calibration: "imu-7");
+    export const log = sensor.recording(pitch, file: "plot_imu.csv", column: "pitch_rad");
+}
+export @record module rec {
+    import std.record as rlog;
+    export const bench = rlog.load(file: "plot_bench.vlog");
+    export const model = bench.model_revision;
+    export const ctl = bench.controller_revision;
+    export const cal = bench.calibration;
+    export const took = bench.duration;
+    export const said = bench.report;
+    export const replayed = rlog.trajectory(bench, m.arm);
+}
+export module plots {
+    import std.visualize as viz;
+    export const p = viz.plot(title: "shoulder <reach> & bench", unit: "deg", series: [
+        viz.joint(mo.reach, "shoulder", kind: "commanded"), viz.joint(mo.smooth, "elbow", kind: "simulated"),
+        viz.stream(imu.log), viz.log(rec.bench, "q_shoulder"), viz.joint(played.run, "shoulder", kind: "measured")]);
+    export const amps = viz.plot(title: "current", unit: "mA", series: [viz.log(rec.bench, "current")]);
+    export const s = viz.joint(mo.reach, "elbow", kind: "estimated");
+}
+}

@@ -1,0 +1,145 @@
+/// std.system worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_system.py works it out: a
+/// whole robot as one checked system. The checks join what each domain already knows: mechanics and devices
+/// describe the same robot; no controller depends on samples older than it accepts; the actuators can follow the
+/// controllers' rates; the robot fits its mass budget; the power budget holds. Missing pieces make the verdict
+/// unknown, never a pass.
+module system {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+
+    record Check { status: Text; text: Text; }
+
+    fn hn(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn ht(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn given(a: Map<Text, val.Value>, name: Text) -> Bool = match get(a, name) { some(_) => true, none => false };
+
+    fn chain_mass(js: Array<val.Joint>) -> Scalar {
+        var s = 0.0;
+        for j in js { s = s + j.mass.n; }
+        return s;
+    }
+
+    fn all_joints(t: val.Tree) -> Array<val.Joint> {
+        var out: Array<val.Joint> = [];
+        for b in t.branches { out = out + b.joints; }
+        return out;
+    }
+
+    /// The robot's mass as its links declare it (a tree's base body too).
+    fn robot_mass(m: val.Value) -> Scalar = match m {
+        val.Value.robot(r) => chain_mass(r.joints),
+        val.Value.tree(t) => t.body_mass + chain_mass(all_joints(t)),
+        _ => 0.0,
+    };
+
+    fn joint_count(m: val.Value) -> Int = match m {
+        val.Value.robot(r) => len(mech.movable(r)),
+        val.Value.tree(t) => len([j for j in all_joints(t) if j.kind != "fixed"]),
+        _ => 0,
+    };
+
+    fn none_yet() -> Array<Check> = [];
+
+    fn checks(a: Map<Text, val.Value>, mass: Scalar) -> Array<Check> {
+        var c = none_yet();
+        const devices = mech.arg(a, "devices");
+        const controllers = val.items_of(mech.arg(a, "controllers"));
+        const sensors = val.items_of(mech.arg(a, "sensors"));
+        if !given(a, "devices") {
+            c = c + [Check(status: "unknown", text: "no devices: which actuator drives each joint is not described")];
+        } else {
+            const bindings = val.items_of(val.member_of(devices, "bindings"));
+            c = c + [if val.same(val.member_of(devices, "@robot"), mech.arg(a, "mechanics")) {
+                         Check(status: "pass", text: "all " + text(len(bindings)) + " movable joints are bound to actuators within their ranges (checked by device.system)") }
+                     else { Check(status: "fail", text: "the devices are bound to a different robot than the mechanics describe (another revision?)") }];
+            if len(bindings) > 0 {
+                var slowest = bindings[0];
+                for b in bindings { if hn(val.member_of(b, "actuator"), "rate") < hn(val.member_of(slowest, "actuator"), "rate") { slowest = b; } }
+                const act = val.member_of(slowest, "actuator");
+                for ctl in controllers {
+                    if hn(ctl, "rate") > hn(act, "rate") {
+                        c = c + [Check(status: "pass", text: "note: " + ht(ctl, "@module") + " runs at " + val.g_text(hn(ctl, "rate")) + " Hz but " + ht(slowest, "joint") + "'s "
+                                                             + ht(act, "name") + " takes commands at " + val.g_text(hn(act, "rate")) + " Hz; faster commands are not seen")];
+                    }
+                }
+            }
+        }
+        if len(controllers) == 0 { c = c + [Check(status: "unknown", text: "no controllers: what runs the robot is not described")]; }
+        for ctl in controllers {
+            const age = val.member_of(ctl, "@max_age");
+            const has_age = match age { val.Value.opt(present) => present, _ => false };
+            const max_age = match age { val.Value.opt(inner) => if len(inner) > 0 { val.q_of(inner[0]).n } else { 0.0 }, _ => 0.0 };
+            for s in sensors {
+                const rate = hn(s, "@rate");
+                const latency = hn(s, "@latency");
+                const period = 1.0 / rate + latency;
+                const owner = ht(ctl, "@module");
+                c = c + [if !has_age { Check(status: "unknown", text: owner + " declares no max_input_age, so whether " + ht(s, "@name") + " (" + val.g_text(rate) + " Hz) is fresh enough is unknown") }
+                         else if period > max_age { Check(status: "fail", text: ht(s, "@name") + " gives a new sample every " + val.g_sig(1000.0 / rate, 3) + " ms plus " + val.g_sig(latency * 1000.0, 3)
+                                                                         + " ms latency, but " + owner + " accepts inputs only " + val.g_sig(max_age * 1000.0, 3) + " ms old: on_stale would run constantly") }
+                         else { Check(status: "pass", text: ht(s, "@name") + " (" + val.g_sig(period * 1000.0, 3) + " ms worst age) is fresh enough for " + owner + " (" + val.g_sig(max_age * 1000.0, 3) + " ms)") }];
+            }
+        }
+        if given(a, "mass_budget") {
+            const budget = val.q_of(mech.arg(a, "mass_budget")).n;
+            const with_payload = given(a, "payload") && val.q_of(mech.arg(a, "payload")).n != 0.0;
+            c = c + [if mass > budget { Check(status: "fail", text: "the robot" + (if with_payload { " with its payload" } else { "" }) + " is " + val.g_sig(mass, 4) + " kg, over its " + val.g_sig(budget, 4) + " kg budget") }
+                     else { Check(status: "pass", text: "mass " + val.g_sig(mass, 4) + " kg within the " + val.g_sig(budget, 4) + " kg budget (link masses as declared; fasteners and wiring count only if declared)") }];
+        }
+        if !given(a, "power") {
+            c = c + [Check(status: "unknown", text: "no power budget")];
+        } else {
+            const p = mech.arg(a, "power");
+            const peak = hn(p, "peak");
+            const limit = hn(p, "@limit");
+            const rt = val.member_of(p, "runtime");
+            const runtime = match rt { val.Value.opt(inner) => if len(inner) > 0 { val.q_of(inner[0]).n } else { 0.0 }, _ => 0.0 };
+            c = c + [if peak > limit { Check(status: "fail", text: "peak current " + val.g_sig(peak, 4) + " A exceeds the supply's " + val.g_text(limit) + " A") }
+                     else { Check(status: "pass", text: "power: peak " + val.g_sig(peak, 4) + " A within " + val.g_text(limit) + " A" + (if runtime != 0.0 { ", runtime about " + val.g_sig(runtime / 3600.0, 3) + " h" } else { "" })) }];
+        }
+        return c;
+    }
+
+    fn verdict(c: Array<Check>) -> Text =
+        if any([x.status == "fail" for x in c]) { "fail" } else if any([x.status == "unknown" for x in c]) { "unknown" } else { "pass" };
+
+    const mass_dim = units.Dim(m: 0, kg: 1, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+
+    fn robot(a: Map<Text, val.Value>) -> mech.Out {
+        const mass = robot_mass(mech.arg(a, "mechanics")) + (if given(a, "payload") { val.q_of(mech.arg(a, "payload")).n } else { 0.0 });
+        const c = checks(a, mass);
+        const report = mech.text_arg(a, "name", "") + ": " + text(joint_count(mech.arg(a, "mechanics"))) + " joints, " + text(len(val.items_of(mech.arg(a, "controllers"))))
+            + " controller(s), " + text(len(val.items_of(mech.arg(a, "sensors")))) + " sensor(s): " + verdict(c) + "\n" + join(["  [" + x.status + "] " + x.text for x in c], "\n");
+        return mech.gave(val.thing("RobotSystem", "RobotSystem(" + report + ")", ["report": val.Value.words(t: report),
+            "mass": val.number(val.Q(val.scalar(mass), dim: mass_dim, unit: units.parse("kg"))),
+            "@statuses": val.Value.seq(items: [val.Value.words(t: x.status) for x in c]), "@texts": val.Value.seq(items: [val.Value.words(t: x.text) for x in c])]));
+    }
+
+    fn checked(s: val.Value) -> mech.Out {
+        const statuses = [val.text_value(x) for x in val.items_of(val.member_of(s, "@statuses"))];
+        const texts = [val.text_value(x) for x in val.items_of(val.member_of(s, "@texts"))];
+        const c = [Check(status: statuses[k], text: texts[k]) for k in 0..len(statuses)];
+        const v = verdict(c);
+        const lines = if v == "fail" { [x.text for x in c if x.status == "fail"] } else if v == "unknown" { [x.text for x in c if x.status == "unknown"] } else { [x.text for x in c] };
+        return mech.gave(val.Value.verdict(status: v, message: join(lines, "; ")));
+    }
+
+    /// A ROS 2 description package of the robot (its files are written by veyra build).
+    fn ros2(a: Map<Text, val.Value>) -> mech.Out {
+        const rate = if given(a, "rate") { val.q_of(mech.arg(a, "rate")).n } else { 100.0 };
+        const report = "ROS 2 package " + mech.text_arg(a, "package", "") + ": " + text(joint_count(mech.arg(a, "mechanics"))) + " joints, controllers at " + val.g_text(rate)
+            + " Hz, mock hardware (replace with the real driver plugin)";
+        return mech.gave(val.thing("Ros2Package", "Ros2Package(" + report + ")", ["report": val.Value.words(t: report),
+            "@mechanics": mech.arg(a, "mechanics"), "@package": val.Value.words(t: mech.text_arg(a, "package", "")), "@rate": val.number(val.scalar(rate))]));
+    }
+
+    /// The operations of std.system, their arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "robot" { robot(a) }
+        else if op == "check" { checked(mech.arg(a, "system")) }
+        else if op == "ros2" { ros2(a) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.system." + op + " is not worked out by the evaluator in Veyra yet") };
+}

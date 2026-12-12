@@ -1,0 +1,34 @@
+// Keep-out zones around parts, and whether an arm can reach a zone: proven, found by seeded samples, or not found
+module t {
+frame base;
+export @cad module parts {
+    import std.cad as cad;
+    export const block = cad.translate(cad.box(size: [60 mm, 60 mm, 60 mm]), x: 200 mm, y: 150 mm);
+    export const post = cad.translate(cad.cylinder(radius: 15 mm, height: 120 mm), x: -150 mm, z: 60 mm);
+}
+export @mechanics module m {
+    import std.mechanics as mech;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm),
+        mech.revolute("b", axis: "z", offset: [100 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm),
+        mech.revolute("c", axis: "z", offset: [100 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg, radius: 10 mm)
+    ], tool: [100 mm, 0 mm, 0 mm]);
+    export const slide = mech.chain(base: base, joints: [
+        mech.prismatic("lift", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: 0 mm, upper: 200 mm, radius: 10 mm),
+        mech.revolute("turn", axis: "z", offset: [0 mm, 0 mm, 50 mm], lower: -90 deg, upper: 90 deg, radius: 10 mm)
+    ], tool: [150 mm, 0 mm, 0 mm]);
+}
+export @motion module mo {
+    import std.motion as motion;
+    export const z = motion.keepout_of(parts.block, frame: base, margin: 5 mm);
+    export const zp = motion.keepout_of(parts.post, frame: base);
+    const p = motion.joint_path(m.arm, start: [0 deg, 0 deg, 0 deg], goal: [60 deg, 0 deg, 0 deg], duration: 1 s);
+    export const r = motion.collision_check(p, zones: [z], self_collision: false);
+    export const reach_block = motion.keepout_reach(m.arm, zone: z);
+    export const reach_post = motion.keepout_reach(m.arm, zone: zp, samples: 300, seed: 7);
+    export const tiny = motion.keepout_reach(m.arm, zone: motion.keepout(center: point(250 mm, 30 mm, 0 mm, frame: base), size: [2 mm, 2 mm, 2 mm]), samples: 50, seed: 3);
+    export const lifted = motion.keepout_reach(m.slide, zone: motion.keepout(center: point(0 mm, 120 mm, 150 mm, frame: base), size: [20 mm, 20 mm, 20 mm]), samples: 500);
+    export const above = motion.keepout_reach(m.arm, zone: motion.keepout(center: point(150 mm, 0 mm, 60 mm, frame: base), size: [20 mm, 20 mm, 20 mm]), samples: 200, seed: 11);
+    export const gone = motion.keepout_reach(m.arm, zone: motion.keepout(center: point(900 mm, 0 mm, 0 mm, frame: base), size: [20 mm, 20 mm, 20 mm]));
+}
+}

@@ -1,0 +1,19 @@
+module t {
+export @electrical module m {
+    import std.board as brd;
+export const b = brd.board(name: "x", outline: [[0 mm, 0 mm], [50 mm, 0 mm], [50 mm, 30 mm], [0 mm, 30 mm]], nets: [brd.net("A", current: 2 A), brd.net("B")], parts: [brd.place("J1", brd.header(pins: 2), at: [5 mm, 5 mm], nets: ["A", "B"]), brd.place("J2", brd.header(pins: 2), at: [25 mm, 5 mm], nets: ["A", "B"])], tracks: [brd.track("A", from: "J1.1", to: "J2.1", width: 0.3 mm), brd.track("B", from: "J1.2", via: [[5 mm, 1 mm], [24 mm, 1 mm]], to: "J2.2", width: 0.25 mm, layer: "bottom")], vias: [brd.via("B", at: [24 mm, 1 mm], diameter: 0.5 mm, drill: 0.3 mm)], holes: [brd.hole(at: [3 mm, 27 mm], diameter: 3 mm), brd.hole(at: [15 mm, 15 mm], diameter: 1 mm)]);
+export const r = brd.check(b);
+export const k = brd.drc(b);
+export const crowded = brd.board(name: "crowded", outline: [[0 mm, 0 mm], [30 mm, 0 mm], [30 mm, 20 mm], [0 mm, 20 mm]], nets: [brd.net("A", current: 5 A), brd.net("B")],
+    parts: [brd.place("J1", brd.header(pins: 2), at: [5 mm, 5 mm], nets: ["A", "B"]), brd.place("J2", brd.header(pins: 2), at: [6 mm, 6 mm], rotation: 90 deg, nets: ["A", "B"])],
+    tracks: [brd.track("A", points: [[5 mm, 5 mm], [29.9 mm, 5 mm]], width: 0.3 mm), brd.track("B", points: [[5 mm, 2.46 mm], [5 mm, 5.1 mm]], width: 0.25 mm)],
+    vias: [brd.via("A", at: [20 mm, 5 mm], diameter: 0.5 mm, drill: 0.3 mm)], holes: [brd.hole(at: [6 mm, 5 mm], diameter: 1 mm)]);
+export const crowded_rules = brd.check(crowded);
+export const s = brd.soic(pins: 8);
+export const j = brd.jst_xh(pins: 3);
+export const c = brd.chip("0402");
+export const f = brd.footprint("X", pads: [brd.pad("1", at: [0 mm, 0 mm], size: [1 mm, 2 mm], shape: "oval", drill: 0.6 mm)]);
+export const a = b.area;
+export const w = b.width;
+}
+}

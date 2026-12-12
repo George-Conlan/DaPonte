@@ -1,0 +1,75 @@
+// Pan-tilt camera turret: a full-stack Veyra test.
+//
+//   python -m veyra eval   examples/turret/src/turret.vey
+//   python -m veyra build  examples/turret/src/turret.vey
+//   python -m veyra impact examples/turret/src/turret.vey specs.mast_height --to "110 mm ± 0.2 mm"
+
+module turret {
+    import self.specs as specs;
+    import self.parts as parts;
+    import robot_math as rm;
+
+    frame desk;     // the desk surface, z up
+    frame camera;   // on the lens, looking along +x
+
+    export @mechanics module rig {
+        import std.mechanics as mech;
+
+        export const head = mech.chain(
+            base: desk,
+            joints: [
+                mech.revolute(name: "pan", axis: "z", offset: [0 mm, 0 mm, 6 mm],
+                              lower: -170 deg, upper: 170 deg,
+                              mass: parts.brackets.yoke_mass, com: [0 mm, 0 mm, parts.brackets.tilt_axis_height / 2]),
+                mech.revolute(name: "tilt", axis: "y", offset: [0 mm, 0 mm, parts.brackets.tilt_axis_height],
+                              lower: -45 deg, upper: 90 deg,
+                              mass: specs.camera.mass, com: [specs.camera.lens_offset / 2, 0 mm, 0 mm])
+            ],
+            tool: [specs.camera.lens_offset, 0 mm, 0 mm],
+            tool_axis: "x"   // the camera looks along +x of the tilt link
+        );
+
+        export const level   = [0 deg, 0 deg];
+        export const lens_at_level = mech.fk(head, level);
+
+        // Worst case for the tilt servo: camera pointing straight ahead (horizontal lever arm).
+        export const holding = mech.gravity_torques(head, level);
+
+        // Point the camera at a person's face 2 m ahead and 1 m to the left.
+        export const face = point(2000 mm, 1000 mm, 300 mm, frame: desk);
+        export const aim = mech.aim(head, at: face);
+        export const camera_dir = mech.tool_axis(head, aim);
+    }
+
+    // The same lens position written as a transform chain, to cross-check the robot model.
+    const T_camera_desk = transform(from: camera, to: desk, rotation: rot_z(0 deg),
+        translation: vector(specs.camera.lens_offset, 0 mm, 6 mm + parts.brackets.tilt_axis_height, frame: desk));
+    export const lens_by_frames = T_camera_desk.apply(point(0 mm, 0 mm, 0 mm, frame: camera));
+    export const models_agree = nominal(distance(lens_by_frames, rig.lens_at_level)) < 0.001 mm;
+
+    export @motion module sweeps {
+        import std.motion as motion;
+
+        // A monitor standing behind the turret.
+        export const monitor = motion.keepout(center: point(-120 mm, 0 mm, 150 mm, frame: desk),
+                                              size: [20 mm, 300 mm, 300 mm], margin: 5 mm);
+        export const scan = motion.joint_path(rig.head, start: [-90 deg, 0 deg], goal: [90 deg, 30 deg],
+                                              duration: 1 s, max_speed: specs.pan_servo.speed);
+        export const scan_clear = motion.clear_of(scan, monitor);
+        export const monitor_gap = motion.min_clearance(scan, monitor);
+    }
+
+    export @sim module bench {
+        import std.sim as sim;
+        export const export_error = sim.fk_agreement(rig.head, [30 deg, 20 deg]);
+        export const droop = sim.hold(rig.head, rig.level, duration: 1 s, kp: 50 [N*m/rad],
+                                      max_torque: [specs.pan_servo.stall, specs.tilt_servo.stall]);
+    }
+
+    // Checks.
+    export const tilt_ok      = upper(abs(rig.holding[1])) < specs.tilt_servo.stall;
+    export const holds_level  = bench.droop < 1 mm;
+    export const sim_matches  = bench.export_error < 0.001 mm;
+    export const pan_fast     = specs.pan_fast_enough;
+    export const lens_height  = rm.reach_y(parts.brackets.tilt_axis_height, specs.camera.lens_offset, 90 deg, 0 deg);
+}

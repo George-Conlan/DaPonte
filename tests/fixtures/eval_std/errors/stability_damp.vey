@@ -1,0 +1,15 @@
+module se {
+export @control(rate: 500 Hz) module s {
+    import std.control as control;
+    export record State { u: Angle; k: Scalar; }
+    export record Input { target: Angle; measured: Angle; age: Time; }
+    export record Step { state: State; command: Angle; }
+    export const initial = State(u: 0 deg, k: 3);
+    export fn tick(state: State, input: Input) -> Step {
+        const next = state.u + 0.05 * (input.target - input.measured);
+        return Step(state: State(u: next, k: state.k), command: state.u);
+    }
+    export const loop = control.stability(plant: control.inertia(inertia: 1 [kg*m^2], damping: -1 [N*m*s]),
+        around: Input(target: 0 deg, measured: 0 deg, age: 0 ms), measured: "measured", command: "command");
+}
+}

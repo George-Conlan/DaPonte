@@ -1,0 +1,7 @@
+module t {
+@electrical module m {
+    import std.board as brd;
+export const f = brd.soic(pins: 6);
+export const f2 = brd.soic(pins: 5);
+}
+}

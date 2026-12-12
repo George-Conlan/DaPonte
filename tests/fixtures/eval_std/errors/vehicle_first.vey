@@ -1,0 +1,6 @@
+module eff {
+    import std.vehicle as veh;
+    const car = veh.vehicle(name: "hatch", mass: 1500 kg, wheelbase: 2.7 m, cg_height: 0.5 m, front_share: 0.55, track: 1.55 m, drag_area: 0.65 [m^2], rolling: 0.012, tyre: veh.tyre(), drive: "rear", power: 110 kW);
+    const town = veh.cycle(name: "town", times: [0 s, 10 s, 20 s], speeds: [0 [km/h], 30 [km/h], 0 [km/h]]);
+    export const d = veh.drive(car, town, kind: "electric", efficiency: 1.2);
+}

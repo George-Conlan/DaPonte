@@ -1,0 +1,43 @@
+module cnc_fx {
+
+export @cad module parts {
+    import std.cad as cad;
+    const plate = cad.extrude(cad.rect(80 mm, 40 mm), 10 mm);
+    const a = cad.pocket(plate, cad.rect(30 mm, 20 mm, x: -15 mm), name: "tray", depth: 4 mm);
+    const b = cad.pocket(a, cad.circle(6 mm, x: 22 mm, y: 10 mm), name: "cup", depth: 3 mm);
+    const c = cad.slot(b, x: 22 mm, y: -10 mm, length: 24 mm, width: 8 mm, name: "adjust", depth: 2 mm);
+    export const part = cad.hole(c, x: -30 mm, y: 15 mm, diameter: 4 mm, name: "pin");
+    const block = cad.extrude(cad.rect(60 mm, 30 mm), 12 mm);
+    const h1 = cad.hole(block, x: -20 mm, y: 0 mm, diameter: 6 mm, name: "left");
+    const h2 = cad.hole(h1, x: 0 mm, y: 0 mm, diameter: 12 mm + 0.018 mm - 0 mm tol, name: "bore");
+    export const holed = cad.hole(h2, x: 20 mm, y: 5 mm, diameter: 6 mm, name: "right");
+}
+
+export @fabricate(process: cnc) module mill {
+    import std.cnc as cnc;
+    const router = cnc.machine(name: "test router", travel: [300 mm, 300 mm, 60 mm],
+                               max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+    const lcnc = cnc.machine(name: "mill", travel: [400 mm, 300 mm, 100 mm], max_spindle: 10000 rpm, max_feed: 2000 [mm/min],
+                             tool_length_offsets: true, dialect: "linuxcnc");
+    export const stock = cnc.stock_for(parts.part, margin: 5 mm, material: "aluminium");
+    export const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2, spindle: 18000 rpm, feed: 600 [mm/min]);
+    const em3 = cnc.end_mill(number: 2, diameter: 3 mm, flutes: 2, spindle: 20000 rpm, feed: 400 [mm/min]);
+    const dr6 = cnc.drill_bit(number: 3, diameter: 6 mm, spindle: 3000 rpm, feed: 120 [mm/min]);
+    export const job = cnc.job(part: parts.part, stock: stock, machine: router, steps: [cnc.pocket(parts.part.features.tray, em6, finish: 0.2 mm), cnc.pocket(parts.part.features.cup, em3), cnc.pocket(parts.part.features.adjust, em3, stepover: 1 mm)]);
+    export const minutes = cnc.estimated_time(job);
+
+    export const thick = cnc.stock_for(parts.holed, margin: 4 mm, material: "6061", extra_top: 1.5 mm, extra_bottom: 2 mm);
+    export const step_one = cnc.drill(parts.holed.features.left, dr6, peck: 2.5 mm);
+    export const job2 = cnc.job(part: parts.holed, stock: thick, machine: router, steps: [
+        cnc.face(em6), cnc.drill(parts.holed.features.left, dr6, peck: 2.5 mm), cnc.helical_bore(parts.holed.features.bore, em6),
+        cnc.drill(parts.holed.features.right, dr6), cnc.flip(), cnc.face(em6, spindle: 16000 rpm)]);
+    export const t2 = cnc.estimated_time(job2);
+    export const job3 = cnc.job(part: parts.holed, stock: cnc.stock(size: [70 mm, 40 mm, 15 mm], material: "brass"), machine: lcnc, steps: [
+        cnc.holes(cnc.end_mill(number: 4, diameter: 4 mm, flutes: 3, spindle: 9000 rpm, feed: 500 [mm/min])), cnc.flip(about: "x")]);
+    export const t3 = cnc.estimated_time(job3);
+    export const job4 = cnc.job(part: parts.holed, stock: thick, machine: router, steps: [cnc.face(em6, stepover: 2 mm), cnc.drill(parts.holed.features.left, dr6), cnc.drill(parts.holed.features.left, dr6, spindle: 2500 rpm)]);
+    export const t4 = cnc.estimated_time(job4);
+    export const flip_note = cnc.flip(about: "x");
+}
+
+}

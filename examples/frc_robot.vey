@@ -1,0 +1,23 @@
+/// An FRC robot's mechanisms from physics: the arm and elevator feedforward gains teams otherwise tune by hand, a
+/// swerve drive's sprint with its current limits and battery sag, and a Constants.java for the robot code.
+module frc_robot {
+    import std.frc as frc;
+
+    const kraken = frc.motor("kraken_x60");
+    const neo = frc.motor("neo");
+
+    /// A two-motor arm at 100:1 holding a 6 kg intake 0.45 m out.
+    export const arm = frc.arm(kraken, count: 2, ratio: 100, mass: 6 kg, com: 0.45 m, inertia: 1.6 [kg*m^2],
+                               current_limit: 40 A, name: "arm");
+    /// A two-stage elevator: two NEOs at 12:1 on a 22 mm drum, 8 kg of carriage.
+    export const lift = frc.elevator(neo, count: 2, ratio: 12, drum: 22 mm, mass: 8 kg, current_limit: 40 A,
+                                     name: "elevator");
+    /// A swerve drive: four Krakens at 6.75:1 (an L2 module) on 4 inch wheels, a 60 kg robot with its battery.
+    export const drive = frc.drivetrain(kraken, count: 4, ratio: 6.75, wheel: 2 inch, mass: 60 kg, current_limit: 80 A,
+                                        name: "drive");
+    export const sprint = frc.sprint_check(drive, distance: 5 m, within: 1.8 s);
+    /// Without a current limit the same robot browns out at the start of the sprint.
+    export const unlimited = frc.sprint_check(frc.drivetrain(kraken, count: 4, ratio: 6.75, wheel: 2 inch, mass: 60 kg,
+                                                             friction: 1.6, name: "drive_unlimited"), distance: 5 m);
+    export const code = frc.constants(name: "Constants", arms: [arm], elevators: [lift], drives: [drive]);
+}

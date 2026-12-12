@@ -1,0 +1,40 @@
+/// A humanoid robot 1.6 m tall and 55 kg: its whole body from a person's proportions, its momentum mid-stride, and
+/// how hard a shove it can take standing, before it has to step.
+module humanoid_demo {
+    frame pelvis;
+
+    export @mechanics module robot {
+        import std.humanoid as hum;
+        import std.kinematics as kin;
+
+        export const body = hum.humanoid(base: pelvis, height: 1.6 m, mass: 55 kg);
+
+        // joint order: left leg (hip yaw, roll, pitch, knee, ankle pitch, roll), right leg, left arm (shoulder
+        // pitch, roll, elbow), right arm, head (neck yaw, pitch)
+        const stand = [0 deg, 0 deg, -10 deg, 20 deg, -10 deg, 0 deg, 0 deg, 0 deg, -10 deg, 20 deg, -10 deg, 0 deg,
+                       0 deg, 5 deg, -20 deg, 0 deg, -5 deg, -20 deg, 0 deg, 0 deg];
+        // mid-stride: the left leg swings forward and the right back, and each arm swings against its own leg
+        const swing_arms = [0 [rad/s], 0 [rad/s], -1.5 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s],
+                            0 [rad/s], 0 [rad/s], 1.5 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s],
+                            1.5 [rad/s], 0 [rad/s], 0 [rad/s], -1.5 [rad/s], 0 [rad/s], 0 [rad/s],
+                            0 [rad/s], 0 [rad/s]];
+        const still_arms = [0 [rad/s], 0 [rad/s], -1.5 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s],
+                            0 [rad/s], 0 [rad/s], 1.5 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s],
+                            0 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s],
+                            0 [rad/s], 0 [rad/s]];
+
+        export const balance = kin.com(body, stand);
+        /// Walking at 1 m/s. The legs alone twist the body about the vertical (angular momentum about z); swinging
+        /// the arms against them takes much of that twist back, which is why people swing their arms.
+        export const stride = hum.centroidal(body, stand, rates: swing_arms,
+                                             base_velocity: [1 [m/s], 0 [m/s], 0 [m/s]]);
+        export const stiff_arms = hum.centroidal(body, stand, rates: still_arms,
+                                                 base_velocity: [1 [m/s], 0 [m/s], 0 [m/s]]);
+        export const can_stop = hum.capture_check(body, stand, stance: ["left_leg", "right_leg"],
+                                                  com_velocity: [0.4 [m/s], 0 [m/s]]);
+        export const shoved = hum.push_check(body, stand, stance: ["left_leg", "right_leg"],
+                                             impulse: 12 [N*s], direction: 0 deg);
+        export const shoved_hard = hum.push_check(body, stand, stance: ["left_leg", "right_leg"],
+                                                  impulse: 35 [N*s], direction: 0 deg);
+    }
+}

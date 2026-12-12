@@ -1,0 +1,6 @@
+module t {
+@electrical module m {
+    import std.board as brd;
+export const t = brd.track("A", points: [[0 mm, 0 mm]], width: 1 mm);
+}
+}

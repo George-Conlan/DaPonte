@@ -1,0 +1,27 @@
+module t {
+frame floor;
+export @mechanics module m {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    export const arm = mech.chain(base: floor, joints: [
+        mech.revolute("yaw", axis: "z", offset: [0 mm, 0 mm, 50 mm], lower: -170 deg, upper: 170 deg, mass: 0.8 kg,
+                      com: [0 mm, 0 mm, 20 mm], radius: 30 mm),
+        mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 1 kg,
+                      com: [200 mm, 0 mm, 0 mm], radius: 20 mm),
+        mech.revolute("elbow", axis: "y", offset: [400 mm, 0 mm, 0 mm], lower: -150 deg, upper: 150 deg, mass: 0.5 kg,
+                      com: [150 mm, 0 mm, 0 mm], radius: 20 mm)
+    ], tool: [300 mm, 0 mm, 0 mm]);
+    export const base = kin.drive(kind: "mecanum", wheel_radius: 50 mm, track: 400 mm, wheelbase: 500 mm, mass: 20 kg);
+    export const diff = kin.drive(kind: "differential", wheel_radius: 60 mm, track: 350 mm, mass: 12 kg);
+    export const picker = kin.mobile(drive: base, arm: arm, mount: [100 mm, 0 mm, 300 mm], base_com_height: 150 mm);
+    export const cart = kin.mobile(drive: diff, arm: arm, mount: [0.0125 mm, -20 mm, 250.5 mm], base_com_height: 100 mm);
+    export const light = kin.tip_check(picker, [0 deg, 0 deg, 0 deg], payload: 1 kg, accel: 0 [m/s^2]);
+    export const heavy = kin.tip_check(picker, [0 deg, 0 deg, 0 deg], payload: 15 kg, accel: 0 [m/s^2]);
+    export const brake = kin.tip_check(picker, [90 deg, 20 deg, -40 deg], payload: 1 kg, accel: 3 [m/s^2]);
+    export const lean = kin.tip_check(cart, [0 deg, -30 deg, 60 deg]);
+    export const side = kin.tip_check(cart, [90 deg, 0 deg, 0 deg], payload: 2 kg, accel: 1 [m/s^2]);
+    export const where = kin.place_base(picker, target: [1.5 m, 0.4 m, 0.6 m]);
+    export const near = kin.place_base(cart, target: [0.3 m, 0.2 m, 0.5 m]);
+    export const nowhere = kin.place_base(picker, target: [1.5 m, 0 m, 2 m]);
+}
+}

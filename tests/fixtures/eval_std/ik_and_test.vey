@@ -1,0 +1,45 @@
+module scara {
+    frame base;
+    export @mechanics module arm {
+        import std.mechanics as mech;
+        import std.kinematics as kin;
+        import std.ik as ik;
+
+        export const scara = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 60 mm], lower: -120 deg, upper: 120 deg),
+            mech.revolute("elbow", axis: "z", offset: [150 mm, 0 mm, 0 mm], lower: -145 deg, upper: 145 deg)
+        ], tool: [120 mm, 0 mm, 0 mm]);
+        export const reach = ik.solver(scara, iterations: 30, tolerance: 0.5 mm);
+        export const tracks = ik.check(reach, samples: 400, spread: 10 deg);
+        export const wide = ik.check(reach, samples: 300, spread: 40 deg, seed: 7);
+        export const pick = ik.solve(reach, target: [200 mm, 80 mm, 60 mm], seed: [0 deg, 30 deg]);
+        export const far = ik.solve(reach, target: [400 mm, 80 mm, 60 mm]);
+        export const where = pick.point;
+        export const q = pick.q;
+        export const its = pick.iterations;
+        export const joints = reach.joints;
+
+        export const leg = kin.branch("front_left", mount: [60 mm, 40 mm, 0 mm], rotate: rot_z(30 deg), tool: [0 mm, 0 mm, -80 mm], joints: [
+            mech.revolute("hip", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -60 deg, upper: 60 deg),
+            mech.revolute("knee", axis: "y", offset: [50 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("ankle", axis: "y", offset: [70 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg)]);
+        export const body = kin.tree(base: base, branches: [leg]);
+        export const foot = ik.solver(body, branch: "front_left", iterations: 40);
+        export const step = ik.solve(foot, target: [150 mm, 90 mm, -60 mm], seed: [0 deg, 20 deg, -40 deg]);
+        export const fast = ik.check(foot, samples: 200, spread: 20 deg);
+
+    }
+    export @test module checks {
+        import std.test as test;
+        export const close = test.near(arm.pick.error, 0 mm, within: 0.5 mm);
+        export const under = test.at_most(arm.pick.error, 1 mm);
+        export const over = test.at_least(arm.pick.error, 1 mm);
+        export const ok = test.expect(arm.pick.reached, "the pick is reached");
+        export const later = test.pending("the real arm");
+        export const room = test.margin(required: 2 kg, available: 5 kg, at_least: 2);
+        const w = 10 mm ± 1 mm;
+        export const banded = test.at_most(w, 10.5 mm, method: "worst_case_linear");
+        export const rssed = test.near(w, 10 mm, within: 2 mm, method: "rss");
+        export const iv = test.at_least(w, 9.5 mm, method: "interval");
+    }
+}

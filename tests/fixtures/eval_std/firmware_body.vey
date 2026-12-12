@@ -1,0 +1,43 @@
+module t {
+frame base;
+export @mechanics module m {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    fn leg(name: Text, y: Length) -> Branch = kin.branch(name, mount: [0 mm, y, 0 mm], tool: [60 mm, 0 mm, 0 mm],
+        joints: [mech.revolute("hip", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -30 deg, upper: 30 deg),
+                 mech.revolute("knee", axis: "y", offset: [40 mm, 0 mm, 0 mm], lower: 0 deg, upper: 120 deg)]);
+    export const robot = kin.tree(base: base, body_mass: 1 kg, branches: [leg("a", 40 mm), leg("b", -40 mm)]);
+}
+export @control(rate: 100 Hz, max_input_age: 100 ms) module drive {
+    import std.control as control;
+    export record Joints { a_hip: Angle; a_knee: Angle; b_hip: Angle; b_knee: Angle; }
+    export record State { at: Joints; }
+    export record Input { target: Joints; age: Time; }
+    export record Step { state: State; command: Joints; stale: Bool; }
+    export const initial = State(at: Joints(a_hip: 0 deg, a_knee: 0 deg, b_hip: 0 deg, b_knee: 0 deg));
+    export fn tick(state: State, input: Input) -> Step = Step(state: State(at: input.target), command: input.target,
+                                                              stale: false);
+    export fn on_stale(state: State) -> Step = Step(state: state, command: state.at, stale: true);
+    export const artifact = control.controller();
+}
+export @device module d {
+    import std.driver as drv;
+    import std.device as device;
+    import std.firmware as fw;
+    export const sts = drv.bus_servo(name: "STS", protocol: "feetech_sts", resolution: 4096, range: [-180 deg, 180 deg],
+                                     rate: 100 Hz);
+    export const pwm = drv.pwm_servo(name: "SG90", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg], rate: 50 Hz);
+    export const step = drv.stepper(name: "NEMA 17", steps_per_rev: 200, microsteps: 8, range: [-180 deg, 180 deg],
+                                    rate: 100 Hz, max_speed: 180 [deg/s], accel: 360 [deg/s^2]);
+    export const gear = drv.dc_motor(name: "N20 gearmotor", counts_per_rev: 28, ratio: 100, range: [-180 deg, 180 deg],
+                                     rate: 100 Hz, kp: 1.5, kd: 0.02);
+    export const system = device.system(robot: m.robot, faults: device.fault_policy(disconnected: "stop",
+        stale: "hold", rejected: "hold", driver_error: "stop"), bindings: [
+        device.bind(joint: "a.hip", actuator: pwm, channel: 0, zero: 0 deg),
+        device.bind(joint: "a.knee", actuator: step, channel: 0, zero: 0 deg),
+        device.bind(joint: "b.hip", actuator: gear, channel: 0, zero: 0 deg),
+        device.bind(joint: "b.knee", actuator: sts, channel: 1, zero: 0 deg)]);
+    export const body = fw.body(name: "toy", board: "mega", controller: drive.artifact, system: system,
+                                pins: [4], outputs: [fw.stepper_out(channel: 0, step: 22, dir: 23, enable: 24), fw.dc_out(channel: 0, pwm: 6, dir: 25, a: 2, b: 3)], buses: [fw.bus(tx: 18, rx: 19, protocol: "feetech_sts")]);
+}
+}

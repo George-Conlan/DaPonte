@@ -1,0 +1,43 @@
+module t { export @cad module c {
+    import std.cad as cad;
+
+    // lofts, sweeps and shells
+    export const cone = cad.loft([cad.circle(10 mm), cad.on(cad.circle(5 mm), plane: "xy", at: 30 mm)]);
+    export const frustum = cad.loft([cad.rect(20 mm, 20 mm), cad.on(cad.rect(10 mm, 10 mm), plane: "xy", at: 30 mm)], ruled: true);
+    export const three = cad.loft([cad.circle(8 mm), cad.on(cad.circle(12 mm), plane: "xy", at: 20 mm), cad.on(cad.circle(6 mm), plane: "xy", at: 45 mm)]);
+    export const side = cad.loft([cad.on(cad.rect(10 mm, 6 mm), plane: "yz", at: 0 mm), cad.on(cad.rect(6 mm, 4 mm), plane: "yz", at: 25 mm)]);
+    export const line = cad.sweep(cad.circle(2 mm), path: [[0 mm, 0 mm, 0 mm], [0 mm, 30 mm, 40 mm]]);
+    export const bend = cad.sweep(cad.rect(3 mm, 2 mm), path: [[0 mm, 0 mm, 0 mm], [10 mm, 20 mm, 0 mm], [30 mm, 25 mm, 5 mm]]);
+    export const up = cad.sweep(cad.circle(1 mm), path: [[0 mm, 0 mm, 0 mm], [0 mm, 0 mm, 20 mm]]);
+    const b = cad.box(size: [40 mm, 30 mm, 20 mm]);
+    export const cup = cad.shell(b, thickness: 2 mm, open: "+z");
+    export const tray = cad.shell(b, thickness: 1.5 mm, open: "-y");
+    export const hollow = cad.shell(b, thickness: 2 mm);
+    export const pipe = cad.shell(cad.cylinder(radius: 10 mm, height: 30 mm), thickness: 1 mm, open: "+z");
+
+    // offsets
+    export const grown = cad.extrude(cad.offset(cad.rounded_rect(40 mm, 20 mm, 5 mm), 2 mm), 3 mm);
+    export const shrunk = cad.extrude(cad.offset(cad.rounded_rect(40 mm, 20 mm, 5 mm), -2 mm), 3 mm);
+    export const corners = cad.extrude(cad.offset(cad.rect(30 mm, 20 mm), 3 mm), 2 mm);
+    export const inset = cad.extrude(cad.offset(cad.rect(30 mm, 20 mm), -3 mm), 2 mm);
+    export const ring = cad.extrude(cad.offset(cad.circle(5 mm), 1.5 mm), 2 mm);
+    export const ell = cad.extrude(cad.offset(cad.polygon([[0 mm, 0 mm], [30 mm, 0 mm], [30 mm, 10 mm], [10 mm, 10 mm], [10 mm, 25 mm], [0 mm, 25 mm]]), 2 mm), 1 mm);
+    export const ell_in = cad.extrude(cad.offset(cad.polygon([[0 mm, 0 mm], [30 mm, 0 mm], [30 mm, 10 mm], [10 mm, 10 mm], [10 mm, 25 mm], [0 mm, 25 mm]]), -2 mm), 1 mm);
+    export const wide = cad.offset(cad.rect(30 mm, 20 mm), 3 mm);
+
+    // up to a part, and on its faces
+    const block = cad.box(size: [40 mm, 40 mm, 20 mm]);
+    export const post = cad.extrude_to(cad.on(cad.circle(5 mm), plane: "xy", at: -30 mm), block);
+    const tube = cad.rotate(cad.cylinder(20 mm, 60 mm), axis: "y", angle: 90 deg);
+    export const leg = cad.extrude_to(cad.on(cad.circle(5 mm), plane: "xy", at: -40 mm), tube);
+    export const arm = cad.extrude_to(cad.on(cad.rect(6 mm, 4 mm), plane: "yz", at: -50 mm), block);
+    const base = cad.translate(cad.box([40 mm, 30 mm, 10 mm]), z: 5 mm);
+    export const boss = cad.union(base, cad.extrude(cad.on_face(cad.circle(5 mm, x: 10 mm, y: 0 mm), base, face: "+z"), 6 mm));
+    export const tab = cad.union(base, cad.extrude(cad.on_face(cad.rect(10 mm, 4 mm, x: 3 mm, y: 5 mm), base, face: "-x"), 3 mm));
+    export const back = cad.union(base, cad.extrude(cad.on_face(cad.rect(10 mm, 4 mm, x: 3 mm, y: 5 mm), base, face: "+y"), 3 mm));
+    export const right = cad.union(base, cad.extrude(cad.on_face(cad.circle(2 mm, x: 0 mm, y: 5 mm), base, face: "+x"), 4 mm));
+    export const under = cad.extrude(cad.on_face(cad.rect(6 mm, 4 mm, x: 7 mm, y: 2 mm), base, face: "-z"), 2 mm);
+    export const front = cad.extrude(cad.on_face(cad.rect(6 mm, 4 mm, x: 7 mm, y: 2 mm), base, face: "-y"), 2 mm);
+    const step = cad.union(base, cad.translate(cad.box([10 mm, 30 mm, 10 mm]), x: 15 mm, z: 15 mm));
+    export const on_top = cad.extrude(cad.on_face(cad.circle(2 mm, x: 15 mm, y: 0 mm), step, face: "+z"), 1 mm);
+} }

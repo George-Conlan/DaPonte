@@ -1,0 +1,310 @@
+/// control.lag, control.inertia and control.stability worked out by the evaluator in Veyra (roadmap item 178k), as
+/// src/veyra/control_stability.py works them out. eval.vey linearises the controller's tick where it runs (each
+/// numeric state field and the measured value nudged in turn); here the plant is discretised at the declared rate
+/// (zero-order hold, the matrix exponential by scaling and squaring), the loop is closed, its poles are the roots
+/// of its characteristic polynomial (Faddeev-LeVerrier, then Aberth's iteration), and the gain and phase margins
+/// come from its frequency response up to the Nyquist frequency.
+module ctlstab {
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const pi = 3.141592653589793;
+    const ln10 = 2.302585092994046;
+
+    // ---------------------------------------------------------------- plants
+
+    fn plant_text(kind: Text, a: Scalar, b: Scalar) -> Text =
+        if kind == "inertia" { "a joint of inertia " + val.g_sig(a, 4) + " kg·m² with damping " + val.g_sig(b, 4) + " N·m·s, driven by torque" }
+        else { "a first-order lag of " + val.g_sig(a * 1000.0, 4) + " ms with gain " + val.g_sig(b, 4) };
+
+    /// control.inertia(inertia:, damping:) and control.lag(tau:, gain:).
+    export fn plant(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const x = if op == "inertia" { mech.q_arg(a, "inertia", val.zero_q).n } else { mech.q_arg(a, "tau", val.zero_q).n };
+        const y = if op == "inertia" { mech.q_arg(a, "damping", val.zero_q).n } else { mech.q_arg(a, "gain", val.scalar(1.0)).n };
+        const what = if op == "inertia" { "inertia" } else { "time constant" };
+        const other = if op == "inertia" { "damping not negative" } else { "gain positive" };
+        return if x <= 0.0 || y < 0.0 || (op == "lag" && y == 0.0) { mech.fail("CONTROL_INVALID", "control." + op + ": the " + what + " must be positive and the " + other) }
+            else { mech.gave(val.thing("Plant", "Plant(" + plant_text(op, x, y) + ")",
+                                       put(put(put(val.no_values, "@kind", val.Value.words(t: op)), "@a", val.number(val.scalar(x))), "@b", val.number(val.scalar(y))))) };
+    }
+
+    // ---------------------------------------------------------------- real matrices (rows)
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(a) { s = s + a[k] * b[k]; }
+        return s;
+    }
+
+    fn column(b: Array<Array<Scalar>>, j: Int) -> Array<Scalar> = [r[j] for r in b];
+
+    fn prod(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        const m = if len(b) > 0 { len(b[0]) } else { 0 };
+        for r in a { out = out + [[dot(r, column(b, j)) for j in 0..m]]; }
+        return out;
+    }
+
+    fn plus(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..len(a) {
+            const ai = a[i];
+            const bi = b[i];
+            out = out + [[ai[j] + bi[j] for j in 0..len(ai)]];
+        }
+        return out;
+    }
+
+    fn scaled(a: Array<Array<Scalar>>, f: Scalar) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for r in a { out = out + [[x * f for x in r]]; }
+        return out;
+    }
+
+    fn eye(n: Int) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..n { out = out + [[if j == i { 1.0 } else { 0.0 } for j in 0..n]]; }
+        return out;
+    }
+
+    fn norm1(a: Array<Array<Scalar>>) -> Scalar {
+        var best = 0.0;
+        for r in a {
+            var s = 0.0;
+            for x in r { s = s + abs(x); }
+            best = max(best, s);
+        }
+        return best;
+    }
+
+    /// e^a: scaled by a power of two below norm 1/2, a Taylor series of 24 terms, squared back.
+    fn expm(a: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(a);
+        var squarings = 0;
+        var f = 1.0;
+        for k in 0..60 { if norm1(a) * f > 0.5 { f = f / 2.0; squarings = squarings + 1; } }
+        const s = scaled(a, f);
+        var term = eye(n);
+        var sum = eye(n);
+        for k in 1..25 {
+            term = scaled(prod(term, s), 1.0 / (0.0 + k));
+            sum = plus(sum, term);
+        }
+        for k in 0..squarings { sum = prod(sum, sum); }
+        return sum;
+    }
+
+    /// The plant (A, B, C) in continuous time.
+    fn continuous(kind: Text, a: Scalar, b: Scalar) -> Array<Array<Array<Scalar>>> =
+        if kind == "inertia" { [[[0.0, 1.0], [0.0, -b / a]], [[0.0], [1.0 / a]], [[1.0, 0.0]]] }
+        else { [[[-1.0 / a]], [[b / a]], [[1.0]]] };
+
+    // ---------------------------------------------------------------- complex numbers [re, im]
+
+    fn cmul(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
+
+    fn cdiv(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const d = b[0] * b[0] + b[1] * b[1];
+        return [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d];
+    }
+
+    fn cadd(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] + b[0], a[1] + b[1]];
+
+    fn csub(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] - b[0], a[1] - b[1]];
+
+    fn cabs(a: Array<Scalar>) -> Scalar = sqrt(a[0] * a[0] + a[1] * a[1]);
+
+    /// c (z I - a)^-1 b for a real square a, column b and row c, by complex elimination with partial pivoting.
+    fn response(z: Array<Scalar>, a: Array<Array<Scalar>>, b: Array<Scalar>, c: Array<Scalar>) -> Array<Scalar> {
+        const n = len(a);
+        var re: Array<Array<Scalar>> = [];
+        var im: Array<Array<Scalar>> = [];
+        for i in 0..n {
+            const ai = a[i];
+            re = re + [[(if j == i { z[0] } else { 0.0 }) - ai[j] for j in 0..n]];
+            im = im + [[if j == i { z[1] } else { 0.0 } for j in 0..n]];
+        }
+        var xr = b;
+        var xi = [0.0 for x in b];
+        for col in 0..n {
+            var p = col;
+            for r in col + 1..n { if cabs([re[r][col], im[r][col]]) > cabs([re[p][col], im[p][col]]) { p = r; } }
+            const rp = re[p];
+            const ip = im[p];
+            re = [if k == p { re[col] } else if k == col { rp } else { re[k] } for k in 0..n];
+            im = [if k == p { im[col] } else if k == col { ip } else { im[k] } for k in 0..n];
+            const bp = [xr[p], xi[p]];
+            xr = [if k == p { xr[col] } else if k == col { bp[0] } else { xr[k] } for k in 0..n];
+            xi = [if k == p { xi[col] } else if k == col { bp[1] } else { xi[k] } for k in 0..n];
+            const piv = [re[col][col], im[col][col]];
+            for r in col + 1..n {
+                const l = cdiv([re[r][col], im[r][col]], piv);
+                const rr = re[r];
+                const ir = im[r];
+                const rc = re[col];
+                const ic = im[col];
+                const nr = [csub([rr[j], ir[j]], cmul(l, [rc[j], ic[j]])) for j in 0..n];
+                re = [if k == r { [v[0] for v in nr] } else { re[k] } for k in 0..n];
+                im = [if k == r { [v[1] for v in nr] } else { im[k] } for k in 0..n];
+                const xb = csub([xr[r], xi[r]], cmul(l, [xr[col], xi[col]]));
+                xr = [if k == r { xb[0] } else { xr[k] } for k in 0..n];
+                xi = [if k == r { xb[1] } else { xi[k] } for k in 0..n];
+            }
+        }
+        for step in 0..n {
+            const r = n - 1 - step;
+            var s = [xr[r], xi[r]];
+            for k in r + 1..n { s = csub(s, cmul([re[r][k], im[r][k]], [xr[k], xi[k]])); }
+            const v = cdiv(s, [re[r][r], im[r][r]]);
+            xr = [if k == r { v[0] } else { xr[k] } for k in 0..n];
+            xi = [if k == r { v[1] } else { xi[k] } for k in 0..n];
+        }
+        var out = [0.0, 0.0];
+        for k in 0..n { out = cadd(out, [c[k] * xr[k], c[k] * xi[k]]); }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- poles
+
+    /// The characteristic polynomial's coefficients, lowest power first, the leading one 1 (Faddeev-LeVerrier).
+    fn characteristic(a: Array<Array<Scalar>>) -> Array<Scalar> {
+        const n = len(a);
+        var c = [0.0 for k in 0..n] + [1.0];
+        var m = scaled(eye(n), 0.0);
+        for k in 1..n + 1 {
+            m = plus(prod(a, m), scaled(eye(n), c[n - k + 1]));
+            const am = prod(a, m);
+            var tr = 0.0;
+            for i in 0..n { tr = tr + am[i][i]; }
+            const ck = -tr / (0.0 + k);
+            c = [if j == n - k { ck } else { c[j] } for j in 0..n + 1];
+        }
+        return c;
+    }
+
+    /// p(z) and p'(z).
+    fn horner(c: Array<Scalar>, z: Array<Scalar>) -> Array<Array<Scalar>> {
+        var p = [0.0, 0.0];
+        var d = [0.0, 0.0];
+        for step in 0..len(c) {
+            const k = len(c) - 1 - step;
+            d = cadd(cmul(d, z), p);
+            p = cadd(cmul(p, z), [c[k], 0.0]);
+        }
+        return [p, d];
+    }
+
+    /// The roots of a monic polynomial by Aberth's simultaneous iteration.
+    fn roots(c: Array<Scalar>) -> Array<Array<Scalar>> {
+        const n = len(c) - 1;
+        var bound = 0.0;
+        for k in 0..n { bound = max(bound, pow_frac(abs(c[k]), 1.0 / (0.0 + n - k))); }
+        const r = 2.0 * bound + 1.0e-3;
+        var z: Array<Array<Scalar>> = [];
+        for k in 0..n {
+            const t = 2.0 * pi * (0.0 + k) / (0.0 + n) + 0.4;
+            z = z + [[r * mech.r_cos(t), r * mech.r_sin(t)]];
+        }
+        for it in 0..400 {
+            for k in 0..n {
+                const pd = horner(c, z[k]);
+                if cabs(pd[0]) > 0.0 {
+                    const w = cdiv(pd[0], pd[1]);
+                    var s = [0.0, 0.0];
+                    for j in 0..n { if j != k { s = cadd(s, cdiv([1.0, 0.0], csub(z[k], z[j]))); } }
+                    const step = cdiv(w, csub([1.0, 0.0], cmul(w, s)));
+                    const zk = csub(z[k], step);
+                    z = [if j == k { zk } else { z[j] } for j in 0..n];
+                }
+            }
+        }
+        return z;
+    }
+
+    fn pow_frac(x: Scalar, e: Scalar) -> Scalar = if x <= 0.0 { 0.0 } else { exp(e * ln(x)) };
+
+    fn spectral_radius(a: Array<Array<Scalar>>) -> Scalar {
+        var best = 0.0;
+        for z in roots(characteristic(a)) { best = max(best, cabs(z)); }
+        return best;
+    }
+
+    // ---------------------------------------------------------------- the verdict
+
+    fn degrees(x: Scalar) -> Scalar = mech.degrees_of(x);
+
+    fn log10(x: Scalar) -> Scalar = ln(x) / ln10;
+
+    fn py_mod(x: Scalar, m: Scalar) -> Scalar = x - m * (0.0 + floor(x / m));
+
+    /// The closed loop of a controller linearised as (ac, bc, cc, dc) with its plant: (status, report).
+    export fn analyse(module_name: Text, rate: Scalar, kind: Text, pa: Scalar, pb: Scalar, ac: Array<Array<Scalar>>, bc: Array<Scalar>,
+                      cc: Array<Scalar>, dc: Scalar, sfields: Array<Text>, measured: Text, y0: Scalar, min_gm: Scalar, min_pm: Scalar) -> val.Value {
+        const t = 1.0 / rate;
+        const abc = continuous(kind, pa, pb);
+        const np = len(abc[0]);
+        const nc = len(ac);
+        var big: Array<Array<Scalar>> = [];
+        for i in 0..np { big = big + [abc[0][i] + abc[1][i]]; }
+        big = big + [[0.0 for j in 0..np + 1]];
+        const e = expm(scaled(big, t));
+        const ad = [[e[i][j] for j in 0..np] for i in 0..np];
+        const bd = [e[i][np] for i in 0..np];
+        const cp = abc[2][0];
+        var m: Array<Array<Scalar>> = [];
+        for i in 0..np { m = m + [[ad[i][j] + bd[i] * dc * cp[j] for j in 0..np] + [bd[i] * cc[j] for j in 0..nc]]; }
+        for i in 0..nc { m = m + [[bc[i] * cp[j] for j in 0..np] + ac[i]]; }
+        const radius = spectral_radius(m);
+        const lo = log10(1.0e-3 / t);
+        const hi = log10(pi / t * 0.999);
+        const steps = 4000;
+        const dw = (hi - lo) / (0.0 + steps - 1);
+        var gm = 0.0;
+        var gm_f = 0.0;
+        var has_gm = false;
+        var pm = 0.0;
+        var pm_f = 0.0;
+        var has_pm = false;
+        var prev = [0.0, 0.0];
+        for k in 0..steps {
+            const y = if k == steps - 1 { hi } else { (0.0 + k) * dw + lo };
+            const w = exp(y * ln10);
+            const zt = [mech.r_cos(w * t), mech.r_sin(w * t)];
+            const p = response(zt, ad, bd, cp);
+            const cz = if nc > 0 { cadd([dc, 0.0], response(zt, ac, bc, cc)) } else { [dc, 0.0] };
+            const b = cmul([-cz[0], -cz[1]], p);
+            if k > 0 {
+                const a = prev;
+                if (a[1] > 0.0) != (b[1] > 0.0) && min(a[0], b[0]) < 0.0 {
+                    const f = a[1] / (a[1] - b[1]);
+                    const l = cadd(a, [f * (b[0] - a[0]), f * (b[1] - a[1])]);
+                    if cabs(l) > 0.0 && (!has_gm || 1.0 / cabs(l) < gm) { gm = 1.0 / cabs(l); gm_f = w / (2.0 * pi); has_gm = true; }
+                }
+                const ma = cabs(a);
+                const mb = cabs(b);
+                if (ma - 1.0) * (mb - 1.0) <= 0.0 && ma != mb {
+                    const f = (ma - 1.0) / (ma - mb);
+                    const l = cadd(a, [f * (b[0] - a[0]), f * (b[1] - a[1])]);
+                    const margin = py_mod(180.0 + degrees(val.r_atan2(l[1], l[0])) + 180.0, 360.0) - 180.0;
+                    if !has_pm || abs(margin) < abs(pm) { pm = margin; pm_f = w / (2.0 * pi); has_pm = true; }
+                }
+            }
+            prev = b;
+        }
+        const head = module_name + " at " + val.g_text(rate) + " Hz with " + plant_text(kind, pa, pb) + ", linearised at its initial state ("
+            + (if len(sfields) > 0 { join(sfields, ", ") } else { "no state" }) + ") and " + measured + " = " + val.g_text(y0) + ": ";
+        const status0 = if abs(radius - 1.0) < 1.0e-6 { "unknown" } else if radius > 1.0 { "fail" } else { "pass" };
+        const first = if status0 == "unknown" { head + "a closed-loop pole lies on the unit circle (|z| = " + val.fixed_text(radius, 6) + "): marginal, neither settling nor growing in the linear model" }
+            else if status0 == "fail" { head + "unstable: the largest closed-loop pole is |z| = " + val.fixed_text(radius, 4) + ", outside the unit circle, so a small error grows" }
+            else { head + "stable: the largest closed-loop pole is |z| = " + val.fixed_text(radius, 4) + " (errors shrink with a time constant of "
+                   + val.g_sig(-t / ln(radius) * 1000.0, 3) + " ms)" };
+        const gm_text = if !has_gm { "infinite (the phase never reaches -180°)" }
+            else { val.g_sig(gm, 3) + " (" + val.g_sig(20.0 * log10(gm), 3) + " dB) at " + val.g_sig(gm_f, 3) + " Hz" };
+        const pm_text = if !has_pm { "not defined (the loop gain never crosses 1)" } else { val.g_sig(pm, 3) + "° at " + val.g_sig(pm_f, 3) + " Hz" };
+        const short = status0 == "pass" && ((has_gm && gm < min_gm) || (has_pm && pm < min_pm));
+        const lines = [first, "  gain margin " + gm_text + ", needed " + val.g_text(min_gm), "  phase margin " + pm_text + ", needed " + val.g_text(min_pm) + "°"]
+            + (if short { ["  stable, but with less margin than required: plant changes (a heavier payload, a slower servo) could make it oscillate"] } else { [] })
+            + ["  (a linear answer for small motions near the operating point)"];
+        return val.Value.verdict(status: if short { "fail" } else { status0 }, message: join(lines, "\n"));
+    }
+}

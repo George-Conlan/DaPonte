@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const h = cad.hole(cad.cylinder(radius: 10 mm, height: 20 mm), x: 0 mm, y: 0 mm, diameter: 2 mm, face: "+x", name: "h");
+} }

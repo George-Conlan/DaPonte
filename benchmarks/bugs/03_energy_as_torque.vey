@@ -1,0 +1,7 @@
+// bug: an energy value (J) passed to a function that checks a torque limit (N*m)
+// expect: TYPE_KIND_MISMATCH
+module bug {
+    fn under_limit(load: Torque) -> Bool = load < torque(0.5 [N*m]);
+    const work: Energy = 0.3 J;
+    export const ok = under_limit(work);
+}

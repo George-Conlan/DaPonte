@@ -1,0 +1,5 @@
+@mechanics module c {
+    import std.continuum as cont;
+    const seg = cont.segment(length: 120 mm, backbone: 1 mm, modulus: 70 GPa, strain: 0.02, tendons: 8 mm);
+    export const tip = cont.tip(cont.robot(segments: [seg]), bends: [[160 deg, 0 deg]]);
+}

@@ -1,0 +1,65 @@
+// A small-block-style V8 crank train, end to end in Veyra (roadmap item 94):
+// geometry and balance, firing, the four-stroke cycle, and the connecting rod checked for stress and fatigue
+// under the loads the cycle itself predicts.
+//
+//   python -m veyra eval  examples/v8.vey     every result below, with how it was obtained
+//   python -m veyra build examples/v8.vey     the rod as STEP/STL
+//
+// Material values are catalog-typical, the rod is a simplified forged blank (no I-beam section), and the cycle
+// is a single-zone model: each result says what it assumes. Needs CadQuery, Gmsh and CalculiX for the rod checks.
+
+module v8 {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+
+        /// Forged 4340 steel, quenched and tempered.
+        export const steel_4340 = mat.material(name: "4340 Q&T", density: catalog(7.85 [g/cm^3], source: "typical 4340"),
+            stiffness: catalog(205 GPa, source: "typical 4340"), strength: catalog(1000 MPa, source: "typical 4340 Q&T"),
+            poisson: 0.29, ultimate: catalog(1100 MPa, source: "typical 4340 Q&T"),
+            fatigue: catalog(480 MPa, source: "typical 4340 Q&T, polished, 1e7 cycles"));
+
+        const centres = 154.9 mm;
+        /// A tapered rod blank: 84 mm wide at the big end, 40 mm at the small end, 18 mm thick.
+        const blank = cad.extrude(cad.polygon([[-120 mm, -42 mm], [-120 mm, 42 mm], [100 mm, 20 mm], [100 mm, -20 mm]]), 18 mm);
+        export const rod = mat.assign(
+            cad.hole(cad.hole(blank, x: -77.45 mm, y: 0 mm, diameter: 56 mm, name: "big_end"),
+                     x: 77.45 mm, y: 0 mm, diameter: 24 mm, name: "small_end"),
+            steel_4340);
+        export const rod_mass = mat.mass(rod);
+    }
+
+    export module engine {
+        import std.engine as eng;
+
+        /// 4.00 in bore, 3.48 in stroke, 6.1 in rods, cross-plane crank, 90-degree V.
+        export const v8 = eng.engine(name: "5.7 V8", bore: 101.6 mm, stroke: 88.4 mm, rod: 154.9 mm,
+            reciprocating: 850 g, banks: [-45 deg, 45 deg], spacing: 111.8 mm,
+            cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg), eng.cylinder(2, bank: 1, pin: 0 deg),
+                        eng.cylinder(3, bank: 0, pin: 90 deg), eng.cylinder(4, bank: 1, pin: 90 deg),
+                        eng.cylinder(5, bank: 0, pin: 270 deg), eng.cylinder(6, bank: 1, pin: 270 deg),
+                        eng.cylinder(7, bank: 0, pin: 180 deg), eng.cylinder(8, bank: 1, pin: 180 deg)],
+            firing_order: [1, 3, 7, 8, 6, 2, 4, 5]);
+        export const shake = eng.balance(v8, rpm: 6000 rpm);
+        export const gaps = eng.firing(v8);
+        /// Peak torque speed and redline: the rod sees most gas load at the first, most inertia at the second.
+        export const torque_run = eng.cycle(v8, rpm: 4000 rpm, compression: 10.5);
+        export const redline = eng.cycle(v8, rpm: 6500 rpm, compression: 10.5);
+    }
+
+    export @test module rod_check {
+        import std.fea as fea;
+
+        // big end held on the crank pin; the small end pushed (combustion) or pulled (inertia) along the rod
+        export const squeeze = fea.static(part: parts.rod, supports: ["big_end"],
+            loads: [fea.force(on: "small_end", force: [-engine.torque_run.rod_compression, 0 N, 0 N])],
+            mesh: 5 mm, levels: 2, tolerance: 0.15);
+        export const stretch = fea.static(part: parts.rod, supports: ["big_end"],
+            loads: [fea.force(on: "small_end", force: [engine.redline.rod_tension, 0 N, 0 N])],
+            mesh: 5 mm, levels: 2, tolerance: 0.15);
+        export const strong_enough = fea.check(squeeze, min_safety: 2);
+        // Fatigue: the rod swings between the combustion squeeze and the inertia stretch. Taking the whole squeeze
+        // as the alternating stress (mean zero) is conservative: the true amplitude is half the swing.
+        export const lasts = fea.fatigue(alternating: squeeze, min_safety: 1.5, factor: 0.7);
+    }
+}

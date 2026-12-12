@@ -1,0 +1,36 @@
+module dev {
+    frame base;
+    export @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("elbow", axis: "y", offset: [200 mm, 0 mm, 0 mm], lower: -80 deg, upper: 80 deg),
+            mech.revolute("wrist", axis: "y", offset: [100 mm, 0 mm, 0 mm], lower: -60 deg, upper: 60 deg),
+            mech.revolute("roll", axis: "x", offset: [50 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg)
+        ], tool: [150 mm, 0 mm, 0 mm]);
+    }
+    export @device module bus {
+        import std.driver as drv;
+        import std.device as device;
+        export const mg996r = drv.pwm_servo(name: "MG996R", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg],
+                                            rate: 50 Hz, max_speed: 300 [deg/s]);
+        export const xl430 = drv.bus_servo(name: "XL430", protocol: "dynamixel2", resolution: 4096,
+                                           range: [0 deg, 360 deg], rate: 100 Hz);
+        export const nema = drv.stepper(name: "NEMA17", steps_per_rev: 200, microsteps: 16, range: [-180 deg, 180 deg], rate: 1000 Hz, ratio: 3);
+        export const odrive = drv.can_servo(name: "D5065", protocol: "odrive", range: [-180 deg, 180 deg], rate: 200 Hz);
+        export const gearmotor = drv.dc_motor(name: "JGB37", counts_per_rev: 11, ratio: 30, range: [-170 deg, 170 deg], rate: 500 Hz, kp: 2);
+        export const shoulder = device.bind(joint: "shoulder", actuator: mg996r, channel: 0, zero: 0 deg);
+        export const elbow = device.bind(joint: "elbow", actuator: xl430, channel: 2, zero: 180 deg, direction: -1);
+        export const wrist = device.bind(joint: "wrist", actuator: nema, channel: 1, zero: 0 deg, ratio: 2);
+        export const roll = device.bind(joint: "roll", actuator: odrive, channel: 5, zero: 10 deg);
+        export const faults = device.fault_policy(disconnected: "stop", stale: "hold", rejected: "hold", driver_error: "stop");
+        export const system = device.system(robot: m.arm, bindings: [shoulder, elbow, wrist, roll], faults: faults);
+        export const channels = system.channels;
+        export const cmd = device.command(system, [45 deg, 90 deg, 10 deg, 33.3 deg]);
+        export const cmd2 = device.command(system, [-12.5 deg, -30 deg, -7.77 deg, 0 deg]);
+        export const no = device.command(system, [95 deg, 0 deg, 0 deg, 0 deg]);
+        export const rate = mg996r.rate;
+        export const motor = gearmotor;
+        export const rep = nema.report;
+    }
+}

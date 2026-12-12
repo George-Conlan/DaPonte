@@ -1,0 +1,210 @@
+/// std.rotor worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_rotor.py and rotor.py work
+/// it out: shafts, discs and bearings make a rotor; its Campbell diagram (the whirl modes against the running
+/// speed, and the critical speeds where a forward mode meets an engine order) is worked out by the numeric worker
+/// (numwork.vey), which solves the eigenproblems with the LAPACK numpy uses; and a check keeps every critical speed
+/// out of the operating range widened by a margin.
+module rotor {
+    import std.io as io;
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const pi = 3.141592653589793;
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("ROTOR_INVALID", message);
+
+    fn n_arg(a: Map<Text, val.Value>, name: Text, d: Scalar) -> Scalar = mech.q_arg(a, name, val.scalar(d)).n;
+
+    fn hidden(v: val.Value, k: Text) -> Scalar = val.q_of(val.member_of(v, k)).n;
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    /// A float as Python's repr writes it.
+    fn py_float(x: Scalar) -> Text {
+        const t = text(x, exact: true);
+        return if val.is_found(find(t, ".")) || val.is_found(find(t, "e")) || val.is_found(find(t, "n")) { t } else { t + ".0" };
+    }
+
+    /// A number as Python writes it: a whole number given as one without a point.
+    fn py_num(x: val.Q) -> Text = if x.whole { text(x.i) } else { py_float(x.n) };
+
+    fn g4(x: Scalar) -> Text = mech.g4(x);
+
+    fn g5(x: Scalar) -> Text = val.g_sig(x, 5);
+
+    fn exact(x: Scalar) -> Text = text(x, exact: true);
+
+    // ---------------------------------------------------------------- the parts
+
+    fn shaft(a: Map<Text, val.Value>) -> mech.Out {
+        const length = n_arg(a, "length", 0.0);
+        const outer = n_arg(a, "diameter", 0.0);
+        const bore = n_arg(a, "bore", 0.0);
+        return if length <= 0.0 || !(0.0 <= bore && bore < outer) { invalid("a shaft has a positive length and a bore smaller than its diameter") }
+            else { mech.gave(val.thing("Segment", "Segment(length=" + py_float(length) + ", outer=" + py_float(outer) + ", inner=" + py_float(bore) + ")",
+                       ["@length": num(length), "@outer": num(outer), "@inner": num(bore)])) };
+    }
+
+    fn disc(a: Map<Text, val.Value>) -> mech.Out {
+        const at = n_arg(a, "at", 0.0);
+        const mass = n_arg(a, "mass", 0.0);
+        const polar = n_arg(a, "polar", 0.0);
+        const diametral = n_arg(a, "diametral", 0.0);
+        return if mass <= 0.0 || polar < 0.0 || diametral < 0.0 { invalid("a disc has a positive mass and non-negative inertias") }
+            else { mech.gave(val.thing("Disc", "Disc(at=" + py_float(at) + ", mass=" + py_float(mass) + ", polar=" + py_float(polar) + ", diametral=" + py_float(diametral) + ")",
+                       ["@at": num(at), "@mass": num(mass), "@polar": num(polar), "@diametral": num(diametral)])) };
+    }
+
+    fn bearing(a: Map<Text, val.Value>) -> mech.Out {
+        const at = n_arg(a, "at", 0.0);
+        const kx = n_arg(a, "stiffness", 0.0);
+        const ky = if mech.given(a, "stiffness_y") { n_arg(a, "stiffness_y", 0.0) } else { kx };
+        const c = n_arg(a, "damping", 0.0);
+        return if kx <= 0.0 || ky <= 0.0 || c < 0.0 { invalid("bearing stiffness is positive and damping not negative") }
+            else { mech.gave(val.thing("Bearing", "Bearing(at=" + py_float(at) + ", kxx=" + py_float(kx) + ", kyy=" + py_float(ky) + ", cxx=" + py_float(c) + ", cyy=" + py_float(c) + ")",
+                       ["@at": num(at), "@kxx": num(kx), "@kyy": num(ky), "@cxx": num(c), "@cyy": num(c)])) };
+    }
+
+    /// Python's sum, from the integer 0, left to right.
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn made_rotor(a: Map<Text, val.Value>) -> mech.Out {
+        const m = mech.arg(a, "material");
+        const stiffness = match val.member_of(m, "stiffness") { val.Value.empty => [], _ => [val.member_of(m, "stiffness")] };
+        const shafts = val.items_of(mech.arg(a, "shafts"));
+        const discs = if mech.given(a, "discs") { val.items_of(mech.arg(a, "discs")) } else { [] };
+        const bearings = val.items_of(mech.arg(a, "bearings"));
+        const length = sum_of([hidden(s, "@length") for s in shafts]);
+        const stray_discs = [d for d in discs if !(-1.0e-9 <= hidden(d, "@at") && hidden(d, "@at") <= length + 1.0e-9)];
+        const stray_bearings = [b for b in bearings if !(-1.0e-9 <= hidden(b, "@at") && hidden(b, "@at") <= length + 1.0e-9)];
+        const per = if mech.given(a, "elements") { floor(n_arg(a, "elements", 8.0)) } else { 8 };
+        const name = mech.text_arg(a, "name", "");
+        return if len(stiffness) == 0 { invalid("material '" + val.text_value(val.member_of(m, "@desc")) + "' has no stiffness (Young's modulus)") }
+            else if len(stray_discs) > 0 { invalid("a disc at " + val.g_text(hidden(stray_discs[0], "@at") * 1000.0) + " mm is off the " + val.g_text(length * 1000.0) + " mm rotor") }
+            else if len(stray_bearings) > 0 { invalid("a bearing at " + val.g_text(hidden(stray_bearings[0], "@at") * 1000.0) + " mm is off the " + val.g_text(length * 1000.0) + " mm rotor") }
+            else if len(bearings) < 2 && !any([hidden(b, "@kxx") > 0.0 for b in bearings]) { invalid("a rotor needs bearings to stand on") }
+            else { mech.gave(val.thing("Rotor", "Rotor(" + name + ": " + g4(length * 1000.0) + " mm, " + text(len(discs)) + " discs, " + text(len(bearings)) + " bearings)",
+                       ["@name": words(name), "@shafts": val.Value.seq(items: shafts), "@discs": val.Value.seq(items: discs), "@bearings": val.Value.seq(items: bearings),
+                        "@e": num(val.q_of(stiffness[0]).n), "@rho": num(val.q_of(val.member_of(m, "density")).n), "@per": num(0.0 + max(2, per))])) };
+    }
+
+    // ---------------------------------------------------------------- the Campbell diagram
+
+    /// The numeric worker's question for a rotor's Campbell diagram.
+    fn question(r: val.Value, top: Scalar, orders: Array<Scalar>, count: Int, steps: Int) -> Text {
+        const shafts = val.items_of(val.member_of(r, "@shafts"));
+        const discs = val.items_of(val.member_of(r, "@discs"));
+        const bearings = val.items_of(val.member_of(r, "@bearings"));
+        return "campbell " + exact(hidden(r, "@e")) + " " + exact(hidden(r, "@rho")) + " " + text(floor(hidden(r, "@per"))) + " " + text(len(shafts))
+            + join([" " + exact(hidden(s, "@length")) + " " + exact(hidden(s, "@outer")) + " " + exact(hidden(s, "@inner")) for s in shafts], "")
+            + " " + text(len(discs))
+            + join([" " + exact(hidden(d, "@at")) + " " + exact(hidden(d, "@mass")) + " " + exact(hidden(d, "@polar")) + " " + exact(hidden(d, "@diametral")) for d in discs], "")
+            + " " + text(len(bearings))
+            + join([" " + exact(hidden(b, "@at")) + " " + exact(hidden(b, "@kxx")) + " " + exact(hidden(b, "@kyy")) + " " + exact(hidden(b, "@cxx")) + " " + exact(hidden(b, "@cyy"))
+                    for b in bearings], "")
+            + " " + exact(top) + " " + text(steps) + " " + text(count) + " " + text(len(orders)) + join([" " + exact(o) for o in orders], "");
+    }
+
+    record Asked { line: Text; code: Text; message: Text; }
+
+    fn ask(worker: Text, statement: Text) -> Asked =
+        if worker == "" { Asked(line: "", code: "NOT_EVALUATED", message: "std.rotor's Campbell diagram needs LAPACK set up for Veyra (veyra setup lapack)") }
+        else { match io.run(worker, args: [statement], limit: 600 s) {
+            ok(r) => answered([trim(x) for x in split(r.output, "\n") if trim(x) != ""], r.errors),
+            err(why) => Asked(line: "", code: "NOT_EVALUATED", message: "the numeric worker could not run: " + why),
+        } };
+
+    fn answered(lines: Array<Text>, errors: Text) -> Asked =
+        if len(lines) == 0 { Asked(line: "", code: "NOT_EVALUATED", message: "the numeric worker stopped: " + trim(errors)) }
+        else if starts_with(lines[0], "fail ") { Asked(line: "", code: "NOT_EVALUATED", message: "the numeric worker refused: " + lines[0]) }
+        else { Asked(line: lines[0], code: "", message: "") };
+
+    fn words_of(line: Text) -> Array<Text> = [w for w in split(line, " ") if w != ""];
+
+    fn number_at(ws: Array<Text>, k: Int) -> Scalar = if k < len(ws) { match parse_number(ws[k]) { some(x) => x, none => 0.0 } } else { 0.0 };
+
+    fn int_at(ws: Array<Text>, k: Int) -> Int = floor(number_at(ws, k));
+
+    record Mode { f: Scalar; kind: Text; }
+
+    record Crit { w: Scalar; order: Text; order_n: Scalar; }
+
+    fn modes_at(ws: Array<Text>, at: Int) -> Array<Mode> = [Mode(f: number_at(ws, at + 1 + 2 * k), kind: if at + 2 + 2 * k < len(ws) { ws[at + 2 + 2 * k] } else { "" })
+                                                            for k in 0..int_at(ws, at)];
+
+    fn listed(ms: Array<Mode>) -> Text = join([g4(m.f) + " Hz " + m.kind for m in ms], ", ");
+
+    fn rpm(w: Scalar) -> Scalar = w * 60.0 / (2.0 * pi);
+
+    fn campbell_report(name: Text, top: Scalar, crits: Array<Crit>, rest: Array<Mode>, last: Array<Mode>) -> Text {
+        const crit = if len(crits) == 0 { "none in range" } else { join([g5(rpm(c.w)) + " rpm (" + c.order + "x)" for c in crits], ", ") };
+        return name + ": critical speeds up to " + g5(rpm(top)) + " rpm: " + crit + "; modes at rest: " + listed(rest) + "; at " + g5(rpm(top)) + " rpm: " + listed(last)
+            + "; Euler-Bernoulli shaft, rigid discs with gyroscopics, linear bearings (no cross-coupling)";
+    }
+
+    fn campbell(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const r = mech.arg(a, "rotor");
+        const top = n_arg(a, "max_speed", 0.0);
+        const order_qs = if mech.given(a, "orders") { [val.q_of(x) for x in val.items_of(mech.arg(a, "orders"))] } else { [val.scalar(1.0)] };
+        const orders = [q.n for q in order_qs];
+        const count = if mech.given(a, "modes") { floor(n_arg(a, "modes", 4.0)) } else { 4 };
+        const steps = if mech.given(a, "steps") { floor(n_arg(a, "steps", 40.0)) } else { 40 };
+        const asked = if top <= 0.0 || any([o <= 0.0 for o in orders]) { Asked(line: "", code: "", message: "") } else { ask(worker, question(r, top, orders, count, steps)) };
+        return if top <= 0.0 || any([o <= 0.0 for o in orders]) { invalid("max_speed and every engine order are positive") }
+            else if asked.code != "" { mech.fail(asked.code, asked.message) }
+            else { diagram(val.text_value(val.member_of(r, "@name")), top * steps / steps, [py_num(q) for q in order_qs], orders, words_of(asked.line)) };
+    }
+
+    /// The worker's answer: campbell NT (F KIND)... NL (F KIND)... NC (W K J)...
+    fn diagram(name: Text, top: Scalar, order_texts: Array<Text>, orders: Array<Scalar>, ws: Array<Text>) -> mech.Out {
+        const rest = modes_at(ws, 1);
+        const at_last = 2 + 2 * len(rest);
+        const last = modes_at(ws, at_last);
+        const at_crit = at_last + 1 + 2 * len(last);
+        const crits = [Crit(w: number_at(ws, at_crit + 1 + 3 * k), order: order_texts[int_at(ws, at_crit + 2 + 3 * k)], order_n: orders[int_at(ws, at_crit + 2 + 3 * k)])
+                       for k in 0..int_at(ws, at_crit)];
+        const report = campbell_report(name, top, crits, rest, last);
+        const first = if len(rest) > 0 { rest[0].f } else { 0.0 };
+        return mech.gave(val.thing("Campbell", "Campbell(" + report + ")",
+            ["criticals": val.Value.seq(items: [val.number(val.Q(val.scalar(c.w), dim: val.dm(0, 0, -1, 0, 0), kind: "angular_velocity", unit: units.parse("rpm"))) for c in crits]),
+             "first": val.number(val.Q(val.scalar(first), dim: val.dm(0, 0, -1, 0, 0), kind: "frequency", unit: units.parse("Hz"))),
+             "report": words(report), "@top": num(top), "@crits": val.Value.seq(items: [num(c.w) for c in crits]),
+             "@orders": val.Value.seq(items: [num(c.order_n) for c in crits])]));
+    }
+
+    // ---------------------------------------------------------------- the check
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    fn critical_check(a: Map<Text, val.Value>) -> mech.Out {
+        const c = mech.arg(a, "campbell");
+        const band_qs = val.items_of(mech.arg(a, "operating"));
+        const lo = val.q_of(band_qs[0]).n;
+        const hi = val.q_of(band_qs[1]).n;
+        const m = n_arg(a, "margin", 0.15);
+        const b0 = lo * (1.0 - m);
+        const b1 = hi * (1.0 + m);
+        const per_rpm = 60.0 / (2.0 * pi);
+        const ws = [val.q_of(x).n for x in val.items_of(val.member_of(c, "@crits"))];
+        const os = [val.q_of(x).n for x in val.items_of(val.member_of(c, "@orders"))];
+        const inside = [k for k in 0..len(ws) if b0 <= ws[k] && ws[k] <= b1];
+        const top = hidden(c, "@top");
+        const report = val.text_value(val.member_of(c, "report"));
+        return if lo > hi || m < 0.0 { invalid("operating is [low, high] and the margin is not negative") }
+            else if b1 > top { verdict("unknown", "the Campbell diagram stops at " + g5(top * per_rpm) + " rpm, below the top of the band " + g5(b1 * per_rpm) + " rpm: raise max_speed") }
+            else if len(inside) > 0 {
+                verdict("fail", "critical speed " + join([g5(ws[k] * per_rpm) + " rpm (" + val.g_text(os[k]) + "x)" for k in inside], ", ") + " inside " + g5(lo * per_rpm) + ".."
+                        + g5(hi * per_rpm) + " rpm widened by " + val.fixed_text(m * 100.0, 0) + "%: " + report) }
+            else { verdict("pass", "no critical speed within " + g5(b0 * per_rpm) + ".." + g5(b1 * per_rpm) + " rpm; " + report) };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
+        if op == "shaft" { shaft(a) } else if op == "disc" { disc(a) } else if op == "bearing" { bearing(a) } else if op == "rotor" { made_rotor(a) }
+        else if op == "campbell" { campbell(a, worker) } else { critical_check(a) };
+}

@@ -1,0 +1,40 @@
+module t {
+    frame base;
+    export @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -50 deg, upper: 50 deg),
+            mech.revolute("elbow", axis: "y", offset: [200 mm, 0 mm, 0 mm], lower: -80 deg, upper: 80 deg),
+            mech.revolute("wrist", axis: "y", offset: [100 mm, 0 mm, 0 mm], lower: -80 deg, upper: 80 deg)
+        ], tool: [150 mm, 0 mm, 0 mm]);
+    }
+    export @motion module cell {
+        import std.motion as motion;
+        export const wall = motion.keepout(center: point(350 mm, 0 mm, 0 mm, frame: base), size: [40 mm, 400 mm, 400 mm]);
+    }
+    export @teleop module glove {
+        import std.teleop as tp;
+        export const yaw = tp.channel("wrist_yaw", raw: [100, 900], value: [-60 deg, 60 deg]);
+        export const hand = tp.glove(name: "flex glove v1", calibration: "glove-2026-11-20", smoothing: 0.5, channels: [
+            yaw,
+            tp.channel("index", raw: [180, 860], value: [0 deg, 90 deg], valid: [100, 1000]),
+            tp.channel("clutch", raw: [0, 1000], value: [0, 1])]);
+        const joints = [tp.follow("shoulder", channel: "wrist_yaw", scale: 1, offset: 0 deg),
+                        tp.follow("elbow", channel: "index", scale: -1, offset: 0 deg), tp.fixed("wrist", at: 5 deg)];
+        const frames = [[500, 180, 1000], [900, 520, 1000], [500, 860, 1000], [500, 1020, 1000], [100, 860, 0], [500, 500, 1000],
+                        [880, 200, 1000], [880, 200, 1000], [300, 180, 1000], [300, 180, 0], [300, 180, 1000],
+                        [900, 180, 1000], [900, 180, 1000], [900, 180, 1000], [900, 180, 1000], [500, 180, 0], [500, 600, 1000], [500, 600, 1000], [500, 600, 1000], [500, 600, 1000], [500, 610, 1000], [500, 180, 0], [500, 180, 1000]];
+        const hold = tp.retarget(glove: hand, robot: m.arm, clutch: "clutch", infeasible: "hold", joints: joints, keepouts: [cell.wall]);
+        const clamp = tp.retarget(glove: hand, robot: m.arm, clutch: "clutch", infeasible: "clamp", joints: joints, keepouts: [cell.wall]);
+        const reject = tp.retarget(glove: hand, robot: m.arm, clutch: "clutch", infeasible: "reject", joints: joints);
+        export const r1 = tp.rehearse(hold, frames: frames, rate: 50 Hz);
+        export const r2 = tp.rehearse(clamp, frames: frames, rate: 50 Hz);
+        export const r3 = tp.rehearse(reject, frames: frames, rate: 25 Hz);
+        export const sent = r1.sent;
+        export const held = r1.held;
+        export const projected = r2.projected;
+        export const rejected = r3.rejected;
+        export const invalid = r3.invalid;
+        export const report = r2.report;
+    }
+}

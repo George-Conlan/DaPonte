@@ -1,0 +1,193 @@
+/// std.linkage: planar closed-loop linkages, the four-bar and the slider-crank, written in Veyra (roadmap item 168;
+/// first in Python, item 145).
+///
+/// Frame: the input pivot at the origin, the output pivot at (ground, 0), angles counter-clockwise from +x. A four-bar
+/// closes in two ways for most input angles: branch "open" (the default) puts the coupler-output joint to the left of
+/// the line from the crank pin to the output pivot, "crossed" to the right. An input angle at which the loop cannot
+/// close (a dead point) is LINKAGE_CANNOT_ASSEMBLE. Torques are ideal (rigid, frictionless, by virtual work:
+/// T_in = T_out d(output)/d(input)); the transmission angle is the angle between coupler and output, folded to 0..180
+/// deg; the worst is the one furthest from 90 deg.
+module linkage {
+    /// A four-bar's link lengths, its coupler point (along the coupler from the crank pin, and to its left) and what
+    /// Grashof's rule says it can do.
+    export record FourBar {
+        ground: Length; input: Length; coupler: Length; output: Length; point: Array<Length>;
+        kind: Text;            // "crank-rocker", "double-crank", "double-rocker", "rocker-crank", "change-point" or
+                               // "triple-rocker"
+        grashof: Bool;         // s + l <= p + q
+        full_rotation: Bool;   // the input crank can turn all the way round
+    }
+
+    /// The loop closed at one input angle.
+    export record Pose {
+        output: Angle; coupler: Angle; transmission: Angle;
+        point: Array<Length>;  // the coupler point, [x, y]
+        joint: Array<Length>;  // the coupler-output joint, [x, y]
+        ratio: Scalar;         // d(output) / d(input)
+    }
+
+    export record Sweep {
+        branch: Text; inputs: Array<Angle>; outputs: Array<Angle>; transmissions: Array<Angle>;
+        curve: Array<Array<Length>>;  // the coupler point's path
+        output_min: Angle; output_max: Angle; swing: Angle;
+        transmission_min: Angle;      // the worst: the smaller of mu and 180 deg - mu, over the sweep
+    }
+
+    fn shortest_name(ground: Length, input: Length, coupler: Length, output: Length) -> Text =
+        if ground <= input && ground <= coupler && ground <= output { "ground" }
+        else { if input <= coupler && input <= output { "input" } else { if coupler <= output { "coupler" }
+        else { "output" } } };
+
+    fn least(a: Length, b: Length) -> Length = if a < b { a } else { b };
+    fn most(a: Length, b: Length) -> Length = if a > b { a } else { b };
+
+    export fn fourbar(ground: Length, input: Length, coupler: Length, output: Length,
+                      point: Array<Length> = [0 mm, 0 mm]) -> FourBar {
+        require(ground > 0 mm && input > 0 mm && coupler > 0 mm && output > 0 mm, "every link length must be positive",
+                code: "LINKAGE_INVALID");
+        require(len(point) == 2, "point is [along the coupler, to its left]", code: "LINKAGE_INVALID");
+        const l = most(most(ground, input), most(coupler, output));
+        const s = least(least(ground, input), least(coupler, output));
+        const total = ground + input + coupler + output;
+        require(l < total - l, "the longest link is as long as the other three together: the loop cannot close",
+                code: "LINKAGE_INVALID");
+        const excess = s + l - (total - s - l);  // s + l - (p + q)
+        const change = abs(excess) < 1e-12 * l;
+        const short = shortest_name(ground, input, coupler, output);
+        const kind = if change { "change-point" } else { if excess > 0 mm { "triple-rocker" } else {
+            if short == "ground" { "double-crank" } else { if short == "input" { "crank-rocker" } else {
+            if short == "coupler" { "double-rocker" } else { "rocker-crank" } } } } };
+        return FourBar(ground: ground, input: input, coupler: coupler, output: output, point: point, kind: kind,
+                       grashof: change || excess < 0 mm,
+                       full_rotation: kind == "crank-rocker" || kind == "double-crank" || kind == "change-point");
+    }
+
+    /// The loop closed at input angle theta, without the ratio.
+    fn close(f: FourBar, theta: Angle, branch: Text) -> Pose {
+        require(branch == "open" || branch == "crossed", "branch is \"open\" or \"crossed\"", code: "LINKAGE_INVALID");
+        const ax = f.input * cos(theta);
+        const ay = f.input * sin(theta);
+        const dx = f.ground - ax;
+        const dy = 0 mm - ay;
+        const r = sqrt(dx * dx + dy * dy);
+        require(r > 0 mm && r <= f.coupler + f.output + 1e-9 mm && r >= abs(f.coupler - f.output) - 1e-9 mm,
+                "at input " + text(theta, unit: "deg", digits: 1) + " the coupler and output cannot reach across "
+                + text(r, unit: "mm", digits: 2) + ": a dead point", code: "LINKAGE_CANNOT_ASSEMBLE");
+        const along = (f.coupler * f.coupler - f.output * f.output + r * r) / (2 * r);
+        const h2 = f.coupler * f.coupler - along * along;
+        const h = if h2 > 0 [m^2] { sqrt(h2) } else { 0 mm };
+        const ux = dx / r;
+        const uy = dy / r;
+        const sign = if branch == "open" { 1.0 } else { -1.0 };
+        const bx = ax + along * ux - sign * h * uy;
+        const by = ay + along * uy + sign * h * ux;
+        const coupler = atan2(by - ay, bx - ax);
+        const output = atan2(by, bx - f.ground);
+        var mu = abs(coupler - output) % 360 deg;
+        if mu > 180 deg { mu = 360 deg - mu; }
+        const cu = f.point[0];
+        const cv = f.point[1];
+        return Pose(output: output, coupler: coupler, transmission: mu,
+                    point: [ax + cu * cos(coupler) - cv * sin(coupler), ay + cu * sin(coupler) + cv * cos(coupler)],
+                    joint: [bx, by], ratio: 0.0);
+    }
+
+    /// d(output)/d(input) by a central difference.
+    fn ratio_at(f: FourBar, theta: Angle, branch: Text) -> Scalar {
+        const h = 0.000001 rad;
+        const d = (close(f, theta + h, branch).output - close(f, theta - h, branch).output + 180 deg) % 360 deg
+                  - 180 deg;
+        return d / (2 * h);
+    }
+
+    export fn fourbar_at(linkage: FourBar, input: Angle, branch: Text = "open") -> Pose {
+        const p = close(linkage, input, branch);
+        return Pose(output: p.output, coupler: p.coupler, transmission: p.transmission, point: p.point,
+                    joint: p.joint, ratio: ratio_at(linkage, input, branch));
+    }
+
+    export fn fourbar_sweep(linkage: FourBar, from: Angle = 0 deg, to: Angle = 360 deg, branch: Text = "open",
+                            samples: Int = 72) -> Sweep {
+        require(samples >= 2 && to > from, "a sweep needs from < to and at least 2 samples", code: "LINKAGE_INVALID");
+        var inputs: Array<Angle> = [];
+        var outputs: Array<Angle> = [];
+        var mus: Array<Angle> = [];
+        var curve: Array<Array<Length>> = [];
+        var lo = 1000 deg;
+        var hi = -1000 deg;
+        var worst = 90 deg;
+        for k in 0..samples + 1 {
+            const theta = from + (to - from) * k / samples;
+            const p = close(linkage, theta, branch);
+            inputs = inputs + [theta];
+            outputs = outputs + [p.output];
+            mus = mus + [p.transmission];
+            curve = curve + [p.point];
+            if p.output < lo { lo = p.output; }
+            if p.output > hi { hi = p.output; }
+            const off = if p.transmission < 180 deg - p.transmission { p.transmission } else {
+                180 deg - p.transmission };
+            if off < worst { worst = off; }
+        }
+        return Sweep(branch: branch, inputs: inputs, outputs: outputs, transmissions: mus, curve: curve,
+                     output_min: lo, output_max: hi, swing: hi - lo, transmission_min: worst);
+    }
+
+    export fn transmission_check(sweep: Sweep, min: Angle) -> TestResult {
+        const ok = sweep.transmission_min >= min;
+        return verdict(ok, "worst transmission angle " + text(sweep.transmission_min, unit: "deg", digits: 1)
+                           + " over the sweep (" + (if ok { "at least" } else { "below" }) + " "
+                           + text(min, unit: "deg", digits: 1) + ")");
+    }
+
+    /// The torque the input needs against a load at the output (virtual work).
+    export fn fourbar_torque(linkage: FourBar, input: Angle, load: Torque, branch: Text = "open") -> Torque =
+        load * ratio_at(linkage, input, branch);
+
+    export record SliderCrank { crank: Length; rod: Length; offset: Length; stroke: Length; }
+
+    export record SliderPose {
+        position: Length;      // the slider along its line
+        lever: Length;         // slider travel per radian of crank
+        transmission: Angle; crank_angle: Angle;
+    }
+
+    fn slider_position(crank: Length, rod: Length, offset: Length, theta: Angle) -> Length {
+        const dy = offset - crank * sin(theta);
+        require(abs(dy) <= rod, "at crank " + text(theta, unit: "deg", digits: 1) + " the rod cannot reach the slider "
+                                + "line", code: "LINKAGE_CANNOT_ASSEMBLE");
+        return crank * cos(theta) + sqrt(rod * rod - dy * dy);
+    }
+
+    export fn slider_crank(crank: Length, rod: Length, offset: Length = 0 mm) -> SliderCrank {
+        require(crank > 0 mm && rod > 0 mm, "crank and rod must be positive", code: "LINKAGE_INVALID");
+        require(rod >= crank + abs(offset), "the rod is shorter than the crank plus the offset: the crank cannot turn "
+                                            + "fully", code: "LINKAGE_INVALID");
+        var lo = 1000 m;
+        var hi = -1000 m;
+        for k in 0..360 {
+            const x = slider_position(crank, rod, offset, 1 deg * k);
+            if x < lo { lo = x; }
+            if x > hi { hi = x; }
+        }
+        return SliderCrank(crank: crank, rod: rod, offset: offset, stroke: hi - lo);
+    }
+
+    fn lever_at(s: SliderCrank, theta: Angle) -> Length {
+        const h = 0.000001 rad;
+        return (slider_position(s.crank, s.rod, s.offset, theta + h)
+                - slider_position(s.crank, s.rod, s.offset, theta - h)) / (2 * h / 1 rad);
+    }
+
+    export fn slider_at(linkage: SliderCrank, crank: Angle) -> SliderPose {
+        const s = linkage;
+        const x = slider_position(s.crank, s.rod, s.offset, crank);
+        const rod_angle = atan2(s.offset - s.crank * sin(crank), x - s.crank * cos(crank));
+        return SliderPose(position: x, lever: lever_at(s, crank), transmission: 90 deg - abs(rod_angle),
+                          crank_angle: crank);
+    }
+
+    /// The crank torque a force on the slider needs (virtual work).
+    export fn slider_torque(linkage: SliderCrank, crank: Angle, force: Force) -> Torque =
+        force * lever_at(linkage, crank) / 1 rad * 1 rad;
+}

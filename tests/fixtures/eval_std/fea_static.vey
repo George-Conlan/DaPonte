@@ -1,0 +1,21 @@
+// A cantilever bar under a tip load: its static study on three meshes, the checks on it, and its modes
+module bar {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        export const bar = mat.assign(cad.translate(cad.box(size: [60 mm, 10 mm, 10 mm]), x: 30 mm), mat.named("6061-t6"));
+    }
+    export @test module check {
+        import std.fea as fea;
+        export const tip = fea.force(on: "+x", force: [0 N, 0 N, -50 N]);
+        export const s = fea.static(part: parts.bar, supports: ["-x"], loads: [tip], mesh: 6 mm, levels: 3);
+        export const ok = fea.check(s, min_safety: 2);
+        export const sag = fea.displacement(s, on: "+x");
+        export const stress = s.max_stress;
+        export const moved = s.max_displacement;
+        export const sf = s.safety;
+        export const fat = fea.fatigue(alternating: s, min_safety: 1.5);
+        export const modes = fea.modal(part: parts.bar, supports: ["-x"], mesh: 6 mm, levels: 2, modes: 2);
+        export const first = modes.first;
+    }
+}

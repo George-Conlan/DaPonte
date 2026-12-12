@@ -1,0 +1,229 @@
+/// std.dynamics worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_dynamics.py works it
+/// out: rigid-body dynamics of a serial arm, M(q) qdd + c(q, qd) + gravity_effort(q) = actuator_effort, on nominal
+/// numbers. A link is a point mass, or has an inertia tensor when its joint was given `link:` (std.material).
+module dynamics {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const gravity = [0.0, 0.0, -9.80665];
+    const zero3 = [0.0, 0.0, 0.0];
+
+    fn add(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+
+    fn scale(a: Array<Scalar>, k: Scalar) -> Array<Scalar> = [a[0] * k, a[1] * k, a[2] * k];
+
+    fn cross(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = mech.sum3(a[0] * b[0], a[1] * b[1], a[2] * b[2]);
+
+    /// A joint placed: where it is, how its link is turned after it, and its axis in the base frame.
+    export record Frame { joint: val.Joint; origin: Array<Scalar>; r: Array<Scalar>; axis: Array<Scalar>; }
+
+    export record Frames { frames: Array<Frame>; tip: Array<Scalar>; }
+
+    export fn frames(robot: val.Robot, q: Array<Scalar>) -> Frames {
+        var origin = zero3;
+        var r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        var out: Array<Frame> = [];
+        const vs = mech.expand_n(robot, q);
+        for k in 0..len(robot.joints) {
+            const j = robot.joints[k];
+            origin = add(origin, mech.mv(r, [c.n for c in j.offset]));
+            const axis = mech.mv(r, mech.axis_n(j.axis));
+            if j.kind == "revolute" { r = mech.mm(r, mech.rot_n(j.axis, vs[k])); }
+            out = out + [Frame(joint: j, origin: origin, r: r, axis: axis)];
+        }
+        return Frames(frames: out, tip: add(origin, mech.mv(r, [c.n for c in robot.tool])));
+    }
+
+    /// What each link does on the way out: its joint's origin and axis, its centre of mass (from the origin), the
+    /// force on it, the origin's acceleration, and the link's turning speed and acceleration.
+    record Link { joint: val.Joint; p: Array<Scalar>; axis: Array<Scalar>; com: Array<Scalar>; f: Array<Scalar>; n: Array<Scalar>; a: Array<Scalar>; w: Array<Scalar>; dw: Array<Scalar>; }
+
+    /// Recursive Newton-Euler in the base frame: the effort each movable joint gives.
+    /// A link's inertia tensor turned into the base frame, R I R^T (zero for a point mass).
+    fn inertia_world(j: val.Joint, r: Array<Scalar>) -> Array<Scalar> =
+        if len(j.inertia) != 9 { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+        else { mech.mm(mech.mm(r, j.inertia), [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]]) };
+
+    export fn rnea(robot: val.Robot, q: Array<Scalar>, qd: Array<Scalar>, qdd: Array<Scalar>, payload: Scalar, with_gravity: Bool) -> Array<Scalar> {
+        const fr = frames(robot, q);
+        const qd_all = mech.expand_n(robot, qd);
+        const qdd_all = mech.expand_n(robot, qdd);
+        var w = zero3;
+        var dw = zero3;
+        var a = if with_gravity { scale(gravity, -1.0) } else { zero3 };
+        var prev = zero3;
+        var links: Array<Link> = [];
+        for k in 0..len(fr.frames) {
+            const x = fr.frames[k];
+            const d = mech.minus3(x.origin, prev);
+            a = add(a, add(cross(dw, d), cross(w, cross(w, d))));
+            if x.joint.kind == "revolute" {
+                dw = add(dw, add(scale(x.axis, qdd_all[k]), cross(w, scale(x.axis, qd_all[k]))));
+                w = add(w, scale(x.axis, qd_all[k]));
+            }
+            const com = mech.mv(x.r, [c.n for c in x.joint.com]);
+            const a_c = add(a, add(cross(dw, com), cross(w, cross(w, com))));
+            const iw = inertia_world(x.joint, x.r);
+            links = links + [Link(joint: x.joint, p: x.origin, axis: x.axis, com: com, f: scale(a_c, x.joint.mass.n),
+                                  n: add(mech.mv(iw, dw), cross(w, mech.mv(iw, w))), a: a, w: w, dw: dw)];
+            prev = x.origin;
+        }
+        const last = links[len(links) - 1];
+        const r_tip = mech.minus3(fr.tip, last.p);
+        const a_tip = add(last.a, add(cross(last.dw, r_tip), cross(last.w, cross(last.w, r_tip))));
+        var f_next = scale(a_tip, payload);
+        var n_next = cross(r_tip, f_next);
+        var p_next = last.p;
+        var efforts: Array<Scalar> = [];
+        for back in 0..len(links) {
+            const l = links[len(links) - 1 - back];
+            n_next = add(n_next, cross(mech.minus3(p_next, l.p), f_next));
+            const f_tot = add(l.f, f_next);
+            const n_tot = add(add(l.n, cross(l.com, l.f)), n_next);
+            if l.joint.kind == "revolute" { efforts = [dot(l.axis, n_tot)] + efforts; }
+            else if l.joint.kind == "prismatic" { efforts = [dot(l.axis, f_tot)] + efforts; }
+            f_next = f_tot;
+            n_next = n_tot;
+            p_next = l.p;
+        }
+        return efforts;
+    }
+
+    fn unit_vector(n: Int, i: Int) -> Array<Scalar> = [if k == i { 1.0 } else { 0.0 } for k in 0..n];
+
+    export fn mass_matrix(robot: val.Robot, q: Array<Scalar>, payload: Scalar) -> Array<Array<Scalar>> {
+        const n = len(mech.movable(robot));
+        const zero = [0.0 for k in 0..n];
+        const cols = [rnea(robot, q, zero, unit_vector(n, i), payload, false) for i in 0..n];
+        return [[cols[c][r] for c in 0..n] for r in 0..n];
+    }
+
+    export record Solution { x: Array<Scalar>; singular: Bool; }
+
+    export fn solve(m: Array<Array<Scalar>>, b: Array<Scalar>) -> Solution {
+        const n = len(b);
+        var a = [m[i] + [b[i]] for i in 0..n];
+        var singular = false;
+        for c in 0..n {
+            if !singular {
+                var piv = c;
+                for r in c + 1..n { if abs(a[r][c]) > abs(a[piv][c]) { piv = r; } }
+                if abs(a[piv][c]) < 0.000000000000001 { singular = true; }
+                else {
+                    const top = a[piv];
+                    a = [if r == c { top } else if r == piv { a[c] } else { a[r] } for r in 0..n];
+                    const pr = a[c];
+                    a = [if r == c { a[r] } else { minus_row(a[r], pr, a[r][c] / pr[c]) } for r in 0..n];
+                }
+            }
+        }
+        return Solution(x: if singular { [] } else { [a[i][n] / a[i][i] for i in 0..n] }, singular: singular);
+    }
+
+    fn minus_row(row: Array<Scalar>, pivot: Array<Scalar>, k: Scalar) -> Array<Scalar> = [row[i] - k * pivot[i] for i in 0..len(row)];
+
+    /// The geometric Jacobian at the tool point (6 x n), its linear rows divided by length_scale.
+    export fn jacobian(robot: val.Robot, q: Array<Scalar>, length_scale: Scalar) -> Array<Array<Scalar>> {
+        const fr = frames(robot, q);
+        const inv = 1.0 / length_scale;
+        var cols: Array<Array<Scalar>> = [];
+        for x in fr.frames {
+            if x.joint.kind == "revolute" { cols = cols + [scale(cross(x.axis, mech.minus3(fr.tip, x.origin)), inv) + x.axis]; }
+            else if x.joint.kind == "prismatic" { cols = cols + [scale(x.axis, inv) + zero3]; }
+        }
+        return [[c[r] for c in cols] for r in 0..6];
+    }
+
+    /// The eigenvalues of a small symmetric matrix (cyclic Jacobi), smallest first.
+    export fn eigenvalues(a0: Array<Array<Scalar>>) -> Array<Scalar> {
+        const n = len(a0);
+        var a = a0;
+        var going = true;
+        for sweep in 0..100 {
+            if going {
+                var squares: Array<Scalar> = [];
+                for i in 0..n { squares = squares + [a[i][j] * a[i][j] for j in 0..n if i != j]; }
+                const off = val.py_sum(squares);  // as Python's sum() adds them
+                if off < 0.000000000000000000000001 { going = false; }
+                else {
+                    for p in 0..n {
+                        for r in p + 1..n {
+                            if abs(a[p][r]) >= 0.000000000000000000000000000001 {
+                                const theta = (a[r][r] - a[p][p]) / (2.0 * a[p][r]);
+                                const t = (if theta >= 0.0 { 1.0 } else { -1.0 }) / (abs(theta) + sqrt(theta * theta + 1.0));
+                                const c = 1.0 / sqrt(t * t + 1.0);
+                                const s = t * c;
+                                a = [[if k == p { c * a[i][p] - s * a[i][r] } else if k == r { s * a[i][p] + c * a[i][r] } else { a[i][k] } for k in 0..n] for i in 0..n];
+                                a = [if i == p { [c * a[p][k] - s * a[r][k] for k in 0..n] } else if i == r { [s * a[p][k] + c * a[r][k] for k in 0..n] } else { a[i] } for i in 0..n];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return sorted([a[i][i] for i in 0..n]);
+    }
+
+    fn sorted(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in xs {
+            const k = len([y for y in out if y <= x]);
+            out = [out[m] for m in 0..k] + [x] + [out[m] for m in k..len(out)];
+        }
+        return out;
+    }
+
+    fn jtj(j: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(j[0]);
+        return [[sum6([j[r][i] * j[r][k] for r in 0..6]) for k in 0..n] for i in 0..n];
+    }
+
+    fn sum6(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn prod(xs: Array<Scalar>) -> Scalar {
+        var p = 1.0;
+        for x in xs { p = p * x; }
+        return p;
+    }
+
+    fn torque_q(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: units.Dim(m: 2, kg: 1, s: -2, a: 0, k: 0, mol: 0, cd: 0), kind: "torque"));
+
+    /// One operation of std.dynamics, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const robot = mech.robot_of(mech.arg(a, "robot"));
+        const lim = mech.limits(robot, mech.qs_arg(a, "q"));
+        const q = [x.n for x in mech.qs_arg(a, "q")];
+        const payload = mech.q_arg(a, "payload", val.zero_q).n;
+        const ls = mech.q_arg(a, "length_scale", val.scalar(1.0)).n;
+        return if lim.code != "" { lim }
+            else if op == "inverse" { mech.gave(val.Value.seq(items: [torque_q(t) for t in rnea(robot, q, [x.n for x in mech.qs_arg(a, "qd")], [x.n for x in mech.qs_arg(a, "qdd")], payload, true)])) }
+            else if op == "forward" { forward(robot, q, [x.n for x in mech.qs_arg(a, "qd")], [x.n for x in mech.qs_arg(a, "efforts")], payload) }
+            else if op == "mass_matrix" { mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.number(val.Q(val.scalar(x), dim: units.Dim(m: 2, kg: 1, s: 0, a: 0, k: 0, mol: 0, cd: 0))) for x in row]) for row in mass_matrix(robot, q, 0.0)])) }
+            else if ls <= 0.0 { mech.fail("DYNAMICS_INVALID", "length_scale must be positive") }
+            else if op == "jacobian" { mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.number(val.scalar(x)) for x in row]) for row in jacobian(robot, q, ls)])) }
+            else { measure(op, robot, q, ls) };
+    }
+
+    fn forward(robot: val.Robot, q: Array<Scalar>, qd: Array<Scalar>, efforts: Array<Scalar>, payload: Scalar) -> mech.Out {
+        const bias = rnea(robot, q, qd, [0.0 for x in q], payload, true);
+        const s = solve(mass_matrix(robot, q, payload), [efforts[k] - bias[k] for k in 0..len(efforts)]);
+        return if s.singular { mech.fail("DYNAMICS_SINGULAR", "the mass matrix is singular here: a joint drives no mass or inertia, so its acceleration is undefined" + mech.help_mark + "give every moving link a mass (and inertia) before asking for forward dynamics") }
+            else { mech.gave(val.Value.seq(items: [val.number(val.Q(val.scalar(x), dim: units.Dim(m: 0, kg: 0, s: -2, a: 0, k: 0, mol: 0, cd: 0), unit: units.parse("rad/s^2"))) for x in s.x])) };
+    }
+
+    fn measure(op: Text, robot: val.Robot, q: Array<Scalar>, ls: Scalar) -> mech.Out {
+        const ev = eigenvalues(jtj(jacobian(robot, q, ls)));
+        const last = ev[len(ev) - 1];
+        const singular = op == "condition" && ev[0] <= 0.000000000000000000000001 * max(last, 1.0e-300);
+        return if singular { mech.fail("SINGULAR_CONFIGURATION", "the robot is at a singularity here: some tool motion cannot be produced by any joint speed" + mech.help_mark + "move away from fully stretched or aligned-axis poses, or check manipulability instead") }
+            else if op == "manipulability" { mech.gave(val.number(val.scalar(sqrt(max(0.0, prod(ev)))))) }
+            else { mech.gave(val.number(val.scalar(sqrt(last / ev[0])))) };
+    }
+}

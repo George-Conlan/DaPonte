@@ -1,0 +1,72 @@
+// A two-link SCARA arm on an Arduino Uno (roadmap item 152): two NEMA 17 steppers through 3:1 belts, inverse
+// kinematics solved on the board, and a computer sending it points.
+//
+//   python -m veyra eval  examples/scara_uno.vey     the reach check, an IK answer, the device checks
+//   python -m veyra build examples/scara_uno.vey     the Uno's PlatformIO project and brain/scara_link.py
+//
+// From the computer: link.write(body.reach({"chain": (0.2, 0.08, 0.06)})) moves the tool to (200, 80, 60) mm.
+// Switch on with both arms straight out along x (the steppers count from there).
+
+module scara_uno {
+    frame base;
+
+    export @mechanics module arm {
+        import std.mechanics as mech;
+        import std.ik as ik;
+
+        export const scara = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 60 mm], lower: -120 deg, upper: 120 deg),
+            mech.revolute("elbow", axis: "z", offset: [150 mm, 0 mm, 0 mm], lower: -145 deg, upper: 145 deg)
+        ], tool: [120 mm, 0 mm, 0 mm]);
+
+        /// The board's solver: 30 steps at most, within half a millimetre.
+        export const reach = ik.solver(scara, iterations: 30, tolerance: 0.5 mm);
+        /// Every point the arm can reach, reached from where the arm last was. Commands arrive at up to 100 Hz,
+        /// so the arm is never more than a few degrees from its next answer: 10 deg is a wide margin. (From 20 deg
+        /// away, a seed can land on the elbow's other side, where the mirror answer needs the shoulder past 120 deg.)
+        export const tracks = ik.check(reach, samples: 400, spread: 10 deg);
+        export const pick = ik.solve(reach, target: [200 mm, 80 mm, 60 mm], seed: [0 deg, 30 deg]);
+    }
+
+    export @control(rate: 100 Hz, max_input_age: 200 ms) module drive {
+        import std.control as control;
+
+        export record Joints { shoulder: Angle; elbow: Angle; }
+        export record State { at: Joints; }
+        export record Input { target: Joints; age: Time; }
+        export record Step { state: State; command: Joints; stale: Bool; }
+
+        const most = 2 deg;  // per tick: 200 deg/s at 100 Hz
+        fn toward(now: Angle, goal: Angle) -> Angle =
+            if goal - now > most { now + most } else { if now - goal > most { now - most } else { goal } };
+
+        export const initial = State(at: Joints(shoulder: 0 deg, elbow: 0 deg));
+        export fn tick(state: State, input: Input) -> Step {
+            const next = Joints(shoulder: toward(state.at.shoulder, input.target.shoulder),
+                                elbow: toward(state.at.elbow, input.target.elbow));
+            return Step(state: State(at: next), command: next, stale: false);
+        }
+        export fn on_stale(state: State) -> Step = Step(state: state, command: state.at, stale: true);
+        export const artifact = control.controller();
+    }
+
+    export @device module board {
+        import std.driver as drv;
+        import std.device as device;
+        import std.firmware as fw;
+
+        /// 200 steps a turn, 16 microsteps, a 3:1 belt to each joint.
+        export const nema17 = drv.stepper(name: "NEMA 17 through a 3:1 belt", steps_per_rev: 200, microsteps: 16,
+                                          range: [-450 deg, 450 deg], rate: 100 Hz, ratio: 3,
+                                          max_speed: 600 [deg/s], accel: 1200 [deg/s^2]);
+        export const system = device.system(robot: arm.scara, faults: device.fault_policy(disconnected: "stop",
+            stale: "hold", rejected: "hold", driver_error: "stop"), bindings: [
+            device.bind(joint: "shoulder", actuator: nema17, channel: 0, ratio: 3, zero: 0 deg),
+            device.bind(joint: "elbow", actuator: nema17, channel: 1, ratio: 3, zero: 0 deg)]);
+        /// Step/dir drivers (A4988 or TMC2208) on pins 2..7; the computer talks over USB.
+        export const uno = fw.body(name: "scara", board: "uno", controller: drive.artifact, system: system,
+            outputs: [fw.stepper_out(channel: 0, step: 2, dir: 3, enable: 4),
+                      fw.stepper_out(channel: 1, step: 5, dir: 6, enable: 7)],
+            ik: [arm.reach]);
+    }
+}

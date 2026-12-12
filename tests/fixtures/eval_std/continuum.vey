@@ -1,0 +1,22 @@
+@mechanics module c {
+    import std.continuum as cont;
+    const seg = cont.segment(length: 120 mm, backbone: 1 mm, modulus: 70 GPa, strain: 0.02, tendons: 8 mm);
+    export const seg4 = cont.segment(length: 80 mm, backbone: 0.6 mm, modulus: 200 GPa, strain: 0.015, tendons: 5 mm, count: 4);
+    export const trunk = cont.robot(segments: [seg, seg]);
+    export const three = cont.robot(segments: [seg, seg4, seg]);
+    export const tip = cont.tip(trunk, bends: [[60 deg, 0 deg], [30 deg, 90 deg]]);
+    export const straight = cont.tip(trunk, bends: [[0 deg, 0 deg], [0 deg, 45 deg]]);
+    export const pulls = cont.tendons(trunk, bends: [[60 deg, 0 deg], [30 deg, 90 deg]]);
+    export const pulls4 = cont.tendons(three, bends: [[20 deg, 10 deg], [30 deg, -100 deg], [10 deg, 200 deg]]);
+    export const reach = cont.ik(trunk, target: [80 mm, 40 mm, 180 mm]);
+    export const far = cont.ik(trunk, target: [150 mm, -60 mm, 120 mm]);
+    export const holds = cont.tension_check(trunk, bends: [[60 deg, 0 deg], [30 deg, 90 deg]], load: [0 N, 0 N, -2 N], max_tension: 60 N);
+    export const holds3 = cont.tension_check(three, bends: [[20 deg, 10 deg], [30 deg, -100 deg], [10 deg, 200 deg]], max_tension: 5 N);
+    export const slither = cont.serpenoid(joints: 12, amplitude: 40 deg, phase: 50 deg, frequency: 0.5 Hz, limit: 60 deg, max_speed: 180 [deg/s]);
+    export const wild = cont.serpenoid(joints: 8, amplitude: 50 deg, phase: 30 deg, frequency: 2 Hz, offset: 20 deg, limit: 60 deg, max_speed: 180 [deg/s]);
+    export const len_ = trunk.length;
+    export const mb = seg4.max_bend;
+    export const rb = reach.bends;
+    export const rr = reach.reached;
+    export const re = far.reached;
+}

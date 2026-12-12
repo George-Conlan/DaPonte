@@ -1,0 +1,6 @@
+module t {
+@electrical module m {
+    import std.board as brd;
+export const p = brd.pad("1", at: [0 mm, 0 mm], size: [1 mm, 1 mm], drill: 0 mm);
+}
+}

@@ -1,0 +1,1953 @@
+/// Blueprints worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/blueprint.py draws them: a
+/// part's fully dimensioned sheet. The part's faces, the points inside it, the lines through it, its section and its
+/// views come from Open CASCADE in the mesh worker; what they mean (bores and bosses, through or blind, counterbores
+/// and countersinks, bolt circles, fillets, walls and gaps) and where everything goes on the sheet is worked out
+/// here. A part with a tapped hole is not drawn here yet (its drill is Python's).
+module blueprint {
+    import self.values as val;
+    import self.cad as cad;
+    import self.drawing as drawing;
+    import std.io as io;
+    import self.sheetout as so;
+    import self.sworks as sworks;
+
+    const margin = 10.0;
+    const lane = 7.0;
+    const first_lane = 8.0;
+    const text_em = 3.5;
+    const callout_row = 5.0;
+    const char_w = 0.62;
+    const two_pi = 6.283185307179586;
+
+    // ------------------------------------------------------------------ vectors
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    fn cross(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    fn sub(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    fn plus(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    fn times(k: Scalar, a: Array<Scalar>) -> Array<Scalar> = [k * a[0], k * a[1], k * a[2]];
+    fn dist(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt(dot(sub(a, b), sub(a, b)));
+    fn hypot(x: Scalar, y: Scalar) -> Scalar = sqrt(x * x + y * y);
+    fn trunc(x: Scalar) -> Int = if x < 0.0 { 0 - floor(0.0 - x) } else { floor(x) };
+    /// Python's x % m for a positive m: never negative.
+    fn modp(x: Scalar, m: Scalar) -> Scalar = x - m * floor(x / m);
+    fn same3(a: Array<Scalar>, b: Array<Scalar>) -> Bool = a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+
+    /// A model point (mm) in a view's own x (right) and y (up).
+    export fn to_view(view: Text, p: Array<Scalar>) -> Array<Scalar> {
+        const ax = drawing.view_axes(view);
+        const d = [ax[0], ax[1], ax[2]];
+        const x = [ax[3], ax[4], ax[5]];
+        return [dot(p, x), dot(p, cross(d, x))];
+    }
+
+    fn seen_as_circle(view: Text, axis: Array<Scalar>) -> Bool {
+        const ax = drawing.view_axes(view);
+        return abs(abs(dot([ax[0], ax[1], ax[2]], axis)) - 1.0) < 1.0e-3;
+    }
+
+    /// The view among front, top and right that shows an axis end on, or "" (an oblique one).
+    fn circle_view(axis: Array<Scalar>) -> Text {
+        const found = [v for v in ["front", "top", "right"] if seen_as_circle(v, axis)];
+        return if len(found) > 0 { found[0] } else { "" };
+    }
+
+    /// A size as a drawing gives it (blueprint.fmt): to 0.01 mm, no trailing zeros.
+    export fn fmt(v: Scalar) -> Text {
+        var s = val.py_fixed(v, 2);
+        for _ in 0..3 { if ends_with(s, "0") { s = slice(s, 0, len(s) - 1); } }
+        if ends_with(s, ".") { s = slice(s, 0, len(s) - 1); }
+        return if s == "-0" || s == "" { "0" } else { s };
+    }
+
+    /// Python's round(x, n) as a number.
+    fn rounded(x: Scalar, n: Int) -> Scalar = match parse_number(val.fixed_text(x, n)) { some(y) => y, none => x };
+
+    /// round(x, n) as part of a key: -0 and 0 are one.
+    fn key_text(x: Scalar, n: Int) -> Text {
+        const t = val.fixed_text(x, n);
+        return if starts_with(t, "-") && rounded(x, n) == 0.0 { slice(t, 1, len(t)) } else { t };
+    }
+
+    /// The axis direction with its sign fixed, so a bore met from either end is one bore.
+    fn key_axis(d: Array<Scalar>) -> Array<Scalar> {
+        const firsts = [c for c in d if abs(c) > 1.0e-6];
+        return if len(firsts) > 0 && firsts[0] < 0.0 { [0.0 - d[0], 0.0 - d[1], 0.0 - d[2]] } else { d };
+    }
+
+    /// Two unit vectors square to an axis and to each other.
+    fn perp(axis: Array<Scalar>) -> Array<Array<Scalar>> {
+        const t = if abs(axis[0]) < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        const u0 = cross(axis, t);
+        const u = times(1.0 / sqrt(dot(u0, u0)), u0);
+        return [u, cross(axis, u)];
+    }
+
+    // ------------------------------------------------------------------ what the part is made of
+
+    /// A bore or boss (blueprint.Round): a cylinder all the way round. circle is [x, y, z, diameter] of a bolt
+    /// circle, cbore [diameter, depth], csink [diameter, angle], each empty when there is none.
+    export record Round { kind: Text; d: Scalar; axis: Array<Scalar>; at: Array<Scalar>; lo: Scalar; hi: Scalar; thru: Bool; count: Int;
+                          copies: Array<Array<Scalar>>; circle: Array<Scalar>; cbore: Array<Scalar>; csink: Array<Scalar>; head: Scalar; head_end: Int;
+                          thread: Array<Thread>; }
+
+    /// A tapped hole's thread (blueprint.threads): its name ("M5", "M8x1"), pitch, major diameter and how deep it
+    /// goes (none when through), from the feature that cut it.
+    export record Thread { name: Text; pitch: Scalar; major: Scalar; tdepth: Array<Scalar>; }
+
+    fn same_thread(a: Thread, b: Thread) -> Bool = a.name == b.name && a.pitch == b.pitch && a.major == b.major && len(a.tdepth) == len(b.tdepth) && all([a.tdepth[k] == b.tdepth[k] for k in 0..len(a.tdepth)]);
+
+    fn depth(r: Round) -> Scalar = r.hi - r.lo;
+
+    fn span_lo(r: Round) -> Scalar = r.lo - (if r.head_end < 0 { r.head } else { 0.0 });
+    fn span_hi(r: Round) -> Scalar = r.hi + (if r.head_end > 0 { r.head } else { 0.0 });
+
+    /// The callout stacked as on a drawing: the hole, its head, where the copies are.
+    export fn lines_of(r: Round) -> Array<Text> {
+        const n = if r.count > 1 { text(r.count) + "× " } else { "" };
+        return if r.kind == "boss" { [n + "⌀" + fmt(r.d)] }
+            else { (if len(r.thread) > 0 { thread_lines(r, n) } else { [n + "⌀" + fmt(r.d) + " " + (if r.thru { "THRU" } else { "↧ " + fmt(depth(r) + r.head) })] })
+                   + (if len(r.cbore) > 0 { ["C'BORE ⌀" + fmt(r.cbore[0]) + " ↧ " + fmt(r.cbore[1])] } else if len(r.csink) > 0 { ["CSK ⌀" + fmt(r.csink[0]) + " × " + fmt(r.csink[1]) + "°"] } else { [] })
+                   + (if len(r.circle) > 0 { ["EQ SP ON ⌀" + fmt(r.circle[3]) + " BC"] } else { [] }) };
+    }
+
+    fn thread_lines(r: Round, n: Text) -> Array<Text> {
+        const t = r.thread[0];
+        const head = n + split(t.name, "x")[0] + "×" + fmt(t.pitch) + " ";
+        return if r.thru { [head + "THRU"] } else { [head + "↧ " + fmt(if len(t.tdepth) > 0 { t.tdepth[0] } else { 0.0 }), "⌀" + fmt(r.d) + " ↧ " + fmt(depth(r) + r.head)] };
+    }
+
+    export fn label_of(r: Round) -> Text = join(split(join(lines_of(r), ", "), ", EQ SP"), " EQ SP");
+
+    /// A cone's facts (blueprint._cone): its axis, foot, axial extent, widest and narrowest diameters, angle and
+    /// how far round it goes.
+    record Cone { axis: Array<Scalar>; foot: Array<Scalar>; lo: Scalar; hi: Scalar; d: Scalar; small: Scalar; angle: Scalar; span: Scalar; }
+
+    /// The faces of a part as the mesh worker reads them, and its exact box.
+    record Faces { groups: Array<Array<Scalar>>; box: Array<Scalar>; code: Text; message: Text; }
+
+    fn nums_of(line: Text) -> Array<Scalar> = [cad.num(w) for w in cad.words(line)];
+
+    /// Ask the mesh worker; its answer's groups of numbers.
+    fn worker_groups(mesher: Text, args: Array<Text>, word: Text) -> Faces {
+        const ran = io.run(mesher, args: args, limit: 600 s);
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n")], err(why) => [] };
+        const head = if len(lines) > 0 { cad.words(lines[0]) } else { [] };
+        const n = if len(head) >= 2 && head[0] == word { floor(cad.num(head[1])) } else { -1 };
+        const groups = [nums_of(if 1 + k < len(lines) { lines[1 + k] } else { "" }) for k in 0..max(n, 0)];
+        return if n < 0 { Faces(groups: [], box: [], code: "CAD_OPERATION_FAILED", message: "the mesh worker could not answer " + word + " for a blueprint") }
+            else { Faces(groups: groups, box: [], code: "", message: "") };
+    }
+
+    /// Questions for the probe: each a line, written to a file in the work folder.
+    fn probe(mesher: Text, file: Text, folder: Text, questions: Array<Text>) -> Faces {
+        const qfile = folder + "/blueprint_questions.txt";
+        const wrote = match io.write_text(qfile, join(questions, "\n") + "\n") { ok(_) => true, err(_) => false };
+        return if len(questions) == 0 { Faces(groups: [], box: [], code: "", message: "") }
+            else if !wrote { Faces(groups: [], box: [], code: "BUILD_FAILED", message: "could not write " + qfile) }
+            else { worker_groups(mesher, ["probe", file, qfile], "probe") };
+    }
+
+    fn ex(x: Scalar) -> Text = text(x, exact: true);
+
+    fn in_question(p: Array<Scalar>, tol: Scalar) -> Text = "in " + ex(p[0]) + " " + ex(p[1]) + " " + ex(p[2]) + " " + ex(tol);
+
+    fn hit_question(p: Array<Scalar>, d: Array<Scalar>, length: Scalar) -> Text =
+        "hit " + ex(p[0]) + " " + ex(p[1]) + " " + ex(p[2]) + " " + ex(d[0]) + " " + ex(d[1]) + " " + ex(d[2]) + " " + ex(length);
+
+    fn cone_of(g: Array<Scalar>) -> Cone {
+        const d = [g[1], g[2], g[3]];
+        const o = [g[4], g[5], g[6]];
+        const kd = key_axis(d);
+        const pts = [[g[12], g[13], g[14]], [g[15], g[16], g[17]]];
+        const s = dot(o, kd);
+        const foot = sub(o, times(s, kd));
+        const along = [dot(p, kd) for p in pts];
+        const radii = [dist(pts[k], plus(foot, times(along[k], kd))) for k in 0..2];
+        return Cone(axis: kd, foot: foot, lo: min(along[0], along[1]), hi: max(along[0], along[1]), d: 2.0 * max(radii[0], radii[1]),
+                    small: 2.0 * min(radii[0], radii[1]), angle: 2.0 * g[7] * 180.0 / 3.141592653589793, span: g[9] - g[8]);
+    }
+
+    /// A cylinder face's group: its key, and what it adds.
+    record Cyl { key: Text; r: Scalar; inward: Bool; axis: Array<Scalar>; foot: Array<Scalar>; lo: Scalar; hi: Scalar; span: Scalar; }
+
+    fn probe_point(g: Array<Scalar>) -> Array<Scalar> {
+        const d = [g[1], g[2], g[3]];
+        const o = [g[4], g[5], g[6]];
+        const p = [g[12], g[13], g[14]];
+        const r = g[7];
+        const foot0 = plus(o, times(dot(sub(p, o), d), d));
+        const to_axis = sub(foot0, p);
+        const n0 = sqrt(dot(to_axis, to_axis));
+        const n = if n0 == 0.0 { 1.0 } else { n0 };
+        return plus(p, times(min(0.05, r / 4.0) / n, to_axis));
+    }
+
+    fn cyl_of(g: Array<Scalar>, inside: Bool) -> Cyl {
+        const d = [g[1], g[2], g[3]];
+        const o = [g[4], g[5], g[6]];
+        const kd = key_axis(d);
+        const turned = !same3(kd, d);
+        const v0 = if turned { 0.0 - g[11] } else { g[10] };
+        const v1 = if turned { 0.0 - g[10] } else { g[11] };
+        const s = dot(o, kd);
+        const foot = sub(o, times(s, kd));
+        const inward = !inside;
+        const key = key_text(g[7], 3) + "|" + (if inward { "in" } else { "out" }) + "|" + join([key_text(c, 4) for c in kd], ",") + "|" + join([key_text(c, 2) for c in foot], ",");
+        return Cyl(key: key, r: g[7], inward: inward, axis: kd, foot: foot, lo: v0 + s, hi: v1 + s, span: g[9] - g[8]);
+    }
+
+    /// Fillet radii and how many faces each: keys in the order met, sorted at the end.
+    record Count { r: Scalar; n: Int; }
+
+    fn counted(cs: Array<Count>, r: Scalar) -> Array<Count> =
+        if any([c.r == r for c in cs]) { [if c.r == r { Count(r: c.r, n: c.n + 1) } else { c } for c in cs] } else { cs + [Count(r: r, n: 1)] };
+
+    fn sorted_counts(cs: Array<Count>) -> Array<Count> {
+        var out: Array<Count> = [];
+        for c in cs { out = [x for x in out if x.r < c.r] + [c] + [x for x in out if !(x.r < c.r)]; }
+        return out;
+    }
+
+    export record Facts { rounds: Array<Round>; fillets: Array<Count>; box: Array<Scalar>; code: Text; message: Text; }
+
+    fn facts_fail(code: Text, message: Text) -> Facts = Facts(rounds: [], fillets: [], box: [], code: code, message: message);
+
+    /// One end of a bore's line, its axis and four lines just inside the wall, from the end outward (blueprint._clear_beyond).
+    record Beyond { starts: Array<Array<Scalar>>; dir: Array<Scalar>; reach: Scalar; step: Scalar; count: Int; offsets: Array<Array<Scalar>>; }
+
+    fn beyond(rd: Round, end: Scalar, way: Scalar, reach: Scalar) -> Beyond {
+        const step = max(0.2, min(0.5, rd.d / 4.0));
+        const uw = perp(rd.axis);
+        const r = 0.9 * rd.d / 2.0;
+        const angles = [0.0, 3.141592653589793 / 2.0, 3.141592653589793, 1.5 * 3.141592653589793];
+        const offsets = [[0.0, 0.0]] + [[r * cos(a * 1 rad), r * sin(a * 1 rad)] for a in angles];
+        return Beyond(starts: [plus(plus(rd.at, times(end, rd.axis)), plus(times(o[0], uw[0]), times(o[1], uw[1]))) for o in offsets],
+                      dir: times(way, rd.axis), reach: reach, step: step, count: trunc((reach - 0.5) / step) + 1, offsets: offsets);
+    }
+
+    fn along(b: Beyond, k: Int, v: Scalar) -> Array<Scalar> = plus(b.starts[k], times(v, b.dir));
+
+    /// The samples to try along one line: where it can be inside, between the first and last place it meets a face.
+    fn samples(b: Beyond, hits: Array<Scalar>) -> Array<Int> {
+        const first = if len(hits) > 0 { max(0, trunc((hits[0] - b.step) / b.step)) } else { 0 };
+        const last = if len(hits) > 0 { min(b.count - 1, trunc((hits[len(hits) - 1] + b.step) / b.step) + 1) } else { 0 };
+        const every = max(1, floor(b.count / 12));
+        return if len(hits) > 0 { [0] + [k for k in first..(last + 1)] } else { [k * every for k in 0..floor((b.count + every - 1) / every)] };
+    }
+
+    /// The bores that meet nothing beyond either end: through holes.
+    fn thru_flags(rounds: Array<Round>, reach: Scalar, file: Text, mesher: Text, folder: Text) -> Array<Bool> {
+        var ends: Array<Beyond> = [];
+        var owner: Array<Int> = [];
+        for i in 0..len(rounds) {
+            if rounds[i].kind == "bore" {
+                ends = ends + [beyond(rounds[i], rounds[i].lo, -1.0, reach), beyond(rounds[i], rounds[i].hi, 1.0, reach)];
+                owner = owner + [i, i];
+            }
+        }
+        var hq: Array<Text> = [];
+        for b in ends { hq = hq + [hit_question(along(b, k, 0.5), b.dir, b.reach) for k in 0..5]; }
+        const hits = probe(mesher, file, folder, hq);
+        var iq: Array<Text> = [];
+        var iq_owner: Array<Int> = [];
+        for e in 0..len(ends) {
+            for k in 0..5 {
+                const ks = samples(ends[e], if 5 * e + k < len(hits.groups) { hits.groups[5 * e + k] } else { [] });
+                iq = iq + [in_question(along(ends[e], k, 0.5 + (0.0 + j) * ends[e].step), 1.0e-6) for j in ks];
+                iq_owner = iq_owner + [owner[e] for j in ks];
+            }
+        }
+        const ins = probe(mesher, file, folder, iq);
+        var blocked = [false for r in rounds];
+        for q in 0..len(iq) {
+            if q < len(ins.groups) && len(ins.groups[q]) > 0 && ins.groups[q][0] == 1.0 { blocked = [if i == iq_owner[q] { true } else { blocked[i] } for i in 0..len(rounds)]; }
+        }
+        return [rounds[i].kind == "bore" && !blocked[i] for i in 0..len(rounds)];
+    }
+
+    fn coaxial(axis: Array<Scalar>, foot: Array<Scalar>, rd: Round) -> Bool =
+        all([abs(axis[i] - rd.axis[i]) < 1.0e-4 for i in 0..3]) && all([abs(foot[i] - rd.at[i]) < 0.01 for i in 0..3]);
+
+    fn by_size(rs: Array<Round>, idx: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for i in idx { out = [j for j in out if !(rs[i].d < rs[j].d)] + [i] + [j for j in out if rs[i].d < rs[j].d]; }
+        return out;
+    }
+
+    /// A bore's counterbore and countersink go into its own callout (blueprint._heads).
+    fn heads(rounds0: Array<Round>, cones: Array<Cone>) -> Array<Round> {
+        var rs = rounds0;
+        var gone = [false for r in rounds0];
+        const bores = [i for i in 0..len(rs) if rs[i].kind == "bore"];
+        for i in by_size(rs, bores) {
+            if !gone[i] {
+                const rd = rs[i];
+                var done = false;
+                for j in bores {
+                    const big = rs[j];
+                    if !done && !(j == i || gone[j] || big.d <= rd.d + 1.0e-6 || big.d > 3.0 * rd.d || !coaxial(big.axis, big.at, rd))
+                       && (abs(big.lo - rd.hi) < 0.01 || abs(big.hi - rd.lo) < 0.01) {
+                        rs = [if k == i { Round(rd, cbore: [big.d, depth(big)], head: depth(big), head_end: if abs(big.lo - rd.hi) < 0.01 { 1 } else { -1 }) } else { rs[k] } for k in 0..len(rs)];
+                        gone = [if k == j { true } else { gone[k] } for k in 0..len(gone)];
+                        done = true;
+                    }
+                }
+                for c in cones {
+                    if !done && !(c.span < two_pi * 0.98 || !coaxial(c.axis, c.foot, rd))
+                       && abs(c.small - rd.d) < 0.01 && (abs(c.lo - rd.hi) < 0.01 || abs(c.hi - rd.lo) < 0.01) {
+                        rs = [if k == i { Round(rd, csink: [c.d, rounded(c.angle, 1)], head: c.hi - c.lo, head_end: if abs(c.lo - rd.hi) < 0.01 { 1 } else { -1 }) } else { rs[k] } for k in 0..len(rs)];
+                        done = true;
+                    }
+                }
+            }
+        }
+        return [rs[k] for k in 0..len(rs) if !gone[k]];
+    }
+
+    fn less_nums(a: Array<Scalar>, b: Array<Scalar>) -> Int {
+        var r = 0;
+        for i in 0..min(len(a), len(b)) { if r == 0 && a[i] != b[i] { r = if a[i] < b[i] { -1 } else { 1 }; } }
+        return if r != 0 { r } else if len(a) < len(b) { -1 } else if len(a) > len(b) { 1 } else { 0 };
+    }
+
+    /// Python's order of (kind, -d, axis, at).
+    fn round_before(a: Round, b: Round) -> Bool =
+        if a.kind != b.kind { a.kind == "bore" } else { less_nums([0.0 - a.d] + a.axis + a.at, [0.0 - b.d] + b.axis + b.at) < 0 };
+
+    fn same_hole(m: Round, rd: Round) -> Bool =
+        m.kind == rd.kind && rounded(m.d, 3) == rounded(rd.d, 3) && same3(m.axis, rd.axis) && rounded(depth(m), 2) == rounded(depth(rd), 2) && m.thru == rd.thru
+        && less_nums(m.cbore, rd.cbore) == 0 && less_nums(m.csink, rd.csink) == 0;
+
+    fn merged(rounds: Array<Round>) -> Array<Round> {
+        var sorted: Array<Round> = [];
+        for r in rounds { sorted = [x for x in sorted if !round_before(r, x)] + [r] + [x for x in sorted if round_before(r, x)]; }
+        var out: Array<Round> = [];
+        for rd in sorted {
+            const at = [k for k in 0..len(out) if same_hole(out[k], rd)];
+            if len(at) > 0 { out = [if k == at[0] { Round(out[k], count: out[k].count + 1, copies: out[k].copies + [rd.at]) } else { out[k] } for k in 0..len(out)]; }
+            else { out = out + [Round(rd, copies: [rd.at])]; }
+        }
+        return [bolt_circle(r) for r in out];
+    }
+
+    fn sorted_nums(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in xs { out = [y for y in out if y <= x] + [x] + [y for y in out if y > x]; }
+        return out;
+    }
+
+    /// Three or more copies, equally far from their centre and equally spaced round it: a bolt circle.
+    fn bolt_circle(rd: Round) -> Round {
+        const n = rd.count;
+        var c = [0.0, 0.0, 0.0];
+        for p in rd.copies { c = plus(c, p); }
+        c = times(1.0 / n, c);
+        const rs = [dist(p, c) for p in rd.copies];
+        const uw = perp(rd.axis);
+        const angles = sorted_nums([atan2(dot(sub(p, c), uw[1]), dot(sub(p, c), uw[0])) / (1 rad) for p in rd.copies]);
+        const steps = [modp(angles[(i + 1) % n] - angles[i], two_pi) for i in 0..n];
+        const even = n >= 3 && max_of(rs) - min_of(rs) < 0.01 && min_of(rs) > 0.01 && max_of(steps) - min_of(steps) < 1.0e-3;
+        return if even { Round(rd, circle: c + [2.0 * rs[0]]) } else { rd };
+    }
+
+    fn max_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { m = max(m, x); }
+        return m;
+    }
+
+    fn min_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { m = min(m, x); }
+        return m;
+    }
+
+    /// The part's bores, bosses and fillets (blueprint.analyse), from the BREP file of its shape.
+    // ------------------------------------------------------------------ tapped holes (blueprint.threads)
+
+    /// Where a tapped hole's drill is and its thread.
+    record Tap { c: Array<Scalar>; t: Thread; }
+
+    fn num_of(t: Text) -> Scalar = match parse_number(t) { some(x) => x, none => 0.0 };
+
+    /// A point on the axis of the drill a feature's tool cuts: its first cylinder's foot, carried through the moves
+    /// and placements the tool went through; [] when the tool is turned some other way.
+    fn drill_point(tool: Text) -> Array<Scalar> {
+        const w = [x for x in split(tool, " ") if x != ""];
+        var maps: Array<Array<Scalar>> = [];
+        var at = 0;
+        var going = true;
+        for step in 0..len(w) {
+            if going && at < len(w) {
+                if w[at] == "move" && at + 3 < len(w) { maps = maps + [[1.0, 0.0, 0.0, num_of(w[at + 1]), 0.0, 1.0, 0.0, num_of(w[at + 2]), 0.0, 0.0, 1.0, num_of(w[at + 3])]]; at = at + 4; }
+                else if w[at] == "affine" && at + 12 < len(w) { maps = maps + [[num_of(w[at + k]) for k in 1..13]]; at = at + 13; }
+                else { going = false; }
+            }
+        }
+        const cyl = [k for k in at..len(w) if w[k] == "cylat" && k + 5 < len(w)];
+        const others = [k for k in at..len(w) if w[k] == "rotate" || w[k] == "mirror"];
+        var p = if len(cyl) > 0 { [num_of(w[cyl[0] + 3]), num_of(w[cyl[0] + 4]), num_of(w[cyl[0] + 5])] } else { [] };
+        for j in 0..len(maps) {
+            const m = maps[len(maps) - 1 - j];
+            if len(p) == 3 { p = [m[4 * r] * p[0] + m[4 * r + 1] * p[1] + m[4 * r + 2] * p[2] + m[4 * r + 3] for r in 0..3]; }
+        }
+        return if len(others) > 0 { [] } else { p };
+    }
+
+    fn taps_of(feats: Array<cad.Feat>) -> Array<Tap> {
+        var out: Array<Tap> = [];
+        for f in feats {
+            const parts = split(f.thread, "|");
+            const c = if f.thread != "" && f.tool != "" && len(parts) == 3 { drill_point(f.tool) } else { [] };
+            if len(c) == 3 {
+                const name = parts[0];
+                out = out + [Tap(c: c, t: Thread(name: name, pitch: num_of(parts[1]), major: num_of(slice(split(name, "x")[0], 1, len(split(name, "x")[0]))),
+                                                 tdepth: if parts[2] != "" { [num_of(parts[2])] } else { [] }))];
+            }
+        }
+        return out;
+    }
+
+    fn on_axis(c: Array<Scalar>, p: Array<Scalar>, axis: Array<Scalar>) -> Bool {
+        const w = sub(c, p);
+        const along = dot(w, axis);
+        return sqrt(max(0.0, dot(w, w) - along * along)) < 0.01;
+    }
+
+    /// The bores that are tapped holes marked with their thread: a callout covers every copy, so it is threaded
+    /// only when each copy is the same thread.
+    fn threads(rounds: Array<Round>, taps: Array<Tap>) -> Array<Round> {
+        var out: Array<Round> = [];
+        for rd in rounds {
+            const found = [[tp.t for tp in taps if on_axis(tp.c, p, rd.axis)] for p in rd.copies];
+            const all_same = len(taps) > 0 && rd.kind == "bore" && len(found) > 0 && all([len(h) > 0 for h in found])
+                && all([same_thread(h[0], found[0][0]) for h in found]);
+            out = out + [if all_same { Round(rd, thread: [found[0][0]]) } else { rd }];
+        }
+        return out;
+    }
+
+    /// A tapped hole's thread drawn from the side as ISO 6410 draws it: thin lines at its major diameter as deep
+    /// as the thread goes, dashed in the front and right views where the hole is hidden, solid in the section
+    /// where the cut runs through its axis.
+    fn thread_thin(rounds: Array<Round>, view: Text, at_y: Scalar) -> Array<Thin> {
+        var out: Array<Thin> = [];
+        for rd in rounds {
+            if len(rd.thread) > 0 && abs(rd.axis[0]) <= 1.0e-6 && abs(rd.axis[1]) <= 1.0e-6 {
+                const t = rd.thread[0];
+                const z1 = rd.at[2] + rd.hi;
+                const z0 = rd.at[2] + (if rd.thru || len(t.tdepth) == 0 { rd.lo } else { rd.hi - t.tdepth[0] });
+                for p in rd.copies {
+                    for side in [-1.0, 1.0] {
+                        if view == "front" || view == "right" {
+                            const off = if view == "front" { [side * t.major / 2.0, 0.0] } else { [0.0, side * t.major / 2.0] };
+                            out = out + [Thin(pts: [to_view(view, [p[0] + off[0], p[1] + off[1], z]) for z in [z0, z1]], dash: "1.2,0.8")];
+                        }
+                        else if abs(p[1] - at_y) < 1.0e-3 {
+                            out = out + [Thin(pts: [to_view("front", [p[0] + side * t.major / 2.0, p[1], z]) for z in [z0, z1]], dash: "")];
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    export fn analyse(file: Text, low: Array<Scalar>, high: Array<Scalar>, mesher: Text, folder: Text) -> Facts {
+        const fs = worker_groups(mesher, ["faces", file], "faces");
+        const groups = [g for g in fs.groups if len(g) > 0 && g[0] != 9.0];
+        const boxes = [g for g in fs.groups if len(g) == 7 && g[0] == 9.0];
+        const cyl_faces = [g for g in groups if g[0] == 1.0 && len(g) == 15];
+        const asked = probe(mesher, file, folder, [in_question(probe_point(g), 1.0e-7) for g in cyl_faces]);
+        var fillets: Array<Count> = [];
+        var cones: Array<Cone> = [];
+        var keys: Array<Text> = [];
+        var cyls: Array<Cyl> = [];
+        var k = 0;
+        for g in groups {
+            if g[0] == 2.0 { cones = cones + [cone_of(g)]; }
+            else if g[0] == 3.0 { fillets = counted(fillets, rounded(g[1], 3)); }
+            else if g[0] == 1.0 && len(g) == 15 {
+                const inside = k < len(asked.groups) && len(asked.groups[k]) > 0 && asked.groups[k][0] == 1.0;
+                k = k + 1;
+                const c = cyl_of(g, inside);
+                const at = [i for i in 0..len(keys) if keys[i] == c.key];
+                if len(at) == 0 { keys = keys + [c.key]; cyls = cyls + [c]; }
+                else { cyls = [if i == at[0] { Cyl(cyls[i], span: cyls[i].span + c.span, lo: min(cyls[i].lo, c.lo), hi: max(cyls[i].hi, c.hi)) } else { cyls[i] } for i in 0..len(cyls)]; }
+            }
+        }
+        var rounds: Array<Round> = [];
+        for c in cyls {
+            if c.span < two_pi * 0.98 { fillets = counted(fillets, rounded(c.r, 3)); }
+            else { rounds = rounds + [Round(kind: if c.inward { "bore" } else { "boss" }, d: 2.0 * c.r, axis: c.axis, at: c.foot, lo: c.lo, hi: c.hi, thru: false, count: 1,
+                                            copies: [], circle: [], cbore: [], csink: [], head: 0.0, head_end: 0, thread: [])]; }
+        }
+        const size = sub(high, low);
+        const reach = sqrt(dot(size, size)) + 1.0;
+        const thru = thru_flags(rounds, reach, file, mesher, folder);
+        const marked = [Round(rounds[i], thru: thru[i]) for i in 0..len(rounds)];
+        return if fs.code != "" { facts_fail(fs.code, fs.message) }
+            else if asked.code != "" { facts_fail(asked.code, asked.message) }
+            else if len(boxes) == 0 { facts_fail("CAD_OPERATION_FAILED", "the mesh worker gave no box for the part") }
+            else { Facts(rounds: merged(heads(marked, cones)), fillets: sorted_counts(fillets), box: [boxes[0][i] for i in 1..7], code: "", message: "") };
+    }
+
+    // ------------------------------------------------------------------ the sheet's primitives (blueprint.Sheet)
+
+    /// A sheet in mm (y down): what is drawn, the boxes taken (each [x0, y0, x1, y1], with whether it is a view's),
+    /// and whether the last dimension asked for found a lane.
+    export record Sheet { w: Scalar; h: Scalar; items: Array<so.Item>; taken: Array<Array<Scalar>>; views: Array<Bool>; ok: Bool; }
+
+    fn item(kind: Text, pts: Array<Array<Scalar>>, w: Scalar, dash: Text, closed: Bool) -> so.Item =
+        so.Item(kind: kind, pts: pts, w: w, dash: dash, closed: closed, rings: [], s: "", size: 0.0, anchor: "", rot: false, bold: false, mask: false, colour: "");
+
+    fn add(sh: Sheet, it: so.Item) -> Sheet = Sheet(sh, items: sh.items + [it]);
+
+    fn line(sh: Sheet, x1: Scalar, y1: Scalar, x2: Scalar, y2: Scalar, w: Scalar, dash: Text) -> Sheet = add(sh, item("line", [[x1, y1], [x2, y2]], w, dash, false));
+
+    fn poly(sh: Sheet, pts: Array<Array<Scalar>>, w: Scalar, dash: Text, closed: Bool) -> Sheet = add(sh, item("poly", pts, w, dash, closed));
+
+    fn hatch(sh: Sheet, rings: Array<Array<Array<Scalar>>>) -> Sheet = add(sh, so.Item(item("hatch", [], 0.0, "", false), rings: rings));
+
+    fn arrow(sh: Sheet, x: Scalar, y: Scalar, ux0: Scalar, uy0: Scalar, size: Scalar) -> Sheet {
+        const n0 = hypot(ux0, uy0);
+        const n = if n0 == 0.0 { 1.0 } else { n0 };
+        const ux = ux0 / n;
+        const uy = uy0 / n;
+        const bx = x - ux * size;
+        const by = y - uy * size;
+        return add(sh, item("fill", [[x, y], [bx - uy * size * 0.3, by + ux * size * 0.3], [bx + uy * size * 0.3, by - ux * size * 0.3]], 0.0, "", true));
+    }
+
+    fn text_box(x: Scalar, y: Scalar, s: Text, size: Scalar, anchor: Text, rot: Bool) -> Array<Scalar> {
+        const w = len(s) * size * char_w;
+        const h = size;
+        const x0 = if anchor == "middle" { x - w / 2.0 } else if anchor == "end" { x - w } else { x };
+        return if rot && anchor == "middle" { [x - h, y - w / 2.0, x + 0.4, y + w / 2.0] } else if rot { [x - h, y - w, x + 0.4, y] } else { [x0, y - h, x0 + w, y + 0.6] };
+    }
+
+    fn free_of(sh: Sheet, b: Array<Scalar>, pad: Scalar, inside_views: Bool) -> Bool {
+        const on = !(b[0] < margin + 1.0 || b[1] < margin + 1.0 || b[2] > sh.w - margin - 1.0 || b[3] > sh.h - margin - 1.0);
+        return on && all([b[2] + pad <= sh.taken[k][0] || sh.taken[k][2] <= b[0] - pad || b[3] + pad <= sh.taken[k][1] || sh.taken[k][3] <= b[1] - pad
+                          for k in 0..len(sh.taken) if !(inside_views && sh.views[k])]);
+    }
+
+    fn free(sh: Sheet, b: Array<Scalar>) -> Bool = free_of(sh, b, 0.6, false);
+
+    fn take(sh: Sheet, b: Array<Scalar>, view: Bool) -> Sheet = Sheet(sh, taken: sh.taken + [b], views: sh.views + [view]);
+
+    fn put_text(sh: Sheet, x: Scalar, y: Scalar, s: Text, size: Scalar, anchor: Text, rot: Bool, bold: Bool, mask: Bool, takes: Bool) -> Sheet {
+        const t = if takes { take(sh, text_box(x, y, s, size, anchor, rot), false) } else { sh };
+        return add(t, so.Item(kind: "text", pts: [[x, y]], w: 0.0, dash: "", closed: false, rings: [], s: s, size: size, anchor: anchor, rot: rot, bold: bold, mask: mask, colour: ""));
+    }
+
+    fn words(sh: Sheet, x: Scalar, y: Scalar, s: Text) -> Sheet = put_text(sh, x, y, s, text_em, "start", false, false, false, true);
+
+    // ------------------------------------------------------------------ the views (blueprint.Block)
+
+    record Thin { pts: Array<Array<Scalar>>; dash: Text; }
+
+    /// One view on the sheet: its lines in model mm (view coordinates) and where it lands.
+    record Block { name: Text; vis: Array<Array<Array<Scalar>>>; hid: Array<Array<Array<Scalar>>>; rings: Array<Array<Array<Scalar>>>; thin: Array<Thin>;
+                   lo: Array<Scalar>; hi: Array<Scalar>; s: Scalar; ox: Scalar; oy: Scalar; pad: Array<Scalar>; }
+
+    fn at(b: Block, u: Scalar, v: Scalar) -> Array<Scalar> = [b.ox + (u - b.lo[0]) * b.s, b.oy - (v - b.lo[1]) * b.s];
+    fn bw(b: Block) -> Scalar = (b.hi[0] - b.lo[0]) * b.s;
+    fn bh(b: Block) -> Scalar = (b.hi[1] - b.lo[1]) * b.s;
+
+    fn block(name: Text, l: drawing.Lines, rings: Array<Array<Array<Scalar>>>) -> Block =
+        Block(name: name, vis: l.visible, hid: l.hidden, rings: rings, thin: [], lo: [0.0, 0.0], hi: [0.0, 0.0], s: 1.0, ox: 0.0, oy: 0.0, pad: [0.0, 0.0, 0.0, 0.0]);
+
+    const chain = "3,0.8,0.6,0.8";
+
+    /// A ring in one order whichever way its face's wire runs: from its least point (rounded to 1e-6 mm), the way
+    /// whose second point is the lesser (blueprint.canonical_ring).
+    fn canonical_ring(ring: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(ring);
+        var best = 0;
+        for i in 1..n { if less_ints(pkey(ring[i]), pkey(ring[best])) { best = i; } }
+        const r = [ring[(best + i) % n] for i in 0..n];
+        return if less_ints(pkey(r[n - 1]), pkey(r[1])) { [r[0]] + [r[n - i] for i in 1..n] } else { r };
+    }
+
+    fn pkey(p: Array<Scalar>) -> Array<Int> = [round_int(p[0] * 1.0e6), round_int(p[1] * 1.0e6)];
+
+    fn round_int(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - f;
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    fn less_ints(a: Array<Int>, b: Array<Int>) -> Bool {
+        var r = 0;
+        for i in 0..min(len(a), len(b)) { if r == 0 && a[i] != b[i] { r = if a[i] < b[i] { -1 } else { 1 }; } }
+        return if r != 0 { r < 0 } else { len(a) < len(b) };
+    }
+
+    fn ring_key(r: Array<Array<Scalar>>) -> Array<Int> = pkey(r[0]) + pkey(r[1]) + [len(r)];
+
+    /// The section's rings in one order (blueprint.canonical_rings).
+    fn canonical_rings(rings: Array<Array<Array<Scalar>>>) -> Array<Array<Array<Scalar>>> {
+        var out: Array<Array<Array<Scalar>>> = [];
+        for r0 in rings {
+            const r = canonical_ring(r0);
+            out = [x for x in out if !less_ints(ring_key(r), ring_key(x))] + [r] + [x for x in out if less_ints(ring_key(r), ring_key(x))];
+        }
+        return out;
+    }
+
+    /// A strip of a bore lying in a view's plane: k 0 for one running up the view, 1 across it.
+    record Strip { ri: Int; p: Array<Scalar>; k: Int; a: Scalar; b: Scalar; c: Scalar; }
+
+    fn head_d(rd: Round) -> Scalar = if len(rd.cbore) > 0 { rd.cbore[0] } else if len(rd.csink) > 0 { rd.csink[0] } else { rd.d };
+
+    fn strips(rounds: Array<Round>, view: Text) -> Array<Strip> {
+        const ax = drawing.view_axes(view);
+        const right = [ax[3], ax[4], ax[5]];
+        var out: Array<Strip> = [];
+        for ri in 0..len(rounds) {
+            const rd = rounds[ri];
+            const al = abs(dot(rd.axis, right));
+            const k = if abs(al - 1.0) < 1.0e-6 { 1 } else if al < 1.0e-6 && !seen_as_circle(view, rd.axis) { 0 } else { -1 };
+            const w = max(rd.d, head_d(rd)) / 2.0;
+            if rd.kind == "bore" && k >= 0 { out = out + [Strip(ri: ri, p: p, k: k, a: to_view(view, p)[k] - w, b: to_view(view, p)[k] + w, c: to_view(view, p)[k]) for p in rd.copies]; }
+        }
+        return out;
+    }
+
+    fn centre_ends(rd: Round, p: Array<Scalar>, view: Text) -> Array<Array<Scalar>> =
+        [to_view(view, plus(p, times(t, rd.axis))) for t in [span_lo(rd) - 2.0, span_hi(rd) + 2.0]];
+
+    /// Every bore seen from its side gets a centre line along its axis (blueprint._centre_lines).
+    fn centre_lines(rounds: Array<Round>, view: Text) -> Array<Thin> {
+        const s = strips(rounds, view);
+        return [Thin(pts: centre_ends(rounds[x.ri], x.p, view), dash: chain) for x in s
+                if !any([o.k == x.k && x.a < o.b - 0.5 && o.a + 0.5 < x.b && abs(o.c - x.c) > 1.0e-3 for o in s])];
+    }
+
+    fn section_centres(rounds: Array<Round>, at_y: Scalar) -> Array<Thin> {
+        var out: Array<Thin> = [];
+        for rd in rounds {
+            if rd.kind == "bore" {
+                out = out + [Thin(pts: centre_ends(rd, p, "front"), dash: chain) for p in rd.copies if abs(rd.axis[1]) < 1.0e-6 && abs(p[1] - at_y) < 1.0e-3];
+            }
+        }
+        return out;
+    }
+
+    fn line_bounds(lines: Array<Array<Array<Scalar>>>) -> Array<Array<Scalar>> {
+        var lo = [1.0e300, 1.0e300];
+        var hi = [-1.0e300, -1.0e300];
+        for pl in lines { for p in pl { lo = [min(lo[0], p[0]), min(lo[1], p[1])]; hi = [max(hi[0], p[0]), max(hi[1], p[1])]; } }
+        return [lo, hi];
+    }
+
+    /// A straight-on view's extent from the part's exact box.
+    fn box_bounds(b: Block, view: Text, box: Array<Scalar>) -> Block {
+        var corners: Array<Array<Scalar>> = [];
+        for x in [box[0], box[3]] { for y in [box[1], box[4]] { for z in [box[2], box[5]] { corners = corners + [to_view(view, [x, y, z])]; } } }
+        const lh = line_bounds([corners]);
+        return Block(b, lo: lh[0], hi: lh[1]);
+    }
+
+    // ------------------------------------------------------------------ the section's walls and gaps
+
+    /// Where a vertical line at x is inside the cut faces: [z0, z1] from the bottom up (even-odd).
+    fn material_runs(rings: Array<Array<Array<Scalar>>>, x: Scalar) -> Array<Array<Scalar>> {
+        var zs: Array<Scalar> = [];
+        for ring in rings {
+            const n = len(ring);
+            for i in 0..n {
+                const p = ring[i];
+                const q = ring[(i + 1) % n];
+                if (p[0] <= x && x < q[0]) || (q[0] <= x && x < p[0]) { zs = zs + [p[1] + (x - p[0]) * (q[1] - p[1]) / (q[0] - p[0])]; }
+            }
+        }
+        const z = sorted_nums(zs);
+        return [[z[2 * i], z[2 * i + 1]] for i in 0..floor(len(z) / 2) if z[2 * i + 1] - z[2 * i] > 1.0e-6];
+    }
+
+    record Cand { x: Scalar; runs: Array<Array<Scalar>>; wall: Scalar; gap: Scalar; wide: Scalar; }
+
+    fn sig(c: Cand) -> Text = join([key_text(r[1] - r[0], 1) for r in c.runs] + [key_text(c.gap, 1), key_text(c.wide, 1)], ",");
+
+    /// Up to three places along the section to dimension across (blueprint.stations).
+    fn stations(rings: Array<Array<Array<Scalar>>>, xmin: Scalar, xmax: Scalar, spacing: Scalar) -> Array<Cand> {
+        var cands: Array<Cand> = [];
+        for k in 1..48 {
+            const x = xmin + (xmax - xmin) * k / 48;
+            const runs = material_runs(rings, x);
+            if len(runs) >= 2 {
+                const walls = [r[1] - r[0] for r in runs];
+                const gaps = [runs[i + 1][0] - runs[i][1] for i in 0..(len(runs) - 1)];
+                cands = cands + [Cand(x: x, runs: runs, wall: min_of(walls), gap: min_of(gaps), wide: max_of(gaps))];
+            }
+        }
+        var picks: Array<Cand> = [];
+        if len(cands) > 0 {
+            var a = cands[0];
+            var b = cands[0];
+            var c = cands[0];
+            for x in cands { if x.wall < a.wall { a = x; } if x.gap < b.gap { b = x; } if x.wide > c.wide { c = x; } }
+            picks = [a, b, c];
+        }
+        const gap = max((xmax - xmin) / 10.0, spacing);
+        var chosen: Array<Cand> = [];
+        for c in picks + cands {
+            if len(chosen) < 3 && all([abs(c.x - o.x) > gap && sig(c) != sig(o) for o in chosen]) { chosen = chosen + [c]; }
+        }
+        var out: Array<Cand> = [];
+        for c in chosen { out = [o for o in out if o.x < c.x] + [c] + [o for o in out if !(o.x < c.x)]; }
+        return out;
+    }
+
+    // ------------------------------------------------------------------ dimensions
+
+    /// A horizontal dimension between sheet x1 and x2 in the first free lane below (side 1) or above (side -1)
+    /// y_from (blueprint._hdim); ok says whether one was free.
+    fn hdim(sh0: Sheet, xa: Scalar, xb: Scalar, yf: Array<Scalar>, y_from: Scalar, side: Scalar, value: Scalar, lane0: Scalar) -> Sheet {
+        const x1 = min(xa, xb);
+        const x2 = max(xa, xb);
+        const label = fmt(value);
+        var y = 0.0;
+        var found = false;
+        for k in 0..12 {
+            const yk = y_from + side * (lane0 + lane * k);
+            if !found && free(sh0, text_box((x1 + x2) / 2.0, yk - 1.0, label, text_em, "middle", false)) && free(sh0, [x1 - 0.5, yk - 0.4, x2 + 0.5, yk + 0.4]) { y = yk; found = true; }
+        }
+        var sh = sh0;
+        if found {
+            sh = line(sh, x1, yf[0] + side * 1.0, x1, y + side * 1.5, 0.13, "");
+            sh = line(sh, x2, yf[1] + side * 1.0, x2, y + side * 1.5, 0.13, "");
+            sh = line(sh, x1, y, x2, y, 0.18, "");
+            if x2 - x1 > 6.0 { sh = arrow(arrow(sh, x1, y, -1.0, 0.0, 2.2), x2, y, 1.0, 0.0, 2.2); }
+            else { sh = line(line(arrow(arrow(sh, x1, y, 1.0, 0.0, 2.2), x2, y, -1.0, 0.0, 2.2), x1 - 4.0, y, x1, y, 0.18, ""), x2, y, x2 + 4.0, y, 0.18, ""); }
+            sh = put_text(sh, (x1 + x2) / 2.0, y - 1.0, label, text_em, "middle", false, false, false, true);
+            sh = take(sh, [x1 - 0.5, y - 0.4, x2 + 0.5, y + 0.4], false);
+        }
+        return Sheet(sh, ok: found);
+    }
+
+    /// A vertical dimension between sheet y1 and y2, in the first free lane left (side -1) or right (1).
+    fn vdim(sh0: Sheet, ya: Scalar, yb: Scalar, xf0: Array<Scalar>, x_from: Scalar, side: Scalar, value: Scalar, lane0: Scalar) -> Sheet {
+        const swap = yb < ya;
+        const y1 = if swap { yb } else { ya };
+        const y2 = if swap { ya } else { yb };
+        const xf = if swap { [xf0[1], xf0[0]] } else { xf0 };
+        const label = fmt(value);
+        var x = 0.0;
+        var found = false;
+        for k in 0..12 {
+            const xk = x_from + side * (lane0 + lane * k);
+            if !found && free(sh0, text_box(xk - 1.0, (y1 + y2) / 2.0, label, text_em, "middle", true)) && free(sh0, [xk - 0.4, y1 - 0.5, xk + 0.4, y2 + 0.5]) { x = xk; found = true; }
+        }
+        var sh = sh0;
+        if found {
+            sh = line(sh, xf[0] + side * 1.0, y1, x + side * 1.5, y1, 0.13, "");
+            sh = line(sh, xf[1] + side * 1.0, y2, x + side * 1.5, y2, 0.13, "");
+            sh = line(sh, x, y1, x, y2, 0.18, "");
+            if y2 - y1 > 6.0 { sh = arrow(arrow(sh, x, y1, 0.0, -1.0, 2.2), x, y2, 0.0, 1.0, 2.2); }
+            else { sh = line(line(arrow(arrow(sh, x, y1, 0.0, 1.0, 2.2), x, y2, 0.0, -1.0, 2.2), x, y1 - 4.0, x, y1, 0.18, ""), x, y2, x, y2 + 4.0, 0.18, ""); }
+            sh = put_text(sh, x - 1.0, (y1 + y2) / 2.0, label, text_em, "middle", true, false, false, true);
+            sh = take(sh, [x - 0.4, y1 - 0.5, x + 0.4, y2 + 0.5], false);
+        }
+        return Sheet(sh, ok: found);
+    }
+
+    // ------------------------------------------------------------------ a part's blueprint
+
+    /// What a blueprint says of itself: its callouts ([label, view]), walls ([x, 1 wall / 0 gap, size]) and
+    /// overall size.
+    export record Drawn { sheet: Sheet; scale: Array<Int>; size: Text; callouts: Array<Array<Text>>; walls: Array<Array<Scalar>>; overall: Array<Scalar>; fillets: Array<Count>; code: Text; message: Text; }
+
+    record Spec { name: Text; title: Text; material: Text; general: Scalar; facts: Facts; scale: Array<Int>; size: Text; }
+
+    fn view_block(views: Array<Block>, name: Text) -> Block = [b for b in views if b.name == name][0];
+
+    fn frame(sh: Sheet) -> Sheet = poly(sh, [[margin, margin], [sh.w - margin, margin], [sh.w - margin, sh.h - margin], [margin, sh.h - margin]], 0.5, "", true);
+
+    fn draw_view(sh0: Sheet, b: Block) -> Sheet {
+        var sh = if b.name == "section" { hatch(sh0, [[at(b, p[0], p[1]) for p in ring] for ring in b.rings]) } else { sh0 };
+        for pl in b.hid { sh = poly(sh, [at(b, p[0], p[1]) for p in pl], 0.18, "1.2,0.8", false); }
+        for pl in b.vis { sh = poly(sh, [at(b, p[0], p[1]) for p in pl], 0.35, "", false); }
+        for t in b.thin { sh = poly(sh, [at(b, p[0], p[1]) for p in t.pts], 0.18, t.dash, false); }
+        const label = if b.name == "section" { "SECTION A-A" } else if b.name == "iso" { "ISOMETRIC" } else if b.name == "front" { "FRONT" } else if b.name == "top" { "TOP" } else { "RIGHT" };
+        const y = if b.name == "iso" { b.oy + 6.0 } else { b.oy + b.pad[1] + 1.0 };
+        sh = put_text(sh, b.ox + bw(b) / 2.0, y, label, 4.0, "middle", false, true, false, true);
+        return take(sh, [b.ox - 0.5, b.oy - bh(b) - 0.5, b.ox + bw(b) + 0.5, b.oy + 0.5], true);
+    }
+
+    fn cut_line(sh0: Sheet, t: Block, box: Array<Scalar>) -> Sheet {
+        const y = at(t, 0.0, (box[1] + box[4]) / 2.0)[1];
+        const xa = t.ox - 6.0;
+        const xb = t.ox + bw(t) + 6.0;
+        var sh = line(sh0, xa, y, xb, y, 0.25, "6,1.5,1,1.5");
+        for x in [xa, xb] {
+            sh = arrow(line(sh, x, y, x, y - 5.0, 0.5, ""), x, y - 7.0, 0.0, -1.0, 2.2);
+            sh = take(put_text(sh, x, y - 8.5, "A", 4.4, "middle", false, true, false, true), [x - 1.0, y - 7.0, x + 1.0, y], false);
+        }
+        return take(take(sh, [xa - 2.5, y - 13.0, t.ox, y + 0.5], false), [t.ox + bw(t), y - 13.0, xb + 2.5, y + 0.5], false);
+    }
+
+    fn overall(sh0: Sheet, f: Block, t: Block, box: Array<Scalar>) -> Sheet {
+        const sh1 = hdim(sh0, f.ox, f.ox + bw(f), [f.oy, f.oy], f.oy, 1.0, box[3] - box[0], first_lane);
+        const sh2 = vdim(sh1, f.oy, f.oy - bh(f), [f.ox, f.ox], f.ox, -1.0, box[5] - box[2], first_lane);
+        return vdim(sh2, t.oy, t.oy - bh(t), [t.ox, t.ox], t.ox, -1.0, box[4] - box[1], first_lane);
+    }
+
+    fn seg_dist(seg: Array<Scalar>, p: Array<Scalar>) -> Scalar {
+        const dx = seg[2] - seg[0];
+        const dy = seg[3] - seg[1];
+        const l = dx * dx + dy * dy;
+        const t = if l == 0.0 { 0.0 } else { max(0.0, min(1.0, ((p[0] - seg[0]) * dx + (p[1] - seg[1]) * dy) / l)) };
+        return hypot(p[0] - (seg[0] + t * dx), p[1] - (seg[1] + t * dy));
+    }
+
+    fn side_of(p: Array<Scalar>, q: Array<Scalar>, r: Array<Scalar>) -> Scalar = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+
+    fn crosses(a: Array<Scalar>, b: Array<Scalar>) -> Bool {
+        const p1 = [a[0], a[1]];
+        const p2 = [a[2], a[3]];
+        const p3 = [b[0], b[1]];
+        const p4 = [b[2], b[3]];
+        return side_of(p3, p4, p1) * side_of(p3, p4, p2) < -1.0e-9 && side_of(p1, p2, p3) * side_of(p1, p2, p4) < -1.0e-9;
+    }
+
+    /// A hole's circle on the sheet: centre, radius, and which hole and copy it is.
+    record Ring { x: Scalar; y: Scalar; r: Scalar; ri: Int; k: Int; }
+
+    fn leader(cx: Scalar, cy: Scalar, r: Scalar, tx: Scalar, ty: Scalar) -> Array<Scalar> {
+        const ang = atan2((ty - 1.0) - cy, (tx - 1.0) - cx);
+        return [cx + r * cos(ang), cy + r * sin(ang), tx - 1.0, ty - 1.0];
+    }
+
+    fn rows_box(rows: Array<Text>, tx: Scalar, ty: Scalar) -> Array<Scalar> {
+        const boxes = [text_box(tx + 1.0, ty + callout_row * i, rows[i], text_em, "start", false) for i in 0..len(rows)];
+        return [min_of([b[0] for b in boxes]), boxes[0][1], max_of([b[2] for b in boxes]), boxes[len(boxes) - 1][3]];
+    }
+
+    record Called { sheet: Sheet; callouts: Array<Array<Text>>; }
+
+    fn copy_at(b: Block, v: Text, p: Array<Scalar>) -> Array<Scalar> = at(b, to_view(v, p)[0], to_view(v, p)[1]);
+
+    /// Each bore and boss: a callout on a leader in the view where it is a circle, and its centre located from the
+    /// view's left and bottom edges (blueprint._rounds).
+    fn rounds_on(sh0: Sheet, views: Array<Block>, rounds: Array<Round>) -> Called {
+        var sh = sh0;
+        var callouts: Array<Array<Text>> = [];
+        var placed: Array<Text> = [];
+        var circles: Array<Ring> = [];
+        for ri in 0..len(rounds) {
+            const v = circle_view(rounds[ri].axis);
+            if v != "" {
+                const b = view_block(views, v);
+                circles = circles + [Ring(x: copy_at(b, v, rounds[ri].copies[k])[0], y: copy_at(b, v, rounds[ri].copies[k])[1], r: rounds[ri].d / 2.0 * b.s, ri: ri, k: k) for k in 0..len(rounds[ri].copies)];
+            }
+        }
+        var leaders: Array<Array<Scalar>> = [];
+        for ri in 0..len(rounds) {
+            const rd = rounds[ri];
+            const v = circle_view(rd.axis);
+            if v == "" { callouts = callouts + [[label_of(rd) + " (oblique)", ""]]; }
+            else {
+                const b = view_block(views, v);
+                const c0 = to_view(v, rd.at);
+                const r = rd.d / 2.0 * b.s;
+                for p in rd.copies {
+                    const pp = copy_at(b, v, p);
+                    if len(rd.thread) > 0 {
+                        const rt = rd.thread[0].major / 2.0 * b.s;
+                        sh = poly(sh, [[pp[0] + rt * cos((1.0 * (10 + 5 * a)) * (3.141592653589793 / 180.0) * 1 rad), pp[1] + rt * sin((1.0 * (10 + 5 * a)) * (3.141592653589793 / 180.0) * 1 rad)] for a in 0..55], 0.13, "", false);
+                    }
+                    sh = line(line(sh, pp[0] - r - 1.5, pp[1], pp[0] + r + 1.5, pp[1], 0.13, chain), pp[0], pp[1] - r - 1.5, pp[0], pp[1] + r + 1.5, 0.13, chain);
+                }
+                const l = if len(rd.circle) > 0 { to_view(v, [rd.circle[0], rd.circle[1], rd.circle[2]]) } else { c0 };
+                if len(rd.circle) > 0 {
+                    const bc = at(b, l[0], l[1]);
+                    const rb = rd.circle[3] / 2.0 * b.s;
+                    sh = poly(sh, [[bc[0] + rb * cos(t * 3.141592653589793 / 36.0 * 1 rad), bc[1] + rb * sin(t * 3.141592653589793 / 36.0 * 1 rad)] for t in 0..73], 0.13, chain, false);
+                }
+                const lp = at(b, l[0], l[1]);
+                const hk = v + "|h|" + key_text(l[0] - b.lo[0], 2);
+                if lp[0] - b.ox > 0.5 && !any([x == hk for x in placed]) {
+                    placed = placed + [hk];
+                    sh = hdim(sh, b.ox, lp[0], [b.oy, lp[1] + r], b.oy, 1.0, l[0] - b.lo[0], first_lane);
+                }
+                const vk = v + "|v|" + key_text(l[1] - b.lo[1], 2);
+                if b.oy - lp[1] > 0.5 && !any([x == vk for x in placed]) {
+                    placed = placed + [vk];
+                    sh = vdim(sh, b.oy, lp[1], [b.ox, lp[0] - r], b.ox, -1.0, l[1] - b.lo[1], first_lane);
+                }
+                const label = label_of(rd);
+                const rows = lines_of(rd);
+                var start = 0;
+                for k in 1..len(rd.copies) {
+                    const a = copy_at(b, v, rd.copies[k]);
+                    const s = copy_at(b, v, rd.copies[start]);
+                    const ka = rounded(a[0], 3);
+                    const ks = rounded(s[0], 3);
+                    if ka > ks || (ka == ks && 0.0 - a[1] > 0.0 - s[1]) { start = k; }
+                }
+                const cp = copy_at(b, v, rd.copies[start]);
+                const cx = cp[0];
+                const cy = cp[1];
+                const ey = cy - r * sin(3.141592653589793 / 4.0 * 1 rad);
+                const tx = b.ox + bw(b) + 6.0;
+                var first = 0.0;
+                var has_first = false;
+                var ty = 0.0;
+                var found = false;
+                for k in 0..40 {
+                    for t in [ey - 2.0 - 5.0 * k, ey - 2.0 + 5.0 * k] {
+                        if !found {
+                            const box = rows_box(rows, tx, t);
+                            if free(sh, [box[0], box[1] - 2.0, box[2], box[3] + 2.0]) {
+                                if !has_first { first = t; has_first = true; }
+                                const seg = leader(cx, cy, r, tx, t);
+                                const clean = !any([!(o.ri == ri && o.k == start) && seg_dist(seg, [o.x, o.y]) < o.r + 1.5 for o in circles]) && !any([crosses(seg, o) for o in leaders]);
+                                if clean { ty = t; found = true; }
+                            }
+                        }
+                    }
+                }
+                if !found && !has_first { callouts = callouts + [[label, v]]; }
+                else {
+                    const y = if found { ty } else { first };
+                    const seg = leader(cx, cy, r, tx, y);
+                    leaders = leaders + [seg];
+                    sh = line(line(sh, seg[0], seg[1], tx - 1.0, y - 1.0, 0.18, ""), tx - 1.0, y - 1.0, tx + 0.5, y - 1.0, 0.18, "");
+                    sh = arrow(sh, seg[0], seg[1], seg[0] - (tx - 1.0), seg[1] - (y - 1.0), 2.0);
+                    for i in 0..len(rows) { sh = words(sh, tx + 1.0, y + callout_row * i, rows[i]); }
+                    callouts = callouts + [[label, v]];
+                }
+            }
+        }
+        return Called(sheet: sh, callouts: callouts);
+    }
+
+    record Walled { sheet: Sheet; walls: Array<Array<Scalar>>; }
+
+    fn sorted_set(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in sorted_nums(xs) { if len(out) == 0 || out[len(out) - 1] != x { out = out + [x]; } }
+        return out;
+    }
+
+    fn label_at(sh: Sheet, xs: Array<Scalar>, sx: Scalar, ty: Scalar, label: Text, mask: Bool) -> Sheet {
+        var out = sh;
+        var done = false;
+        for dx in xs {
+            if !done && free_of(sh, text_box(sx + dx, ty, label, 3.1, "start", false), 0.2, true) {
+                out = put_text(sh, sx + dx, ty, label, 3.1, "start", false, false, mask, true);
+                done = true;
+            }
+        }
+        return out;
+    }
+
+    /// Across the section at each station: every wall and every gap, as chained vertical dimensions (blueprint._walls).
+    fn walls_on(sh0: Sheet, s: Block, st: Array<Cand>) -> Walled {
+        var sh = sh0;
+        var walls: Array<Array<Scalar>> = [];
+        for c in st {
+            const sx = at(s, c.x, 0.0)[0];
+            var zs: Array<Scalar> = [];
+            for r in c.runs { zs = zs + r; }
+            const edges = sorted_set(zs);
+            for k in 0..(len(edges) - 1) {
+                const z0 = edges[k];
+                const z1 = edges[k + 1];
+                const is_wall = any([r[0] - 1.0e-6 <= z0 && z1 <= r[1] + 1.0e-6 for r in c.runs]);
+                const y0 = at(s, c.x, z0)[1];
+                const y1 = at(s, c.x, z1)[1];
+                const label = fmt(z1 - z0);
+                sh = take(line(sh, sx, y0, sx, y1, 0.18, ""), [sx - 0.3, y1, sx + 0.3, y0], false);
+                const tw = len(label) * 3.1 * char_w;
+                if is_wall && abs(y1 - y0) < 8.0 && (k == 0 || k == len(edges) - 2) {
+                    const out = if k == 0 { 1.0 } else { -1.0 };
+                    const tip = if k == 0 { y0 } else { y1 };
+                    const far = if k == 0 { y1 } else { y0 };
+                    sh = line(arrow(arrow(sh, sx, far, 0.0, out, 2.2), sx, tip, 0.0, 0.0 - out, 2.2), sx, tip, sx, tip + out * 6.0, 0.18, "");
+                    sh = label_at(sh, [1.0, -1.0 - tw], sx, tip + out * 5.5 + (if out > 0.0 { 2.5 } else { 0.0 }), label, true);
+                } else {
+                    if abs(y1 - y0) > 5.0 { sh = arrow(arrow(sh, sx, y0, 0.0, 1.0, 2.2), sx, y1, 0.0, -1.0, 2.2); }
+                    sh = label_at(sh, [1.2, -1.2 - tw, 3.5, -3.5 - tw], sx, (y0 + y1) / 2.0 + 1.0, label, !is_wall);
+                }
+                walls = walls + [[rounded(c.x, 2), if is_wall { 1.0 } else { 0.0 }, z1 - z0]];
+            }
+        }
+        return Walled(sheet: sh, walls: walls);
+    }
+
+    fn upper_view(v: Text) -> Text = if v == "front" { "FRONT" } else if v == "top" { "TOP" } else if v == "right" { "RIGHT" } else { "OBLIQUE" };
+
+    /// The bore and boss table and the notes, bottom left (blueprint._tables).
+    fn tables(sh0: Sheet, callouts: Array<Array<Text>>, fillets: Array<Count>, general: Scalar) -> Sheet {
+        const rows = [["CALLOUT", "SEEN IN"]] + [[c[0], upper_view(c[1])] for c in callouts];
+        const notes0 = ["NOTES", "1. ALL DIMENSIONS IN MM. THIRD-ANGLE PROJECTION."]
+            + (if len(fillets) > 0 { ["2. RADII: " + join(["R" + fmt(f.r) + " (" + text(f.n) + ")" for f in fillets], ", ") + "."] } else { [] });
+        const g = if general != 0.0 { "±" + fmt(general * 1000.0) } else { "±0.2" };
+        const notes = notes0 + [text(len(notes0)) + ". UNTOLERANCED DIMENSIONS " + g + "."];
+        const y = sh0.h - margin - 4.0 - 5.2 * (len(rows) + len(notes));
+        const x = margin + 4.0;
+        const col = max_of([0.0 + len(r[0]) for r in rows]) * 3.2 * char_w + 6.0;
+        var sh = sh0;
+        for i in 0..len(rows) {
+            sh = put_text(sh, x, y + 5.2 * i, rows[i][0], 3.2, "start", false, i == 0, false, true);
+            sh = put_text(sh, x + col, y + 5.2 * i, rows[i][1], 3.2, "start", false, i == 0, false, true);
+        }
+        const y2 = y + 5.2 * len(rows) + 2.0;
+        for i in 0..len(notes) { sh = put_text(sh, x, y2 + 5.2 * i, notes[i], 3.2, "start", false, i == 0, false, true); }
+        return sh;
+    }
+
+    fn title_block(sh0: Sheet, spec: Spec, a: Int, c: Int, size: Text) -> Sheet {
+        const keys = ["TITLE", "PART", "MATERIAL", "SCALE", "SHEET", "UNITS", "DRAWN"];
+        const vals = [spec.title, spec.name, if spec.material != "" { spec.material } else { "as specified" }, text(a) + ":" + text(c), size, "mm", "Veyra, from the model"];
+        const x0 = sh0.w - margin - 110.0;
+        const y0 = sh0.h - margin - 34.0;
+        var sh = take(poly(sh0, [[x0, y0], [sh0.w - margin, y0], [sh0.w - margin, sh0.h - margin], [x0, sh0.h - margin]], 0.35, "", true), [x0, y0, sh0.w - margin, sh0.h - margin], false);
+        for i in 0..len(keys) {
+            const yy = y0 + 4.8 + 4.4 * i;
+            sh = put_text(put_text(sh, x0 + 2.0, yy, keys[i], 3.0, "start", false, true, false, false), x0 + 26.0, yy, vals[i], 3.2, "start", false, false, false, false);
+        }
+        return sh;
+    }
+
+    fn gcd(a: Int, b: Int) -> Int {
+        var x = a;
+        var y = b;
+        for _ in 0..64 { if y != 0 { const t = x % y; x = y; y = t; } }
+        return x;
+    }
+
+    /// The parts of a polyline inside a circle, as polylines (blueprint._inside_circle).
+    fn inside_circle(pts: Array<Array<Scalar>>, c: Array<Scalar>, r: Scalar) -> Array<Array<Array<Scalar>>> {
+        var runs: Array<Array<Array<Scalar>>> = [];
+        var cur: Array<Array<Scalar>> = [];
+        for i in 0..(len(pts) - 1) {
+            const p = pts[i];
+            const q = pts[i + 1];
+            const dx = q[0] - p[0];
+            const dy = q[1] - p[1];
+            const fx = p[0] - c[0];
+            const fy = p[1] - c[1];
+            const qa = dx * dx + dy * dy;
+            const qb = 2.0 * (fx * dx + fy * dy);
+            const qc = fx * fx + fy * fy - r * r;
+            const disc = qb * qb - 4.0 * qa * qc;
+            const roots = if qa == 0.0 || disc < 0.0 { [] } else { sorted_nums([t for t in [(0.0 - qb - sqrt(disc)) / (2.0 * qa), (0.0 - qb + sqrt(disc)) / (2.0 * qa)] if 0.0 < t && t < 1.0]) };
+            const cuts = [0.0] + roots + [1.0];
+            for j in 0..(len(cuts) - 1) {
+                const a = cuts[j];
+                const b = cuts[j + 1];
+                const mx = p[0] + dx * (a + b) / 2.0;
+                const my = p[1] + dy * (a + b) / 2.0;
+                const pa = [p[0] + dx * a, p[1] + dy * a];
+                const pb = [p[0] + dx * b, p[1] + dy * b];
+                if (mx - c[0]) * (mx - c[0]) + (my - c[1]) * (my - c[1]) <= r * r {
+                    if len(cur) == 0 { cur = [pa]; }
+                    cur = cur + [pb];
+                } else if len(cur) > 0 { runs = runs + [cur]; cur = []; }
+            }
+        }
+        if len(cur) > 0 { runs = runs + [cur]; }
+        return [x for x in runs if len(x) >= 2];
+    }
+
+    fn crossings(lines: Array<Array<Array<Scalar>>>, box: Array<Scalar>) -> Int {
+        var n = 0;
+        for pts in lines {
+            for i in 0..(len(pts) - 1) {
+                const a = pts[i];
+                const b = pts[i + 1];
+                const steps = max(1, trunc(hypot(b[0] - a[0], b[1] - a[1]) / 0.3));
+                if any([box[0] - 0.4 <= a[0] + (b[0] - a[0]) * j / steps && a[0] + (b[0] - a[0]) * j / steps <= box[2] + 0.4
+                        && box[1] - 0.4 <= a[1] + (b[1] - a[1]) * j / steps && a[1] + (b[1] - a[1]) * j / steps <= box[3] + 0.4 for j in 0..(steps + 1)]) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    fn circle_pts(x: Scalar, y: Scalar, r: Scalar, n: Int, k: Int) -> Array<Array<Scalar>> =
+        [[x + r * cos(t * 3.141592653589793 / n * 1 rad), y + r * sin(t * 3.141592653589793 / n * 1 rad)] for t in 0..k];
+
+    /// Detail B: the smallest bore drawn under 6 mm across, again at 2, 5 or 10 times the scale (blueprint._detail).
+    fn detail(sh0: Sheet, views: Array<Block>, rounds: Array<Round>, a: Int, c: Int) -> Sheet {
+        var best = -1;
+        var bv = "";
+        for i in 0..len(rounds) {
+            const v = circle_view(rounds[i].axis);
+            if rounds[i].kind == "bore" && v != "" && rounds[i].d * view_block(views, v).s < 6.0 && (best < 0 || rounds[i].d < rounds[best].d) { best = i; bv = v; }
+        }
+        return if best < 0 { sh0 } else { detail_of(sh0, view_block(views, bv), bv, rounds[best], a, c) };
+    }
+
+    fn detail_of(sh0: Sheet, b: Block, v: Text, rd: Round, a: Int, c: Int) -> Sheet {
+        const cc = at(b, to_view(v, rd.at)[0], to_view(v, rd.at)[1]);
+        const cx = cc[0];
+        const cy = cc[1];
+        const r = max(max(1.6 * rd.d * b.s, 0.65 * head_d(rd) * b.s), 4.0);
+        const tw = len("⌀" + fmt(rd.d)) * text_em * char_w;
+        const ks = [f for f in [2, 5, 10] if 2.0 * r * f >= 28.0 && rd.d * b.s * f >= tw + 6.0];
+        const k = if len(ks) > 0 { ks[0] } else { 10 };
+        const big_r = r * k;
+        const side = 2.0 * big_r + 4.0;
+        var spot: Array<Scalar> = [];
+        for i in 0..trunc((sh0.h - 2.0 * margin) / 4.0) {
+            const y = margin + 6.0 + 4.0 * i;
+            for j in 0..trunc((sh0.w - 2.0 * margin) / 4.0) {
+                const x = sh0.w - margin - 6.0 - side - 4.0 * j;
+                if len(spot) == 0 && free_of(sh0, [x, y, x + side, y + side + 8.0], 2.0, false) { spot = [x + side / 2.0, y + side / 2.0]; }
+            }
+        }
+        return if len(spot) == 0 { sh0 } else { detail_at(sh0, b, rd, cx, cy, r, k, spot, a, c) };
+    }
+
+    fn detail_at(sh0: Sheet, b: Block, rd: Round, cx: Scalar, cy: Scalar, r: Scalar, k: Int, spot: Array<Scalar>, a: Int, c: Int) -> Sheet {
+        const dx = spot[0];
+        const dy = spot[1];
+        const big_r = r * k;
+        const g = gcd(a * k, c);
+        const label = "DETAIL B (" + text(floor((a * k) / g)) + ":" + text(floor(c / g)) + ")";
+        var sh = poly(sh0, circle_pts(cx, cy, r, 24, 49), 0.25, chain, false);
+        const lines = [[at(b, p[0], p[1]) for p in pl] for pl in b.vis + b.hid];
+        const spots = [[cx + (r + 3.5) * cos(an * 1 deg) - 1.5, cy - (r + 3.5) * sin(an * 1 deg) + 1.5] for an in [135.0, 45.0, 225.0, 315.0, 90.0, 270.0, 180.0, 0.0]];
+        const clear0 = [p for p in spots if free_of(sh, text_box(p[0], p[1], "B", 4.4, "start", false), 0.3, true)];
+        const clear = if len(clear0) > 0 { clear0 } else { spots };
+        var pick = clear[0];
+        var fewest = crossings(lines, text_box(pick[0], pick[1], "B", 4.4, "start", false));
+        for p in clear {
+            const n = crossings(lines, text_box(p[0], p[1], "B", 4.4, "start", false));
+            if n < fewest { pick = p; fewest = n; }
+        }
+        sh = put_text(sh, pick[0], pick[1], "B", 4.4, "start", false, true, false, true);
+        for pl in b.hid { for run in inside_circle([at(b, p[0], p[1]) for p in pl], [cx, cy], r) { sh = poly(sh, [[dx + (p[0] - cx) * k, dy + (p[1] - cy) * k] for p in run], 0.18, "1.2,0.8", false); } }
+        for pl in b.vis { for run in inside_circle([at(b, p[0], p[1]) for p in pl], [cx, cy], r) { sh = poly(sh, [[dx + (p[0] - cx) * k, dy + (p[1] - cy) * k] for p in run], 0.35, "", false); } }
+        sh = poly(sh, circle_pts(dx, dy, big_r, 36, 73), 0.35, "", false);
+        sh = put_text(sh, dx, dy + big_r + 6.0, label, 4.0, "middle", false, true, false, true);
+        const rb = rd.d / 2.0 * b.s * k;
+        sh = arrow(arrow(line(sh, dx - rb, dy, dx + rb, dy, 0.18, ""), dx - rb, dy, -1.0, 0.0, 2.2), dx + rb, dy, 1.0, 0.0, 2.2);
+        sh = put_text(sh, dx, dy - 1.5, "⌀" + fmt(rd.d), 3.5, "middle", false, false, true, false);
+        return take(sh, [dx - big_r - 2.0, dy - big_r - 2.0, dx + big_r + 2.0, dy + big_r + 8.0], false);
+    }
+
+    // ------------------------------------------------------------------ laying out the sheet (blueprint._build, _lay)
+
+    fn with_pad(b: Block, s: Scalar, pad: Array<Scalar>) -> Block = Block(b, s: s, pad: pad);
+
+    fn sheet_wh(size: Text) -> Array<Scalar> = if size == "A4" { [297.0, 210.0] } else if size == "A3" { [420.0, 297.0] } else { [594.0, 420.0] };
+
+    record Laid { drawn: Drawn; fits: Bool; }
+
+    fn count_circles(rounds: Array<Round>, v: Text) -> Int = len([r for r in rounds if circle_view(r.axis) == v]);
+
+    fn callout_width(rounds: Array<Round>, v: Text) -> Scalar {
+        var w = 4.0;
+        for rd in rounds {
+            if circle_view(rd.axis) == v && v != "" { w = max(w, max_of([0.0 + len(t) for t in lines_of(rd)]) * text_em * char_w + 10.0); }
+        }
+        return w;
+    }
+
+    fn lay(blocks: Array<Block>, spec: Spec, a: Int, c: Int, size: Text) -> Laid {
+        const s = a / c;
+        const wh = sheet_wh(size);
+        const w = wh[0];
+        const h = wh[1];
+        const rounds = spec.facts.rounds;
+        const nh_f = 1 + count_circles(rounds, "front");
+        const nh_t = count_circles(rounds, "top");
+        const nh_r = 1 + count_circles(rounds, "right");
+        const nv_f = 1 + count_circles(rounds, "front");
+        const nv_t = 1 + count_circles(rounds, "top");
+        const nv_r = count_circles(rounds, "right");
+        const s0 = view_block(blocks, "section");
+        const st = stations(s0.rings, s0.lo[0], s0.hi[0], 16.0 / s);
+        const f = with_pad(view_block(blocks, "front"), s, [first_lane + lane * nv_f + 4.0, first_lane + lane * nh_f + 4.0, callout_width(rounds, "front"), 8.0]);
+        const t = with_pad(view_block(blocks, "top"), s, [first_lane + lane * nv_t + 4.0, first_lane + lane * nh_t + 4.0, callout_width(rounds, "top"), 8.0]);
+        const r = with_pad(view_block(blocks, "right"), s, [first_lane + lane * nv_r + 4.0, first_lane + lane * nh_r + 4.0, callout_width(rounds, "right"), 8.0]);
+        const sc = with_pad(s0, s, [first_lane + 4.0, first_lane + 4.0, 4.0, 8.0]);
+        const iso = with_pad(view_block(blocks, "iso"), s * 0.8, [4.0, 8.0, 4.0, 4.0]);
+        const table_h = 8.0 + 5.2 * (len(rounds) + 6);
+        const bottom_room = max(36.0, table_h) + 4.0;
+        const col1 = max(f.pad[0] + bw(f) + f.pad[2], t.pad[0] + bw(t) + t.pad[2]);
+        const col2 = r.pad[0] + bw(r) + r.pad[2];
+        const col3 = sc.pad[0] + bw(sc) + sc.pad[2];
+        const row_lo = max(max(f.pad[3] + bh(f) + f.pad[1], r.pad[3] + bh(r) + r.pad[1]), sc.pad[3] + bh(sc) + sc.pad[1]);
+        const row_hi = max(t.pad[3] + bh(t) + t.pad[1], iso.pad[3] + bh(iso) + iso.pad[1] + 6.0);
+        const fits = !(col1 + col2 + col3 > w - 2.0 * margin - 4.0 || row_lo + row_hi > h - 2.0 * margin - bottom_room - 4.0) && !(iso.pad[0] + bw(iso) + iso.pad[2] > col2 + col3);
+        const empty = Sheet(w: w, h: h, items: [], taken: [], views: [], ok: true);
+        const unfit = Drawn(sheet: empty, scale: [a, c], size: size, callouts: [], walls: [], overall: [], fillets: [], code: "", message: "");
+        return if !fits { Laid(drawn: unfit, fits: false) } else { placed(spec, f, t, r, sc, iso, st, a, c, size, w, h, col1, col2, col3, row_lo, row_hi, bottom_room) };
+    }
+
+    fn placed(spec: Spec, f0: Block, t0: Block, r0: Block, s0: Block, i0: Block, st: Array<Cand>, a: Int, c: Int, size: Text, w: Scalar, h: Scalar,
+              col1: Scalar, col2: Scalar, col3: Scalar, row_lo: Scalar, row_hi: Scalar, bottom_room: Scalar) -> Laid {
+        const s = a / c;
+        const x1 = margin + 2.0 + (w - 2.0 * margin - 4.0 - (col1 + col2 + col3)) / 2.0;
+        const y_top = margin + 2.0 + (h - 2.0 * margin - 4.0 - bottom_room - (row_lo + row_hi)) / 2.0;
+        const fox = x1 + max(f0.pad[0], t0.pad[0]);
+        const foy = y_top + row_hi + f0.pad[3] + bh(f0);
+        const f = Block(f0, ox: fox, oy: foy);
+        const t = Block(t0, ox: fox + (t0.lo[0] - f0.lo[0]) * s, oy: y_top + t0.pad[3] + bh(t0));
+        const r = Block(r0, ox: x1 + col1 + r0.pad[0], oy: if abs(f0.lo[1] - r0.lo[1]) > 1.0e-9 { foy + (f0.lo[1] - r0.lo[1]) * s } else { foy });
+        const sc = Block(s0, ox: x1 + col1 + col2 + s0.pad[0], oy: foy);
+        const iso = Block(i0, ox: x1 + col1 + (col2 + col3 - bw(i0)) / 2.0, oy: y_top + i0.pad[3] + bh(i0));
+        var sh = frame(Sheet(w: w, h: h, items: [], taken: [], views: [], ok: true));
+        for b in [f, t, r, sc, iso] { sh = draw_view(sh, b); }
+        sh = cut_line(sh, t, spec.facts.box);
+        const views = [f, t, r];
+        const called = rounds_on(sh, views, spec.facts.rounds);
+        sh = overall(called.sheet, f, t, spec.facts.box);
+        const walled = walls_on(sh, sc, st);
+        sh = title_block(tables(walled.sheet, called.callouts, spec.facts.fillets, spec.general), spec, a, c, size);
+        sh = detail(sh, views, spec.facts.rounds, a, c);
+        const box = spec.facts.box;
+        return Laid(drawn: Drawn(sheet: sh, scale: [a, c], size: size, callouts: called.callouts, walls: walled.walls, overall: [box[3] - box[0], box[4] - box[1], box[5] - box[2]],
+                                 fillets: spec.facts.fillets, code: "", message: ""), fits: true);
+    }
+
+    fn drawn_fail(code: Text, message: Text) -> Drawn =
+        Drawn(sheet: Sheet(w: 0.0, h: 0.0, items: [], taken: [], views: [], ok: false), scale: [1, 1], size: "", callouts: [], walls: [], overall: [], fillets: [], code: code, message: message);
+
+    record Choice { size: Text; a: Int; c: Int; }
+
+    /// The smallest sheet that holds the part at full size or larger; failing that, the largest scale.
+    fn options(sheet: Text) -> Array<Choice> {
+        const names = if sheet == "" { ["A4", "A3", "A2"] } else { [sheet] };
+        var out: Array<Choice> = [];
+        for n in names { out = out + [Choice(size: n, a: sc[0], c: sc[1]) for sc in [[5, 1], [2, 1], [1, 1]]]; }
+        for sc in [[1, 2], [1, 5], [1, 10], [1, 20]] { out = out + [Choice(size: n, a: sc[0], c: sc[1]) for n in names]; }
+        return out;
+    }
+
+    /// The blueprint of the part in the BREP file (blueprint.Blueprint): its views, analysis and sheet.
+    export fn blueprint(file: Text, low: Array<Scalar>, high: Array<Scalar>, name: Text, title: Text, material: Text, general: Scalar, sheet: Text,
+                        feats: Array<cad.Feat>, mesher: Text, folder: Text) -> Drawn {
+        const found = analyse(file, low, high, mesher, folder);
+        const facts = if found.code != "" { found } else { Facts(found, rounds: threads(found.rounds, taps_of(feats))) };
+        const at_y = (low[1] + high[1]) / 2.0;
+        const kept = folder + "/blueprint_kept.brep";
+        const cut = if facts.code != "" { Faces(groups: [], box: [], code: facts.code, message: facts.message) } else { worker_groups(mesher, ["section", file, ex(at_y), kept], "section") };
+        const views = if cut.code != "" { [] } else { [drawing.projected(file, v, mesher) for v in ["front", "top", "right", "iso"]] + [drawing.projected(kept, "front", mesher)] };
+        const failed = [v for v in views if v.code != ""];
+        return if cut.code != "" { drawn_fail(cut.code, cut.message) }
+            else if len(failed) > 0 { drawn_fail(failed[0].code, failed[0].message) }
+            else { laid_out(views, canonical_rings([[[g[2 * i], g[2 * i + 1]] for i in 0..floor(len(g) / 2)] for g in cut.groups]), at_y,
+                            Spec(name: name, title: if title != "" { title } else { name }, material: material, general: general, facts: facts, scale: [1, 1], size: ""), sheet) };
+    }
+
+    fn laid_out(views: Array<drawing.Lines>, rings: Array<Array<Array<Scalar>>>, at_y: Scalar, spec: Spec, sheet: Text) -> Drawn {
+        const rounds = spec.facts.rounds;
+        const box = spec.facts.box;
+        const f = Block(block("front", views[0], []), thin: thread_thin(rounds, "front", at_y) + centre_lines(rounds, "front"));
+        const t = block("top", views[1], []);
+        const r = Block(block("right", views[2], []), thin: thread_thin(rounds, "right", at_y) + centre_lines(rounds, "right"));
+        const iso0 = block("iso", views[3], []);
+        const lh = line_bounds(iso0.vis + iso0.hid);
+        const iso = Block(iso0, lo: lh[0], hi: lh[1]);
+        const sc = Block(block("section", drawing.Lines(visible: views[4].visible, hidden: [], code: "", message: ""), rings), thin: thread_thin(rounds, "section", at_y) + section_centres(rounds, at_y));
+        const blocks = [box_bounds(f, "front", box), box_bounds(t, "top", box), box_bounds(r, "right", box), box_bounds(sc, "front", box), iso];
+        var out = drawn_fail("DRAWING_INVALID", "");
+        var done = false;
+        var last = Choice(size: "", a: 1, c: 1);
+        for o in options(sheet) {
+            if !done {
+                const l = lay(blocks, spec, o.a, o.c, o.size);
+                if l.fits { out = l.drawn; done = true; }
+                last = o;
+            }
+        }
+        return if done { out } else { drawn_fail("DRAWING_INVALID", spec.name + ": the part does not fit an " + last.size + " sheet at " + text(last.a) + ":" + text(last.c)) };
+    }
+
+    /// What `veyra eval` prints for a blueprint's report (Blueprint.report).
+    export fn report(name: Text, d: Drawn) -> Text {
+        const walls = [w for w in d.walls if w[1] == 1.0];
+        const gaps = [w for w in d.walls if w[1] == 0.0];
+        const head = name + ": " + d.size + " sheet at " + text(d.scale[0]) + ":" + text(d.scale[1]) + ", " + fmt(d.overall[0]) + " x " + fmt(d.overall[1]) + " x " + fmt(d.overall[2]) + " mm";
+        return join([head] + ["  " + c[0] + (if c[1] != "" { " (in the " + c[1] + " view)" } else { "" }) for c in d.callouts]
+                    + (if len(walls) > 0 { ["  walls in section A-A: " + join([fmt(w[2]) for w in walls], ", ")] } else { [] })
+                    + (if len(gaps) > 0 { ["  gaps in section A-A: " + join([fmt(w[2]) for w in gaps], ", ")] } else { [] })
+                    + (if len(d.fillets) > 0 { ["  fillets: " + join(["R" + fmt(f.r) for f in d.fillets], ", ")] } else { [] }), "\n");
+    }
+
+    // ------------------------------------------------------------------ the sheet as SVG (Sheet.svg)
+
+    fn f2(x: Scalar) -> Text = val.py_fixed(x, 2);
+
+    /// A number as Python's repr writes a float.
+    export fn pyfloat(x: Scalar) -> Text {
+        const t = text(x, exact: true);
+        return if val.is_found(find(t, ".")) || val.is_found(find(t, "e")) || val.is_found(find(t, "n")) { t } else { t + ".0" };
+    }
+
+    fn esc(t: Text) -> Text = join(split(join(split(join(split(t, "&"), "&amp;"), "<"), "&lt;"), ">"), "&gt;");
+
+    fn pts_text(pts: Array<Array<Scalar>>) -> Text = join([f2(p[0]) + "," + f2(p[1]) for p in pts], " ");
+
+    fn style_colours(style: Text) -> Array<Text> = if style == "blue" { ["#1b4a86", "#f4f8ff"] } else { ["#ffffff", "#000000"] };
+
+    fn item_svg(it: so.Item, paper: Text, ink: Text) -> Array<Text> {
+        const da = if it.dash != "" { " stroke-dasharray=\"" + it.dash + "\"" } else { "" };
+        return if it.kind == "line" { ["  <line x1=\"" + f2(it.pts[0][0]) + "\" y1=\"" + f2(it.pts[0][1]) + "\" x2=\"" + f2(it.pts[1][0]) + "\" y2=\"" + f2(it.pts[1][1]) + "\" stroke=\"" + ink
+                                       + "\" stroke-width=\"" + pyfloat(it.w) + "\"" + da + "/>"] }
+            else if it.kind == "poly" { ["  <" + (if it.closed { "polygon" } else { "polyline" }) + " points=\"" + pts_text(it.pts) + "\" fill=\"none\" stroke=\"" + ink + "\" stroke-width=\"" + pyfloat(it.w)
+                                         + "\" stroke-linejoin=\"round\"" + da + "/>"] }
+            else if it.kind == "fill" { ["  <polygon points=\"" + pts_text(it.pts) + "\" fill=\"" + ink + "\"/>"] }
+            else if it.kind == "stroke" { ["  <polyline points=\"" + pts_text(it.pts) + "\" fill=\"none\" stroke=\"" + it.colour + "\" stroke-width=\"" + val.py_fixed(it.w, 3)
+                                           + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"] }
+            else if it.kind == "hatch" { ["  <path class=\"section\" d=\"" + join(["M" + join([f2(p[0]) + "," + f2(p[1]) for p in ring], " L") + " Z" for ring in it.rings], " ")
+                                          + "\" fill=\"url(#hatch)\" fill-rule=\"evenodd\" stroke=\"" + ink + "\" stroke-width=\"0.35\"/>"] }
+            else { text_svg(it, paper) };
+    }
+
+    fn text_svg(it: so.Item, paper: Text) -> Array<Text> {
+        const x = it.pts[0][0];
+        const y = it.pts[0][1];
+        const tr = if it.rot { " transform=\"rotate(-90 " + f2(x) + " " + f2(y) + ")\"" } else { "" };
+        const bx = text_box(x, y, it.s, it.size, it.anchor, it.rot);
+        return (if it.mask { ["  <rect x=\"" + f2(bx[0]) + "\" y=\"" + f2(bx[1]) + "\" width=\"" + f2(bx[2] - bx[0]) + "\" height=\"" + f2(bx[3] - bx[1]) + "\" fill=\"" + paper + "\"/>"] } else { [] })
+            + ["  <text x=\"" + f2(x) + "\" y=\"" + f2(y) + "\" font-size=\"" + pyfloat(it.size) + "\" text-anchor=\"" + it.anchor + "\"" + (if it.bold { " font-weight=\"bold\"" } else { "" }) + tr + ">" + esc(it.s) + "</text>"];
+    }
+
+    export fn svg(sh: Sheet, style: Text) -> Text {
+        const cs = style_colours(style);
+        const paper = cs[0];
+        const ink = cs[1];
+        var o = ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + val.g_text(sh.w) + "mm\" height=\"" + val.g_text(sh.h) + "mm\" viewBox=\"0 0 " + val.g_text(sh.w) + " " + val.g_text(sh.h)
+                 + "\" font-family=\"DejaVu Sans, Arial, sans-serif\" fill=\"" + ink + "\">",
+                 "  <defs><pattern id=\"hatch\" patternUnits=\"userSpaceOnUse\" width=\"2.2\" height=\"2.2\" patternTransform=\"rotate(45)\"><line x1=\"0\" y1=\"0\" x2=\"0\" y2=\"2.2\" stroke=\"" + ink
+                 + "\" stroke-width=\"0.18\"/></pattern></defs>",
+                 "  <rect width=\"" + val.g_text(sh.w) + "\" height=\"" + val.g_text(sh.h) + "\" fill=\"" + paper + "\"/>"];
+        for it in sh.items { o = o + item_svg(it, paper, ink); }
+        return join(o + ["</svg>"], "\n") + "\n";
+    }
+
+    // ------------------------------------------------------------------ a blueprint value's sheet and files
+
+    /// A blueprint value (std.drawing's) drawn: its part through the CAD worker, then the sheet.
+    export fn drawn_value(v: val.Value, worker: Text, mesher: Text, folder: Text) -> Drawn {
+        const part = cad.part_of(val.member_of(v, "@part"));
+        const need = if mesher == "" { "drawing a blueprint needs Open CASCADE's headers set up for Veyra (veyra setup occt)" }
+            else if folder == "" { "drawing a blueprint needs a work folder (--work) in the evaluator in Veyra" } else { "" };
+        const file = if need == "" { drawing.brep_file(part.shape, "blueprint", worker, folder) } else { cad.Asked(lines: [], code: "NOT_EVALUATED", message: need) };
+        return if file.code != "" { drawn_fail(file.code, file.message) }
+            else { blueprint(file.lines[0], part.low, part.high, val.text_value(val.member_of(v, "@name")), val.text_value(val.member_of(v, "@title")),
+                             val.text_value(val.member_of(v, "@material")), val.q_of(val.member_of(v, "@general")).n, val.text_value(val.member_of(v, "@sheet")),
+                             part.feats, mesher, folder) };
+    }
+
+    /// A drawing set's pages drawn (std_drawing.DrawingSetVal): each blueprint's sheet and style, and the set's
+    /// report; an assembly drawing or wiring map in it is not drawn here yet.
+    export record SetDrawn { pages: Array<so.Page>; styles: Array<Text>; scales: Array<Array<Int>>; names: Array<Text>; report: Text; code: Text; message: Text; }
+
+    export fn set_drawn(v: val.Value, worker: Text, mesher: Text, folder: Text) -> SetDrawn {
+        const drawings = val.items_of(val.member_of(v, "@drawings"));
+        const set_style = val.text_value(val.member_of(v, "@style"));
+        const others = [d for d in drawings if match d { val.Value.thing(cls: c) => c != "Blueprint" && c != "AssemblyDrawing" && c != "WiringMap", _ => true }];
+        var pages: Array<so.Page> = [];
+        var styles: Array<Text> = [];
+        var scales: Array<Array<Int>> = [];
+        var names: Array<Text> = [];
+        var lines: Array<Text> = [];
+        var code = if len(others) > 0 { "NOT_EVALUATED" } else { "" };
+        var message = if len(others) > 0 { "a drawing set with a wiring map in it is not drawn by the evaluator in Veyra yet" } else { "" };
+        for k in 0..len(drawings) {
+            if code == "" {
+                const b = drawings[k];
+                const own = if set_style != "" { set_style } else { val.text_value(val.member_of(b, "@style")) };
+                const is_asm = match b { val.Value.thing(cls: c) => c == "AssemblyDrawing", _ => false };
+                const is_map = match b { val.Value.thing(cls: c) => c == "WiringMap", _ => false };
+                if is_map {
+                    const m = wiring_drawn(b, worker, mesher, folder);
+                    if m.code != "" { code = m.code; message = m.message; }
+                    else {
+                        pages = pages + [page(m.page)];
+                        styles = styles + [own];
+                        scales = scales + [m.scale];
+                        names = names + [val.text_value(val.member_of(b, "@name"))];
+                        lines = lines + ["  " + text(k + 1) + ". " + split(m.report, "\n")[0]];
+                    }
+                }
+                else if is_asm {
+                    const a = assembly_drawn(b, worker, mesher, folder);
+                    if a.code != "" { code = a.code; message = a.message; }
+                    else {
+                        pages = pages + [page(a.pages[0]), page(a.pages[1])];
+                        styles = styles + [own, own];
+                        scales = scales + a.scales;
+                        names = names + [val.text_value(val.member_of(b, "@name")), val.text_value(val.member_of(b, "@name")) + " exploded"];
+                        lines = lines + ["  " + text(k + 1) + ". " + split(a.report, "\n")[0]];
+                    }
+                }
+                else {
+                    const d = drawn_value(b, worker, mesher, folder);
+                    if d.code != "" { code = d.code; message = d.message; }
+                    else {
+                        pages = pages + [page(d.sheet)];
+                        styles = styles + [own];
+                        scales = scales + [d.scale];
+                        names = names + [val.text_value(val.member_of(b, "@name"))];
+                        lines = lines + ["  " + text(k + 1) + ". " + split(report(val.text_value(val.member_of(b, "@name")), d), "\n")[0]];
+                    }
+                }
+            }
+        }
+        const n = len(drawings);
+        const np = len(pages);  // every page: a blueprint is one, an assembly drawing two
+        const head = val.text_value(val.member_of(v, "@title")) + ": " + text(n) + " drawing" + (if n != 1 { "s" } else { "" }) + " on " + text(np) + " page" + (if np != 1 { "s" } else { "" });
+        return SetDrawn(pages: pages, styles: styles, scales: scales, names: names, report: join([head] + lines, "\n"), code: code, message: message);
+    }
+
+    /// A drawing set as `veyra build` writes it: its report, then its pages as one PDF.
+    export fn set_files(q: Text, v: val.Value, out: Text, worker: Text, mesher: Text, folder: Text, runtime: Text, solidworks: Bool) -> cad.Written {
+        const s = set_drawn(v, worker, mesher, folder);
+        const f = so.font(runtime);
+        const file = out + "/" + val.text_value(val.member_of(v, "@name")) + ".pdf";
+        const wrote = s.code == "" && f.ok && match io.write_text(file, so.pdf(s.pages, s.styles, f)) { ok(_) => true, err(_) => false };
+        return if s.code != "" { cad.Written(files: [], code: s.code, message: s.message) }
+            else if !f.ok { cad.Written(files: [], code: "BUILD_FAILED", message: "could not read the sheet font " + runtime + "/veyra_sheet_font.txt") }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + file) }
+            else { with_solidworks(cad.Written(files: ["@@said " + q + ": " + s.report, file], code: "", message: ""), solidworks, s.pages, s.scales, s.names, out,
+                                   val.text_value(val.member_of(v, "@name")), runtime, folder) };
+    }
+
+    export fn page(sh: Sheet) -> so.Page = so.Page(w: sh.w, h: sh.h, items: sh.items);
+
+    /// A blueprint's sheet as `veyra build` writes it: what is said of it first, then its SVG, DXF and PDF (the
+    /// PDF's text in the font of runtime/veyra_sheet_font.txt).
+    export fn blueprint_files(q: Text, v: val.Value, out: Text, worker: Text, mesher: Text, folder: Text, runtime: Text, solidworks: Bool) -> cad.Written {
+        const d = drawn_value(v, worker, mesher, folder);
+        const name = val.text_value(val.member_of(v, "@name"));
+        const style = val.text_value(val.member_of(v, "@style"));
+        const f = so.font(runtime);
+        const stem = out + "/" + name;
+        const texts = if d.code == "" && f.ok { [svg(d.sheet, style), so.dxf(page(d.sheet)), so.pdf([page(d.sheet)], [style], f)] } else { [] };
+        const files = [stem + ".svg", stem + ".dxf", stem + ".pdf"];
+        const wrote = len(texts) == 3 && all([match io.write_text(files[k], texts[k]) { ok(_) => true, err(_) => false } for k in 0..3]);
+        return if d.code != "" { cad.Written(files: [], code: d.code, message: d.message) }
+            else if !f.ok { cad.Written(files: [], code: "BUILD_FAILED", message: "could not read the sheet font " + runtime + "/veyra_sheet_font.txt") }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + stem + ".svg, .dxf and .pdf") }
+            else { with_solidworks(cad.Written(files: ["@@said " + q + ": " + report(name, d)] + files, code: "", message: ""), solidworks, [page(d.sheet)], [d.scale], [name],
+                                   out, name, runtime, folder) };
+    }
+
+    // ------------------------------------------------------------------ assembly drawings (assembly_drawing.py)
+
+    const balloon_r = 4.0;
+    const ring_gap = 14.0;  // from the view's outline to the balloons' centres
+
+    /// One item of an assembly drawing: its number, name, the instances it covers (their places in the assembly)
+    /// and its material.
+    record AsmItem { num: Int; name: Text; insts: Array<Int>; material: Text; key: Text; }
+
+    /// An assembly drawing's two sheets (the assembly ballooned with its parts list, then exploded), its report, and
+    /// the sheet size and scale both are drawn at.
+    export record AsmDrawn { pages: Array<Sheet>; report: Text; size: Text; scale: Array<Int>; scales: Array<Array<Int>>; code: Text; message: Text; }
+
+    fn asm_fail(code: Text, message: Text) -> AsmDrawn = AsmDrawn(pages: [], report: "", size: "", scale: [1, 1], scales: [], code: code, message: message);
+
+    /// An item's name: its part's own, else the words every instance's id has ("yoke" for yoke_left and
+    /// yoke_right), else the first id.
+    fn part_name(title: Text, ids: Array<Text>) -> Text {
+        const words = [w for w in split(ids[0], "_") if all([any([x == w for x in split(ids[k], "_")]) for k in 1..len(ids)])];
+        return if title != "" { title } else if len(ids) == 1 { ids[0] } else if len(words) > 0 { join(words, "_") } else { ids[0] };
+    }
+
+    /// The items in the order the assembly first places each part: instances of one part are one item.
+    fn asm_items(insts: Array<val.Value>) -> Array<AsmItem> {
+        var out: Array<AsmItem> = [];
+        for k in 0..len(insts) {
+            const key = drawing.item_key(insts[k]);
+            const at = [i for i in 0..len(out) if out[i].key == key];
+            if len(at) == 0 {
+                const part = cad.part_of(val.member_of(insts[k], "@def"));
+                out = out + [AsmItem(num: len(out) + 1, name: "", insts: [k], material: if len(part.material) > 0 { val.text_value(val.member_of(part.material[0], "@desc")) } else { "" }, key: key)];
+            }
+            else { out = [if i == at[0] { AsmItem(out[i], insts: out[i].insts + [k]) } else { out[i] } for i in 0..len(out)]; }
+        }
+        return [AsmItem(it, name: part_name(cad.title_of(val.member_of(insts[it.insts[0]], "@def")), [val.text_value(val.member_of(insts[j], "@id")) for j in it.insts])) for it in out];
+    }
+
+    fn parts_count(items: Array<AsmItem>) -> Int {
+        var n = 0;
+        for it in items { n = n + len(it.insts); }
+        return n;
+    }
+
+    fn longest(ts: Array<Text>) -> Int {
+        var n = 0;
+        for t in ts { n = max(n, len(t)); }
+        return n;
+    }
+
+    /// Where the ray from the centre (cx, cy) through (ax, ay) meets the ring (rx0, ry0, rx1, ry1), as a distance
+    /// along it clockwise from the top-left corner.
+    fn ring_param(ax: Scalar, ay: Scalar, cx: Scalar, cy: Scalar, r: Array<Scalar>) -> Scalar {
+        const dx = ax - cx;
+        const dy0 = ay - cy;
+        const dy = if abs(dx) < 1.0e-9 && abs(dy0) < 1.0e-9 { -1.0 } else { dy0 };
+        const big = 1.0e308;
+        const cands = [if dx != 0.0 { (r[0] - cx) / dx } else { big }, if dx != 0.0 { (r[2] - cx) / dx } else { big },
+                       if dy != 0.0 { (r[1] - cy) / dy } else { big }, if dy != 0.0 { (r[3] - cy) / dy } else { big }];
+        var t = big;
+        for c in cands { if c > 0.0 && c < t { t = c; } }
+        const px = cx + dx * t;
+        const py = cy + dy * t;
+        return if abs(py - r[1]) < 1.0e-6 { px - r[0] }
+            else if abs(px - r[2]) < 1.0e-6 { (r[2] - r[0]) + (py - r[1]) }
+            else if abs(py - r[3]) < 1.0e-6 { (r[2] - r[0]) + (r[3] - r[1]) + (r[2] - px) }
+            else { 2.0 * (r[2] - r[0]) + (r[3] - r[1]) + (r[3] - py) };
+    }
+
+    fn ring_point(p0: Scalar, perim: Scalar, r: Array<Scalar>) -> Array<Scalar> {
+        const p = p0 % perim;
+        const w = r[2] - r[0];
+        const h = r[3] - r[1];
+        return if p < w { [r[0] + p, r[1]] }
+            else if p - w < h { [r[2], r[1] + (p - w)] }
+            else if p - w - h < w { [r[2] - (p - w - h), r[3]] }
+            else { [r[0], r[3] - (p - w - h - w)] };
+    }
+
+    /// A balloon waiting for its place: where along the ring, its item number, and the anchor on the sheet.
+    record Pend { p: Scalar; num: Int; ax: Scalar; ay: Scalar; }
+
+    fn pend_before(a: Pend, b: Pend) -> Bool = a.p < b.p || (a.p == b.p && (a.num < b.num || (a.num == b.num && (a.ax < b.ax || (a.ax == b.ax && a.ay < b.ay)))));
+
+    /// Balloons on a ring 14 mm outside the view, in the order of their directions from its centre.
+    fn balloons(sh0: Sheet, anchors: Array<Array<Scalar>>, nums: Array<Int>, box: Array<Scalar>) -> Sheet {
+        const cx = (box[0] + box[2]) / 2.0;
+        const cy = (box[1] + box[3]) / 2.0;
+        const r = [box[0] - ring_gap, box[1] - ring_gap, box[2] + ring_gap, box[3] + ring_gap];
+        const perim = 2.0 * ((r[2] - r[0]) + (r[3] - r[1]));
+        var pts: Array<Pend> = [];
+        for k in 0..len(nums) {
+            const pe = Pend(p: ring_param(anchors[k][0], anchors[k][1], cx, cy, r), num: nums[k], ax: anchors[k][0], ay: anchors[k][1]);
+            pts = [x for x in pts if !pend_before(pe, x)] + [pe] + [x for x in pts if pend_before(pe, x)];
+        }
+        const n = len(pts);
+        const need = if (1.0 * n) * (2.0 * balloon_r + 2.0) > perim { perim / n } else { 2.0 * balloon_r + 2.0 };
+        if n > 1 {
+            var best = -1.0;
+            var at = 0;
+            for i in 0..n {
+                const g = (pts[(i + 1) % n].p - pts[i].p) % perim;
+                if g >= best { best = g; at = i; }
+            }
+            const start = (at + 1) % n;
+            pts = [pts[(start + i) % n] for i in 0..n];
+            const base = pts[0].p;
+            const want = [(x.p - base) % perim for x in pts];
+            var firsts: Array<Int> = [];
+            var counts: Array<Int> = [];
+            var sums: Array<Scalar> = [];
+            for i in 0..n {
+                firsts = firsts + [i];
+                counts = counts + [1];
+                sums = sums + [want[i]];
+                var merging = true;
+                for step in 0..n {
+                    if merging && len(firsts) > 1 {
+                        const m = len(firsts);
+                        const end_a = sums[m - 2] / counts[m - 2] + need * (counts[m - 2] - 1);
+                        if sums[m - 1] / counts[m - 1] - end_a >= need { merging = false; }
+                        else {
+                            const merged = sums[m - 2] + sums[m - 1] - need * counts[m - 2] * counts[m - 1];
+                            firsts = [firsts[j] for j in 0..(m - 1)];
+                            counts = [counts[j] for j in 0..(m - 2)] + [counts[m - 2] + counts[m - 1]];
+                            sums = [sums[j] for j in 0..(m - 2)] + [merged];
+                        }
+                    }
+                }
+            }
+            for c in 0..len(firsts) {
+                for k in 0..counts[c] {
+                    const i = firsts[c] + k;
+                    pts = [if j == i { Pend(pts[j], p: base + sums[c] / counts[c] + need * k) } else { pts[j] } for j in 0..n];
+                }
+            }
+        }
+        var sh = sh0;
+        for pe in pts {
+            const b = ring_point(pe.p, perim, r);
+            const d0 = hypot(b[0] - pe.ax, b[1] - pe.ay);
+            const d = if d0 == 0.0 { 1.0 } else { d0 };
+            sh = line(sh, pe.ax, pe.ay, b[0] - (b[0] - pe.ax) / d * balloon_r, b[1] - (b[1] - pe.ay) / d * balloon_r, 0.18, "");
+            sh = add(sh, item("fill", [[pe.ax + 0.6 * cos((1.0 * t) * 3.141592653589793 / 4.0 * 1 rad), pe.ay + 0.6 * sin((1.0 * t) * 3.141592653589793 / 4.0 * 1 rad)] for t in 0..8], 0.0, "", true));
+            sh = poly(sh, [[b[0] + balloon_r * cos((1.0 * t) * 3.141592653589793 / 18.0 * 1 rad), b[1] + balloon_r * sin((1.0 * t) * 3.141592653589793 / 18.0 * 1 rad)] for t in 0..36], 0.3, "", true);
+            sh = put_text(sh, b[0], b[1] + 1.3, text(pe.num), 3.6, "middle", false, true, false, false);
+            sh = take(sh, [b[0] - balloon_r, b[1] - balloon_r, b[0] + balloon_r, b[1] + balloon_r], false);
+        }
+        return sh;
+    }
+
+    /// The parts list, top right, above the title block: ITEM, PART, QTY, MATERIAL.
+    fn parts_list(sh0: Sheet, items: Array<AsmItem>, table_w: Scalar, rh: Scalar) -> Sheet {
+        const name_w = max(40.0, (1.0 * longest([it.name for it in items])) * 3.2 * char_w + 6.0);
+        const cols = [0.0, 12.0, 12.0 + name_w, 24.0 + name_w];
+        const x0 = sh0.w - margin - table_w;
+        const y = margin + 6.0;
+        const rows = [["ITEM", "PART", "QTY", "MATERIAL"]] + [[text(it.num), it.name, text(len(it.insts)), if it.material != "" { it.material } else { "-" }] for it in items];
+        var sh = sh0;
+        for r in 0..len(rows) {
+            const yy = y + rh * r;
+            for c in 0..4 { sh = put_text(sh, x0 + cols[c] + 1.5, yy + rh / 2.0 + 1.2, rows[r][c], 3.2, "start", false, r == 0, false, false); }
+            sh = line(sh, x0, yy + rh, x0 + table_w, yy + rh, if r > 0 { 0.18 } else { 0.35 }, "");
+        }
+        const bottom = y + rh * len(rows);
+        sh = poly(sh, [[x0, y], [x0 + table_w, y], [x0 + table_w, bottom], [x0, bottom]], 0.35, "", true);
+        for c in 1..4 { sh = line(sh, x0 + cols[c], y, x0 + cols[c], bottom, 0.18, ""); }
+        return take(sh, [x0, y, x0 + table_w, bottom], false);
+    }
+
+    fn asm_title(sh0: Sheet, title: Text, name: Text, items: Array<AsmItem>, scale: Array<Int>, size: Text, exploded: Bool) -> Sheet {
+        const rows = [["TITLE", title + (if exploded { " (exploded)" } else { "" })], ["ASSEMBLY", name],
+                      ["PARTS", text(parts_count(items)) + " in " + text(len(items)) + " items"],
+                      ["SCALE", text(scale[0]) + ":" + text(scale[1])], ["SHEET", size + ", " + (if exploded { "2" } else { "1" }) + " of 2"],
+                      ["UNITS", "mm"], ["DRAWN", "Veyra, from the model"]];
+        const x0 = sh0.w - margin - 110.0;
+        const y0 = sh0.h - margin - 34.0;
+        var sh = take(poly(sh0, [[x0, y0], [sh0.w - margin, y0], [sh0.w - margin, sh0.h - margin], [x0, sh0.h - margin]], 0.35, "", true), [x0, y0, sh0.w - margin, sh0.h - margin], false);
+        for i in 0..len(rows) {
+            const yy = y0 + 4.8 + 4.4 * i;
+            sh = put_text(put_text(sh, x0 + 2.0, yy, rows[i][0], 3.0, "start", false, true, false, false), x0 + 26.0, yy, rows[i][1], 3.2, "start", false, false, false, false);
+        }
+        return sh;
+    }
+
+    fn sheet_dims(size: Text) -> Array<Scalar> = if size == "A4" { [297.0, 210.0] } else if size == "A3" { [420.0, 297.0] } else { [594.0, 420.0] };
+
+    /// One of the two sheets: the view at the largest scale that fits, on the smallest sheet that gives it.
+    record AsmSheet { sheet: Sheet; size: Text; scale: Array<Int>; found: Bool; }
+
+    fn asm_sheet(vis: Array<Array<Array<Scalar>>>, anchors: Array<Array<Scalar>>, items: Array<AsmItem>, names: Array<Text>, exploded: Bool,
+                 title: Text, name: Text) -> AsmSheet {
+        const bounds = line_bounds(vis);
+        const lo = bounds[0];
+        const hi = bounds[1];
+        const table_w = 12.0 + max(40.0, (1.0 * longest([it.name for it in items])) * 3.2 * char_w + 6.0) + 12.0
+            + max(30.0, (1.0 * longest([it.material for it in items])) * 3.2 * char_w + 6.0);
+        const rows = len(items) + 1;
+        var out = AsmSheet(sheet: Sheet(w: 0.0, h: 0.0, items: [], taken: [], views: [], ok: true), size: "", scale: [1, 1], found: false);
+        for sc in [[5, 1], [2, 1], [1, 1], [1, 2], [1, 3], [1, 4], [1, 5], [1, 10], [1, 20]] {
+            for sn in names {
+                if !out.found {
+                    const dims = sheet_dims(sn);
+                    const big_w = dims[0];
+                    const big_h = dims[1];
+                    const s = (1.0 * sc[0]) / sc[1];
+                    const room_w = big_w - 2.0 * margin - (if exploded { 0.0 } else { table_w + 8.0 }) - 2.0 * 22.0;
+                    const room_h = big_h - 2.0 * margin - 40.0 - 22.0 - 32.0;
+                    const rh = min(6.5, (big_h - 2.0 * margin - 6.0 - 38.0) / rows);
+                    if (hi[0] - lo[0]) * s <= room_w && (hi[1] - lo[1]) * s <= room_h && (exploded || rh >= 4.6) {
+                        const area_w = big_w - 2.0 * margin - (if exploded { 0.0 } else { table_w + 8.0 });
+                        const area_h = big_h - 2.0 * margin - 40.0;
+                        const vw = (hi[0] - lo[0]) * s;
+                        const vh = (hi[1] - lo[1]) * s;
+                        const ox = margin + (area_w - vw) / 2.0;
+                        const oy = margin + (area_h - vh) / 2.0 + vh;
+                        var sh = poly(Sheet(w: big_w, h: big_h, items: [], taken: [], views: [], ok: true), [[margin, margin], [big_w - margin, margin], [big_w - margin, big_h - margin], [margin, big_h - margin]], 0.5, "", true);
+                        for pl in vis { sh = poly(sh, [[ox + (p[0] - lo[0]) * s, oy - (p[1] - lo[1]) * s] for p in pl], 0.3, "", false); }
+                        sh = take(sh, [ox, oy - vh, ox + vw, oy], true);
+                        sh = balloons(sh, [[ox + (a[0] - lo[0]) * s, oy - (a[1] - lo[1]) * s] for a in anchors], [it.num for it in items], [ox, oy - vh, ox + vw, oy]);
+                        sh = put_text(sh, ox + vw / 2.0, oy + ring_gap + balloon_r + 8.0, if exploded { "EXPLODED VIEW" } else { "ASSEMBLY" }, 4.0, "middle", false, true, false, true);
+                        if !exploded { sh = parts_list(sh, items, table_w, rh); }
+                        sh = asm_title(sh, title, name, items, sc, sn, exploded);
+                        out = AsmSheet(sheet: sh, size: sn, scale: sc, found: true);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// An assembly drawing value (std.drawing's) drawn: each part's BREP through the CAD worker, its box and the
+    /// views from the mesh worker, then both sheets.
+    export fn assembly_drawn(v: val.Value, worker: Text, mesher: Text, folder: Text) -> AsmDrawn {
+        const insts = val.items_of(val.member_of(val.member_of(v, "@assembly"), "@instances"));
+        const name = val.text_value(val.member_of(v, "@name"));
+        const title0 = val.text_value(val.member_of(v, "@title"));
+        const title = if title0 != "" { title0 } else { name };
+        const explode = val.q_of(val.member_of(v, "@explode")).n;
+        const sheet = val.text_value(val.member_of(v, "@sheet"));
+        const need = if mesher == "" { "drawing an assembly needs Open CASCADE's headers set up for Veyra (veyra setup occt)" }
+            else if folder == "" { "drawing an assembly needs a work folder (--work) in the evaluator in Veyra" } else { "" };
+        const files = if need == "" { [drawing.brep_file(cad.part_of(val.member_of(insts[k], "@placed")).shape, "assembly_" + text(k), worker, folder) for k in 0..len(insts)] } else { [] };
+        const bad_files = [f for f in files if f.code != ""];
+        const boxes = if need == "" && len(bad_files) == 0 { [[g for g in worker_groups(mesher, ["faces", f.lines[0]], "faces").groups if len(g) == 7 && g[0] == 9.0] for f in files] } else { [] };
+        const ok = need == "" && len(bad_files) == 0 && all([len(b) == 1 for b in boxes]);
+        const centres = if ok { [[(b[0][4] + b[0][1]) / 2.0, (b[0][5] + b[0][2]) / 2.0, (b[0][6] + b[0][3]) / 2.0] for b in boxes] } else { [] };
+        var sums = [0.0, 0.0, 0.0];
+        for c in centres { sums = [sums[0] + c[0], sums[1] + c[1], sums[2] + c[2]]; }
+        const mid = if ok { [sums[0] / len(centres), sums[1] / len(centres), sums[2] / len(centres)] } else { [] };
+        const moves = if ok { [[(c[0] - mid[0]) * explode, (c[1] - mid[1]) * explode, (c[2] - mid[2]) * explode] for c in centres] } else { [] };
+        const items = asm_items(insts);
+        const still = folder + "/assembly_still.txt";
+        const apart = folder + "/assembly_apart.txt";
+        const listed = ok && match io.write_text(still, join(["0 0 0 " + files[k].lines[0] for k in 0..len(files)], "\n") + "\n") { ok(_) => true, err(_) => false }
+            && match io.write_text(apart, join([text(moves[k][0], exact: true) + " " + text(moves[k][1], exact: true) + " " + text(moves[k][2], exact: true) + " " + files[k].lines[0] for k in 0..len(files)], "\n") + "\n") { ok(_) => true, err(_) => false };
+        const views = if listed { [drawing.projected("@" + still, "iso", mesher), drawing.projected("@" + apart, "iso", mesher)] } else { [] };
+        const failed = [x for x in views if x.code != ""];
+        const first = if listed && len(failed) == 0 { asm_sheet(views[0].visible, [to_view("iso", centres[it.insts[0]]) for it in items], items, if sheet != "" { [sheet] } else { ["A4", "A3", "A2"] }, false, title, name) }
+            else { AsmSheet(sheet: Sheet(w: 0.0, h: 0.0, items: [], taken: [], views: [], ok: true), size: "", scale: [1, 1], found: false) };
+        const second = if first.found { asm_sheet(views[1].visible, [to_view("iso", plus(centres[it.insts[0]], moves[it.insts[0]])) for it in items], items, [first.size], true, title, name) } else { first };
+        // as assembly_drawing.py reports it: the scale is the exploded sheet's, which is drawn last
+        const head = name + ": " + text(len(items)) + " items, " + text(parts_count(items)) + " parts, " + second.size + " at " + text(second.scale[0]) + ":" + text(second.scale[1])
+            + ", 2 sheets (assembly with parts list, exploded)";
+        const report = join([head] + ["  " + text(it.num) + ". " + it.name + " x" + text(len(it.insts)) + (if it.material != "" { " (" + it.material + ")" } else { "" }) for it in items], "\n");
+        return if need != "" { asm_fail("NOT_EVALUATED", need) }
+            else if len(bad_files) > 0 { asm_fail(bad_files[0].code, bad_files[0].message) }
+            else if !ok { asm_fail("CAD_OPERATION_FAILED", "the mesh worker gave no box for a part of the assembly") }
+            else if !listed { asm_fail("BUILD_FAILED", "could not write the list of the assembly's parts in " + folder) }
+            else if len(failed) > 0 { asm_fail(failed[0].code, failed[0].message) }
+            else if !first.found || !second.found { asm_fail("DRAWING_INVALID", name + ": the assembly does not fit an A2 sheet at 1:20") }
+            else { AsmDrawn(pages: [first.sheet, second.sheet], report: report, size: second.size, scale: second.scale, scales: [first.scale, second.scale], code: "", message: "") };
+    }
+
+    /// An assembly drawing as `veyra build` writes it: its report, each sheet's SVG and DXF, then both as one PDF.
+    export fn assembly_files(q: Text, v: val.Value, out: Text, worker: Text, mesher: Text, folder: Text, runtime: Text, solidworks: Bool) -> cad.Written {
+        const d = assembly_drawn(v, worker, mesher, folder);
+        const name = val.text_value(val.member_of(v, "@name"));
+        const style = val.text_value(val.member_of(v, "@style"));
+        const f = so.font(runtime);
+        const files = [out + "/" + name + "_1.svg", out + "/" + name + "_1.dxf", out + "/" + name + "_2.svg", out + "/" + name + "_2.dxf", out + "/" + name + ".pdf"];
+        const texts = if d.code == "" && f.ok { [svg(d.pages[0], style), so.dxf(page(d.pages[0])), svg(d.pages[1], style), so.dxf(page(d.pages[1])), so.pdf([page(d.pages[0]), page(d.pages[1])], [style, style], f)] } else { [] };
+        const wrote = len(texts) == 5 && all([match io.write_text(files[k], texts[k]) { ok(_) => true, err(_) => false } for k in 0..5]);
+        return if d.code != "" { cad.Written(files: [], code: d.code, message: d.message) }
+            else if !f.ok { cad.Written(files: [], code: "BUILD_FAILED", message: "could not read the sheet font " + runtime + "/veyra_sheet_font.txt") }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write the assembly drawing's files in " + out) }
+            else { with_solidworks(cad.Written(files: ["@@said " + q + ": " + d.report] + files, code: "", message: ""), solidworks, [page(d.pages[0]), page(d.pages[1])],
+                                   d.scales, [name, name + " exploded"], out, name, runtime, folder) };
+    }
+
+    // ------------------------------------------------------------------ wiring maps (wiring_map.py)
+
+    const wire_balloon_r = 3.2;
+    const robot_grey = "#9AA0A8";
+    const wire_edge = "#202124";
+
+    fn stroke(sh: Sheet, pts: Array<Array<Scalar>>, w: Scalar, colour: Text) -> Sheet = add(sh, so.Item(item("stroke", pts, w, "", false), colour: colour));
+
+    export record WireMapDrawn { page: Sheet; report: Text; scale: Array<Int>; code: Text; message: Text; }
+
+    fn wire_fail(code: Text, message: Text) -> WireMapDrawn = WireMapDrawn(page: Sheet(w: 0.0, h: 0.0, items: [], taken: [], views: [], ok: true), report: "", scale: [1, 1], code: code, message: message);
+
+    fn wire_headers() -> Array<Text> = ["NO.", "WIRE", "FROM", "TO", "CUT FROM", "LENGTH", "NOTES"];
+
+    fn cut_rows(d: drawing.WireDrawn) -> Array<Array<Text>> = [wire_headers()] + [[text(i + 1)] + d.rows[i] for i in 0..len(d.rows)];
+
+    fn cut_columns(d: drawing.WireDrawn) -> Array<Scalar> {
+        const rows = cut_rows(d);
+        return [max(10.0, (1.0 * longest([if c < len(r) { r[c] } else { "" } for r in rows])) * 3.0 * char_w + 4.0) for c in 0..7];
+    }
+
+    fn wire_balloon(sh0: Sheet, px: Scalar, py: Scalar, bx: Scalar, by: Scalar, num: Int) -> Sheet {
+        const d0 = hypot(bx - px, by - py);
+        const dist = if d0 == 0.0 { 1.0 } else { d0 };
+        var sh = line(sh0, px, py, bx - (bx - px) / dist * wire_balloon_r, by - (by - py) / dist * wire_balloon_r, 0.18, "");
+        sh = add(sh, item("fill", [[px + 0.5 * cos((1.0 * t) * 3.141592653589793 / 4.0 * 1 rad), py + 0.5 * sin((1.0 * t) * 3.141592653589793 / 4.0 * 1 rad)] for t in 0..8], 0.0, "", true));
+        sh = poly(sh, [[bx + wire_balloon_r * cos((1.0 * t) * 3.141592653589793 / 18.0 * 1 rad), by + wire_balloon_r * sin((1.0 * t) * 3.141592653589793 / 18.0 * 1 rad)] for t in 0..36], 0.3, "", true);
+        sh = put_text(sh, bx, by + 1.1, text(num), 3.0, "middle", false, true, true, false);
+        return take(sh, [bx - wire_balloon_r, by - wire_balloon_r, bx + wire_balloon_r, by + wire_balloon_r], false);
+    }
+
+    /// A numbered balloon for each wire, on a leader from a point along it to a free place beside it.
+    fn wire_balloons(sh0: Sheet, d: drawing.WireDrawn, paths: Array<Array<Array<Scalar>>>) -> Sheet {
+        var sh = sh0;
+        for k in 0..len(d.labels) {
+            const label = d.labels[k];
+            const hits = [i for i in 0..len(d.rows) if d.rows[i][0] == label];
+            if label != "" && len(hits) > 0 {
+                const num = hits[len(hits) - 1] + 1;
+                const pts = paths[k];
+                const lens = [hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in 0..(len(pts) - 1)];
+                var total0 = 0.0;
+                for x in lens { total0 = total0 + x; }
+                const total = if total0 == 0.0 { 1.0 } else { total0 };
+                var placed = false;
+                for frac in [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9] {
+                    if !placed {
+                        var goal = frac * total;
+                        var i = 0;
+                        for step in 0..len(lens) {
+                            if i < len(lens) - 1 && goal > lens[i] { goal = goal - lens[i]; i = i + 1; }
+                        }
+                        const t = if lens[i] != 0.0 { goal / lens[i] } else { 0.0 };
+                        const px = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t;
+                        const py = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t;
+                        const dx = pts[i + 1][0] - pts[i][0];
+                        const dy = pts[i + 1][1] - pts[i][1];
+                        const n0 = hypot(dx, dy);
+                        const n = if n0 == 0.0 { 1.0 } else { n0 };
+                        for side in [1.0, -1.0] {
+                            for reach in [9.0, 14.0, 20.0] {
+                                if !placed {
+                                    const bx = px - dy / n * reach * side;
+                                    const by = py + dx / n * reach * side;
+                                    if free_of(sh, [bx - wire_balloon_r, by - wire_balloon_r, bx + wire_balloon_r, by + wire_balloon_r], 1.0, true) {
+                                        sh = wire_balloon(sh, px, py, bx, by, num);
+                                        placed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !placed {
+                    const p = pts[floor(len(pts) / 2)];
+                    sh = wire_balloon(sh, p[0], p[1], p[0], p[1] - 9.0, num);
+                }
+            }
+        }
+        return sh;
+    }
+
+    fn cut_table(sh0: Sheet, d: drawing.WireDrawn, cols: Array<Scalar>, rh: Scalar) -> Sheet {
+        const rows = cut_rows(d);
+        const x0 = margin;
+        const y = sh0.h - margin - rh * len(rows);
+        var edges = [0.0];
+        for c in cols { edges = edges + [edges[len(edges) - 1] + c]; }
+        const right = edges[len(edges) - 1];
+        var sh = sh0;
+        for r in 0..len(rows) {
+            const yy = y + rh * r;
+            for c in 0..min(len(rows[r]), len(cols)) { sh = put_text(sh, x0 + edges[c] + 1.5, yy + rh / 2.0 + 1.1, rows[r][c], 3.0, "start", false, r == 0, false, false); }
+            sh = line(sh, x0, yy + rh, x0 + right, yy + rh, if r > 0 { 0.18 } else { 0.35 }, "");
+        }
+        const bottom = y + rh * len(rows);
+        sh = poly(sh, [[x0, y], [x0 + right, y], [x0 + right, bottom], [x0, bottom]], 0.35, "", true);
+        for e in 1..(len(edges) - 1) { sh = line(sh, x0 + edges[e], y, x0 + edges[e], bottom, 0.18, ""); }
+        return take(sh, [x0, y, x0 + right, bottom], false);
+    }
+
+    fn wire_title(sh0: Sheet, title: Text, name: Text, wires: Int, scale: Array<Int>, size: Text) -> Sheet {
+        const rows = [["TITLE", title], ["DRAWING", name], ["WIRES", text(wires)], ["SCALE", text(scale[0]) + ":" + text(scale[1])],
+                      ["SHEET", size + ", 1 of 1"], ["UNITS", "mm"], ["DRAWN", "Veyra, from the model"]];
+        const x0 = sh0.w - margin - 110.0;
+        const y0 = sh0.h - margin - 34.0;
+        var sh = take(poly(sh0, [[x0, y0], [sh0.w - margin, y0], [sh0.w - margin, sh0.h - margin], [x0, sh0.h - margin]], 0.35, "", true), [x0, y0, sh0.w - margin, sh0.h - margin], false);
+        for i in 0..len(rows) {
+            const yy = y0 + 4.8 + 4.4 * i;
+            sh = put_text(put_text(sh, x0 + 2.0, yy, rows[i][0], 3.0, "start", false, true, false, false), x0 + 26.0, yy, rows[i][1], 3.2, "start", false, false, false, false);
+        }
+        return sh;
+    }
+
+    /// A wiring map value (std.drawing's) drawn: the robot's parts through the CAD worker and its view from the
+    /// mesh worker, then the sheet.
+    export fn wiring_drawn(v: val.Value, worker: Text, mesher: Text, folder: Text) -> WireMapDrawn {
+        const insts = val.items_of(val.member_of(val.member_of(v, "@assembly"), "@instances"));
+        const d = drawing.wire_drawn(val.member_of(v, "@drawn"));
+        const name = val.text_value(val.member_of(v, "@name"));
+        const title0 = val.text_value(val.member_of(v, "@title"));
+        const title = if title0 != "" { title0 } else { name };
+        const sheet = val.text_value(val.member_of(v, "@sheet"));
+        const need = if mesher == "" { "drawing a wiring map needs Open CASCADE's headers set up for Veyra (veyra setup occt)" }
+            else if folder == "" { "drawing a wiring map needs a work folder (--work) in the evaluator in Veyra" } else { "" };
+        const files = if need == "" { [drawing.brep_file(cad.part_of(val.member_of(insts[k], "@placed")).shape, "robot_" + text(k), worker, folder) for k in 0..len(insts)] } else { [] };
+        const bad_files = [f for f in files if f.code != ""];
+        const list = folder + "/robot_parts.txt";
+        const listed = need == "" && len(bad_files) == 0 && match io.write_text(list, join(["0 0 0 " + f.lines[0] for f in files], "\n") + "\n") { ok(_) => true, err(_) => false };
+        const view = if listed { drawing.projected("@" + list, "iso", mesher) } else { drawing.Lines(visible: [], hidden: [], code: "", message: "") };
+        const vis = view.visible;
+        const wires = [[to_view("iso", p) for p in path] for path in d.paths];
+        const bounds = line_bounds(vis + wires);
+        const lo = bounds[0];
+        const hi = bounds[1];
+        const cols = cut_columns(d);
+        var table_w = 0.0;
+        for c in cols { table_w = table_w + c; }
+        const rows = len(d.rows) + 1;
+        const names = if sheet != "" { [sheet] } else { ["A4", "A3", "A2"] };
+        var found = false;
+        var page = Sheet(w: 0.0, h: 0.0, items: [], taken: [], views: [], ok: true);
+        var scale = [1, 1];
+        var size = "";
+        if listed && view.code == "" {
+            for sc in [[5, 1], [2, 1], [1, 1], [1, 2], [1, 3], [1, 4], [1, 5], [1, 10], [1, 20]] {
+                for sn in names {
+                    const dims = sheet_dims(sn);
+                    const big_w = dims[0];
+                    const big_h = dims[1];
+                    const s = (1.0 * sc[0]) / sc[1];
+                    const row_h = 4.8;
+                    const room_w = big_w - 2.0 * margin - 2.0 * 22.0;
+                    const room_h = big_h - 2.0 * margin - rows * row_h - 10.0 - 2.0 * 18.0 - 8.0;
+                    if !found && (hi[0] - lo[0]) * s <= room_w && (hi[1] - lo[1]) * s <= room_h && table_w <= big_w - 2.0 * margin - 116.0 {
+                        found = true;
+                        scale = sc;
+                        size = sn;
+                        const area_w = big_w - 2.0 * margin;
+                        const area_h = big_h - 2.0 * margin - (len(d.rows) + 1) * row_h - 10.0;
+                        const vw = (hi[0] - lo[0]) * s;
+                        const vh = (hi[1] - lo[1]) * s;
+                        const ox = margin + (area_w - vw) / 2.0;
+                        const oy = margin + (area_h - vh) / 2.0 + vh;
+                        var sh = poly(Sheet(w: big_w, h: big_h, items: [], taken: [], views: [], ok: true), [[margin, margin], [big_w - margin, margin], [big_w - margin, big_h - margin], [margin, big_h - margin]], 0.5, "", true);
+                        for pl in vis { sh = stroke(sh, [[ox + (p[0] - lo[0]) * s, oy - (p[1] - lo[1]) * s] for p in pl], 0.18, robot_grey); }
+                        const ax = drawing.view_axes("iso");
+                        var depth: Array<Scalar> = [];
+                        for path in d.paths {
+                            var tot = 0.0;
+                            for p in path { tot = tot + (p[0] * ax[0] + p[1] * ax[1] + p[2] * ax[2]); }
+                            depth = depth + [tot / len(path)];
+                        }
+                        var order: Array<Int> = [];
+                        for k in 0..len(wires) { order = [j for j in order if depth[j] <= depth[k]] + [k] + [j for j in order if depth[j] > depth[k]]; }
+                        const placed = [[[ox + (p[0] - lo[0]) * s, oy - (p[1] - lo[1]) * s] for p in w] for w in wires];
+                        for k in order {
+                            const w = max(0.35, d.widths[k] * s);
+                            sh = stroke(stroke(sh, placed[k], w + 0.3, wire_edge), placed[k], w, d.colours[k]);
+                        }
+                        sh = take(sh, [ox, oy - vh, ox + vw, oy], true);
+                        sh = wire_balloons(sh, d, placed);
+                        sh = put_text(sh, ox + vw / 2.0, oy + 16.0, "WIRING MAP", 4.0, "middle", false, true, false, true);
+                        sh = cut_table(sh, d, cols, row_h);
+                        page = wire_title(sh, title, name, len(d.rows), sc, sn);
+                    }
+                }
+            }
+        }
+        const head = name + ": " + text(len(d.rows)) + " wires on the robot, " + size + " at " + text(scale[0]) + ":" + text(scale[1]) + ", 1 sheet (wiring map with its cut list)";
+        const report = join([head] + ["  " + text(i + 1) + ". " + d.rows[i][0] + ": " + d.rows[i][4] + " of " + d.rows[i][3] + ", " + d.rows[i][1] + " to " + d.rows[i][2] for i in 0..len(d.rows)], "\n");
+        return if need != "" { wire_fail("NOT_EVALUATED", need) }
+            else if len(bad_files) > 0 { wire_fail(bad_files[0].code, bad_files[0].message) }
+            else if !listed { wire_fail("BUILD_FAILED", "could not write the list of the robot's parts in " + folder) }
+            else if view.code != "" { wire_fail(view.code, view.message) }
+            else if !found { wire_fail("DRAWING_INVALID", name + ": the robot and its cut list do not fit an A2 sheet at 1:20") }
+            else { WireMapDrawn(page: page, report: report, scale: scale, code: "", message: "") };
+    }
+
+    /// A wiring map as `veyra build` writes it (as an assembly drawing's pages): its report, its sheet's SVG and DXF,
+    /// then the PDF.
+    export fn wiring_files(q: Text, v: val.Value, out: Text, worker: Text, mesher: Text, folder: Text, runtime: Text, solidworks: Bool) -> cad.Written {
+        const d = wiring_drawn(v, worker, mesher, folder);
+        const name = val.text_value(val.member_of(v, "@name"));
+        const style = val.text_value(val.member_of(v, "@style"));
+        const f = so.font(runtime);
+        const files = [out + "/" + name + "_1.svg", out + "/" + name + "_1.dxf", out + "/" + name + ".pdf"];
+        const texts = if d.code == "" && f.ok { [svg(d.page, style), so.dxf(page(d.page)), so.pdf([page(d.page)], [style], f)] } else { [] };
+        const wrote = len(texts) == 3 && all([match io.write_text(files[k], texts[k]) { ok(_) => true, err(_) => false } for k in 0..3]);
+        return if d.code != "" { cad.Written(files: [], code: d.code, message: d.message) }
+            else if !f.ok { cad.Written(files: [], code: "BUILD_FAILED", message: "could not read the sheet font " + runtime + "/veyra_sheet_font.txt") }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write the wiring map's files in " + out) }
+            else { with_solidworks(cad.Written(files: ["@@said " + q + ": " + d.report] + files, code: "", message: ""), solidworks, [page(d.page)], [d.scale], [name],
+                                   out, name, runtime, folder) };
+    }
+
+    /// A drawing's files, and when SolidWorks is asked for, its native .SLDDRW (sworks.drawing): build says the
+    /// drawing's own files first and then what SolidWorks did, as _write_artifact does, so each of the drawing's
+    /// files is said where it is written, and kept.
+    fn with_solidworks(w: cad.Written, solidworks: Bool, pages: Array<so.Page>, scales: Array<Array<Int>>, names: Array<Text>, out: Text, name: Text,
+                       runtime: Text, work: Text) -> cad.Written {
+        var files: Array<Text> = [];
+        for f in w.files { files = files + (if starts_with(f, "@@said ") { [f] } else { ["@@said   wrote " + f, "@@kept " + f] }); }
+        const reply = if solidworks && w.code == "" { sworks.drawing(pages, scales, names, out, name, runtime, work) } else { sworks.Reply(lines: [], files: []) };
+        return if !solidworks || w.code != "" { w } else { cad.Written(w, files: files + ["@@said " + x for x in reply.lines] + ["@@kept " + f for f in reply.files]) };
+    }
+}

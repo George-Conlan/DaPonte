@@ -1,0 +1,165 @@
+/// std.naval: water and robots, written in Veyra (roadmap item 168; first in Python, item 162).
+///
+/// Housings. A tube under external pressure fails three ways: its wall yields (Lame's inner hoop stress,
+/// sigma_y (b^2 - a^2) / 2 b^2), it buckles (Windenburg and Trilling, a finite tube between stiff caps,
+/// 2.42 E (t / D)^2.5 / ((1 - nu^2)^0.75 (L / D - 0.45 (t / D)^0.5))), or its flat end caps bend (clamped plates,
+/// sigma_y 4 t_cap^2 / 3 a^2). The rated depth is the shallowest of the three after its safety factor (1.5;
+/// buckling at least 2). Geometry is perfect: a dented or oval tube buckles sooner.
+///
+/// Tethers. A straight tether across a current drags with 1/2 rho Cd d L v^2 (Cd 1.2 for a cylinder): a
+/// conservative bound, since a real tether streams with the current.
+///
+/// Boats. A box-like hull with block coefficient cb (0.5) draws T = m / (rho L B cb); its centre of buoyancy is
+/// T / 2 above the keel, the metacentre BM = I / V above that with I = L B^3 cw / 12 (cw 0.8), and GM = KB + BM - KG.
+/// A heeling moment M tilts it by about atan(M / (m g GM)) (small angles). GM must be at least 5 % of the beam.
+module naval {
+    const g = 9.80665 [m/s^2];
+
+    fn least(a: Pressure, b: Pressure) -> Pressure = if a < b { a } else { b };
+
+    /// Sea water unless "fresh".
+    fn water_density(water: Text) -> Density {
+        require(water == "salt" || water == "fresh", "water is \"fresh\" or \"salt\"", code: "NAVAL_INVALID");
+        return if water == "fresh" { 998.2 [kg/m^3] } else { 1025 [kg/m^3] };
+    }
+
+    /// A housing material: stiffness, Poisson's ratio and yield strength.
+    export record Material { name: Text; stiffness: Pressure; poisson: Scalar; strength: Pressure; }
+
+    export fn material_named(name: Text) -> Material {
+        require(name == "aluminium" || name == "steel" || name == "titanium" || name == "acrylic" || name == "pom",
+                "material is one of: aluminium, steel, titanium, acrylic, pom", code: "NAVAL_INVALID");
+        return if name == "aluminium" { Material(name: name, stiffness: 69 GPa, poisson: 0.33, strength: 276 MPa) }
+            else { if name == "steel" { Material(name: name, stiffness: 193 GPa, poisson: 0.30, strength: 205 MPa) }
+            else { if name == "titanium" { Material(name: name, stiffness: 114 GPa, poisson: 0.34, strength: 880 MPa) }
+            else { if name == "acrylic" { Material(name: name, stiffness: 3.2 GPa, poisson: 0.37, strength: 70 MPa) }
+            else { Material(name: name, stiffness: 2.9 GPa, poisson: 0.35, strength: 65 MPa) } } } };
+    }
+
+    export record Housing {
+        radius: Length; wall: Length; length: Length; material: Material; cap: Option<Length>; safety: Scalar;
+        density: Density;
+        yield_pressure: Pressure;           // the wall yields
+        buckle_pressure: Option<Pressure>;  // the tube buckles (none when the formula does not apply)
+        cap_pressure: Option<Pressure>;     // the end cap bends (none without a cap)
+        rated_depth: Length;
+    }
+
+    export fn housing(radius: Length, wall: Length, length: Length, material: Text, cap: Option<Length> = none,
+                      safety: Scalar = 1.5, water: Text = "salt") -> Housing {
+        require(radius > 0 mm && wall > 0 mm && length > 0 mm && wall < radius,
+                "radius, wall and length must be positive, the wall thinner than the radius", code: "NAVAL_INVALID");
+        const m = material_named(material);
+        const rho = water_density(water);
+        const inner = radius - wall;
+        const d = 2 * radius;
+        const yields = m.strength * (radius * radius - inner * inner) / (2 * radius * radius);
+        const denom = (1 - m.poisson * m.poisson) ^ 0.75 * (length / d - 0.45 * sqrt(wall / d));
+        const buckles: Option<Pressure> = if denom > 0 {
+            some(2.42 * m.stiffness * (wall / d) ^ 2.5 / denom) } else { none };
+        const bends: Option<Pressure> = match cap {
+            some(t) => some(m.strength * 4 * t * t / (3 * inner * inner)), none => none };
+        const buckle_sf = if safety > 2 { safety } else { 2.0 };
+        const after_buckling = match buckles { some(p) => least(yields / safety, p / buckle_sf),
+                                               none => yields / safety };
+        const weakest = match bends { some(p) => least(after_buckling, p / safety), none => after_buckling };
+        return Housing(radius: radius, wall: wall, length: length, material: m, cap: cap, safety: safety,
+                       density: rho, yield_pressure: yields, buckle_pressure: buckles, cap_pressure: bends,
+                       rated_depth: weakest / (rho * g));
+    }
+
+    fn mark(ok: Bool) -> Text = if ok { "✓" } else { "✗" };
+    fn bar(p: Pressure) -> Text = text(p, unit: "bar", digits: 2);
+
+    /// One way a housing fails, as a line of the depth check: its collapse pressure and the depth it means.
+    fn limit_line(name: Text, collapse: Pressure, sf: Scalar, need: Pressure, rho: Density) -> Text =
+        mark(need * sf <= collapse) + " " + name + " at " + bar(collapse) + " ("
+            + text(collapse / (rho * g), unit: "m", digits: 0) + "); needs " + bar(need * sf) + " with safety "
+            + text(sf, digits: 1);
+
+    /// The housing at a depth: each way it can fail, against the water's pressure there times its safety factor.
+    export fn depth_check(housing: Housing, depth: Length, water: Text = "salt") -> TestResult {
+        const rho = water_density(water);
+        const p = rho * g * depth;
+        const h = housing;
+        const buckle_sf = if h.safety > 2 { h.safety } else { 2.0 };
+        const yield_ok = p * h.safety <= h.yield_pressure;
+        const buckle_ok = match h.buckle_pressure { some(c) => p * buckle_sf <= c, none => true };
+        const cap_ok = match h.cap_pressure { some(c) => p * h.safety <= c, none => true };
+        const ok = yield_ok && buckle_ok && cap_ok;
+        const lines = "\n  " + limit_line("the wall yields", h.yield_pressure, h.safety, p, rho)
+            + match h.buckle_pressure { some(c) => "\n  " + limit_line("the tube buckles", c, buckle_sf, p, rho),
+                                        none => "" }
+            + match h.cap_pressure { some(c) => "\n  " + limit_line("the end cap bends", c, h.safety, p, rho),
+                                     none => "\n  - no end cap given: its strength is not checked" };
+        return verdict(ok, text(depth, unit: "m", digits: 0) + " (" + bar(p) + "): "
+                           + (if ok { "pass" } else { "fail" }) + " (Lame wall stress, Windenburg-Trilling buckling, "
+                           + "clamped flat cap; perfect geometry: a dented or oval tube buckles sooner)" + lines);
+    }
+
+    export record Tether { diameter: Length; length: Length; cd: Scalar; }
+
+    export fn tether(diameter: Length, length: Length, cd: Scalar = 1.2) -> Tether {
+        require(diameter > 0 mm && length > 0 mm, "a tether's diameter and length must be positive",
+                code: "NAVAL_INVALID");
+        return Tether(diameter: diameter, length: length, cd: cd);
+    }
+
+    /// The drag of a tether straight across a current.
+    export fn tether_drag(t: Tether, current: LinearSpeed, water: Text = "salt") -> Force =
+        0.5 * water_density(water) * t.cd * t.diameter * t.length * current * current;
+
+    export fn tether_check(tether: Tether, current: LinearSpeed, thrust: Force, water: Text = "salt") -> TestResult {
+        const f = tether_drag(tether, current, water: water);
+        const ok = f <= thrust;
+        return verdict(ok, "the tether drags " + text(f, unit: "N", digits: 2) + " in a "
+                           + text(current, unit: "m/s", digits: 2) + " current; the vehicle has "
+                           + text(thrust, unit: "N", digits: 1) + " of thrust"
+                           + (if ok { "" } else { ": it would be swept away" })
+                           + " (straight across the current: a bound)");
+    }
+
+    export record Boat {
+        length: Length; beam: Length; mass: Mass; cg_height: Length; cb: Scalar; cw: Scalar; density: Density;
+        draft: Length;   // how deep it sits
+        gm: Length;      // the metacentric height: KB + BM - KG
+    }
+
+    export fn boat(length: Length, beam: Length, mass: Mass, cg_height: Length, cb: Scalar = 0.5, cw: Scalar = 0.8,
+                   water: Text = "salt") -> Boat {
+        require(length > 0 mm && beam > 0 mm && mass > 0 kg && cg_height >= 0 mm && cb > 0 && cb <= 1 && cw > 0
+                && cw <= 1, "length, beam and mass must be positive; cb and cw between 0 and 1", code: "NAVAL_INVALID");
+        const rho = water_density(water);
+        const draft = mass / (rho * length * beam * cb);
+        const volume = mass / rho;
+        const second_moment = cw * length * beam * beam * beam / 12;
+        return Boat(length: length, beam: beam, mass: mass, cg_height: cg_height, cb: cb, cw: cw, density: rho,
+                    draft: draft, gm: draft / 2 + second_moment / volume - cg_height);
+    }
+
+    /// GM at least min_gm (5 % of the beam), and the heel a moment causes within max_heel (15 deg).
+    export fn stability_check(boat: Boat, heel_moment: Option<Torque> = none, max_heel: Angle = 15 deg,
+                              min_gm: Option<Length> = none) -> TestResult {
+        const b = boat;
+        const least_gm = match min_gm { some(x) => x, none => 0.05 * b.beam };
+        const gm_ok = b.gm >= least_gm;
+        const gm_line = mark(gm_ok) + " GM " + text(b.gm, unit: "mm", digits: 1) + " (at least "
+            + text(least_gm, unit: "mm", digits: 1) + "): KB " + text(b.draft / 2, unit: "mm", digits: 1) + ", BM "
+            + text(b.gm - b.draft / 2 + b.cg_height, unit: "mm", digits: 1) + ", KG "
+            + text(b.cg_height, unit: "mm", digits: 1);
+        const heel_ok = match heel_moment {
+            some(moment) => b.gm > 0 mm && atan(moment / (b.mass * g * b.gm)) <= max_heel,
+            none => true };
+        const heel_line = match heel_moment {
+            some(moment) => if b.gm <= 0 mm { "\n  ✗ capsizes: no righting moment at all" } else {
+                "\n  " + mark(heel_ok) + " heels " + text(atan(moment / (b.mass * g * b.gm)), unit: "deg",
+                                                             digits: 2)
+                + " under " + text(moment, unit: "N*m", digits: 1) + " (at most " + text(max_heel, unit: "deg", digits: 0)
+                + ")" },
+            none => "" };
+        const ok = gm_ok && heel_ok;
+        return verdict(ok, "stability, " + text(b.mass, unit: "kg", digits: 1) + " drawing "
+                           + text(b.draft, unit: "mm", digits: 1) + ": " + (if ok { "pass" } else { "fail" })
+                           + " (box hull, small heel angles, calm water)\n  " + gm_line + heel_line);
+    }
+}

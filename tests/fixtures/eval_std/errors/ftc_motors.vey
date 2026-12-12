@@ -1,0 +1,6 @@
+@mechanics module f {
+    import std.kinematics as kin;
+    import std.ftc as ftc;
+    const chassis = kin.drive(kind: "mecanum", wheel_radius: 48 mm, track: 380 mm, wheelbase: 330 mm, mass: 12 kg, motor: ftc.motor("gobilda_5203_435"));
+    export const t = ftc.opmode(name: "x", drive: chassis, motors: ["a", "b", "c", "c"]);
+}

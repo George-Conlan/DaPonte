@@ -1,0 +1,6 @@
+// bug: a calibration offset in radians added to an angle in degrees
+// expect: TYPE_KIND_MISMATCH
+module bug {
+    const offset = 0.1;
+    export const shoulder = 30 deg + offset;
+}

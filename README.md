@@ -1,0 +1,172 @@
+# Veyra
+
+**Describe a machine once.** Veyra is a programming language for engineering. In one typed, unit-checked source you design parts, plan their manufacture, analyse them, simulate them and program them. Every stage shares the same objects, units, coordinate frames, tolerances, provenance and revisions. Change a forearm length, a battery cell or a wing chord, and `veyra impact` shows what moves and which checks newly fail, before anything is built.
+
+```veyra
+module bracket {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        export const rod = mat.assign(cad.extrude(cad.rect(150 mm, 22 mm), 18 mm), mat.named("1018"));
+    }
+
+    export @test module checks {
+        import std.fea as fea;
+        export const squeeze = fea.static(part: parts.rod, supports: ["-x"],
+                                          loads: [fea.force(on: "+x", force: [-40 kN, 0 N, 0 N])], mesh: 4 mm);
+        export const strong_enough = fea.check(squeeze, min_safety: 2);
+    }
+}
+```
+
+`veyra eval` reports `strong_enough = unknown: safety factor 2.13 on a mesh that has not converged ... likely a stress singularity` because the clamped corner is a singularity. Veyra never turns an unconverged number into a pass.
+
+**The first result:** on 11 realistic engineering mistakes (wrong units, degrees passed to `cos`, torque confused with energy, ignored tolerances), Veyra caught or prevented all 11 before run time. The same mistakes in plain Python silently gave a wrong answer in 9 of 11 ([results and limitations](benchmarks/RESULTS.md)).
+
+The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation, in Python 3.11+. Every spec test ID has a passing test; see [conformance](tools/conformance.py).
+
+## What you can design with it
+
+| Area | What Veyra does | Namespaces |
+|---|---|---|
+| **Robots** | Arms (including seven-axis arms, precision gearboxes and two-arm cells), legged robots, bipeds (ZMP walking), humanoids (whole bodies, centroidal momentum, push recovery), drones (motors, ESCs, your flight controller flown in simulation and built into firmware), underwater vehicles (pressure housings, tethers), surface vessels, wheeled (differential, mecanum, omni, swerve, Ackermann, skid-steer) and tracked robots on soil, mobile manipulators, fleets of mobile robots (charging, scheduling, sizing), Cartesian gantries (CNC, printers, plotters), FTC and FRC robots. Kinematic trees, planar linkages (four-bars, slider-cranks), delta robots, Stewart platforms, cable robots, continuum and snake robots, balancing robots (LQR), inverse kinematics on the board, dynamics, gaits, drivetrains, grippers (jaws, suction, tool changers, tendon fingers), whole-robot checks across domains; MuJoCo simulation; URDF and SDF (Gazebo) export; ROS 2 packages; C++ and Java (FTC) code | `std.mechanics`, `std.kinematics`, `std.ik`, `std.arm`, `std.ground`, `std.gantry`, `std.grip`, `std.safety`, `std.cable`, `std.continuum`, `std.naval`, `std.medical`, `std.balance`, `std.linkage`, `std.parallel`, `std.dynamics`, `std.motion`, `std.sim`, `std.system`, `std.ftc`, `std.aerial`, `std.marine` |
+| **Parts and manufacturing** | Parametric CAD with named features that survive edits, assemblies, materials and mass properties; CNC G-code with setup sheets; 3D printing via PrusaSlicer; laser cutting; KiCad board snapshots; circuit boards designed in Veyra, checked against IPC-2221 and KiCad's DRC, built to Gerber and drill files; schematics from KiCad's own parts, proven by KiCad's ERC and netlist; drawings with GD&T (three views, datums, feature control frames, Y14.5 rules) | `std.cad`, `std.assembly`, `std.material`, `std.cnc`, `std.print3d`, `std.laser`, `std.pcb`, `std.board`, `std.schematic`, `std.drawing` |
+| **Structures and fluids** | FEA (static, thermal, modal, fatigue, centrifugal, creep, low-cycle fatigue, torsion) with Gmsh and CalculiX; CFD (external aerodynamics, compressible nozzles with shocks, enclosure airflow) with OpenFOAM; topology optimization; composite laminates | `std.fea`, `std.cfd`, `std.composite` |
+| **Motors** | Torque-speed envelopes, efficiency, inverter checks, and 2D magnetic FEA of motor cross-sections (flux linkage, torque, ripple, cogging, inductances) | `std.motor` |
+| **Engines** | Piston engines (balance, firing, four-stroke cycle); gas turbines (cycles, nozzles, compressors and turbines, rotordynamics) | `std.engine`, `std.jet`, `std.rotor` |
+| **Vehicles and aircraft** | Vehicle dynamics, drive cycles, suspension, battery packs, motors, high-voltage systems, combustion powertrains; aircraft aerodynamics (vortex lattice), stability, performance, structures, propellers | `std.vehicle`, `std.battery`, `std.motor`, `std.hv`, `std.aircraft` |
+| **Products, chips, electronics** | Vessel capacity, moldability and drop checks; the open-source chip flow (Verilator, Icarus, Yosys, OpenSTA, OpenROAD place and route); trace impedance, power delivery and enclosure thermals; wiring and power budgets | `std.product`, `std.chip`, `std.electronics`, `std.electrical` |
+| **Space** | Orbits and transfers, sunlight and temperatures, solar sails, megastructure scaling | `std.space` |
+| **Sensing and control** | Sensors, cameras, Kalman estimation, run logs, controllers at declared rates, devices and deployment, teleoperation, `veyra teach` and `veyra diff` | `std.sensor`, `std.vision`, `std.estimate`, `std.control`, `std.device`, `std.deploy`, `std.teleop` |
+
+Veyra has no CAD kernel or solver of its own. It owns the model, units, provenance and verdicts, and drives established tools: Open CASCADE (via CadQuery), MuJoCo, Gmsh, CalculiX, OpenFOAM, PrusaSlicer, Yosys, Icarus Verilog, Verilator and OpenSTA. A missing tool is reported, never silently skipped.
+
+## Reference projects
+
+Each one is a single file that checks and runs, with a test comparing its numbers to theory or published data.
+
+| Project | File | What it shows |
+|---|---|---|
+| Five-axis arm | `examples/forearm/`, `examples/arm_project/` | CAD forearm, kinematics, CNC and print jobs, targets |
+| Hexapod spider, FTC robot | `examples/spider.vey`, `examples/ftc_robot.vey` | Gaits walked in MuJoCo; FTC TeleOp in Java |
+| SCARA arm on an Arduino Uno | `examples/scara_uno.vey` | Steppers through belts, inverse kinematics on the board, points sent from a computer |
+| Quadruped on a Raspberry Pi Pico | `examples/quadruped_pico.vey` | Its wiring schematic drawn from the robot and proven by KiCad; twelve hobby servos, each leg's inverse kinematics on the board |
+| Seven-axis arm, two-arm cell | `examples/industrial_arms.vey` | Strain-wave and cycloidal gearboxes, redundant IK and elbow swing, tool sag, clearance between arms |
+| Cart, skid-steer rover, tracked explorer | `examples/ground_robots.vey` | Steering linkage and cornering limits, turning on the spot, sinkage and climbing in sand and snow |
+| CNC router, belt plotter | `examples/gantry_machines.vey` | Ball-screw critical speed, buckling and life; reflected inertia; belt resonance; bridge sag |
+| Quadcopter | `examples/quadcopter.vey` | Motors matched to propellers and battery, a flight controller flown in simulation, flight-board and radio firmware |
+| Arm on CAN drives | `examples/can_arm.vey` | An ODrive, a CubeMars actuator and a CANopen CiA 402 servo drive on one bus |
+| Grippers and a finger | `examples/end_effectors.vey` | Suction load cases and evacuation, jaw force, tool-changer moment, a tendon finger's pinch |
+| Cobot cell | `examples/cobot_cell.vey` | ISO/TS 15066 speed limits by body region, a move's tool speed, clamping force |
+| Cable camera, cable platform | `examples/cable_cam.vey` | Tensions that only pull, the flyable workspace, winch sizing |
+| Tendon trunk and snake | `examples/continuum_snake.vey` | Constant-curvature kinematics, tendon pulls and tensions, a serpenoid gait |
+| ROV housing, tether, survey boat | `examples/marine_robots.vey` | Rated depth, tether drag in a tide, a boat's stability with a winch over the side |
+| FRC robot | `examples/frc_robot.vey` | Arm and elevator feedforward gains from physics, a swerve sprint that would brown out without current limits, and Constants.java |
+| Humanoid | `examples/humanoid.vey` | A 1.6 m body from human proportions: momentum mid-stride with and without arm swing, and the hardest shove it takes without stepping |
+| Warehouse fleet | `examples/fleet.vey` | Two robots and one charger: deliveries planned on time above each robot's reserve, and the fleet sized for 40 orders an hour |
+| Motor plate drawing | `examples/drawings.vey` | A shop drawing with datums and position tolerances at MMC, checked against Y14.5, and a check that M3 screws assemble |
+| Power board, schematic to Gerbers | `examples/schematics.vey` | A 5 V to 3.3 V board in KiCad's own parts: every pin accounted for, KiCad's netlist exactly the declared nets, and the routed board matching the schematic by KiCad's parity check |
+| Servo power board | `examples/circuit_boards.vey` | A two-layer board for three servos: 3 A tracks sized by IPC-2221, Veyra's and KiCad's rule checks, Gerbers for a fab house |
+| Surgical port, exoskeleton leg | `examples/medical_mechanisms.vey` | An instrument kept through a port along a planned path; motors sized to carry half a leg's holding torque |
+| Two-wheeled balancer | `examples/balancer.vey` | LQR at the loop's rate, recovery from a push, the controller compiled with its gains |
+| Gripper, delta, Stewart platform | `examples/parallel_robots.vey` | Four-bar transmission and torque, delta workspace and motor load, platform reach and leg forces |
+| V8 engine | `examples/v8.vey` | Geometry, balance, firing, cycle loads; connecting-rod stress and fatigue in FEA |
+| Hobby turbojet | `examples/turbojet.vey` | Compressor, cycle, turbine, nozzle, blade creep, spool critical speeds |
+| Electric car | `examples/electric_car.vey` | Cells to range: pack, motor, inverter, HV protection, drive cycle, chassis stiffness |
+| Electric aircraft | `examples/electric_aircraft.vey` | Aerodynamics, stability, propeller and motor, endurance, carbon spar caps |
+| Water bottle | `examples/water_bottle.vey` | Capacity, mold checks, drop screen |
+| RISC-V core | `examples/riscv_chip.vey` | Lint, simulation, synthesis and timing of a small RV32I core |
+| Single-board computer | `examples/sbc_enclosure.vey` | 50-ohm traces, decoupling, fan and junction temperatures |
+| Dyson swarm | `examples/dyson_swarm.vey` | Why a rigid shell fails; what a swarm costs |
+
+Each project includes a design that fails before the final one passes: an 8 mm turbojet spool that runs through a critical speed, spar caps that fail at 0.79x, a decoupling network that resonates above target. These are real iterations, and the language catches them.
+
+## Install
+
+Python 3.11 or later. The core language has no dependencies.
+
+```sh
+pip install -e ".[all]"            # the `veyra` command, CadQuery (CAD) and MuJoCo (simulation)
+python -m veyra eval examples/arm_reach.vey
+```
+
+Optional tools, found automatically and reported when missing:
+
+| For | Install |
+|---|---|
+| FEA (`std.fea`) | `pip install gmsh`, plus CalculiX `ccx` (on Windows: inside WSL, `apt install calculix-ccx`) |
+| CFD (`std.cfd`) | OpenFOAM from openfoam.org (on Windows: inside WSL) |
+| 3D printing | PrusaSlicer |
+| Chip flow (`std.chip`) | `apt install yosys iverilog verilator opensta`; place and route: OpenROAD (`micromamba create -p ~/eda/env -c litex-hub -c conda-forge openroad`) and a process's Liberty and LEF files (on Windows: inside WSL) |
+| C++ checks / Java (FTC) | g++, or a JDK |
+| Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO (`pip install platformio`); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
+
+The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Build it with `python editors/vscode/build_vsix.py`.
+
+## The language in five minutes
+
+- **Modules and annotations.** A file holds one root module. Nested modules are private unless exported. An annotation selects a domain: `@cad`, `@mechanics`, `@motion`, `@sim`, `@test`, `@fabricate(process: cnc)` and 14 more. Most engineering namespaces (`std.fea`, `std.vehicle`, `std.aircraft`...) work in any module.
+- **Units are part of the type.** `180 mm`, `9.81 [m/s^2]`, `0.5 [N*m]`. Torque is not energy, an angle is not a plain number, and absolute temperatures are not temperature differences. Compound units go in brackets.
+- **Tolerances are values.** `220 mm ± 0.15 mm` propagates through arithmetic, kinematics and CAD, and reports worst-case, RSS and Monte Carlo spreads with each contributor's share.
+- **Provenance is typed.** `measured(...)`, `catalog(...)`, `synthetic(...)`, `fitted(...)`. Deployment policies refuse synthetic data on hardware.
+- **Checks have three outcomes.** `pass`, `fail`, or `unknown`, for example on an unconverged mesh. An `unknown` is never reported as a pass.
+- **Every analysis states its model.** Each report says what was assumed: linear elastic, vortex lattice, single-zone cycle, illustrative cell library, and so on.
+- **Core language.** `Int`, records, enums, `Option`/`Result` with exhaustive `match`, generics, frames and transforms, quaternions, clocks and timestamps, rate-typed signals, `choose` for open design values resolved by search.
+
+For models and tools learning Veyra, [docs/VEYRA_FOR_AI.md](docs/VEYRA_FOR_AI.md) is a compact reference with the rules that most often trip up new code.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `veyra check FILE` | Resolve and type-check; diagnostics with stable codes |
+| `veyra eval FILE` | Evaluate every constant and print values with units and tolerances |
+| `veyra test FILE` | Run `@test` checks: pass, fail or unknown |
+| `veyra build FILE [--target T]` | Write artifacts (STL, STEP, 3MF, G-code, MJCF, URDF, slices, logs) incrementally |
+| `veyra build FILE --format solidworks` | Native SolidWorks parts and assembly, saved by SolidWorks itself |
+| `veyra view [PATH] [--export NAME]` | Turn a part or assembly in the browser (one self-contained page) |
+| `veyra diagram [PATH]` | Draw and open the robot's system diagram (`sch.system`) |
+| `veyra impact FILE NAME --to VALUE` | What a change would move, which checks newly fail, and which `choose` picks it would change |
+| `veyra resolve` | Resolve `choose` expressions by search and record the evidence |
+| `veyra explain CODE-or-NAME` | What a diagnostic means, or what a value rests on |
+| `veyra setup gmsh` | Set up a C library for `@native` modules (Gmsh's C API, for `std.solid`) |
+| `veyra setup lapack` | Set up numpy's LAPACK (OpenBLAS) for the evaluator written in Veyra (std.rotor's eigenproblems) |
+| `veyra setup mujoco` | Set up MuJoCo (from pip install mujoco) for the evaluator written in Veyra (std.sim and std.scenario) |
+| `veyra setup occt` | Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (std.cad's boxes and meshes) |
+| `veyra compile FILE --target cpp\|java --check` | Generate C++ or Java and check it against the interpreter |
+| `veyra deploy`, `teach`, `diff` | Deployment bundles, demonstrations to source, model against recording |
+| `veyra fmt`, `docs`, `lsp`, `init`, `package`, `lock` | Formatting, API docs, editor server, packages |
+
+## Status and limits
+
+- **Done:** roadmap Phases 1-19, apart from the hardware items. 74/74 spec test IDs and every diagnostic code are tested, and all 21 annotations are supported (the 21st, `@native`, calls C functions). The commit gate runs over 1,000 unit tests, a bug benchmark, the conformance index and every example.
+- **Honest limits:** these are engineering estimates with stated assumptions, not certification. Several reference data sets (alloy creep curves, composite ply data, the generic chip cell library) are labelled approximate or illustrative. Not included: chip power grids and sign-off DRC/LVS, explicit-dynamics impact, and general five-axis machining.
+
+## Tests
+
+```sh
+python tests/run_all.py          # the commit gate: unit tests, bug benchmark, conformance index, every example
+cd tests && python -m unittest   # unit tests only
+```
+
+Examples that need a missing optional tool are skipped, and the skip is named. CI (`.github/workflows/ci.yml`) runs on Linux and Windows, with and without the optional backends.
+
+## Repository layout
+
+```text
+src/veyra/        lexer, parser, checker, evaluator, IR, C++/Java backends, CLI, LSP
+src/veyra/std_*   one module per standard namespace, with the domain model beside it (fea, vlm, motor, chip...)
+tests/            tests named by spec ID where one exists, plus a test per feature
+examples/         the reference projects above, and smaller programs
+benchmarks/       the bug benchmark: paired Veyra and Python fixtures
+docs/             roadmap, design decisions, evaluation protocol, CNC guide, arm guide, AI reference
+editors/vscode/   the VS Code extension
+```
+
+## Further reading
+
+[Specification](Veyra_Unified_Robotics_Specification.md) · [Roadmap](docs/ROADMAP.md) · [Design decisions](docs/DESIGN_DECISIONS.md) · [Evaluation](docs/EVALUATION.md) · [Writing CNC jobs by hand](docs/CNC_GUIDE.md) · [For AI models](docs/VEYRA_FOR_AI.md)
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE).

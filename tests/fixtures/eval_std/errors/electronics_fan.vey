@@ -1,0 +1,6 @@
+module ee {
+export @test module checks {
+    import std.electronics as el;
+    export const x = el.thermal(components: [el.component(name: "r", power: 1 W, theta_ja: 10 [K/W], max_junction: 100 degC)], fan_flows: [0.01 [m^3/s], 0 [m^3/s]], fan_pressures: [60 Pa, 0 Pa], resistance: 1 [Pa*s^2/m^6], inlet: 25 degC);
+}
+}

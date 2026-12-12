@@ -1,0 +1,39 @@
+module afx {
+    import std.aircraft as ac;
+    export const foil = ac.naca("2412");
+    export const sym = ac.naca("0012", reynolds: 300000);
+    export const zl = foil.zero_lift_angle;
+    export const wing = ac.surface(name: "wing", airfoil: ac.naca("2412"), span: 10 m, root_chord: 1.6 m,
+                                   tip_chord: 1.0 m, dihedral: 3 deg, twist: -2 deg, incidence: 2 deg, at: [0 m, 0 m, 0 m],
+                                   panels: 12, chordwise: 3);
+    export const tail = ac.surface(name: "tail", airfoil: ac.naca("0012"), span: 3.4 m, root_chord: 0.9 m,
+                                   tip_chord: 0.6 m, incidence: -1 deg, at: [5 m, 0 m, 0.3 m], panels: 8, chordwise: 2);
+    export const fin = ac.surface(name: "fin", airfoil: ac.naca("0010"), span: 1.4 m, root_chord: 1.1 m,
+                                  tip_chord: 0.6 m, sweep: 30 deg, at: [4.9 m, 0 m, 0 m], vertical: true, panels: 6,
+                                  chordwise: 2);
+    export const ar = wing.aspect_ratio;
+    export const fin_ar = fin.aspect_ratio;
+    export const body = ac.fuselage(name: "body", length: 7 m, diameter: 1.1 m, at: [-1.5 m, 0 m, 0 m]);
+    export const plane = ac.aircraft(name: "trainer", surfaces: [wing, tail, fin], mass: 900 kg, cg: [0.65 m, 0 m, 0 m], bodies: [body]);
+    export const bare = ac.aircraft(name: "bare", surfaces: [wing, tail], mass: 900 kg, cg: [0.45 m, 0 m, 0 m]);
+    export const solo = ac.aircraft(name: "w", surfaces: [ac.surface(name: "wing", airfoil: ac.naca("2412"), span: 10 m, root_chord: 1.3 m,
+                                   tip_chord: 1.3 m, at: [0 m, 0 m, 0 m], panels: 10, chordwise: 2)], mass: 900 kg, cg: [0.33 m, 0 m, 0 m]);
+    export const cruise = ac.aero(plane, alpha: 3 deg, speed: 55 [m/s], altitude: 1500 m);
+    export const low = ac.aero(bare, alpha: 0 deg, speed: 55 [m/s]);
+    export const cl = cruise.cl;
+    export const ld = cruise.l_over_d;
+    export const st = ac.stability(plane, speed: 55 [m/s], inertia: [1300 [kg*m^2], 1800 [kg*m^2], 2900 [kg*m^2]]);
+    export const st_bare = ac.stability(bare, speed: 55 [m/s], inertia: [1300 [kg*m^2], 1800 [kg*m^2], 2900 [kg*m^2]]);
+    export const t = ac.trim(bare, speed: 55 [m/s]);
+    export const perf = ac.performance(plane, cl_max: 1.5, power: 80 kW, battery: 30 kWh);
+    export const perf_fuel = ac.performance(bare, cl_max: 1.5, power: 80 kW, fuel: 60 kg, sfc: 0.08 [kg/kW/h], altitude: 1000 m);
+    export const perf_plain = ac.performance(solo, cl_max: 1.4, power: 60 kW);
+    export const d = ac.vn(solo, cl_max: 1.5, cruise: 60 [m/s], dive: 85 [m/s]);
+    export const l = ac.wing_loads(solo, load_factor: 3.8, speed: 60 [m/s]);
+    export const prop = ac.propeller(name: "two-blade", diameter: 1.8 m, hub: 0.25 m, blades: 2, pitch: 1.5 m,
+                                     chord_root: 160 mm, chord_tip: 80 mm);
+    export const run = ac.prop_at(prop, rpm: 2400 rpm, speed: 50 [m/s]);
+    export const still = ac.prop_at(prop, rpm: 2000 rpm, speed: 0 [m/s]);
+    export const pm = ac.prop_match(bare, prop, speed: 55 [m/s], power_available: 10 kW);
+    export const jet_ok = ac.thrust_check(solo, thrust: 2000 N, speed: 55 [m/s]);
+}

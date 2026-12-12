@@ -1,0 +1,15 @@
+module notmine {
+export @cad module p {
+    import std.cad as cad;
+    const blank = cad.box([80 mm, 60 mm, 8 mm]);
+    const a = cad.hole(blank, x: -30 mm, y: -20 mm, diameter: 3.4 mm, name: "m3_a");
+    export const plate = cad.slot(a, x: 0 mm, y: -20 mm, length: 20 mm, width: 6 mm, name: "track", depth: 3 mm);
+    export const other = cad.hole(blank, x: 0 mm, y: 0 mm, diameter: 4 mm, name: "lone");
+}
+export @cad module s {
+    import std.drawing as drw;
+    const A = drw.datum("A", face: "bottom");
+    const d = drw.drawing(p.plate, name: "x", datums: [A]);
+    export const f = drw.fastener_check(d, p.other.features.lone, fastener: 3 mm);
+}
+}

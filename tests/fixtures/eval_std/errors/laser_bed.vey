@@ -1,0 +1,12 @@
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const plate = cad.extrude(cad.rect(100 mm, 60 mm), 3 mm);
+}
+export @fabricate(process: laser) module cut {
+    import std.laser as laser;
+    const k40 = laser.cutter(name: "test laser", bed: [200 mm, 300 mm], kerf: 0.2 mm);
+    const ply = laser.sheet(size: [300 mm, 200 mm], thickness: 3 mm, material: "birch plywood");
+    export const job = laser.job(parts: [parts.plate], sheet: ply, cutter: k40);
+}
+}

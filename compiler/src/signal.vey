@@ -1,0 +1,126 @@
+/// std.signal worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_signal.py works it out:
+/// signals and events with their declared rates, the stages they pass through, and latency budgets that add up the
+/// declared latencies from one signal to another. A signal is told apart from another by the number of the call
+/// that made it, so a budget follows the very signal it was given.
+module signal {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.nav as nav;
+
+    const time_dim = val.dm(0, 0, 1, 0, 0);
+
+    record Sig { id: Text; name: Text; rate: Scalar; periodic: Bool; latency: Scalar; max_age: Scalar; has_age: Bool; note: Text; sample: val.Value; }
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn ms(x: Scalar) -> val.Q = val.Q(val.scalar(x), dim: time_dim, unit: units.lookup("ms"));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn parent_of(v: val.Value) -> Array<val.Value> = val.items_of(val.member_of(v, "@parent"));
+
+    /// the declared latency from the source to this signal: this stage's own plus its parent's
+    fn total(v: val.Value) -> Scalar = n_of(v, "@latency") + (match first(parent_of(v)) { some(p) => total(p), none => 0.0 });
+
+    fn sig_value(s: Sig, parent: Array<val.Value>) -> val.Value {
+        const own = s.latency + (match first(parent) { some(p) => total(p), none => 0.0 });
+        const what = if s.periodic { "Signal(" + s.name + ", " + val.g_text(s.rate) + " Hz" } else { "Event(" + s.name };
+        return val.Value.thing(cls: "Signal", shown: what + ", declared latency " + val.g_sig(own * 1000.0, 4) + " ms)",
+            names: ["rate", "latency", "max_age", "@id", "@name", "@rate", "@periodic", "@latency", "@note", "@sample", "@parent"],
+            fields: [val.number(val.Q(val.scalar(if s.periodic { s.rate } else { 0.0 }), dim: val.dm(0, 0, -1, 0, 0), kind: "frequency", unit: units.lookup("Hz"))),
+                     val.number(ms(own)), if s.has_age { val.some_value(val.number(ms(s.max_age))) } else { val.none_value },
+                     words(s.id), words(s.name), num(s.rate), val.Value.flag(b: s.periodic), num(s.latency), words(s.note), s.sample, val.Value.seq(items: parent)]);
+    }
+
+    fn from_parent(id: Text, name: Text, rate: Scalar, periodic: Bool, latency: Scalar, note: Text, sample: val.Value, parent: val.Value) -> val.Value =
+        sig_value(Sig(id: id, name: name, rate: rate, periodic: periodic, latency: latency, max_age: 0.0, has_age: false, note: note, sample: sample), [parent]);
+
+    fn secs(a: Map<Text, val.Value>, name: Text) -> Scalar = if mech.given(a, name) { val.q_of(mech.arg(a, name)).n } else { 0.0 };
+
+    fn policy_note(policy: Text) -> Text =
+        if policy == "hold_last" { "repeats the newest input sample" } else if policy == "linear" { "interpolates between samples" } else { "keeps every n-th input sample" };
+
+    // ---------------------------------------------------------------- budgets
+
+    record Stage { name: Text; latency: Scalar; note: Text; }
+
+    fn stage_text(s: Stage) -> Text = s.name + " " + val.g_sig(s.latency * 1000.0, 3) + " ms" + (if s.note != "" { " (" + s.note + ")" } else { "" });
+
+    fn budget(src: val.Value, dst: val.Value, deadline: Scalar) -> mech.Out {
+        const src_id = t_of(src, "@id");
+        var back: Array<Stage> = [];
+        var here = [dst];
+        var reached = false;
+        for step in 0..10000 {
+            if !reached && len(here) > 0 {
+                const s = here[0];
+                if t_of(s, "@id") == src_id { reached = true; }
+                else {
+                    back = back + [Stage(name: t_of(s, "@name"), latency: n_of(s, "@latency"), note: t_of(s, "@note"))];
+                    here = parent_of(s);
+                }
+            }
+        }
+        const stages = [back[len(back) - 1 - k] for k in 0..len(back)];
+        const sum = nav.py_sum([s.latency for s in stages]);
+        const parts = if len(stages) == 0 { "no stages" } else { join([stage_text(s) for s in stages], ", ") };
+        const report = val.g_sig(sum * 1000.0, 4) + " ms of " + val.g_sig(deadline * 1000.0, 4) + " ms (declared): " + parts;
+        return if !reached { mech.fail("LATENCY_PATH_INVALID", t_of(dst, "@name") + " is not produced from " + t_of(src, "@name") + ", so there is no path to budget" + mech.help_mark + "name a signal that the 'to' signal was built from") }
+            else if sum > deadline { mech.fail("LATENCY_BUDGET_EXCEEDED", "declared latencies from " + t_of(src, "@name") + " to " + t_of(dst, "@name") + " add up to "
+                                                + val.g_sig(sum * 1000.0, 4) + " ms, over the " + val.g_sig(deadline * 1000.0, 4) + " ms deadline"
+                                                + join([mech.note_mark + s.name + ": " + val.g_sig(s.latency * 1000.0, 3) + " ms" + (if s.note != "" { " (" + s.note + ")" } else { "" }) for s in stages], "")
+                                                + mech.help_mark + "shorten a stage, raise a rate, or change the deadline") }
+            else { mech.gave(val.Value.thing(cls: "LatencyBudget", shown: "LatencyBudget(" + report + ")", names: ["total", "deadline", "label", "report"],
+                                             fields: [val.number(ms(sum)), val.number(ms(deadline)), words("declared"), words(report)])) };
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    fn source(a: Map<Text, val.Value>, id: Text, periodic: Bool) -> mech.Out =
+        mech.gave(sig_value(Sig(id: id, name: mech.text_arg(a, "name", ""), rate: if periodic { secs(a, "rate") } else { 0.0 }, periodic: periodic,
+                                latency: secs(a, "latency"), max_age: secs(a, "max_age"), has_age: mech.given(a, "max_age"), note: "source", sample: mech.arg(a, "sample")), []));
+
+    fn stage(a: Map<Text, val.Value>, id: Text) -> mech.Out {
+        const inp = mech.arg(a, "input");
+        return if secs(a, "latency") < 0.0 { mech.fail("SIGNAL_RESAMPLE_INVALID", "a stage cannot have negative latency") }
+            else { mech.gave(from_parent(id, mech.text_arg(a, "name", ""), n_of(inp, "@rate"), val.bool_of(val.member_of(inp, "@periodic")), secs(a, "latency"), "",
+                                         if mech.given(a, "output") { mech.arg(a, "output") } else { val.member_of(inp, "@sample") }, inp)) };
+    }
+
+    fn resample(a: Map<Text, val.Value>, id: Text) -> mech.Out {
+        const inp = mech.arg(a, "input");
+        const policy = mech.text_arg(a, "policy", "");
+        const from = n_of(inp, "@rate");
+        const rate = secs(a, "to");
+        return mech.gave(from_parent(id, "resample " + policy + " " + val.g_text(from) + "→" + val.g_text(rate) + " Hz", rate, true,
+                                     if policy == "decimate" { 0.0 } else { 1.0 / from }, policy_note(policy), val.member_of(inp, "@sample"), inp));
+    }
+
+    fn sampled(a: Map<Text, val.Value>, id: Text) -> mech.Out {
+        const inp = mech.arg(a, "input");
+        const rate = secs(a, "rate");
+        return mech.gave(from_parent(id, "sample at " + val.g_text(rate) + " Hz", rate, true, 1.0 / rate, "an event waits up to one output period",
+                                     val.member_of(inp, "@sample"), inp));
+    }
+
+    fn events(a: Map<Text, val.Value>, id: Text) -> mech.Out {
+        const inp = mech.arg(a, "input");
+        return mech.gave(from_parent(id, "events of " + t_of(inp, "@name"), 0.0, false, 0.0, "", val.member_of(inp, "@sample"), inp));
+    }
+
+    /// `id`: the number of this call, which tells the signal it makes apart from any other.
+    export fn call(op: Text, a: Map<Text, val.Value>, id: Text) -> mech.Out =
+        if op == "source" { source(a, id, true) }
+        else if op == "event" { source(a, id, false) }
+        else if op == "stage" { stage(a, id) }
+        else if op == "resample" { resample(a, id) }
+        else if op == "sample" { sampled(a, id) }
+        else if op == "events" { events(a, id) }
+        else if op == "latency_budget" { budget(mech.arg(a, "from"), mech.arg(a, "to"), secs(a, "deadline")) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.signal." + op + " is not worked out by the evaluator in Veyra yet") };
+}

@@ -1,0 +1,33 @@
+@cad module p {
+    import std.cad as cad;
+    export const bar = cad.box(size: [100 mm, 30 mm, 6 mm]);
+    export const plate = cad.hole(bar, x: 30 mm, y: 0 mm, diameter: 10 mm + 0.015 mm - 0 mm tol, name: "bore");
+    export const bore = plate.features.bore;
+    export const v = cad.volume(plate);
+    export const r = cad.rect(width: 20 mm, height: 10 mm);
+    export const ex = cad.extrude(r, height: 5 mm);
+    export const c = cad.circle(radius: 4 mm ± 0.01 mm, x: 5 mm);
+    export const puck = cad.extrude(c, height: 3 mm, symmetric: true);
+    export const tri = cad.polygon(points: [[0 mm, 0 mm], [10 mm, 0 mm], [0 mm, 10 mm]]);
+    export const wedge = cad.extrude(tri, height: 4 mm);
+    export const ring = cad.revolve(cad.rect(width: 2 mm, height: 10 mm, x: 6 mm));
+    export const half = cad.revolve(cad.rect(width: 2 mm, height: 10 mm, x: 6 mm), angle: 90 deg);
+    export const blind = cad.hole(bar, x: -20 mm, y: 0 mm, diameter: 5 mm, depth: 3 mm, name: "blind");
+    export const cbore = cad.hole(plate, x: 0 mm, y: 0 mm, diameter: 5.5 mm, counterbore: 10 mm, counterbore_depth: 2 mm, name: "cb");
+    export const csink = cad.hole(cbore, x: -30 mm, y: 0 mm, diameter: 4.5 mm, countersink: 9 mm, name: "cs");
+    export const tapped = cad.hole(bar, x: 40 mm, y: 5 mm, thread: "M3", depth: 3 mm, name: "m3");
+    export const fine = cad.hole(bar, x: 40 mm, y: 5 mm, thread: "M8x1", name: "m8");
+    export const mounts = cad.holes(bar, at: [[-40 mm, -10 mm], [-40 mm, 10 mm], [40 mm, 10 mm]], diameter: 3.4 mm, name: "mount");
+    export const pocketed = cad.pocket(plate, cad.rect(width: 20 mm, height: 10 mm, x: -20 mm), name: "pk", depth: 2 mm);
+    export const slotted = cad.slot(pocketed, x: 0 mm, y: 8 mm, length: 20 mm, width: 5 mm, name: "sl", angle: 10 deg);
+    export const rounded = cad.fillet(bar, edges: "vertical", radius: 5 mm);
+    export const edged = cad.chamfer(bar, edges: "top", size: 1 mm);
+    export const bore_round = cad.fillet(plate, edges: plate.features.bore, radius: 1 mm);
+    export const joined = cad.union(bar, cad.translate(cad.cylinder(radius: 5 mm, height: 20 mm), x: 30 mm, z: 10 mm));
+    export const moved = cad.translate(plate, x: 10 mm, y: -5 mm);
+    export const moved_bore = moved.features.bore;
+    export const cutout = cad.cut(plate, cad.translate(cad.box(size: [10 mm, 10 mm, 10 mm]), x: -45 mm));
+    export const ball = cad.sphere(radius: 3 mm);
+    export const m = cad.mass(plate, density: 2.7 [g/cm^3]);
+    export const fe = cad.fillet_edges(bar, radius: 2 mm);
+}

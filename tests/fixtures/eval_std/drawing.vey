@@ -1,0 +1,36 @@
+module drawing_fx {
+export @cad module p {
+    import std.cad as cad;
+    const blank = cad.box([80 mm, 60 mm, 8 mm]);
+    const a = cad.hole(blank, x: -30 mm, y: -20 mm, diameter: 3.4 mm + 0.1 mm - 0 mm tol, name: "m3_a");
+    const b = cad.hole(a, x: 30 mm, y: -20 mm, diameter: 3.4 mm, name: "m3_b");
+    const c = cad.slot(b, x: 0 mm, y: -20 mm, length: 20 mm, width: 6 mm + 0.05 mm - 0 mm tol, name: "track", depth: 3 mm);
+    const d = cad.hole(c, x: 20 mm ± 0.1 mm, y: 20 mm, diameter: 5 mm, name: "loose");
+    export const plate = cad.hole(d, x: 0 mm, y: 10 mm, diameter: 22 mm ± 0.02 mm, name: "bearing");
+}
+export @cad module s {
+    import std.drawing as drw;
+    export const A = drw.datum("A", face: "bottom");
+    const B = drw.datum("B", face: "left");
+    const C = drw.datum("C", face: "front");
+    export const D = drw.datum("D", feature: p.plate.features.bearing);
+    export const pos_a = drw.position(p.plate.features.m3_a, tolerance: 0.2 mm, at: "mmc", datums: ["A", "B", "C"]);
+    export const sheet = drw.drawing(p.plate, name: "plate", title: "Motor plate", datums: [A, B, C],
+        controls: [drw.flatness(face: "bottom", tolerance: 0.05 mm), pos_a, drw.position(p.plate.features.bearing, tolerance: 0.05 mm, datums: ["A", "B", "C"]),
+                   drw.perpendicularity(p.plate.features.bearing, tolerance: 0.02 mm, datums: ["A"]), drw.position(p.plate.features.track, tolerance: 0.1 mm, at: "lmc", datums: ["A", "B"]),
+                   drw.position(p.plate.features.m3_b, tolerance: 0.15 mm, at: "mmc", datums: ["A", "B"])]);
+    export const report = sheet.report;
+    export const rules = drw.check(sheet);
+    export const f = drw.fastener_check(sheet, p.plate.features.m3_a, fastener: 3 mm, mount: "fixed");
+    export const f2 = drw.fastener_check(sheet, p.plate.features.m3_a, fastener: 3 mm);
+    export const f3 = drw.fastener_check(sheet, p.plate.features.loose, fastener: 4.5 mm);
+    export const f4 = drw.fastener_check(sheet, p.plate.features.m3_b, fastener: 3.5 mm);
+    export const f5 = drw.fastener_check(sheet, p.plate.features.bearing, fastener: 21.9 mm, mount: "floating");
+    export const bad_sheet = drw.drawing(p.plate, name: "bad", datums: [A, B, D],
+        controls: [drw.straightness(p.plate.features.track, tolerance: 0.05 mm), drw.flatness(face: "top", tolerance: 0.1 mm),
+                   drw.parallelism("top", tolerance: 0.1 mm), drw.position(p.plate.features.loose, tolerance: 0.3 mm, datums: ["A", "E", "A"]),
+                   drw.position(p.plate.features.bearing, tolerance: 0.05 mm, datums: ["D"]), drw.perpendicularity(p.plate.features.bearing, tolerance: 0.08 mm, datums: ["A"]),
+                   drw.perpendicularity("left", tolerance: 0.1 mm, datums: ["A"], at: "mmc"), drw.position(p.plate.features.m3_b, tolerance: 0.2 mm, at: "rfs", datums: ["A"])]);
+    export const bad_rules = drw.check(bad_sheet);
+}
+}

@@ -1,0 +1,6 @@
+// bug: a clearance check compares an area with a length
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    const face = 20 mm * 30 mm;
+    export const too_wide = face > 500 mm;
+}

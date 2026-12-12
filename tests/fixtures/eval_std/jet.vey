@@ -1,0 +1,49 @@
+module jfx {
+export @test module checks {
+    import std.jet as jet;
+    export const small = jet.turbojet(name: "RC turbojet", mass_flow: 0.25 [kg/s], pressure_ratio: 3.5, turbine_inlet: 1100 K, eta_compressor: 0.75, eta_turbine: 0.8);
+    export const static_run = jet.run(small, mach: 0, altitude: 0 m);
+    export const thrust = static_run.thrust;
+    export const ff = static_run.fuel_flow;
+    export const sfc = static_run.sfc;
+    export const te = static_run.thermal_efficiency;
+    export const ch = static_run.choked;
+    export const cruise = jet.run(small, mach: 0.6, altitude: 5000 m);
+    export const high = jet.run(small, mach: 0.8, altitude: 12000 m);
+    export const big = jet.turbojet(name: "cd", mass_flow: 20 [kg/s], pressure_ratio: 12, turbine_inlet: 1400 K, nozzle: "cd", burner_loss: 0.05);
+    export const big_run = jet.run(big, mach: 0.85, altitude: 11000 m);
+    export const ideal = jet.turbojet(name: "ideal", mass_flow: 1 [kg/s], pressure_ratio: 10, turbine_inlet: 1500 K, eta_compressor: 1, eta_turbine: 1, eta_intake: 1, eta_burner: 1, eta_mechanical: 1, eta_nozzle: 1, burner_loss: 0, nozzle: "cd", ideal: true);
+    export const ideal_run = jet.run(ideal, mach: 0, altitude: 0 m);
+    export const comp = jet.axial(kind: "compressor", rpm: 30000 rpm, mean_radius: 60 mm, axial_velocity: 150 [m/s], loading: 0.4, inlet_temp: 288 K, stages: 3);
+    export const pr = comp.pressure_ratio;
+    export const dtc = comp.temperature_rise;
+    export const wk = comp.work;
+    export const bs = comp.blade_speed;
+    export const dh = comp.de_haller;
+    export const df = comp.diffusion_factor;
+    export const eff = comp.efficiency;
+    export const hard = jet.axial(kind: "compressor", rpm: 60000 rpm, mean_radius: 80 mm, axial_velocity: 120 [m/s], loading: 0.6, reaction: 1.3, inlet_temp: 288 K, solidity: 0.8);
+    export const hard_check = jet.stage_check(hard);
+    export const comp_check = jet.stage_check(comp);
+    export const turb = jet.axial(kind: "turbine", rpm: 30000 rpm, mean_radius: 70 mm, axial_velocity: 180 [m/s], loading: 1.8, inlet_temp: 1100 K, efficiency: 0.85, stages: 2);
+    export const cent = jet.centrifugal(rpm: 90000 rpm, diameter: 110 mm, blades: 12, inlet_temp: 288 K);
+    export const fast = jet.centrifugal(rpm: 150000 rpm, diameter: 80 mm, blades: 8, inlet_temp: 288 K, efficiency: 0.8, power_input: 1.06);
+    export const fast_check = jet.stage_check(fast);
+    export const fed = jet.turbojet(name: "fed", mass_flow: 0.3 [kg/s], compressor: cent, turbine_inlet: 1050 K);
+    export const fed_run = jet.run(fed, mach: 0, altitude: 0 m);
+    export const fed_hot = jet.run(fed, mach: 0.9, altitude: 0 m);
+    export const ok_turbine = jet.turbine_check(fed_run, turb);
+    export const weak = jet.axial(kind: "turbine", rpm: 20000 rpm, mean_radius: 50 mm, axial_velocity: 150 [m/s], loading: 1.2, inlet_temp: 900 K);
+    export const weak_turbine = jet.turbine_check(fed_run, weak);
+    export const sub = jet.nozzle(throat_area: 3 [cm^2], exit_area: 6 [cm^2], supply: 2 bar, supply_temp: 300 K, back: 1.9 bar);
+    export const inside = jet.nozzle(throat_area: 3 [cm^2], exit_area: 6 [cm^2], supply: 2 bar, supply_temp: 300 K, back: 1.5 bar);
+    export const over = jet.nozzle(throat_area: 3 [cm^2], exit_area: 6 [cm^2], supply: 5 bar, supply_temp: 300 K, back: 1 bar);
+    export const under = jet.nozzle(throat_area: 3 [cm^2], exit_area: 6 [cm^2], supply: 20 bar, supply_temp: 300 K, back: 1 bar, gamma: 1.33);
+    export const regime = inside.regime;
+    export const em = inside.exit_mach;
+    export const ep = inside.exit_pressure;
+    export const mf = inside.mass_flow;
+    export const sa = inside.shock_area;
+    export const sa0 = over.shock_area;
+}
+}

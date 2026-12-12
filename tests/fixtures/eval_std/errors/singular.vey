@@ -1,0 +1,10 @@
+@mechanics
+module dyn_bad {
+    import std.mechanics as mech;
+    import std.dynamics as dyn;
+    frame base;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg),
+        mech.revolute("b", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -100 deg, upper: 100 deg)], tool: [100 mm, 0 mm, 0 mm]);
+    export const k = dyn.condition(arm, [0 deg, 0 deg], length_scale: 100 mm);
+}

@@ -1,0 +1,31 @@
+@task module task_demo {
+    frame base;
+    @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg),
+            mech.revolute("elbow", axis: "z", offset: [200 mm, 0 mm, 0 mm], lower: -160 deg, upper: 160 deg)
+        ], tool: [150 mm, 0 mm, 0 mm]);
+    }
+    @motion module mo {
+        import std.motion as motion;
+        export const to_cup = motion.joint_path(m.arm, start: [0 deg, 0 deg], goal: [40 deg, 30 deg], duration: 2 s);
+        export const to_home = motion.joint_path(m.arm, start: [40 deg, 30 deg], goal: [0 deg, 0 deg], duration: 1.5 s);
+        export const clear = motion.collision_check(to_cup);
+    }
+    import std.task as task;
+    const home = task.step("home", path: mo.to_home, on_fail: "abort");
+    const reach = task.step("reach", path: mo.to_cup, check: mo.clear, timeout: 3 s, on_fail: home);
+    const slow = task.step("slow", path: mo.to_cup, timeout: 1.5 s, on_fail: home);
+    const grip = task.step("grip", wait: 0.5 s, on_fail: "retry", retries: 2);
+    const lift = task.step("lift", wait: 0.25 s, on_fail: "abort");
+    export const pick = task.sequence("pick", [reach, grip, lift]);
+    export const ok = task.simulate(pick);
+    export const retried = task.simulate(pick, failing: ["grip"], fail_times: 2);
+    export const gave_up = task.simulate(pick, failing: ["grip"], fail_times: 3);
+    export const recovered = task.simulate(task.sequence("late", [slow, lift]));
+    export const steps = ok.steps_done;
+    export const took = retried.duration;
+    export const log = gave_up.log;
+    export const outcome = recovered.outcome;
+}

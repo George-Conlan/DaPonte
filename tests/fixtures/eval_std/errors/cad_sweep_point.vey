@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const s = cad.sweep(cad.circle(2 mm), path: [[0 mm, 0 mm, 0 mm]]);
+} }

@@ -1,0 +1,12 @@
+module med_test {
+frame base;
+export @mechanics module m {
+    import std.mechanics as mech;
+    import std.medical as med;
+    const arm = mech.chain(base: base, joints: [
+        mech.revolute("j1", axis: "z", offset: [0 mm, 0 mm, 300 mm], lower: -170 deg, upper: 170 deg),
+        mech.revolute("j2", axis: "y", offset: [0 mm, 0 mm, 350 mm], lower: -120 deg, upper: 120 deg)
+    ], tool: [0 mm, 0 mm, 150 mm], tool_axis: "z");
+    export const q = med.through_port(arm, port: point(450 mm, 0 mm, 300 mm, frame: base), tip: point(450 mm, 0 mm, 300 mm, frame: base));
+}
+}

@@ -1,0 +1,33 @@
+{"clocks": ["board"], "revisions": {"calibration": "cal-3", "controller": "pid-9", "device": "esp32", "model": "arm-4f2c"}, "run_id": "b1", "schema": "veyra.run-log/1", "streams": [{"clock": "board", "kind": "measured", "name": "q_shoulder", "unit": "rad"}, {"clock": "board", "kind": "measured", "name": "q_elbow", "unit": "rad"}, {"clock": "board", "kind": "estimated", "name": "current", "unit": "A"}]}
+{"s": "q_shoulder", "seq": 0, "t": 0.0, "v": 0.0}
+{"s": "q_shoulder", "seq": 1, "t": 0.1, "v": 0.04}
+{"s": "q_shoulder", "seq": 2, "t": 0.2, "v": 0.08}
+{"s": "q_shoulder", "seq": 3, "t": 0.3, "v": 0.12}
+{"s": "q_shoulder", "seq": 4, "t": 0.4, "v": 0.16}
+{"s": "q_shoulder", "seq": 5, "t": 0.5, "v": 0.2}
+{"s": "q_shoulder", "seq": 6, "t": 0.6, "v": 0.24}
+{"s": "q_shoulder", "seq": 7, "t": 0.7, "v": 0.28}
+{"s": "q_shoulder", "seq": 8, "t": 0.8, "v": 0.32}
+{"s": "q_shoulder", "seq": 9, "t": 0.9, "v": 0.36}
+{"s": "q_shoulder", "seq": 10, "t": 1.0, "v": 0.4}
+{"s": "q_elbow", "seq": 0, "t": 0.0, "v": -0.0}
+{"s": "q_elbow", "seq": 1, "t": 0.1, "v": -0.03}
+{"s": "q_elbow", "seq": 2, "t": 0.2, "v": -0.06}
+{"s": "q_elbow", "seq": 3, "t": 0.3, "v": -0.09}
+{"s": "q_elbow", "seq": 4, "t": 0.4, "v": -0.12}
+{"s": "q_elbow", "seq": 5, "t": 0.5, "v": -0.15}
+{"s": "q_elbow", "seq": 6, "t": 0.6, "v": -0.18}
+{"s": "q_elbow", "seq": 7, "t": 0.7, "v": -0.21}
+{"s": "q_elbow", "seq": 8, "t": 0.8, "v": -0.24}
+{"s": "q_elbow", "seq": 9, "t": 0.9, "v": -0.27}
+{"s": "q_elbow", "seq": 10, "t": 1.0, "v": -0.3}
+{"s": "current", "seq": 0, "t": 0.0, "v": 1.5}
+{"s": "current", "seq": 1, "t": 0.1, "v": 1.6}
+{"s": "current", "seq": 2, "t": 0.2, "v": 1.7}
+{"s": "current", "seq": 3, "t": 0.3, "v": 1.8}
+{"s": "current", "seq": 4, "t": 0.4, "v": 1.9}
+{"s": "current", "seq": 7, "t": 0.5, "v": 2.0}
+{"s": "current", "seq": 8, "t": 0.6, "v": 2.1}
+{"s": "current", "seq": 9, "t": 0.7, "v": 2.2}
+{"s": "current", "seq": 10, "t": 0.8, "v": 2.3}
+{"s": "current", "missing_from": 1.0, "missing_to": 1.2, "reason": "bus reset"}

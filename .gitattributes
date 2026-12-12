@@ -1,0 +1,5 @@
+# Source files use LF line endings on every platform.
+* text=auto eol=lf
+*.vsix binary
+*.stl binary
+*.step binary

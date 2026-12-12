@@ -1,0 +1,9 @@
+[package]
+name = "arm_project"
+version = "0.1.0"
+edition = "robotics-1"
+entry = "src/project.vey"
+license = "UNLICENSED"
+
+[dependencies]
+robot_math = { path = "../robot_math" }

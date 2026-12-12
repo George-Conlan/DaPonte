@@ -1,0 +1,1803 @@
+/// std.fea worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_fea.py works it out: loads,
+/// supports and temperatures on a part's faces; static, thermal and modal studies, each on a series of finer meshes
+/// until the result settles; and the checks on them (yield, fatigue, creep and low-cycle fatigue).
+///
+/// The CAD worker (cadwork.vey) meshes the part as std.fea does: CadQuery's shape written as STEP and read back by a
+/// fresh Gmsh, second-order tetrahedra, and the faces each feature's tool touches. This module chooses the faces,
+/// spreads the loads over them, writes CalculiX's input deck as Python writes it, runs CalculiX (inside WSL on
+/// Windows) and reads its results.
+module fea {
+    import std.io as io;
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.cad as cad;
+    import self.material as material;
+    import self.asm as asm;
+
+    const pi = 3.141592653589793;
+    const big = 1.0e308 * 10.0;
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("FEA_SELECTION_INVALID", message);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn nums(xs: Array<Scalar>) -> val.Value = val.Value.seq(items: [num(x) for x in xs]);
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn flag(b: Bool) -> val.Value = val.Value.flag(b: b);
+
+    fn hidden(v: val.Value, k: Text) -> Scalar = val.q_of(val.member_of(v, k)).n;
+
+    fn hidden_text(v: val.Value, k: Text) -> Text = val.text_value(val.member_of(v, k));
+
+    fn hidden_flag(v: val.Value, k: Text) -> Bool = match val.member_of(v, k) { val.Value.flag(b) => b, _ => false };
+
+    fn hidden_nums(v: val.Value, k: Text) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(val.member_of(v, k))];
+
+    fn n_arg(a: Map<Text, val.Value>, name: Text, d: Scalar) -> Scalar = mech.q_arg(a, name, val.scalar(d)).n;
+
+    fn g(x: Scalar, n: Int) -> Text = val.g_sig(x, n);
+
+    fn g9(x: Scalar) -> Text = val.g_sig(x, 9);
+
+    /// Python's format(x, ".0%") and ".1%".
+    fn pct0(x: Scalar) -> Text = val.fixed_text(x * 100.0, 0) + "%";
+
+    fn pct1(x: Scalar) -> Text = val.fixed_text(x * 100.0, 1) + "%";
+
+    /// A float as Python's repr writes it.
+    fn py_float(x: Scalar) -> Text {
+        const t = text(x, exact: true);
+        return if val.is_found(find(t, ".")) || val.is_found(find(t, "e")) || val.is_found(find(t, "n")) { t } else { t + ".0" };
+    }
+
+    /// repr(round(x, 6)) of a number as Python holds it (a whole number stays an int).
+    fn round6(q: val.Q) -> Text =
+        if q.whole { text(q.i) } else { py_float(match parse_number(val.py_fixed(q.n, 6)) { some(y) => y, none => q.n }) };
+
+    fn tuple_of(parts: Array<Text>) -> Text = "(" + join(parts, ", ") + ")";
+
+    /// Python's sum, from the integer 0, left to right.
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn max_of(xs: Array<Scalar>) -> Scalar {
+        var m = -big;
+        for x in xs { m = if x > m { x } else { m }; }
+        return m;
+    }
+
+    fn min_of(xs: Array<Scalar>) -> Scalar {
+        var m = big;
+        for x in xs { m = if x < m { x } else { m }; }
+        return m;
+    }
+
+    fn words_of(line: Text) -> Array<Text> = [w for w in split(line, " ") if w != ""];
+
+    fn number_at(ws: Array<Text>, k: Int) -> Scalar = if k < len(ws) { match parse_number(ws[k]) { some(x) => x, none => 0.0 } } else { 0.0 };
+
+    fn int_at(ws: Array<Text>, k: Int) -> Int = floor(number_at(ws, k));
+
+    // ---------------------------------------------------------------- loads
+
+    fn load(kind: Text, on: Text, shown: Text, v: Array<Scalar>, more: Map<Text, val.Value>) -> val.Value {
+        var m: Map<Text, val.Value> = ["@kind": words(kind), "@on": words(on), "@v": nums(v)];
+        for k in keys(more) { m = put(m, k, match get(more, k) { some(x) => x, none => val.Value.empty }); }
+        return val.thing("FeaLoad", shown, m);
+    }
+
+    fn force(a: Map<Text, val.Value>) -> mech.Out {
+        const on = mech.text_arg(a, "on", "");
+        const f = mech.qs_arg(a, "force");
+        return mech.gave(load("force", on, "Force(on " + on + ": " + tuple_of([round6(x) for x in f]) + " N)", [x.n for x in f], [:]));
+    }
+
+    fn moment(a: Map<Text, val.Value>) -> mech.Out {
+        const on = mech.text_arg(a, "on", "");
+        const m = mech.qs_arg(a, "moment");
+        return mech.gave(load("moment", on, "Moment(on " + on + ": " + tuple_of([round6(x) for x in m]) + " N m)", [x.n for x in m], [:]));
+    }
+
+    fn gravity(a: Map<Text, val.Value>) -> mech.Out {
+        const acc = mech.qs_arg(a, "accel");
+        return mech.gave(load("gravity", "", "Gravity(" + tuple_of([round6(x) for x in acc]) + " m/s^2 on the part's own mass)", [x.n for x in acc], [:]));
+    }
+
+    fn pressure(a: Map<Text, val.Value>) -> mech.Out {
+        const on = mech.text_arg(a, "on", "");
+        const p = n_arg(a, "pressure", 0.0);
+        return mech.gave(load("pressure", on, "Pressure(on " + on + ": " + g(p / 1.0e6, 6) + " MPa)", [p], [:]));
+    }
+
+    fn heat(a: Map<Text, val.Value>) -> mech.Out {
+        const w = n_arg(a, "power", 0.0);
+        return mech.gave(load("heat", "", "Heat(" + g(w, 6) + " W through the part)", [w], [:]));
+    }
+
+    fn spin(a: Map<Text, val.Value>) -> mech.Out {
+        const w = n_arg(a, "rpm", 0.0);
+        const ax = if mech.given(a, "axis") { [q.n for q in mech.qs_arg(a, "axis")] } else { [0.0, 0.0, 1.0] };
+        const n = sqrt(sum_of([x * x for x in ax]));
+        const c = if mech.given(a, "center") { [q.n * 1000.0 for q in mech.qs_arg(a, "center")] } else { [0.0, 0.0, 0.0] };
+        const unit_ax = if n == 0.0 { ax } else { [x / n for x in ax] };
+        return if w <= 0.0 || n == 0.0 { mech.fail("FEA_SOLVER_FAILED", "spin needs a positive speed and a non-zero axis") }
+            else { mech.gave(load("spin", "", "Spin(" + g(w * 60.0 / (2.0 * pi), 6) + " rpm about " + tuple_of([py_float(x) for x in unit_ax]) + " through "
+                                  + tuple_of([py_float(x) for x in c]) + " mm)", [w], ["@c": nums(c), "@axis": nums(unit_ax)])) };
+    }
+
+    fn temperature(a: Map<Text, val.Value>) -> mech.Out {
+        const on = mech.text_arg(a, "on", "");
+        const t = n_arg(a, "value", 0.0);
+        return mech.gave(val.thing("FeaTemperature", "Temperature(on " + on + ": " + g(t - 273.15, 6) + " degC)", ["@on": words(on), "@k": num(t)]));
+    }
+
+    fn point_force(a: Map<Text, val.Value>) -> mech.Out {
+        const at = [q.n * 1000.0 for q in mech.qs_arg(a, "at")];
+        const f = [q.n for q in mech.qs_arg(a, "force")];
+        return mech.gave(val.thing("PointForce", "PointForce(at " + tuple_of([py_float(x) for x in at]) + " mm: " + tuple_of([py_float(x) for x in f]) + " N)",
+                                   ["@at": nums(at), "@f": nums(f)]));
+    }
+
+    // ---------------------------------------------------------------- the mesh
+
+    record Face { tag: Int; box: Array<Scalar>; tris: Array<Array<Int>>; }
+
+    record Pick { name: Text; faces: Array<Int>; }
+
+    /// A mesh as the worker gives it: Gmsh's version; the nodes (tags and positions, mm) in Gmsh's order, and where
+    /// each tag is; the 10-node tetrahedra; the faces with their boxes and 6-node triangles; and each feature's faces.
+    record Mesh { version: Text; tags: Array<Int>; xs: Array<Scalar>; ys: Array<Scalar>; zs: Array<Scalar>; at: Map<Int, Int>;
+                  tets: Array<Array<Int>>; faces: Array<Face>; picks: Array<Pick>; code: Text; message: Text; }
+
+    fn no_mesh(code: Text, message: Text) -> Mesh =
+        Mesh(version: "", tags: [], xs: [], ys: [], zs: [], at: [:], tets: [], faces: [], picks: [], code: code, message: message);
+
+    fn ints(line: Text) -> Array<Int> = [floor(number_at([w], 0)) for w in words_of(line)];
+
+    fn parsed(answer: Text) -> Mesh {
+        const lines = [trim(x) for x in split(answer, "\n")];
+        var k0 = -1;
+        for k in 0..len(lines) {
+            if k0 < 0 && (starts_with(lines[k], "fea ") || starts_with(lines[k], "fail ")) { k0 = k; }
+        }
+        return if k0 < 0 { no_mesh("NOT_EVALUATED", "the CAD worker stopped without meshing the part") }
+            else if starts_with(lines[k0], "fail ") { failed_mesh(words_of(lines[k0])) }
+            else { mesh_from(lines, k0) };
+    }
+
+    fn failed_mesh(ws: Array<Text>) -> Mesh = no_mesh(if len(ws) > 1 { ws[1] } else { "FEA_SOLVER_FAILED" }, join([ws[k] for k in 2..len(ws)], " ")
+        + (if len(ws) > 4 && ws[2] == "Gmsh" && ws[4] == "not" { mech.help_mark + "try a smaller mesh: size, or simplify thin or sliver features" } else { "" }));
+
+    fn mesh_from(lines: Array<Text>, k0: Int) -> Mesh {
+        const head = words_of(lines[k0]);
+        const nn = int_at(head, 2);
+        const nt = int_at(head, 3);
+        const nf = int_at(head, 4);
+        const node_words = [words_of(lines[k0 + 1 + j]) for j in 0..nn];
+        const tags = [int_at(w, 0) for w in node_words];
+        var at: Map<Int, Int> = [:];
+        for j in 0..nn { at = put(at, tags[j], j); }
+        var k = k0 + 1 + nn + nt;
+        var faces: Array<Face> = [];
+        for f in 0..nf {
+            const w = words_of(lines[k]);
+            const n = int_at(w, 8);
+            faces = faces + [Face(tag: int_at(w, 1), box: [number_at(w, j) for j in 2..8], tris: [ints(lines[k + 1 + j]) for j in 0..n])];
+            k = k + 1 + n;
+        }
+        const picks = [pick_of(words_of(lines[j])) for j in k..len(lines) if starts_with(lines[j], "t ")];
+        return Mesh(version: if len(head) > 1 { head[1] } else { "" }, tags: tags, xs: [number_at(w, 1) for w in node_words],
+                    ys: [number_at(w, 2) for w in node_words], zs: [number_at(w, 3) for w in node_words], at: at,
+                    tets: [ints(lines[k0 + 1 + nn + j]) for j in 0..nt], faces: faces, picks: picks, code: "", message: "");
+    }
+
+    fn pick_of(ws: Array<Text>) -> Pick = Pick(name: if len(ws) > 1 { ws[1] } else { "" }, faces: [int_at(ws, j) for j in 2..len(ws)]);
+
+    fn index_of(m: Mesh, tag: Int) -> Int = match get(m.at, tag) { some(k) => k, none => 0 };
+
+    fn point(m: Mesh, tag: Int) -> Array<Scalar> {
+        const k = index_of(m, tag);
+        return [m.xs[k], m.ys[k], m.zs[k]];
+    }
+
+    fn coord(m: Mesh, tag: Int, axis: Int) -> Scalar {
+        const k = index_of(m, tag);
+        return if axis == 0 { m.xs[k] } else if axis == 1 { m.ys[k] } else { m.zs[k] };
+    }
+
+    /// The worker's mesh of a part at `size` mm, with the faces each named feature's tool touches.
+    fn meshed(worker: Text, step: Text, p: cad.Part, size: Scalar) -> Mesh {
+        const feats = tooled(p.feats);
+        const request = "fea " + escaped(step) + " " + text(size, exact: true) + " " + text(len(feats)) + join([" " + f.name + " " + f.tool for f in feats], "") + " " + p.shape;
+        return match io.run(worker, args: [request], limit: 900 s) {
+            ok(r) => parsed(r.output),
+            err(why) => no_mesh("CAD_OPERATION_FAILED", "the CAD worker could not run: " + why),
+        };
+    }
+
+    fn escaped(path: Text) -> Text = join(split(join(split(join(split(path, "%"), "%25"), " "), "%20"), ";"), "%3B");
+
+    /// Each feature with a tool, by name, the last of a name standing (Python's dict of them).
+    fn tooled(feats: Array<cad.Feat>) -> Array<cad.Feat> {
+        var names: Array<Text> = [];
+        for f in feats { if !any([x == f.name for x in names]) { names = names + [f.name]; } }
+        return [f for f in [last_named(feats, x) for x in names] if f.tool != ""];
+    }
+
+    fn last_named(feats: Array<cad.Feat>, name: Text) -> cad.Feat {
+        const all_named = [f for f in feats if f.name == name];
+        return all_named[len(all_named) - 1];
+    }
+
+    // ---------------------------------------------------------------- choosing faces
+
+    const extremes = ["top", "bottom", "+x", "-x", "+y", "-y"];
+
+    fn is_extreme(s: Text) -> Bool = any([x == s for x in extremes]);
+
+    fn axis_of(s: Text) -> Int = if s == "top" || s == "bottom" { 2 } else if s == "+x" || s == "-x" { 0 } else { 1 };
+
+    fn sign_of(s: Text) -> Scalar = if s == "top" || starts_with(s, "+") { 1.0 } else { -1.0 };
+
+    record Band { ok: Bool; end: Text; depth: Scalar; }
+
+    fn digits_only(t: Text) -> Bool = len(t) > 0 && all([code(t[j]) >= 48 && code(t[j]) <= 57 for j in 0..len(t)]);
+
+    /// "+x 15 mm": every face lying wholly within 15 mm of the part's +x end (std_fea._band's pattern).
+    fn band_of(selector: Text) -> Band {
+        const s = trim(selector);
+        const heads = [h for h in ["top", "bottom", "+x", "-x", "+y", "-y", "+z", "-z"] if starts_with(s, h)];
+        const head = if len(heads) > 0 { heads[0] } else { "" };
+        const rest = slice(s, len(head), len(s));
+        const spaced = len(rest) > 0 && trim(slice(rest, 0, 1)) == "";
+        const body = trim(rest);
+        const has_mm = ends_with(body, "mm");
+        const n = trim(slice(body, 0, if has_mm { len(body) - 2 } else { 0 }));
+        const parts = split(n, ".");
+        const number_ok = (len(parts) == 1 && digits_only(parts[0])) || (len(parts) == 2 && digits_only(parts[0]) && digits_only(parts[1]));
+        const ok = head != "" && spaced && has_mm && number_ok && is_extreme(head) && len(n) > 0;
+        return Band(ok: ok, end: head, depth: if ok { match parse_number(n) { some(x) => x, none => 0.0 } } else { 0.0 });
+    }
+
+    export fn selector_ok(selector: Text, features: Array<Text>) -> Bool =
+        is_extreme(selector) || any([f == selector for f in features]) || band_of(selector).ok;
+
+    /// The triangles a selector names, in the order std_fea._select gives its faces; or why it names none.
+    record Sel { tris: Array<Array<Int>>; code: Text; message: Text; }
+
+    fn sel_fail(code: Text, message: Text) -> Sel = Sel(tris: [], code: code, message: message);
+
+    fn select(m: Mesh, feats: Array<cad.Feat>, selector: Text) -> Sel {
+        const band = band_of(selector);
+        return if band.ok { Sel(tris: band_tris(m, axis_of(band.end), sign_of(band.end), band.depth), code: "", message: "") }
+            else if is_extreme(selector) { Sel(tris: extreme_tris(m, axis_of(selector), sign_of(selector)), code: "", message: "") }
+            else { feature_tris(m, feats, selector) };
+    }
+
+    fn band_tris(m: Mesh, axis: Int, sign: Scalar, depth: Scalar) -> Array<Array<Int>> {
+        const cs = if axis == 0 { m.xs } else if axis == 1 { m.ys } else { m.zs };
+        const lo = min_of(cs);
+        const hi = max_of(cs);
+        var out: Array<Array<Int>> = [];
+        for f in m.faces {
+            for tri in f.tris {
+                const inside = all([if sign > 0.0 { coord(m, tri[j], axis) >= hi - depth } else { coord(m, tri[j], axis) <= lo + depth } for j in 0..3]);
+                if inside { out = out + [tri]; }
+            }
+        }
+        return out;
+    }
+
+    fn extreme_tris(m: Mesh, axis: Int, sign: Scalar) -> Array<Array<Int>> {
+        const lo = min_of([f.box[axis] for f in m.faces]);
+        const hi = max_of([f.box[axis + 3] for f in m.faces]);
+        const target = if sign > 0.0 { hi } else { lo };
+        const tol = 1.0e-6 * max(1.0, hi - lo);
+        var out: Array<Array<Int>> = [];
+        for f in m.faces {
+            if abs(f.box[axis] - target) <= tol && abs(f.box[axis + 3] - target) <= tol { out = out + f.tris; }
+        }
+        return out;
+    }
+
+    fn feature_tris(m: Mesh, feats: Array<cad.Feat>, selector: Text) -> Sel {
+        const named = [f for f in feats if f.name == selector];
+        const picks = [p for p in m.picks if p.name == selector];
+        const faces = if len(picks) > 0 { picks[len(picks) - 1].faces } else { [] };
+        var out: Array<Array<Int>> = [];
+        for f in m.faces {
+            if any([x == f.tag for x in faces]) { out = out + f.tris; }
+        }
+        return if len(named) == 0 { sel_fail("FEA_SELECTION_INVALID", "the part has no feature or face '" + selector + "'") }
+            else if named[len(named) - 1].tool == "" { sel_fail("FEA_SELECTION_INVALID", "feature '" + selector + "' has no surfaces to load") }
+            else { Sel(tris: out, code: "", message: "") };
+    }
+
+    // ---------------------------------------------------------------- loads on the mesh
+
+    fn tri_area(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>) -> Scalar {
+        const u = [b[i] - a[i] for i in 0..3];
+        const v = [c[i] - a[i] for i in 0..3];
+        const x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        return 0.5 * sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    }
+
+    fn tet_volume(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>, d: Array<Scalar>) -> Scalar {
+        const u = [b[i] - a[i] for i in 0..3];
+        const v = [c[i] - a[i] for i in 0..3];
+        const w = [d[i] - a[i] for i in 0..3];
+        return abs(u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])) / 6.0;
+    }
+
+    fn added(c: Map<Int, Scalar>, key: Int, v: Scalar) -> Map<Int, Scalar> = put(c, key, (match get(c, key) { some(x) => x, none => 0.0 }) + v);
+
+    fn tri_key(a: Int, b: Int, c: Int) -> Text {
+        const lo = min(a, min(b, c));
+        const hi = max(a, max(b, c));
+        return text(lo) + " " + text(a + b + c - lo - hi) + " " + text(hi);
+    }
+
+    /// For each boundary triangle (its sorted corners), a node inside the solid next to it (std_fea._outward).
+    fn inside_map(m: Mesh) -> Map<Text, Int> {
+        var inside: Map<Text, Int> = [:];
+        for t in m.tets {
+            const keys4 = [tri_key(t[1], t[2], t[3]), tri_key(t[0], t[2], t[3]), tri_key(t[0], t[1], t[3]), tri_key(t[0], t[1], t[2])];
+            for i in 0..4 { if !has(inside, keys4[i]) { inside = put(inside, keys4[i], t[i]); } }
+        }
+        return inside;
+    }
+
+    /// A uniform traction (a total force, or a pressure pushing in) on 6-node triangles: a third of each
+    /// triangle's share to each mid-side node.
+    fn traction(m: Mesh, tris: Array<Array<Int>>, kind: Text, v: Array<Scalar>, c0: Map<Int, Scalar>) -> Map<Int, Scalar> {
+        const areas = [tri_area(point(m, tri[0]), point(m, tri[1]), point(m, tri[2])) for tri in tris];
+        const total = sum_of(areas);
+        const inside = if kind == "pressure" { inside_map(m) } else { [:] };
+        var c = c0;
+        for k in 0..len(tris) {
+            const tri = tris[k];
+            const f = if kind == "pressure" { pressed(m, tri, areas[k], v[0], inside) } else { [v[d] * areas[k] / total for d in 0..3] };
+            for n in [tri[3], tri[4], tri[5]] {
+                for dof in 0..3 { c = added(c, 4 * n + dof + 1, f[dof] / 3.0); }
+            }
+        }
+        return c;
+    }
+
+    fn pressed(m: Mesh, tri: Array<Int>, a: Scalar, p: Scalar, inside: Map<Text, Int>) -> Array<Scalar> {
+        const pa = point(m, tri[0]);
+        const pb = point(m, tri[1]);
+        const pc = point(m, tri[2]);
+        const u = [pb[i] - pa[i] for i in 0..3];
+        const w = [pc[i] - pa[i] for i in 0..3];
+        const nrm0 = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const ln0 = sqrt(nrm0[0] * nrm0[0] + nrm0[1] * nrm0[1] + nrm0[2] * nrm0[2]);
+        const ln = if ln0 == 0.0 { 1.0 } else { ln0 };
+        const q = point(m, match get(inside, tri_key(tri[0], tri[1], tri[2])) { some(n) => n, none => tri[0] });
+        const outward = nrm0[0] * (q[0] - pa[0]) + nrm0[1] * (q[1] - pa[1]) + nrm0[2] * (q[2] - pa[2]) > 0.0;
+        const nrm = if outward { [-nrm0[0], -nrm0[1], -nrm0[2]] } else { nrm0 };
+        return [-p / 1.0e6 * a * x / ln for x in nrm];
+    }
+
+    /// The nodes of some triangles in the order Python's set of them iterates: CPython's table of small ints,
+    /// grown as it grows (setobject.c: linear probes of 9, then perturbed), read slot by slot.
+    fn set_order(xs: Array<Int>) -> Array<Int> {
+        var table: Map<Int, Int> = [:];
+        var seen: Map<Int, Bool> = [:];
+        var mask = 7;
+        var used = 0;
+        for x in xs {
+            if !has(seen, x) {
+                seen = put(seen, x, true);
+                table = put(table, slot_for(table, mask, x), x);
+                used = used + 1;
+                if used * 5 >= mask * 3 {
+                    const size = grown(if used > 50000 { used * 2 } else { used * 4 });
+                    var fresh: Map<Int, Int> = [:];
+                    for s in 0..mask + 1 {
+                        if has(table, s) {
+                            const y = match get(table, s) { some(v) => v, none => 0 };
+                            fresh = put(fresh, slot_for(fresh, size - 1, y), y);
+                        }
+                    }
+                    table = fresh;
+                    mask = size - 1;
+                }
+            }
+        }
+        return [match get(table, s) { some(y) => y, none => 0 } for s in 0..mask + 1 if has(table, s)];
+    }
+
+    fn grown(minused: Int) -> Int {
+        var size = 8;
+        for k in 0..64 { if size <= minused { size = size * 2; } }
+        return size;
+    }
+
+    /// Where CPython puts a new int key: from hash & mask, ten slots on (when they fit), then i * 5 + 1 + perturb.
+    fn slot_for(table: Map<Int, Int>, mask: Int, h: Int) -> Int {
+        var i = bit_and(h, mask);
+        var perturb = h;
+        var found = -1;
+        for round in 0..200 {
+            if found < 0 {
+                const probes = if i + 9 <= mask { 9 } else { 0 };
+                for j in 0..probes + 1 {
+                    if found < 0 && !has(table, i + j) { found = i + j; }
+                }
+                perturb = shift_right(perturb, 5);
+                i = bit_and(i * 5 + 1 + perturb, mask);
+            }
+        }
+        return found;
+    }
+
+    /// A couple M (N m) as nodal forces with no net force (std_fea._spread_moment): f_i = w x r_i about the nodes'
+    /// centroid, where K w = M and K = sum(|r|^2 I - r r^T).
+    record Spread { c: Map<Int, Scalar>; ok: Bool; }
+
+    fn spread_moment(m: Mesh, tris: Array<Array<Int>>, mom: Array<Scalar>, c0: Map<Int, Scalar>) -> Spread {
+        var flat: Array<Int> = [];
+        for tri in tris { flat = flat + tri; }
+        const order = set_order(flat);
+        const pts = [point(m, n) for n in order];
+        const cnt = 0.0 + len(pts);
+        const c = [sum_of([p[i] for p in pts]) / cnt for i in 0..3];
+        const rs = [[p[i] - c[i] for i in 0..3] for p in pts];
+        var k = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for r in rs {
+            const rr = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+            k = [k[q] + ((if floor(q / 3) == q % 3 { rr } else { 0.0 }) - r[floor(q / 3)] * r[q % 3]) for q in 0..9];
+        }
+        const w = solve3(k, [x * 1000.0 for x in mom]);
+        var out = c0;
+        if len(w) == 3 {
+            for j in 0..len(order) {
+                const r = rs[j];
+                const f = [w[1] * r[2] - w[2] * r[1], w[2] * r[0] - w[0] * r[2], w[0] * r[1] - w[1] * r[0]];
+                for dof in 0..3 { out = added(out, 4 * order[j] + dof + 1, f[dof]); }
+            }
+        }
+        return Spread(c: out, ok: len(w) == 3);
+    }
+
+    fn det3(a: Array<Scalar>) -> Scalar =
+        a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6]);
+
+    fn solve3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const det = det3(a);
+        const s0 = max_of([abs(x) for x in a]);
+        const scale = if s0 == 0.0 { 1.0 } else { s0 };
+        return if abs(det) < 1.0e-12 * scale ^ 3 { [] }
+            else { [det3([if q % 3 == col { b[floor(q / 3)] } else { a[q] } for q in 0..9]) / det for col in 0..3] };
+    }
+
+    // ---------------------------------------------------------------- CalculiX
+
+    fn sorted_ints(xs: Array<Int>) -> Array<Int> {
+        const n = len(xs);
+        const h = floor(n / 2);
+        return if n < 2 { xs } else { merged(sorted_ints([xs[k] for k in 0..h]), sorted_ints([xs[k] for k in h..n])) };
+    }
+
+    fn merged(a: Array<Int>, b: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        var i = 0;
+        var j = 0;
+        for k in 0..len(a) + len(b) {
+            const take_a = j >= len(b) || (i < len(a) && a[i] <= b[j]);
+            out = out + [if take_a { a[i] } else { b[j] }];
+            if take_a { i = i + 1; } else { j = j + 1; }
+        }
+        return out;
+    }
+
+    fn lookup(m: Map<Int, Int>, k: Int) -> Int = match get(m, k) { some(x) => x, none => 0 };
+
+    fn value_at(m: Map<Int, Scalar>, k: Int) -> Scalar = match get(m, k) { some(x) => x, none => 0.0 };
+
+    /// What a level's input deck holds (std_fea._write_inp's arguments).
+    record Deck { mesh: Mesh; ids: Map<Int, Int>; fixed: Array<Int>; cloads: Map<Int, Scalar>; mat: Array<Scalar>; step: Text;
+                  temps: Map<Int, Scalar>; thermal: Array<Scalar>; spins: Array<val.Value>; body_heat: Scalar; gravity: Array<Array<Scalar>>; }
+
+    fn gm_of(gv: Array<Scalar>) -> Scalar = sqrt(sum_of([c * c for c in gv]));
+
+    fn gravity_lines(gs: Array<Array<Scalar>>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for gv in gs {
+            const gm = gm_of(gv);
+            if gm > 0.0 { out = out + ["*DLOAD", "Eall, GRAV, " + g9(gm * 1000.0) + ", " + g9(gv[0] / gm) + ", " + g9(gv[1] / gm) + ", " + g9(gv[2] / gm)]; }
+        }
+        return out;
+    }
+
+    fn cload_lines(d: Deck) -> Array<Text> =
+        [text(lookup(d.ids, floor(k / 4))) + ", " + text(k % 4) + ", " + g9(value_at(d.cloads, k)) for k in sorted_ints(keys(d.cloads)) if abs(value_at(d.cloads, k)) > 0.0];
+
+    fn deck_text(d: Deck, solver: Text) -> Text {
+        const m = d.mesh;
+        const order = [0, 1, 2, 3, 4, 5, 6, 7, 9, 8];
+        const fx = [lookup(d.ids, n) for n in d.fixed];
+        const has_fx = len(fx) > 0;
+        const head = ["*HEADING", "Veyra std.fea (units: mm, N, MPa, t, s)", "*NODE, NSET=Nall"]
+            + [text(lookup(d.ids, m.tags[k])) + ", " + g9(m.xs[k]) + ", " + g9(m.ys[k]) + ", " + g9(m.zs[k]) for k in 0..len(m.tags) if has(d.ids, m.tags[k])]
+            + ["*ELEMENT, TYPE=C3D10, ELSET=Eall"]
+            + [text(i + 1) + ", " + join([text(lookup(d.ids, m.tets[i][order[j]])) for j in 0..10], ", ") for i in 0..len(m.tets)]
+            + (if has_fx { ["*NSET, NSET=FIX"] + [join([text(fx[j]) for j in 12 * r..min(12 * r + 12, len(fx))], ", ") for r in 0..floor((len(fx) + 11) / 12)] } else { [] })
+            + ["*MATERIAL, NAME=M", "*ELASTIC", g9(d.mat[0]) + ", " + g(d.mat[1], 6), "*DENSITY", g9(d.mat[2])]
+            + (if len(d.thermal) == 3 { ["*CONDUCTIVITY", g9(d.thermal[0]), "*EXPANSION, ZERO=" + g9(d.thermal[2]), g9(d.thermal[1])] } else { [] })
+            + ["*SOLID SECTION, ELSET=Eall, MATERIAL=M"]
+            + (if len(d.thermal) == 3 { ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", "Nall, " + g9(d.thermal[2])] } else { [] })
+            + (if has_fx { ["*BOUNDARY", "FIX, 1, 3"] } else { [] })
+            + ["*STEP"];
+        const body = if d.step == "thermal" { thermal_step(d, has_fx) } else if d.step == "static" { static_step(d, solver) }
+                     else { ["*FREQUENCY", slice(d.step, 2, len(d.step))] };
+        return join(head + body + ["*END STEP", ""], "\n");
+    }
+
+    fn thermal_step(d: Deck, has_fx: Bool) -> Array<Text> =
+        [if has_fx { "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE" } else { "*HEAT TRANSFER, STEADY STATE" }, "1., 1.", "*BOUNDARY"]
+        + [text(lookup(d.ids, n)) + ", 11, 11, " + g9(value_at(d.temps, n)) for n in sorted_ints(keys(d.temps))]
+        + (if d.body_heat != 0.0 { ["*DFLUX", "Eall, BF, " + g9(d.body_heat)] } else { [] })
+        + (if has_fx { ["*CLOAD"] + cload_lines(d) + gravity_lines(d.gravity) } else { [] })
+        + ["*NODE PRINT, NSET=Nall", if has_fx { "U, NT" } else { "NT" }]
+        + (if has_fx { ["*EL PRINT, ELSET=Eall", "S"] } else { [] });
+
+    fn static_step(d: Deck, solver: Text) -> Array<Text> =
+        [if solver == "direct" { "*STATIC" } else { "*STATIC, SOLVER=ITERATIVE CHOLESKY" }, "*CLOAD"] + cload_lines(d)
+        + flat_texts([spin_lines(sp) for sp in d.spins]) + gravity_lines(d.gravity)
+        + ["*NODE PRINT, NSET=Nall", "U", "*EL PRINT, ELSET=Eall", "S"];
+
+    fn flat_texts(xs: Array<Array<Text>>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { out = out + x; }
+        return out;
+    }
+
+    fn spin_lines(sp: val.Value) -> Array<Text> {
+        const w = hidden_nums(sp, "@v")[0];
+        const c = hidden_nums(sp, "@c");
+        const ax = hidden_nums(sp, "@axis");
+        return ["*DLOAD", "Eall, CENTRIF, " + g9(w * w) + ", " + g9(c[0]) + ", " + g9(c[1]) + ", " + g9(c[2]) + ", " + g9(ax[0]) + ", " + g9(ax[1]) + ", " + g9(ax[2])];
+    }
+
+    /// The command CalculiX runs by: ccx itself, or inside WSL; none when it is not there.
+    fn ccx_command() -> Array<Text> = match io.run("ccx", args: ["-v"], limit: 60 s) { ok(r) => ["ccx"], err(_) => wsl_ccx() };
+
+    fn wsl_ccx() -> Array<Text> = match io.run("wsl", args: ["--", "which", "ccx"], limit: 60 s) {
+        ok(r) => if r.status == 0 && trim(r.output) != "" { ["wsl", "--", "ccx"] } else { [] },
+        err(_) => [],
+    };
+
+    /// Memory free where CalculiX runs, in GB; -1 when it cannot be told.
+    fn free_gb(cmd: Array<Text>) -> Scalar {
+        const info = if len(cmd) > 0 && cmd[0] == "wsl" { match io.run("wsl", args: ["--", "cat", "/proc/meminfo"], limit: 30 s) { ok(r) => r.output, err(_) => "" } }
+                     else { match io.read_text("/proc/meminfo") { ok(t) => t, err(_) => "" } };
+        const rows = [words_of(trim(x)) for x in split(info, "\n") if starts_with(trim(x), "MemAvailable:")];
+        const kb = if len(rows) > 0 { number_at(rows[0], 1) } else { 0.0 };
+        return if kb > 0.0 { kb / 1.0e6 } else { -1.0 };
+    }
+
+    /// The direct solver while its memory fits in half of what is free; else the iterative one (static only).
+    fn solver_for(cmd: Array<Text>, nodes: Int, step: Text) -> Text {
+        const free = if step == "static" { free_gb(cmd) } else { -1.0 };
+        const k = 4.4 / 93000.0 ^ 1.1;
+        return if step == "static" && free >= 0.0 && k * (0.0 + nodes) ^ 1.1 > 0.5 * free { "iterative" } else { "direct" };
+    }
+
+    record Solved { dat: Text; code: Text; message: Text; lost: Bool; }
+
+    const ccx_script = "d=$(mktemp -d /tmp/veyra-ccx-XXXXXXXXXX) && cat > \"$d/job.inp\" && cd \"$d\" && { ccx -i job > ccx.out 2> ccx.err; s=$?; "
+        + "cat ccx.out ccx.err; if [ -f job.dat ]; then f=1; else f=0; fi; echo; echo \"@@veyra-dat $s $f\"; cat job.dat 2>/dev/null; cd /; rm -rf \"$d\"; exit $s; }";
+
+    /// CalculiX run on a deck (std_fea._run): in a folder of its own (inside WSL's own filesystem on Windows), its
+    /// job.dat read back.
+    fn run_ccx(cmd: Array<Text>, inp: Text) -> Solved {
+        const in_wsl = len(cmd) > 0 && cmd[0] == "wsl";
+        const program = if in_wsl { "wsl" } else { "bash" };
+        const lead = if in_wsl { ["--exec", "bash", "-c"] } else { ["-c"] };
+        const ran = io.run(program, args: lead + [ccx_script], input: inp, limit: 900 s);
+        return match ran {
+            ok(r) => solved_from(r.status, r.output, r.errors, in_wsl),
+            err(_) => Solved(dat: "", code: "FEA_SOLVER_FAILED", message: "CalculiX did not finish within 15 minutes and was stopped", lost: false),
+        };
+    }
+
+    fn solved_from(status: Int, out: Text, errors: Text, in_wsl: Bool) -> Solved {
+        const at = find(out, "@@veyra-dat ");
+        const k = match at { some(x) => x, none => len(out) };
+        const said = join(split(slice(out, 0, k) + errors, "\u{0}"), "");
+        const rest = slice(out, k, len(out));
+        const nl = match find(rest, "\n") { some(x) => x, none => len(rest) };
+        const marks = words_of(trim(slice(rest, 0, nl)));
+        const has_dat = len(marks) >= 3 && marks[2] == "1";
+        const dat = slice(rest, min(nl + 1, len(rest)), len(rest));
+        const low = lowered(said);
+        const lost = if status == 137 || status == -9 { "CalculiX was killed by the system (most often: it ran out of memory)" }
+            else if in_wsl && (status == -1 || status == 4294967295 || val.is_found(find(low, "has terminated")) || val.is_found(find(low, "wsl/service"))
+                               || val.is_found(find(low, "catastrophic failure"))) {
+                "WSL stopped while CalculiX was solving (most often: the solve needed more memory than WSL has; raise memory= in %UserProfile%\\.wslconfig, or coarsen the mesh)" }
+            else { "" };
+        const all_words = [w for w in split(join(split(join(split(said, char(13)), " "), "\n"), " "), " ") if trim(w) != ""];
+        const tail = join([all_words[j] for j in max(0, len(all_words) - 40)..len(all_words)], " ");
+        return if lost != "" { Solved(dat: "", code: "FEA_SOLVER_FAILED", message: lost, lost: true) }
+            else if status != 0 || !has_dat || val.is_found(find(said, "*ERROR")) { Solved(dat: "", code: "FEA_SOLVER_FAILED", message: "CalculiX failed: " + tail, lost: false) }
+            else { Solved(dat: dat, code: "", message: "", lost: false) };
+    }
+
+    /// The deck written for the solver asked and run; a direct static solve cut off from outside is run again with
+    /// the iterative solver (std_fea._solve).
+    fn solve(cmd: Array<Text>, d: Deck, solver: Text) -> Solved {
+        const first = run_ccx(cmd, deck_text(d, solver));
+        return if first.lost && solver == "direct" && d.step == "static" { again(cmd, d, first.message) } else { first };
+    }
+
+    fn again(cmd: Array<Text>, d: Deck, before: Text) -> Solved {
+        const second = run_ccx(cmd, deck_text(d, "iterative"));
+        return if second.lost { Solved(dat: "", code: "FEA_SOLVER_FAILED", message: second.message + " (also with the iterative solver, after: " + before + ")", lost: false) }
+            else { second };
+    }
+
+    // ---------------------------------------------------------------- results
+
+    fn lowered(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn head13(t: Text) -> Text = slice(t, 0, min(13, len(t)));
+
+    fn present_n(x: Option<Scalar>) -> Bool = match x { some(_) => true, none => false };
+
+    record Static { disp: Scalar; vm: Scalar; el: Int; temps: Array<Scalar>; u: Map<Int, Array<Scalar>>; }
+
+    fn integral(t: Text) -> Bool {
+        var k = 0;
+        for j in 0..len(t) { if k == j && t[j] == "-" { k = k + 1; } }
+        return digits_only(slice(t, k, len(t)));
+    }
+
+    /// std_fea._parse_static: the largest displacement (mm) and von Mises stress (MPa) and the element it is in,
+    /// the nodal temperatures, and (when asked) the displacements by node.
+    fn parse_static(dat: Text, keep_u: Bool) -> Static {
+        var disp = 0.0;
+        var vm = 0.0;
+        var at = 0;
+        var mode = "";
+        var temps: Array<Scalar> = [];
+        var u: Map<Int, Array<Scalar>> = [:];
+        for line in split(dat, "\n") {
+            const low = lowered(head13(trim(line)));
+            const parts = words_of(trim(line));
+            if starts_with(low, "displacements") { mode = "u"; }
+            else if starts_with(low, "stresses") { mode = "s"; }
+            else if starts_with(low, "temperatures") { mode = "t"; }
+            else if len(parts) > 0 && integral(parts[0]) {
+                const parsed_nums = [parse_number(p) for p in parts];
+                if all([present_n(x) for x in parsed_nums]) {
+                    const nums = [match x { some(v) => v, none => 0.0 } for x in parsed_nums];
+                    if mode == "t" && len(nums) >= 2 { temps = temps + [nums[1]]; }
+                    else if mode == "u" && len(nums) >= 4 {
+                        disp = max(disp, sqrt(nums[1] ^ 2 + nums[2] ^ 2 + nums[3] ^ 2));
+                        if keep_u { u = put(u, floor(nums[0]), [nums[1], nums[2], nums[3]]); }
+                    }
+                    else if mode == "s" && len(nums) >= 8 {
+                        const sx = nums[2];
+                        const sy = nums[3];
+                        const sz = nums[4];
+                        const v = sqrt(0.5 * ((sx - sy) ^ 2 + (sy - sz) ^ 2 + (sz - sx) ^ 2) + 3.0 * (nums[5] ^ 2 + nums[6] ^ 2 + nums[7] ^ 2));
+                        if v > vm { vm = v; at = floor(nums[0]); }
+                    }
+                }
+            }
+        }
+        return Static(disp: disp, vm: vm, el: at, temps: temps, u: u);
+    }
+
+    fn parse_modal(dat: Text) -> Array<Scalar> {
+        var freqs: Array<Scalar> = [];
+        var on = false;
+        var stopped = false;
+        for line in split(dat, "\n") {
+            if !stopped {
+                if val.is_found(find(line, "E I G E N V A L U E   O U T P U T")) { on = true; }
+                else if on {
+                    const parts = words_of(trim(line));
+                    if len(parts) >= 4 && digits_only(parts[0]) { freqs = freqs + [number_at(parts, 3)]; }
+                    else if len(freqs) > 0 && len(parts) == 0 { stopped = true; }
+                }
+            }
+        }
+        return freqs;
+    }
+
+    // ---------------------------------------------------------------- a study
+
+    /// A material as std.fea reads it: its name, Young's modulus, Poisson's ratio, density, yield, ultimate and
+    /// fatigue strength (Pa), conductivity (W/(m K)) and expansion (1/K); -1 where it has none.
+    record Mat { name: Text; e: Scalar; nu: Scalar; rho: Scalar; yield_s: Scalar; ult: Scalar; fat: Scalar; k: Scalar; alpha: Scalar; }
+
+    fn opt_n(v: val.Value) -> Scalar = match v { val.Value.empty => -1.0, _ => val.q_of(v).n };
+
+    fn mat_of(m: val.Value) -> Mat {
+        const extra = hidden_nums(m, "@extra");
+        return Mat(name: hidden_text(m, "@desc"), e: opt_n(val.member_of(m, "stiffness")), nu: opt_n(val.member_of(m, "poisson")),
+                   rho: val.q_of(val.member_of(m, "density")).n, yield_s: opt_n(val.member_of(m, "strength")),
+                   ult: if len(extra) >= 4 { extra[2] } else { -1.0 }, fat: if len(extra) >= 4 { extra[3] } else { -1.0 },
+                   k: if len(extra) >= 2 { extra[0] } else { -1.0 }, alpha: if len(extra) >= 2 { extra[1] } else { -1.0 });
+    }
+
+    /// One mesh's result: its size (mm), nodes, elements and the value compared between meshes; the largest stress
+    /// (MPa, empty when no supports) and displacement (mm); the temperatures (degC); the frequencies (Hz).
+    record Lv { size: Scalar; nodes: Int; elements: Int; value: Scalar; stress: Array<Scalar>; disp: Scalar; tmax: Scalar; tmin: Scalar; freqs: Array<Scalar>; }
+
+    record Level { lv: Lv; location: Array<Scalar>; near: Scalar; answer: Text; dat: Text; code: Text; message: Text; }
+
+    fn level_fail(code: Text, message: Text) -> Level =
+        Level(lv: Lv(size: 0.0, nodes: 0, elements: 0, value: 0.0, stress: [], disp: 0.0, tmax: 0.0, tmin: 0.0, freqs: []), location: [], near: big,
+              answer: "", dat: "", code: code, message: message);
+
+    /// What a study asks for, the same on every mesh.
+    record Ask { kind: Text; part: cad.Part; supports: Array<Text>; loads: Array<val.Value>; temps: Array<val.Value>; mat: Mat; modes: Int;
+                 reference: Scalar; worker: Text; step_file: Text; cmd: Array<Text>; }
+
+    /// The supports' nodes, the loads' nodal forces and the temperatures' nodes on one mesh (or why not).
+    record Placed { fixed: Map<Int, Bool>; cloads: Map<Int, Scalar>; tnodes: Map<Int, Scalar>; code: Text; message: Text; }
+
+    fn nodes_of(tris: Array<Array<Int>>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for tri in tris { out = out + tri; }
+        return out;
+    }
+
+    fn placed(ask: Ask, m: Mesh) -> Placed {
+        var fixed: Map<Int, Bool> = [:];
+        var cloads: Map<Int, Scalar> = [:];
+        var tnodes: Map<Int, Scalar> = [:];
+        var code = "";
+        var message = "";
+        for sel in ask.supports {
+            if code == "" {
+                const got = select(m, ask.part.feats, sel);
+                if got.code != "" { code = got.code; message = got.message; }
+                else if len(got.tris) == 0 { code = "FEA_SELECTION_INVALID"; message = "support '" + sel + "' matched no face of the part"; }
+                else { for n in nodes_of(got.tris) { fixed = put(fixed, n, true); } }
+            }
+        }
+        for ld in ask.loads {
+            const kind = hidden_text(ld, "@kind");
+            if code == "" && kind != "spin" && kind != "heat" && kind != "gravity" {
+                const on = hidden_text(ld, "@on");
+                const got = select(m, ask.part.feats, on);
+                if got.code != "" { code = got.code; message = got.message; }
+                else if len(got.tris) == 0 { code = "FEA_SELECTION_INVALID"; message = "load on '" + on + "' matched no face of the part"; }
+                else if kind == "moment" {
+                    const sp = spread_moment(m, got.tris, hidden_nums(ld, "@v"), cloads);
+                    if sp.ok { cloads = sp.c; } else { code = "FEA_SELECTION_INVALID"; message = "a moment needs a selection that is not a single point or line"; }
+                }
+                else { cloads = traction(m, got.tris, kind, hidden_nums(ld, "@v"), cloads); }
+            }
+        }
+        for tb in ask.temps {
+            if code == "" {
+                const on = hidden_text(tb, "@on");
+                const got = select(m, ask.part.feats, on);
+                if got.code != "" { code = got.code; message = got.message; }
+                else if len(got.tris) == 0 { code = "FEA_SELECTION_INVALID"; message = "temperature on '" + on + "' matched no face of the part"; }
+                else { for n in nodes_of(got.tris) { tnodes = put(tnodes, n, hidden(tb, "@k") - 273.15); } }
+            }
+        }
+        return Placed(fixed: fixed, cloads: cloads, tnodes: tnodes, code: code, message: message);
+    }
+
+    fn level(ask: Ask, h: Scalar, location: Array<Scalar>) -> Level {
+        const m = meshed(ask.worker, ask.step_file, ask.part, h);
+        return if m.code != "" { level_fail(m.code, m.message) } else { level_on(ask, h, m, location) };
+    }
+
+    fn level_on(ask: Ask, h: Scalar, m: Mesh, location: Array<Scalar>) -> Level {
+        const pl = placed(ask, m);
+        return if pl.code != "" { level_fail(pl.code, pl.message) } else { solved_level(ask, h, m, pl, location) };
+    }
+
+    fn solved_level(ask: Ask, h: Scalar, m: Mesh, pl: Placed, location: Array<Scalar>) -> Level {
+        const used = sorted_unique(nodes_of(m.tets));
+        var ids: Map<Int, Int> = [:];
+        for k in 0..len(used) { ids = put(ids, used[k], k + 1); }
+        const watts = sum_of([hidden_nums(ld, "@v")[0] for ld in ask.loads if hidden_text(ld, "@kind") == "heat"]);
+        const volume = if watts != 0.0 { sum_of([tet_volume(point(m, t[0]), point(m, t[1]), point(m, t[2]), point(m, t[3])) for t in m.tets]) } else { 1.0 };
+        const step = if ask.kind == "static" || ask.kind == "thermal" { ask.kind } else { "f:" + text(ask.modes) };
+        const d = Deck(mesh: m, ids: ids, fixed: sorted_ints(keys(pl.fixed)), cloads: pl.cloads, mat: [ask.mat.e / 1.0e6, ask.mat.nu, ask.mat.rho * 1.0e-12],
+                       step: step, temps: pl.tnodes,
+                       thermal: if ask.kind == "thermal" { [ask.mat.k, if ask.mat.alpha >= 0.0 { ask.mat.alpha } else { 0.0 }, ask.reference - 273.15] } else { [] },
+                       spins: [ld for ld in ask.loads if hidden_text(ld, "@kind") == "spin"], body_heat: watts * 1000.0 / volume,
+                       gravity: [hidden_nums(ld, "@v") for ld in ask.loads if hidden_text(ld, "@kind") == "gravity"]);
+        const run = solve(ask.cmd, d, solver_for(ask.cmd, len(used), step));
+        return if run.code != "" { level_fail(run.code, run.message) } else { result_level(ask, h, m, d, len(used), run.dat, location) };
+    }
+
+    fn sorted_unique(xs: Array<Int>) -> Array<Int> {
+        var seen: Map<Int, Bool> = [:];
+        for x in xs { seen = put(seen, x, true); }
+        return sorted_ints(keys(seen));
+    }
+
+    fn centre_of(m: Mesh, el: Int) -> Array<Scalar> {
+        const t = m.tets[el - 1];
+        const cs = [point(m, t[j]) for j in 0..4];
+        return [(cs[0][i] + cs[1][i] + cs[2][i] + cs[3][i]) / 4.0 for i in 0..3];
+    }
+
+    fn dist(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) ^ 2 + (a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2);
+
+    fn nearest_fixed(m: Mesh, fixed: Array<Int>, at: Array<Scalar>) -> Scalar =
+        if len(at) < 3 { big } else { min_of([dist(at, point(m, n)) for n in fixed]) };
+
+    fn result_level(ask: Ask, h: Scalar, m: Mesh, d: Deck, nodes: Int, dat: Text, location: Array<Scalar>) -> Level {
+        const has_fx = len(d.fixed) > 0;
+        const st = if ask.kind == "modal" { Static(disp: 0.0, vm: 0.0, el: 0, temps: [], u: [:]) } else { parse_static(dat, false) };
+        const freqs = if ask.kind == "modal" { parse_modal(dat) } else { [] };
+        const loc = if ask.kind != "modal" && st.el > 0 && (ask.kind == "static" || has_fx) { centre_of(m, st.el) } else { location };
+        const tmax = max_of(st.temps);
+        const tmin = min_of(st.temps);
+        const lv = if ask.kind == "thermal" { Lv(size: h, nodes: nodes, elements: len(m.tets), value: if has_fx { st.vm } else { tmax }, stress: if has_fx { [st.vm] } else { [] },
+                                                disp: st.disp, tmax: tmax, tmin: tmin, freqs: []) }
+            else if ask.kind == "static" { Lv(size: h, nodes: nodes, elements: len(m.tets), value: st.vm, stress: [st.vm], disp: st.disp, tmax: 0.0, tmin: 0.0, freqs: []) }
+            else { Lv(size: h, nodes: nodes, elements: len(m.tets), value: if len(freqs) > 0 { freqs[0] } else { 0.0 }, stress: [], disp: 0.0, tmax: 0.0, tmin: 0.0,
+                      freqs: [freqs[j] for j in 0..min(ask.modes, len(freqs))]) };
+        const answer = m.version;
+        return if ask.kind == "thermal" && len(st.temps) == 0 { level_fail("FEA_SOLVER_FAILED", "CalculiX reported no temperatures") }
+            else if ask.kind == "modal" && len(freqs) == 0 { level_fail("FEA_SOLVER_FAILED", "CalculiX reported no frequencies") }
+            else { Level(lv: lv, location: loc, near: nearest_fixed(m, d.fixed, loc), answer: answer, dat: dat, code: "", message: "") };
+    }
+
+    /// Another mesh? Always up to `levels`; then, when converging, while the result still moves (std_fea._more).
+    fn more(done: Array<Lv>, k: Int, levels: Int, converge: Int, tolerance: Scalar) -> Bool {
+        const last = done[len(done) - 1];
+        return if k + 1 < levels { true }
+            else if converge == 0 || k + 1 >= converge || 0.0 + last.elements > 400000.0 / 3.0 { false }
+            else if len(done) < 3 { true }
+            else { abs(last.value - done[len(done) - 2].value) / max(abs(last.value), 1.0e-300) >= tolerance };
+    }
+
+    record Study { levels: Array<Lv>; location: Array<Scalar>; near: Scalar; dat: Text; version: Text; code: Text; message: Text; }
+
+    fn run_levels(ask: Ask, size: Scalar, levels: Int, refine: Scalar, tolerance: Scalar, converge: Int) -> Study {
+        var going = true;
+        var done: Array<Lv> = [];
+        var location: Array<Scalar> = [];
+        var near = big;
+        var dat = "";
+        var version = "";
+        var code = "";
+        var message = "";
+        for k in 0..max(levels, converge) {
+            if going {
+                const one = level(ask, size / refine ^ k, location);
+                if one.code != "" { code = one.code; message = one.message; going = false; }
+                else {
+                    done = done + [one.lv];
+                    location = one.location;
+                    near = one.near;
+                    dat = one.dat;
+                    version = one.answer;
+                    going = more(done, k, levels, converge, tolerance);
+                }
+            }
+        }
+        return Study(levels: done, location: location, near: near, dat: dat, version: version, code: code, message: message);
+    }
+
+    // ---------------------------------------------------------------- what a study found
+
+    /// The verdict on the series (std_fea.study's end): converged, where it is heading, singular, and the notes.
+    record Verdict { converged: Bool; notes: Array<Text>; singular: Bool; at_support: Bool; }
+
+    fn has_stress(lv: Lv) -> Bool = len(lv.stress) > 0;
+
+    fn verdict_of(kind: Text, ls: Array<Lv>, refine: Scalar, tolerance: Scalar, location: Array<Scalar>, near: Scalar) -> Verdict {
+        const n = len(ls);
+        const two = n >= 2;
+        const a = if two { ls[n - 2] } else { ls[0] };
+        const b = ls[n - 1];
+        const change = abs(b.value - a.value) / max(abs(b.value), 1.0e-300);
+        const conv0 = two && change < tolerance;
+        const structural = (kind == "static" || kind == "thermal") && has_stress(b);
+        const dchange = abs(b.disp - a.disp) / max(b.disp, 1.0e-300);
+        const notes0 = if !two { ["one mesh only: convergence was not studied"] }
+            else if structural && !conv0 && dchange < tolerance {
+                ["displacement converged but peak stress changed " + pct0(change) + " on refinement: likely a stress singularity (sharp corner or point support) at the reported location"] }
+            else if structural && !conv0 { ["peak stress changed " + pct0(change) + " on the last refinement"] }
+            else { [] };
+        return if n >= 3 { third(kind, ls, refine, tolerance, location, near, conv0, notes0) }
+            else { Verdict(converged: conv0, notes: notes0, singular: false, at_support: false) };
+    }
+
+    fn third(kind: Text, ls: Array<Lv>, refine: Scalar, tolerance: Scalar, location: Array<Scalar>, near: Scalar, conv0: Bool, notes0: Array<Text>) -> Verdict {
+        const n = len(ls);
+        const f1 = ls[n - 3].value;
+        const f2 = ls[n - 2].value;
+        const f3 = ls[n - 1].value;
+        const d1 = f2 - f1;
+        const d2 = f3 - f2;
+        const last = ls[n - 1];
+        const prev = ls[n - 2];
+        const steady = d1 != 0.0 && d2 != 0.0 && d2 / d1 > 0.0;
+        const ratio = if steady { d2 / d1 } else { 0.0 };
+        return if steady && ratio < 1.0 { heading(f3, d2, ratio, refine, tolerance, conv0, notes0) }
+            else if steady && (kind == "static" || kind == "thermal") && has_stress(last)
+                    && abs(last.disp - prev.disp) / max(last.disp, 1.0e-300) < tolerance { singular_at(last, d1, d2, location, near, conv0, notes0) }
+            else { Verdict(converged: conv0, notes: notes0, singular: false, at_support: false) };
+    }
+
+    fn heading(f3: Scalar, d2: Scalar, ratio: Scalar, refine: Scalar, tolerance: Scalar, conv0: Bool, notes0: Array<Text>) -> Verdict {
+        const extrapolated = f3 + d2 * ratio / (1.0 - ratio);
+        const order = -ln(ratio) / ln(refine);
+        const gap = abs(extrapolated - f3) / max(abs(extrapolated), 1.0e-300);
+        const note = "heading for " + g(extrapolated, 4) + " (converging at order " + g(order, 2) + "; the finest mesh is " + pct1(gap) + " from it)";
+        const by = !conv0 && gap < tolerance;
+        return Verdict(converged: conv0 || by, notes: notes0 + [note] + (if by { ["converged by extrapolation"] } else { [] }), singular: false, at_support: false);
+    }
+
+    fn at_text(location: Array<Scalar>) -> Text = if len(location) == 3 { " at (" + join([g(c, 3) for c in location], ", ") + ") mm" } else { "" };
+
+    fn singular_at(last: Lv, d1: Scalar, d2: Scalar, location: Array<Scalar>, near: Scalar, conv0: Bool, notes0: Array<Text>) -> Verdict {
+        const at = at_text(location);
+        const at_support = near < 2.0 * last.size;
+        const grew = "each refinement raised it by as much as the last or more (" + g(d1, 3) + ", then " + g(d2, 3) + " MPa)";
+        const note = if at_support { "the peak stress" + at + " is at the edge of a support, where a perfectly rigid support makes it singular (" + grew
+                                     + "), as no real fixture does: judge the stress away from the support" }
+                     else { "the peak stress is singular" + at + ": " + grew + " while the displacement settled, so the model has no finite peak there (a sharp corner or a point load): round the corner" };
+        return Verdict(converged: conv0, notes: notes0 + [note], singular: true, at_support: at_support);
+    }
+
+    fn safety_of(yield_s: Scalar, lv: Lv) -> Array<Scalar> =
+        if yield_s > 0.0 && has_stress(lv) && lv.stress[0] * 1.0e6 > 0.0 { [yield_s / (lv.stress[0] * 1.0e6)] } else { [] };
+
+    fn report_of(kind: Text, rev: Text, mat: Mat, ls: Array<Lv>, v: Verdict, tolerance: Scalar, location: Array<Scalar>, tools: Text) -> Text {
+        const fine = ls[len(ls) - 1];
+        const sizes = join([g(lv.size, 3) + " mm (" + text(lv.elements) + " el)" for lv in ls], ", ");
+        const temps = if kind == "thermal" { "temperature " + g(fine.tmin, 4) + ".." + g(fine.tmax, 4) + " degC" + (if has_stress(fine) { ", " } else { " (no supports: temperatures only)" }) } else { "" };
+        const sf = safety_of(mat.yield_s, fine);
+        const stress = if has_stress(fine) { "max von Mises " + g(fine.stress[0], 4) + " MPa" + at_text(location) + ", max displacement " + g(fine.disp, 4) + " mm"
+                                              + (if len(sf) > 0 { ", safety factor " + g(sf[0], 3) + " against yield" } else { "" }) } else { "" };
+        const what = if kind == "static" || kind == "thermal" { temps + stress } else { "frequencies " + join([g(f, 4) for f in fine.freqs], ", ") + " Hz" };
+        const state = if v.singular { if v.at_support { "singular at a support" } else { "singular" } } else if v.converged { "converged" } else { "NOT converged" };
+        return kind + " FEA of part rev " + rev + " (" + mat.name + "): " + what + "; meshes " + sizes + ": " + state + " (tolerance " + pct0(tolerance) + ")"
+            + (if len(v.notes) > 0 { "; " + join(v.notes, "; ") } else { "" }) + "; linear elastic, small strain; " + tools;
+    }
+
+    fn q_of(x: Scalar, dim: units.Dim, kind: Text, unit: Text) -> val.Value = val.number(val.Q(val.scalar(x), dim: dim, kind: kind, unit: units.parse(unit)));
+
+    fn study_value(kind: Text, rev: Text, mat: Mat, ls: Array<Lv>, v: Verdict, tolerance: Scalar, location: Array<Scalar>, tools: Text, part: val.Value,
+                   final_dat: Text) -> val.Value {
+        const fine = ls[len(ls) - 1];
+        const report = report_of(kind, rev, mat, ls, v, tolerance, location, tools);
+        const sf = safety_of(mat.yield_s, fine);
+        const pressure = val.dm(-1, 1, -2, 0, 0);
+        const hz = [q_of(f, val.dm(0, 0, -1, 0, 0), "frequency", "Hz") for f in fine.freqs];
+        return val.thing("FeaStudy", "FeaStudy(" + report + ")",
+            ["max_stress": q_of(if has_stress(fine) { fine.stress[0] * 1.0e6 } else { 0.0 }, pressure, "", "MPa"),
+             "max_displacement": q_of(fine.disp / 1000.0, val.dm(1, 0, 0, 0, 0), "", "mm"),
+             "safety": num(if len(sf) > 0 { sf[0] } else { 0.0 }), "converged": flag(v.converged), "singular": flag(v.singular), "report": words(report),
+             "max_temperature": q_of(fine.tmax + 273.15, val.dm(0, 0, 0, 0, 1), "temperature", "degC"),
+             "min_temperature": q_of(fine.tmin + 273.15, val.dm(0, 0, 0, 0, 1), "temperature", "degC"),
+             "first": if len(hz) > 0 { hz[0] } else { val.Value.empty }, "frequencies": val.Value.seq(items: hz),
+             "@kind": words(kind), "@material": words(mat.name), "@has_stress": flag(has_stress(fine)), "@stress": num(if has_stress(fine) { fine.stress[0] } else { 0.0 }),
+             "@yield": num(mat.yield_s), "@ult": num(mat.ult), "@fat": num(mat.fat), "@at_support": flag(v.at_support),
+             "@notes": val.Value.seq(items: [words(x) for x in v.notes]), "@part": part, "@size": num(fine.size), "@dat": words(final_dat),
+             "@location": nums(location), "@disp": num(fine.disp), "@rev": words(rev)]);
+    }
+
+    fn notes_of(s: val.Value) -> Text = join([val.text_value(x) for x in val.items_of(val.member_of(s, "@notes"))], "; ");
+
+    fn study(kind: Text, a: Map<Text, val.Value>, worker: Text, work: Text, supports: Array<Text>, loads: Array<val.Value>, temps: Array<val.Value>,
+             size: Scalar, levels: Int, refine: Scalar, tolerance: Scalar, modes: Int, reference: Scalar, converge: Int) -> mech.Out {
+        const pv = mech.arg(a, "part");
+        const p = cad.part_of(pv);
+        const has_mat = len(p.material) > 0;
+        const mat = if has_mat { mat_of(p.material[0]) } else { Mat(name: "", e: -1.0, nu: -1.0, rho: 0.0, yield_s: -1.0, ult: -1.0, fat: -1.0, k: -1.0, alpha: -1.0) };
+        const missing = [x for x in [if mat.e < 0.0 { "stiffness" } else { "" }, if mat.nu < 0.0 { "poisson" } else { "" }] if x != ""];
+        const no_heat = kind == "thermal" && (mat.k < 0.0 || (len(supports) > 0 && mat.alpha < 0.0));
+        const usable = len(supports) > 0 || kind == "thermal";
+        const cmd = if usable && worker != "" && work != "" { ccx_command() } else { [] };
+        return if !usable { mech.fail("FEA_UNDERCONSTRAINED", "a structural study needs at least one support, or the part is free to fly away" + mech.help_mark + "e.g. supports: [\"bottom\"]") }
+            else if worker == "" { mech.fail("NOT_EVALUATED", "std.fea needs Gmsh set up for Veyra (veyra setup gmsh)") }
+            else if work == "" { mech.fail("NOT_EVALUATED", "std.fea needs a work folder (--work) in the evaluator in Veyra") }
+            else if len(cmd) == 0 { mech.fail("BACKEND_MISSING", "structural FEA needs its tools: CalculiX (ccx) was not found (apt install calculix-ccx; on Windows inside WSL)") }
+            else if !has_mat { mech.fail("FEA_MATERIAL_INCOMPLETE", "the part has no material" + mech.help_mark + "mat.assign(part, mat.named(...))") }
+            else if len(missing) > 0 { mech.fail("FEA_MATERIAL_INCOMPLETE", "material '" + mat.name + "' has no " + join(missing, " or ") + " value" + mech.help_mark + "describe it: mat.material(..., stiffness: 70 GPa, poisson: 0.33)") }
+            else if no_heat { mech.fail("FEA_MATERIAL_INCOMPLETE", "material '" + mat.name + "' has no thermal conductivity" + (if len(supports) > 0 { " or expansion" } else { "" }) + " value" + mech.help_mark + "describe it: mat.material(..., conductivity: 167 [W/(m*K)], expansion: 23.6e-6 [1/K])") }
+            else { studied(kind, Ask(kind: kind, part: p, supports: supports, loads: loads, temps: temps, mat: mat, modes: modes, reference: reference, worker: worker,
+                                     step_file: work + "/fea-part.step", cmd: cmd), pv, size, levels, refine, tolerance, converge) };
+    }
+
+    fn studied(kind: Text, ask: Ask, pv: val.Value, size: Scalar, levels: Int, refine: Scalar, tolerance: Scalar, converge: Int) -> mech.Out {
+        const st = run_levels(ask, size, levels, refine, tolerance, converge);
+        return if st.code != "" { mech.fail(st.code, st.message) } else { finished(kind, ask, pv, st, refine, tolerance) };
+    }
+
+    fn finished(kind: Text, ask: Ask, pv: val.Value, st: Study, refine: Scalar, tolerance: Scalar) -> mech.Out {
+        const v = verdict_of(kind, st.levels, refine, tolerance, st.location, st.near);
+        const tools = "gmsh " + st.version + ", CalculiX (ccx via " + join(ask.cmd, " ") + ")";
+        return mech.gave(study_value(kind, cad.revision(ask.part), ask.mat, st.levels, v, tolerance, st.location, tools, pv, if kind == "static" || kind == "thermal" { st.dat } else { "" }));
+    }
+
+
+    // ---------------------------------------------------------------- checks on a study
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    fn safety_now(s: val.Value) -> Array<Scalar> {
+        const y = hidden(s, "@yield");
+        const stress = hidden(s, "@stress") * 1.0e6;
+        return if y > 0.0 && hidden_flag(s, "@has_stress") && stress > 0.0 { [y / stress] } else { [] };
+    }
+
+    fn converged(s: val.Value) -> Bool = match val.member_of(s, "converged") { val.Value.flag(b) => b, _ => false };
+
+    fn singular(s: val.Value) -> Bool = match val.member_of(s, "singular") { val.Value.flag(b) => b, _ => false };
+
+    fn check(a: Map<Text, val.Value>) -> mech.Out {
+        const s = mech.arg(a, "study");
+        const need = mech.q_arg(a, "min_safety", val.zero_q);
+        const sf = safety_now(s);
+        const stress = hidden(s, "@stress");
+        return if !hidden_flag(s, "@has_stress") { verdict("unknown", "this study has no supports, so it computed temperatures but no stress") }
+            else if len(sf) == 0 { verdict("unknown", "the material has no yield strength, so no safety factor") }
+            else if singular(s) && !hidden_flag(s, "@at_support") { verdict("fail", "no safety factor exists: " + notes_of(s)) }
+            else if !converged(s) { verdict("unknown", "safety factor " + g(sf[0], 3) + " on a mesh that has not converged: " + notes_of(s)) }
+            else if sf[0] >= need.n { verdict("pass", "safety factor " + g(sf[0], 3) + " >= " + g(need.n, 6) + " (converged; " + g(stress, 4) + " MPa)") }
+            else { verdict("fail", "safety factor " + g(sf[0], 3) + " < " + g(need.n, 6) + ": max von Mises " + g(stress, 4) + " MPa") };
+    }
+
+    /// High-cycle fatigue against a mean-stress criterion, on converged studies only (std_fea.fatigue_check).
+    fn fatigue(a: Map<Text, val.Value>) -> mech.Out {
+        const alt = mech.arg(a, "alternating");
+        const has_mean = mech.given(a, "mean");
+        const mean = mech.arg(a, "mean");
+        const need = n_arg(a, "min_safety", 0.0);
+        const criterion = mech.text_arg(a, "criterion", "goodman");
+        const has_factor = mech.given(a, "factor");
+        const factor = n_arg(a, "factor", 1.0);
+        const unconverged = [x for x in (if has_mean { [alt, mean] } else { [alt] }) if !converged(x)];
+        const se = hidden(alt, "@fat") * (if has_factor { factor } else { 1.0 });
+        const su = hidden(alt, "@ult");
+        const sa = hidden(alt, "@stress") * 1.0e6;
+        const sm = if has_mean { hidden(mean, "@stress") * 1.0e6 } else { 0.0 };
+        const r = if su * sa != 0.0 { 2.0 * sm * se / (su * sa) } else { 0.0 };
+        const gerber = criterion == "gerber" && sm > 0.0;
+        const n = if gerber { 0.5 * (su / sm) ^ 2 * (sa / se) * (-1.0 + sqrt(1.0 + r * r)) } else { 1.0 / (sa / se + sm / su) };
+        const note = criterion + ": alternating " + g(sa / 1.0e6, 4) + " MPa, mean " + g(sm / 1.0e6, 4) + " MPa, fatigue strength " + g(se / 1.0e6, 4) + " MPa, ultimate "
+            + g(su / 1.0e6, 4) + " MPa; von Mises used for amplitude and mean; "
+            + (if has_factor { "Marin factor " + g(factor, 6) + " applied" } else { "no surface, size or reliability factors (give factor:)" });
+        return if len(unconverged) > 0 { verdict("unknown", "a load case has not converged: " + notes_of(unconverged[0])) }
+            else if hidden(alt, "@fat") < 0.0 || su < 0.0 { verdict("unknown", "material " + hidden_text(alt, "@material") + " has no fatigue strength and ultimate strength") }
+            else if sa <= 0.0 { verdict("pass", "no alternating stress") }
+            else if n >= need { verdict("pass", "fatigue safety factor " + g(n, 3) + " >= " + g(need, 6) + " (" + note + ")") }
+            else { verdict("fail", "fatigue safety factor " + g(n, 3) + " < " + g(need, 6) + " (" + note + ")") };
+    }
+
+    // ---------------------------------------------------------------- hot-section life (hot.py)
+
+    record Alloy { key: Text; curve_p: Array<Scalar>; curve_s: Array<Scalar>; ra: Scalar; tmax: Scalar; desc: Text; }
+
+    const alloys = [
+        Alloy(key: "inconel-718", curve_p: [20000.0, 21200.0, 22400.0, 23700.0, 25000.0], curve_s: [900.0, 700.0, 450.0, 200.0, 70.0], ra: 0.30, tmax: 973.0,
+              desc: "Inconel 718, solution treated and aged"),
+        Alloy(key: "ti-6al-4v", curve_p: [15000.0, 16500.0, 17800.0, 19000.0], curve_s: [600.0, 400.0, 200.0, 90.0], ra: 0.35, tmax: 673.0, desc: "Ti-6Al-4V, annealed"),
+    ];
+
+    const hot_source = "approximate typical Larson-Miller curves (C = 20) read from published rupture data; replace with the supplier's certified curve for a real design";
+
+    /// Hours to creep rupture at a stress (MPa) and metal temperature (K), by the Larson-Miller parameter.
+    fn rupture_hours(al: Alloy, stress_mpa: Scalar, temp_k: Scalar) -> Scalar {
+        const ps = al.curve_p;
+        const ss = al.curve_s;
+        const n = len(ps);
+        const ls = ln(stress_mpa);
+        const inner = [i for i in 0..n - 1 if ln(ss[i + 1]) <= ls && ls <= ln(ss[i])];
+        const k = if ls >= ln(ss[0]) { 0 } else if ls <= ln(ss[n - 1]) { n - 2 } else { inner[0] };
+        const p = ps[k] + (ps[k + 1] - ps[k]) * (ls - ln(ss[k])) / (ln(ss[k + 1]) - ln(ss[k]));
+        return 10.0 ^ (p / temp_k - 20.0);
+    }
+
+    fn total_strain(n: Scalar, ult: Scalar, stiffness: Scalar, d: Scalar) -> Scalar = 3.5 * ult / stiffness * n ^ -0.12 + d ^ 0.6 * n ^ -0.6;
+
+    /// Cycles to crack initiation for a total strain range, by Manson's universal slopes.
+    fn lcf_cycles(strain: Scalar, ult: Scalar, stiffness: Scalar, ra: Scalar) -> Scalar {
+        const d = ln(1.0 / (1.0 - ra));
+        var lo = 0.0;
+        var hi = 20.0;
+        for k in 0..200 {
+            const mid = 0.5 * (lo + hi);
+            if total_strain(10.0 ^ mid, ult, stiffness, d) > strain { lo = mid; } else { hi = mid; }
+        }
+        return if strain >= total_strain(1.0, ult, stiffness, d) { 1.0 } else if strain <= total_strain(10.0 ^ 20.0, ult, stiffness, d) { big }
+            else { 10.0 ^ (0.5 * (lo + hi)) };
+    }
+
+    fn alloy_named(a: Map<Text, val.Value>, s: val.Value, has_s: Bool) -> Text {
+        const given = mech.text_arg(a, "alloy", "");
+        const name = if given != "" { given } else if has_s { hidden_text(s, "@material") } else { "" };
+        return material.key_of(name);
+    }
+
+    const alloy_help = mech.help_mark + "name the alloy: alloy: one of " + join([x.key for x in alloys], ", ");
+    fn alloy_of(key: Text) -> Array<Alloy> = [x for x in alloys if x.key == key];
+
+    fn creep_life(a: Map<Text, val.Value>) -> mech.Out {
+        const key = alloy_named(a, val.Value.empty, false);
+        const al = alloy_of(key);
+        return if len(al) == 0 { mech.fail("FEA_MATERIAL_INCOMPLETE", "no creep and fatigue data for material '" + key + "'" + alloy_help) }
+            else { mech.gave(q_of(rupture_hours(al[0], n_arg(a, "stress", 0.0) / 1.0e6, n_arg(a, "temperature", 0.0)) * 3600.0, val.dm(0, 0, 1, 0, 0), "", "h")) };
+    }
+
+    fn hot_check(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const s = mech.arg(a, "study");
+        const key = alloy_named(a, s, true);
+        const al = alloy_of(key);
+        return if !hidden_flag(s, "@has_stress") { verdict("unknown", "this study has no supports, so it computed temperatures but no stress") }
+            else if len(al) == 0 { mech.fail("FEA_MATERIAL_INCOMPLETE", "no creep and fatigue data for material '" + key + "'" + alloy_help) }
+            else if op == "creep" { creep(a, s, al[0]) } else { lcf(a, s, al[0], key) };
+    }
+
+    fn hot_verdict(s: val.Value, life: Scalar, want: Scalar, need: Scalar, msg: Text) -> mech.Out =
+        if !converged(s) { verdict("unknown", msg + "; the mesh has not converged, so the peak stress is not settled") }
+        else { verdict(if life >= want * need { "pass" } else { "fail" }, msg) };
+
+    fn creep(a: Map<Text, val.Value>, s: val.Value, al: Alloy) -> mech.Out {
+        const need = n_arg(a, "min_factor", 1.0);
+        const sig = hidden(s, "@stress") * 1.0e6;
+        const temp = n_arg(a, "temperature", 0.0);
+        const want = n_arg(a, "hours", 0.0) / 3600.0;
+        const life = rupture_hours(al, sig / 1.0e6, temp);
+        const notes = if temp > al.tmax { "; metal temperature " + g(temp, 4) + " K is above " + g(al.tmax, 4) + " K, the usual limit for " + al.desc } else { "" };
+        const msg = "creep rupture after about " + g(life, 4) + " h at " + g(sig / 1.0e6, 4) + " MPa and " + g(temp, 4) + " K (Larson-Miller, C = 20; " + hot_source
+            + "); needed " + g(want, 4) + " h x " + g(need, 6) + notes;
+        return hot_verdict(s, life, want, need, msg);
+    }
+
+    fn lcf(a: Map<Text, val.Value>, s: val.Value, al: Alloy, key: Text) -> mech.Out {
+        const need = n_arg(a, "min_factor", 1.0);
+        const sig = hidden(s, "@stress") * 1.0e6;
+        const es = material.table_stiffness(key);
+        const ult = hidden(s, "@ult");
+        const mat_e = if len(es) > 0 { es[0] * 1.0e9 } else { 1.0 };
+        const want = n_arg(a, "cycles", 0.0);
+        const yield_s = hidden(s, "@yield");
+        const notes = if yield_s > 0.0 && sig > yield_s { "; the peak stress " + g(sig / 1.0e6, 4) + " MPa is above yield: local plasticity, which this elastic estimate does not model" } else { "" };
+        const life = if len(es) > 0 && ult >= 0.0 { lcf_cycles(sig / mat_e, ult, mat_e, al.ra) } else { 0.0 };
+        const msg = "about " + g(life, 4) + " start-stop cycles to crack initiation at a strain range of " + g(sig / mat_e, 4) + " (Manson universal slopes, reduction in area "
+            + g(al.ra, 6) + "); needed " + g(want, 4) + " x " + g(need, 6) + notes;
+        return if len(es) == 0 || ult < 0.0 { mech.fail("FEA_MATERIAL_INCOMPLETE", "low-cycle fatigue needs the stiffness and ultimate strength of '" + hidden_text(s, "@material") + "'") }
+            else { hot_verdict(s, life, want, need, msg) };
+    }
+
+    // ---------------------------------------------------------------- the displacement field
+
+    record Motion { mean: Array<Scalar>; centre: Array<Scalar>; code: Text; message: Text; }
+
+    /// The mean displacement (mm) and centroid (mm) over the nodes of the faces a selector names, on the finest
+    /// mesh (std_fea.face_motion): the mesh made again, as it was, and CalculiX's displacements read back.
+    fn face_motion(s: val.Value, selector: Text, worker: Text, work: Text) -> Motion {
+        const p = cad.part_of(val.member_of(s, "@part"));
+        const m = meshed(worker, work + "/fea-part.step", p, hidden(s, "@size"));
+        const got = if m.code == "" { select(m, p.feats, selector) } else { sel_fail(m.code, m.message) };
+        return if got.code != "" { Motion(mean: [], centre: [], code: got.code, message: got.message) }
+            else if len(got.tris) == 0 { Motion(mean: [], centre: [], code: "FEA_SELECTION_INVALID", message: "'" + selector + "' matched no face of the part") }
+            else { moved(m, got.tris, hidden_text(s, "@dat"), selector) };
+    }
+
+    fn moved(m: Mesh, tris: Array<Array<Int>>, dat: Text, selector: Text) -> Motion {
+        const used = sorted_unique(nodes_of(m.tets));
+        var ids: Map<Int, Int> = [:];
+        for k in 0..len(used) { ids = put(ids, used[k], k + 1); }
+        const u = parse_static(dat, true).u;
+        const nodes = sorted_unique(nodes_of(tris));
+        const us = [match get(u, lookup(ids, n)) { some(x) => x, none => [] } for n in nodes if has(ids, n) && has(u, lookup(ids, n))];
+        const cnt = 0.0 + len(us);
+        const pts = [point(m, n) for n in nodes];
+        return if len(us) == 0 { Motion(mean: [], centre: [], code: "FEA_SOLVER_FAILED", message: "no displacements were reported on '" + selector + "'") }
+            else { Motion(mean: [sum_of([x[i] for x in us]) / cnt for i in 0..3], centre: [sum_of([x[i] for x in pts]) / (0.0 + len(pts)) for i in 0..3], code: "", message: "") };
+    }
+
+    fn displacement(a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out {
+        const fm = face_motion(mech.arg(a, "study"), mech.text_arg(a, "on", ""), worker, work);
+        return if fm.code != "" { mech.fail(fm.code, fm.message) }
+            else { mech.gave(val.Value.seq(items: [q_of(x / 1000.0, val.dm(1, 0, 0, 0, 0), "", "mm") for x in fm.mean])) };
+    }
+
+    fn torsion(a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out {
+        const s = mech.arg(a, "study");
+        const l = face_motion(s, mech.text_arg(a, "left", ""), worker, work);
+        const r = if l.code == "" { face_motion(s, mech.text_arg(a, "right", ""), worker, work) } else { l };
+        const arm = if l.code == "" && r.code == "" { dist(l.centre, r.centre) / 1000.0 } else { 0.0 };
+        const twist = if arm > 0.0 { (l.mean[2] - r.mean[2]) / 1000.0 / arm } else { 0.0 };
+        const torque = n_arg(a, "force", 0.0) * arm;
+        return if l.code != "" { mech.fail(l.code, l.message) } else if r.code != "" { mech.fail(r.code, r.message) }
+            else if arm <= 0.0 { invalid("the left and right faces are in the same place") }
+            else if abs(twist) < 1.0e-15 { mech.fail("FEA_SOLVER_FAILED", "the faces did not move apart: no twist to measure") }
+            else { mech.gave(q_of(abs(torque / twist), val.dm(2, 1, -2, 0, 0), "", "N*m")) };
+    }
+
+    // ---------------------------------------------------------------- the field over the part (fea_view)
+
+    /// One field over the nodes: its name, label, unit and a value at each node.
+    export record NodeField { key: Text; label: Text; unit: Text; values: Array<Scalar>; }
+
+    /// A static or thermal study's finest mesh and its fields, for the heat-map page (fea_view._one, unmoved): the
+    /// corner nodes (mm, x y z in turn) and their displacements (mm), the outer triangles and the elements (by
+    /// node index), each element's volume (mm^3) and stress (MPa), the fields at the nodes, and the yield (MPa).
+    export record Field { xyz: Array<Scalar>; disp: Array<Scalar>; tris: Array<Int>; tets: Array<Int>; vols: Array<Scalar>; el_stress: Array<Scalar>;
+                          fields: Array<NodeField>; yield_mpa: Scalar; code: Text; message: Text; }
+
+    fn no_field(code: Text, message: Text) -> Field =
+        Field(xyz: [], disp: [], tris: [], tets: [], vols: [], el_stress: [], fields: [], yield_mpa: 0.0, code: code, message: message);
+
+    /// What CalculiX reported at each node and element (std_fea._parse_static's udict, evm and tdict): the
+    /// displacements and temperatures by node, each element's mean von Mises stress over its integration points.
+    record Reported { u: Map<Int, Array<Scalar>>; evm: Map<Int, Scalar>; t: Map<Int, Scalar>; }
+
+    fn reported(dat: Text) -> Reported {
+        var mode = "";
+        var u: Map<Int, Array<Scalar>> = [:];
+        var t: Map<Int, Scalar> = [:];
+        var sums: Map<Int, Scalar> = [:];
+        var counts: Map<Int, Int> = [:];
+        var order: Array<Int> = [];
+        for line in split(dat, "\n") {
+            const low = lowered(head13(trim(line)));
+            const parts = words_of(trim(line));
+            if starts_with(low, "displacements") { mode = "u"; }
+            else if starts_with(low, "stresses") { mode = "s"; }
+            else if starts_with(low, "temperatures") { mode = "t"; }
+            else if len(parts) > 0 && integral(parts[0]) {
+                const parsed_nums = [parse_number(p) for p in parts];
+                if all([present_n(x) for x in parsed_nums]) {
+                    const nums = [match x { some(v) => v, none => 0.0 } for x in parsed_nums];
+                    const id = floor(nums[0]);
+                    if mode == "t" && len(nums) >= 2 { t = put(t, id, nums[1]); }
+                    else if mode == "u" && len(nums) >= 4 { u = put(u, id, [nums[1], nums[2], nums[3]]); }
+                    else if mode == "s" && len(nums) >= 8 {
+                        const sx = nums[2];
+                        const sy = nums[3];
+                        const sz = nums[4];
+                        const v = sqrt(0.5 * ((sx - sy) ^ 2 + (sy - sz) ^ 2 + (sz - sx) ^ 2) + 3.0 * (nums[5] ^ 2 + nums[6] ^ 2 + nums[7] ^ 2));
+                        if !has(sums, id) { order = order + [id]; }
+                        sums = put(sums, id, (match get(sums, id) { some(a) => a, none => 0.0 }) + v);
+                        counts = put(counts, id, (match get(counts, id) { some(k) => k, none => 0 }) + 1);
+                    }
+                }
+            }
+        }
+        var evm: Map<Int, Scalar> = [:];
+        for id in order { evm = put(evm, id, lookup_n(sums, id) / (0.0 + lookup(counts, id))); }
+        return Reported(u: u, evm: evm, t: t);
+    }
+
+    fn lookup_n(m: Map<Int, Scalar>, k: Int) -> Scalar = match get(m, k) { some(x) => x, none => 0.0 };
+
+    // a tetrahedron's four faces, by corner, and the corner each leaves out
+    const tet_faces = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    const left_out = [3, 2, 1, 0];
+
+    /// The outer surface: the tetrahedra's faces that belong to one element only, each wound to face out of the
+    /// solid (away from its element's fourth corner), by node index.
+    fn surface(tets: Array<Array<Int>>, xyz: Array<Array<Scalar>>) -> Array<Int> {
+        const b = len(xyz);
+        var count: Map<Int, Int> = [:];
+        for t in tets {
+            for f in tet_faces {
+                const k = face_key([t[f[0]], t[f[1]], t[f[2]]], b);
+                count = put(count, k, (match get(count, k) { some(n) => n, none => 0 }) + 1);
+            }
+        }
+        var out: Array<Int> = [];
+        for t in tets {
+            for j in 0..4 {
+                const f = tet_faces[j];
+                const tri = [t[f[0]], t[f[1]], t[f[2]]];
+                if lookup(count, face_key(tri, b)) == 1 {
+                    const a = xyz[tri[0]];
+                    const p = xyz[tri[1]];
+                    const c = xyz[tri[2]];
+                    const d = xyz[t[left_out[j]]];
+                    const u = [p[k] - a[k] for k in 0..3];
+                    const w = [c[k] - a[k] for k in 0..3];
+                    const nrm = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+                    const outward = sum_of([nrm[k] * (d[k] - a[k]) for k in 0..3]) > 0.0;
+                    out = out + (if outward { [tri[0], tri[2], tri[1]] } else { tri });
+                }
+            }
+        }
+        return out;
+    }
+
+    fn face_key(tri: Array<Int>, b: Int) -> Int {
+        const s = sorted_ints(tri);
+        return (s[0] * b + s[1]) * b + s[2];
+    }
+
+    /// A static or thermal study's field over its part (fea_view._one): the finest mesh made again, as it was, and
+    /// CalculiX's results on it read back. A node's stress is the volume-weighted mean of the elements around it.
+    export fn field_of(s: val.Value, m: Array<Scalar>, worker: Text, work: Text) -> Field {
+        const dat = hidden_text(s, "@dat");
+        const p = cad.part_of(val.member_of(s, "@part"));
+        const mesh = if dat == "" || worker == "" || work == "" { no_mesh("", "") } else { meshed(worker, work + "/fea-part.step", p, hidden(s, "@size")) };
+        return if dat == "" { no_field("FEA_SOLVER_FAILED", "this study kept no field to show (only fea.static and fea.thermal do)") }
+            else if worker == "" { no_field("NOT_EVALUATED", "std.fea needs Gmsh set up for Veyra (veyra setup gmsh)") }
+            else if work == "" { no_field("NOT_EVALUATED", "std.fea needs a work folder (--work) in the evaluator in Veyra") }
+            else if mesh.code != "" { no_field(mesh.code, mesh.message) }
+            else { field_on(s, mesh, reported(dat), m) };
+    }
+
+    /// Row i of the 3x4 transform t applied to a point, summed as Python's sum() from 0, left to right.
+    fn moved_by(t: Array<Scalar>, i: Int, p: Array<Scalar>) -> Scalar = 0.0 + t[4 * i] * p[0] + t[4 * i + 1] * p[1] + t[4 * i + 2] * p[2] + t[4 * i + 3];
+
+    fn turned_by(t: Array<Scalar>, i: Int, u: Array<Scalar>) -> Scalar = 0.0 + t[4 * i] * u[0] + t[4 * i + 1] * u[1] + t[4 * i + 2] * u[2];
+
+    fn mirrors(t: Array<Scalar>) -> Bool =
+        t[0] * (t[5] * t[10] - t[6] * t[9]) - t[1] * (t[4] * t[10] - t[6] * t[8]) + t[2] * (t[4] * t[9] - t[5] * t[8]) < 0.0;
+
+    fn field_on(s: val.Value, m: Mesh, r: Reported, t: Array<Scalar>) -> Field {
+        const used = sorted_unique(nodes_of(m.tets));
+        var ids: Map<Int, Int> = [:];
+        for k in 0..len(used) { ids = put(ids, used[k], k + 1); }
+        const corners = [[x[0], x[1], x[2], x[3]] for x in m.tets];
+        const corner = sorted_unique(nodes_of(corners));
+        var index: Map<Int, Int> = [:];
+        for k in 0..len(corner) { index = put(index, corner[k], k); }
+        const xyz = [[moved_by(t, i, point(m, n)) for i in 0..3] for n in corner];
+        const vols = [tet_volume(point(m, c[0]), point(m, c[1]), point(m, c[2]), point(m, c[3])) for c in corners];
+        const have_s = len(keys(r.evm)) > 0;
+        var acc: Map<Int, Scalar> = [:];
+        var wsum: Map<Int, Scalar> = [:];
+        for e in 0..len(corners) {
+            const st = if have_s { lookup_n(r.evm, e + 1) } else { 0.0 };
+            for n in corners[e] {
+                const k = lookup(index, n);
+                acc = put(acc, k, lookup_n(acc, k) + st * vols[e]);
+                wsum = put(wsum, k, lookup_n(wsum, k) + vols[e]);
+            }
+        }
+        const stress = [if lookup_n(wsum, k) != 0.0 { lookup_n(acc, k) / lookup_n(wsum, k) } else { 0.0 } for k in 0..len(corner)];
+        const disp = [[turned_by(t, i, match get(r.u, lookup(ids, n)) { some(u) => u, none => [0.0, 0.0, 0.0] }) for i in 0..3] for n in corner];
+        const wound = if mirrors(t) { [[c[0], c[2], c[1], c[3]] for c in corners] } else { corners };  // a mirrored instance: faces kept wound outward
+        const tets = [[lookup(index, n) for n in c] for c in wound];
+        const ys = hidden(s, "@yield");
+        const yield_mpa = if ys > 0.0 { ys / 1.0e6 } else { 0.0 };
+        const fields = (if have_s { [NodeField(key: "stress", label: "von Mises stress", unit: "MPa", values: stress)] } else { [] })
+            + (if have_s && yield_mpa != 0.0 { [NodeField(key: "utilisation", label: "utilisation (stress / yield)", unit: "% of yield", values: [100.0 * x / yield_mpa for x in stress])] } else { [] })
+            + (if len(keys(r.u)) > 0 { [NodeField(key: "displacement", label: "displacement", unit: "mm", values: [sqrt(u[0] ^ 2 + u[1] ^ 2 + u[2] ^ 2) for u in disp])] } else { [] })
+            + (if len(keys(r.t)) > 0 { [NodeField(key: "temperature", label: "temperature", unit: "°C", values: [lookup_n(r.t, lookup(ids, n)) for n in corner])] } else { [] });
+        return Field(xyz: flat(xyz), disp: flat(disp), tris: surface(tets, xyz), tets: flat_ints(tets), vols: vols,
+                     el_stress: if have_s { [lookup_n(r.evm, e + 1) for e in 0..len(corners)] } else { [] }, fields: fields, yield_mpa: yield_mpa, code: "", message: "");
+    }
+
+    fn flat(xss: Array<Array<Scalar>>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for xs in xss { out = out + xs; }
+        return out;
+    }
+
+    fn flat_ints(xss: Array<Array<Int>>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for xs in xss { out = out + xs; }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- a stress map over an assembly
+
+    const identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// One studied instance of a map: its id, the transform (3x4, mm, by rows) that places its part, its study.
+    export record Entry { id: Text; m: Array<Scalar>; study: val.Value; }
+
+    fn safety_known(s: val.Value) -> Array<Scalar> {
+        const x = hidden(s, "safety");
+        return if x > 0.0 { [x] } else { [] };
+    }
+
+    /// The study whose safety factor is lowest (std_fea.MapVal.worst): one with none counts as infinitely safe.
+    fn worst(es: Array<Entry>) -> Int {
+        var k = 0;
+        var low = big;
+        for j in 0..len(es) {
+            const sf = safety_known(es[j].study);
+            const x = if len(sf) > 0 { sf[0] } else { big };
+            if x < low { low = x; k = j; }
+        }
+        return k;
+    }
+
+    fn map_report(es: Array<Entry>) -> Text =
+        "stress map of " + text(len(es)) + " parts: "
+        + join([e.id + ": " + g(hidden(e.study, "@stress"), 4) + " MPa, safety " + g(hidden(e.study, "safety"), 3)
+                + (if val.bool_of(val.member_of(e.study, "converged")) { "" } else { " (not converged)" }) for e in es], "; ");
+
+    export fn map_value(assembly: val.Value, es: Array<Entry>) -> val.Value {
+        const report = map_report(es);
+        const peak = if len(es) > 0 { max_of([hidden(e.study, "@stress") * 1.0e6 for e in es]) } else { 0.0 };
+        const safest = if len(es) > 0 { hidden(es[worst(es)].study, "safety") } else { 0.0 };
+        return val.thing("FeaMap", "FeaMap(" + report + ")",
+            ["max_stress": q_of(peak, val.dm(-1, 1, -2, 0, 0), "", "MPa"), "min_safety": num(safest),
+             "converged": flag(all([val.bool_of(val.member_of(e.study, "converged")) for e in es])), "report": words(report),
+             "@assembly": assembly, "@ids": val.Value.seq(items: [words(e.id) for e in es]),
+             "@ms": val.Value.seq(items: [nums(e.m) for e in es]), "@studies": val.Value.seq(items: [e.study for e in es])]);
+    }
+
+    /// A map's entries, as map_value keeps them.
+    export fn entries_of(v: val.Value) -> Array<Entry> {
+        const ids = [val.text_value(x) for x in val.items_of(val.member_of(v, "@ids"))];
+        const ms = [[val.q_of(x).n for x in val.items_of(m)] for m in val.items_of(val.member_of(v, "@ms"))];
+        const ss = val.items_of(val.member_of(v, "@studies"));
+        return [Entry(id: ids[k], m: ms[k], study: ss[k]) for k in 0..len(ids)];
+    }
+
+    export fn is_map(v: val.Value) -> Bool = match v { val.Value.thing(cls) => cls == "FeaMap", _ => false };
+
+    /// fea.map (std_fea.make_map): each named instance with the static study of its own part, in order.
+    fn stress_map(a: Map<Text, val.Value>) -> mech.Out {
+        const av = mech.arg(a, "assembly");
+        const names = texts(mech.arg(a, "parts"));
+        const studies = val.items_of(mech.arg(a, "studies"));
+        const insts = asm.instances_of(av);
+        var es: Array<Entry> = [];
+        var out = mech.fail("", "");
+        for k in 0..min(len(names), len(studies)) {
+            if out.code == "" {
+                const iid = names[k];
+                const s = studies[k];
+                const found = [i for i in insts if i.id == iid];
+                const rev = if len(found) > 0 { cad.revision(cad.part_of(found[0].def)) } else { "" };
+                if len(found) == 0 { out = invalid("the assembly has no instance '" + iid + "'"); }
+                else if hidden_text(s, "@kind") != "static" || hidden_text(s, "@dat") == "" { out = invalid("the study for '" + iid + "' is not a static study with its field"); }
+                else if rev != hidden_text(s, "@rev") {
+                    out = mech.fail_help("FEA_SELECTION_INVALID", "the study for '" + iid + "' is of another part (revision " + hidden_text(s, "@rev") + ", the instance is " + rev + ")",
+                                         "give each instance the study of its own part, in the same order");
+                }
+                else { es = es + [Entry(id: iid, m: if len(found[0].m) == 12 { found[0].m } else { identity }, study: s)]; }
+            }
+        }
+        return if len(names) != len(studies) { invalid(text(len(names)) + " parts but " + text(len(studies)) + " studies") }
+            else if out.code != "" { out }
+            else { mech.gave(map_value(av, es)) };
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    fn texts(v: val.Value) -> Array<Text> = [val.text_value(x) for x in val.items_of(v)];
+
+    fn structural(op: Text, a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out {
+        const levels = if mech.given(a, "levels") { floor(n_arg(a, "levels", 3.0)) } else { 3 };
+        const refine = n_arg(a, "refine", 1.5);
+        const tol = n_arg(a, "tolerance", 0.05);
+        const size = n_arg(a, "mesh", 0.0) * 1000.0;
+        const modes = if mech.given(a, "modes") { floor(n_arg(a, "modes", 3.0)) } else { 3 };
+        const converge = if mech.given(a, "converge") { floor(n_arg(a, "converge", 0.0)) } else { 0 };
+        const loads = if op == "static" { val.items_of(mech.arg(a, "loads")) } else { [] };
+        return if levels < 1 || refine <= 1.0 || !(0.0 < tol && tol < 1.0) || size <= 0.0 {
+                mech.fail("FEA_SOLVER_FAILED", "need levels >= 1, refine > 1, 0 < tolerance < 1 and a positive mesh size") }
+            else if converge != 0 && converge < max(levels, 3) {
+                mech.fail("FEA_SOLVER_FAILED", "converge: " + text(converge) + " allows fewer meshes than it needs: at least " + text(max(levels, 3)) + " (levels, and three for an extrapolation)") }
+            else { study(op, a, worker, work, texts(mech.arg(a, "supports")), loads, [], size, levels, refine, tol, modes, 293.15, converge) };
+    }
+
+    fn thermal(a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out {
+        const levels = if mech.given(a, "levels") { floor(n_arg(a, "levels", 3.0)) } else { 3 };
+        return study("thermal", a, worker, work, if mech.given(a, "supports") { texts(mech.arg(a, "supports")) } else { [] },
+                     if mech.given(a, "loads") { val.items_of(mech.arg(a, "loads")) } else { [] }, val.items_of(mech.arg(a, "temperatures")),
+                     n_arg(a, "mesh", 0.0) * 1000.0, levels, n_arg(a, "refine", 1.5), n_arg(a, "tolerance", 0.05), 3, n_arg(a, "reference", 293.15), 0);
+    }
+
+    // ---------------------------------------------------------------- topology (SIMP on a plane-stress grid)
+
+    /// Python's round() of a non-negative number: halves go to the even neighbour.
+    fn half_even(v: Scalar) -> Int {
+        const r = floor(v + 0.5);
+        return if v + 0.5 == 0.0 + r && r % 2 == 1 { r - 1 } else { r };
+    }
+
+    /// numpy's sum of a float array: pairwise in blocks of up to 128, eight running sums in a block.
+    fn pairwise(a: Array<Scalar>, lo: Int, n: Int) -> Scalar =
+        if n < 8 { tail_sum(a, 0.0, lo, lo + n) }
+        else if n <= 128 { block_sum(a, lo, n) }
+        else { pairwise(a, lo, floor(n / 2) - floor(n / 2) % 8) + pairwise(a, lo + floor(n / 2) - floor(n / 2) % 8, n - (floor(n / 2) - floor(n / 2) % 8)) };
+
+    fn tail_sum(a: Array<Scalar>, start: Scalar, lo: Int, hi: Int) -> Scalar {
+        var s = start;
+        for i in lo..hi { s = s + a[i]; }
+        return s;
+    }
+
+    fn block_sum(a: Array<Scalar>, lo: Int, n: Int) -> Scalar {
+        const whole = n - n % 8;
+        const r = [sum8(a, lo + j, whole) for j in 0..8];
+        return tail_sum(a, ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])), lo + whole, lo + n);
+    }
+
+    /// One of numpy's eight running sums: a[start], a[start + 8], ... below `whole` items from the block's start.
+    fn sum8(a: Array<Scalar>, start: Int, whole: Int) -> Scalar {
+        var s = a[start];
+        for k in 1..floor(whole / 8) { s = s + a[start + 8 * k]; }
+        return s;
+    }
+
+    fn np_sum(a: Array<Scalar>) -> Scalar = pairwise(a, 0, len(a));
+
+    fn np_mean(a: Array<Scalar>) -> Scalar = np_sum(a) / len(a);
+
+    /// The bilinear square element's stiffness for unit stiffness and thickness (Andreassen et al. 2011).
+    fn element_k(nu: Scalar) -> Array<Array<Scalar>> {
+        const k = [0.5 - nu / 6.0, 0.125 + nu / 8.0, -0.25 - nu / 12.0, -0.125 + 3.0 * nu / 8.0, -0.25 + nu / 12.0,
+                   -0.125 - nu / 8.0, nu / 6.0, 0.125 - 3.0 * nu / 8.0];
+        const idx = [[0, 1, 2, 3, 4, 5, 6, 7], [1, 0, 7, 6, 5, 4, 3, 2], [2, 7, 0, 5, 6, 3, 4, 1], [3, 6, 5, 0, 7, 2, 1, 4],
+                     [4, 5, 6, 7, 0, 1, 2, 3], [5, 4, 3, 2, 1, 0, 7, 6], [6, 3, 4, 1, 2, 7, 0, 5], [7, 2, 1, 4, 3, 6, 5, 0]];
+        const c = 1.0 / (1.0 - nu * nu);
+        return [[c * k[i] for i in row] for row in idx];
+    }
+
+    record Grid { nelx: Int; nely: Int; ke: Array<Array<Scalar>>; fixed: Array<Bool>; f: Array<Scalar>; band: Int; }
+
+    /// The element's eight degrees of freedom; elements count down each column (ey from the top), then across.
+    fn edof(g: Grid, e: Int) -> Array<Int> {
+        const ex = floor(e / g.nely);
+        const ey = e % g.nely;
+        const n1 = (g.nely + 1) * ex + ey;
+        const n2 = (g.nely + 1) * (ex + 1) + ey;
+        return [2 * n1 + 2, 2 * n1 + 3, 2 * n2 + 2, 2 * n2 + 3, 2 * n2, 2 * n2 + 1, 2 * n1, 2 * n1 + 1];
+    }
+
+    fn slot(xs: Array<Int>, v: Int) -> Int {
+        const at = [k for k in 0..len(xs) if xs[k] == v];
+        return if len(at) > 0 { at[0] } else { -1 };
+    }
+
+    /// The elements around the node of degree of freedom a, in their order.
+    fn around(g: Grid, a: Int) -> Array<Int> {
+        const na = floor(a / 2);
+        const ix = floor(na / (g.nely + 1));
+        const iy = na % (g.nely + 1);
+        return [(ix - 1 + floor(q / 2)) * g.nely + iy - 1 + q % 2 for q in 0..4
+                if 0 <= ix - 1 + floor(q / 2) && ix - 1 + floor(q / 2) < g.nelx && 0 <= iy - 1 + q % 2 && iy - 1 + q % 2 < g.nely];
+    }
+
+    /// The stiffness K[a][a + d] summed over the elements, with fixed degrees of freedom held (a 1 on the diagonal).
+    fn k_entry(g: Grid, stiff: Array<Scalar>, a: Int, d: Int) -> Scalar {
+        const b = a + d;
+        return if g.fixed[a] || g.fixed[b] { if d == 0 { 1.0 } else { 0.0 } } else {
+            k_sum(g, stiff, a, b, around(g, a)) };
+    }
+
+    fn k_sum(g: Grid, stiff: Array<Scalar>, a: Int, b: Int, es: Array<Int>) -> Scalar {
+        var s = 0.0;
+        for e in es {
+            const loc = edof(g, e);
+            const lb = slot(loc, b);
+            if lb >= 0 { s = s + stiff[e] * g.ke[slot(loc, a)][lb]; }
+        }
+        return s;
+    }
+
+    /// K u = f by a banded Cholesky factorization: U's rows hold U[i][i + d].
+    fn band_solve(g: Grid, stiff: Array<Scalar>) -> Array<Scalar> {
+        const n = len(g.f);
+        const bw = g.band;
+        const kb = [[if a + d < n { k_entry(g, stiff, a, d) } else { 0.0 } for d in 0..bw + 1] for a in 0..n];
+        var u_rows: Array<Array<Scalar>> = [];
+        for i in 0..n {
+            var acc = kb[i][0];
+            for k in max(0, i - bw)..i { acc = acc - u_rows[k][i - k] * u_rows[k][i - k]; }
+            const diag = sqrt(acc);
+            u_rows = u_rows + [[if d == 0 { diag } else if i + d >= n { 0.0 } else { band_dot(u_rows, kb[i][d], i, d, bw) / diag } for d in 0..bw + 1]];
+        }
+        var y: Array<Scalar> = [];
+        for i in 0..n {
+            var acc = g.f[i];
+            for k in max(0, i - bw)..i { acc = acc - u_rows[k][i - k] * y[k]; }
+            y = y + [acc / u_rows[i][0]];
+        }
+        var back: Array<Scalar> = [];
+        for q in 0..n {
+            const i = n - 1 - q;
+            var acc = y[i];
+            for d in 1..min(bw + 1, n - i) { acc = acc - u_rows[i][d] * back[q - d]; }
+            back = back + [acc / u_rows[i][0]];
+        }
+        return [back[n - 1 - i] for i in 0..n];
+    }
+
+    fn band_dot(u_rows: Array<Array<Scalar>>, start: Scalar, i: Int, d: Int, bw: Int) -> Scalar {
+        var acc = start;
+        for k in max(0, i + d - bw)..i { acc = acc - u_rows[k][i - k] * u_rows[k][i + d - k]; }
+        return acc;
+    }
+
+    /// numpy's x ** p: a square is x * x, anything else pow.
+    fn np_pow(x: Scalar, p: Scalar) -> Scalar = if p == 2.0 { x * x } else if p == 1.0 { x } else { x ^ p };
+
+    fn clip(v: Scalar, lo: Scalar, hi: Scalar) -> Scalar = min(max(v, lo), hi);
+
+    record Filter { idx: Array<Array<Int>>; w: Array<Array<Scalar>>; sums: Array<Scalar>; }
+
+    fn filter_of(nelx: Int, nely: Int, rmin: Scalar) -> Filter {
+        const r = ceil(rmin) - 1;
+        const idx = [near_cells(nelx, nely, rmin, r, e) for e in 0..nelx * nely];
+        const w = [[rmin - apart(nely, e, e2) for e2 in idx[e]] for e in 0..nelx * nely];
+        return Filter(idx: idx, w: w, sums: [dot_ones(row) for row in w]);
+    }
+
+    /// math.hypot of two whole numbers: the square root of an exact sum.
+    fn apart(nely: Int, e: Int, e2: Int) -> Scalar {
+        const di = floor(e / nely) - floor(e2 / nely);
+        const dj = e % nely - e2 % nely;
+        return sqrt(0.0 + di * di + dj * dj);
+    }
+
+    /// The elements within the filter radius of element e, in their order.
+    fn near_cells(nelx: Int, nely: Int, rmin: Scalar, r: Int, e: Int) -> Array<Int> {
+        const i1 = floor(e / nely);
+        const j1 = e % nely;
+        const i0 = max(i1 - r, 0);
+        const j0 = max(j1 - r, 0);
+        const ni = min(i1 + r + 1, nelx) - i0;
+        const nj = min(j1 + r + 1, nely) - j0;
+        return [(i0 + floor(q / nj)) * nely + j0 + q % nj for q in 0..ni * nj if rmin - apart(nely, e, (i0 + floor(q / nj)) * nely + j0 + q % nj) > 0.0];
+    }
+
+    fn dot_ones(ws: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in ws { s = s + x * 1.0; }
+        return s;
+    }
+
+    fn filtered(h: Filter, v: Array<Scalar>, e: Int) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(h.idx[e]) { s = s + h.w[e][k] * v[h.idx[e][k]]; }
+        return s;
+    }
+
+    fn energy(g: Grid, u: Array<Scalar>, e: Int) -> Scalar {
+        const loc = edof(g, e);
+        var s = 0.0;
+        for j in 0..8 { for k in 0..8 { s = s + u[loc[j]] * g.ke[j][k] * u[loc[k]]; } }
+        return s;
+    }
+
+    fn topology(a: Map<Text, val.Value>) -> mech.Out {
+        const mat = mat_of(mech.arg(a, "material"));
+        const vf = n_arg(a, "volume_fraction", 0.0);
+        const width = n_arg(a, "width", 0.0) * 1000.0;
+        const height = n_arg(a, "height", 0.0) * 1000.0;
+        const res = n_arg(a, "resolution", 0.0) * 1000.0;
+        const nelx = max(2, half_even(width / res));
+        const nely = max(2, half_even(height / res));
+        const supports = texts(mech.arg(a, "supports"));
+        const bad = [s for s in supports if !(s == "left" || s == "right" || s == "top" || s == "bottom")];
+        const loads = val.items_of(mech.arg(a, "loads"));
+        const outside = [ld for ld in loads if !(-1.0e-9 <= hidden_nums(ld, "@at")[0] && hidden_nums(ld, "@at")[0] <= width + 1.0e-9
+                                                && -1.0e-9 <= hidden_nums(ld, "@at")[1] && hidden_nums(ld, "@at")[1] <= height + 1.0e-9)];
+        return if mat.e < 0.0 || mat.nu < 0.0 { mech.fail("FEA_MATERIAL_INCOMPLETE", "material '" + mat.name + "' needs stiffness and poisson") }
+            else if !(0.0 < vf && vf <= 1.0) { mech.fail("FEA_SOLVER_FAILED", "volume_fraction is the share of the area to keep, in (0, 1]") }
+            else if nelx * nely > 40000 { mech.fail("FEA_SOLVER_FAILED", text(nelx) + " x " + text(nely) + " elements is too fine for the concept solver; use a coarser resolution") }
+            else if len(bad) > 0 { invalid("topology supports are edges (left, right, top, bottom), not '" + bad[0] + "'") }
+            else if len(outside) > 0 { invalid("a load at " + tuple_of([py_float(x) for x in hidden_nums(outside[0], "@at")]) + " mm is outside the "
+                                               + g(width, 6) + " x " + g(height, 6) + " mm area") }
+            else { mech.gave(optimize(a, mat, width, height, res, nelx, nely, supports, loads, vf)) };
+    }
+
+    fn on_edge(s: Text, ix: Int, iy: Int, nelx: Int, nely: Int) -> Bool =
+        (s == "left" && ix == 0) || (s == "right" && ix == nelx) || (s == "top" && iy == 0) || (s == "bottom" && iy == nely);
+
+    fn optimize(a: Map<Text, val.Value>, mat: Mat, width: Scalar, height: Scalar, res: Scalar, nelx: Int, nely: Int, supports: Array<Text>,
+                loads: Array<val.Value>, vf: Scalar) -> val.Value {
+        const thickness = n_arg(a, "thickness", 0.0) * 1000.0;
+        const e_mpa = mat.e / 1.0e6;
+        const iterations = if mech.given(a, "iterations") { floor(n_arg(a, "iterations", 80.0)) } else { 80 };
+        const penalty = if mech.given(a, "penalty") { n_arg(a, "penalty", 3.0) } else { 3.0 };
+        const rfilter = if mech.given(a, "filter") { n_arg(a, "filter", 0.0) * 1000.0 } else { 1.5 * n_arg(a, "resolution", 0.0) * 1000.0 };
+        const emin = 1.0e-9 * e_mpa;
+        const ndof = 2 * (nelx + 1) * (nely + 1);
+        const nel = nelx * nely;
+        const fixed = [any([on_edge(s, floor(floor(d / 2) / (nely + 1)), floor(d / 2) % (nely + 1), nelx, nely) for s in supports]) for d in 0..ndof];
+        const load_dof = [2 * ((nely + 1) * half_even(hidden_nums(ld, "@at")[0] / width * nelx) + half_even((height - hidden_nums(ld, "@at")[1]) / height * nely)) for ld in loads];
+        const f = [load_at(loads, load_dof, d) for d in 0..ndof];
+        const gr = Grid(nelx: nelx, nely: nely, ke: element_k(mat.nu), fixed: fixed, f: f, band: 2 * nely + 5);
+        const rmin = max(rfilter / res, 1.0);
+        const h = filter_of(nelx, nely, rmin);
+        var x = [vf for e in 0..nel];
+        var history: Array<Scalar> = [];
+        var change = 1.0;
+        var done = false;
+        for it in 0..iterations {
+            if !done {
+                const stiff = [(emin + np_pow(xe, penalty) * (e_mpa - emin)) * thickness for xe in x];
+                const u = band_solve(gr, stiff);
+                const ce = [energy(gr, u, e) for e in 0..nel];
+                history = history + [np_sum([stiff[e] * ce[e] for e in 0..nel])];
+                const dc0 = [-penalty * np_pow(x[e], penalty - 1.0) * (e_mpa - emin) * thickness * ce[e] for e in 0..nel];
+                const xdc = [x[e] * dc0[e] for e in 0..nel];
+                const dc = [filtered(h, xdc, e) / h.sums[e] / max(1.0e-3, x[e]) for e in 0..nel];
+                var lo = 0.0;
+                var up = 1.0e9;
+                var xn = x;
+                var settled = false;
+                for step in 0..400 {
+                    if !settled {
+                        if (up - lo) / (up + lo + 1.0e-30) > 1.0e-4 {
+                            const mid = 0.5 * (lo + up);
+                            xn = [clip(x[e] * sqrt(max(-dc[e], 0.0) / mid), max(0.0, x[e] - 0.2), min(1.0, x[e] + 0.2)) for e in 0..nel];
+                            if np_mean(xn) > vf { lo = mid; } else { up = mid; }
+                        } else { settled = true; }
+                    }
+                }
+                change = max([abs(xn[e] - x[e]) for e in 0..nel]);
+                x = xn;
+                if change < 0.01 { done = true; }
+            }
+        }
+        const volume = np_mean(x);
+        const converged = change < 0.01;
+        const state = if converged { "converged" } else { "stopped at the iteration limit" };
+        const last = history[len(history) - 1];
+        const report = "SIMP concept on " + g(width, 6) + " x " + g(height, 6) + " mm (" + text(nelx) + " x " + text(nely) + " elements of " + g(res, 6)
+            + " mm): compliance " + g(last, 4) + " N mm after " + text(len(history)) + " iterations (" + state + "), volume fraction "
+            + val.py_fixed(volume, 3) + " of " + g(vf, 6) + "; penalty " + g(penalty, 6) + ", filter " + g(rmin * res, 6)
+            + " mm; a starting shape for design, not a manufacturable or verified part";
+        return val.thing("Topology", "Topology(" + report + ")",
+            ["compliance": q_of(last / 1000.0, val.dm(2, 1, -2, 0, 0), "", "J"), "volume": num(volume), "converged": flag(converged),
+             "iterations": val.number(val.int_q(len(history))), "report": words(report),
+             "@grid": val.Value.seq(items: [val.Value.seq(items: [num(x[ex * nely + ey]) for ex in 0..nelx]) for ey in 0..nely]),
+             "@size": val.Value.seq(items: [num(width), num(height), num(volume), num(last)])]);
+    }
+
+    /// A topology concept drawn as std_fea's TopologyVal.svg draws it: each element 4 px square, grey by its
+    /// density (white below 0.02), above a caption.
+    export fn topology_svg(v: val.Value) -> Text {
+        const rows = [[val.q_of(d).n for d in val.items_of(row)] for row in val.items_of(val.member_of(v, "@grid"))];
+        const size = [val.q_of(x).n for x in val.items_of(val.member_of(v, "@size"))];
+        const s = 4.0;
+        const ny = len(rows);
+        const nx = if ny > 0 { len(rows[0]) } else { 0 };
+        const w = s * nx;
+        const h = s * ny;
+        var out = ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + g(w, 6) + "\" height=\"" + g(h + 40.0, 6) + "\" viewBox=\"0 0 " + g(w, 6) + " " + g(h + 40.0, 6) + "\">",
+                   "<rect width=\"" + g(w, 6) + "\" height=\"" + g(h, 6) + "\" fill=\"#ffffff\"/>"];
+        for j in 0..ny {
+            for i in 0..nx {
+                const d = rows[j][i];
+                if d > 0.02 {
+                    const grey = text(floor(255.0 * (1.0 - d)));
+                    out = out + ["<rect x=\"" + g(s * i, 6) + "\" y=\"" + g(s * j, 6) + "\" width=\"" + g(s, 6) + "\" height=\"" + g(s, 6) + "\" fill=\"rgb(" + grey + "," + grey + "," + grey + ")\"/>"];
+                }
+            }
+        }
+        out = out + ["<text x=\"4\" y=\"" + g(h + 16.0, 6) + "\" font-family=\"sans-serif\" font-size=\"11\">SIMP concept: " + g(size[0], 6) + " x " + g(size[1], 6)
+                     + " mm, volume " + val.py_fixed(size[2], 2) + ", compliance " + g(size[3], 4) + " N mm</text>",
+                     "<text x=\"4\" y=\"" + g(h + 32.0, 6) + "\" font-family=\"sans-serif\" font-size=\"11\">A starting shape for design: not a manufacturable or verified part</text>",
+                     "</svg>"];
+        return join(out, "\n") + "\n";
+    }
+
+    fn load_at(loads: Array<val.Value>, load_dof: Array<Int>, d: Int) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(loads) {
+            if load_dof[k] == d { s = s + hidden_nums(loads[k], "@f")[0]; }
+            if load_dof[k] + 1 == d { s = s + hidden_nums(loads[k], "@f")[1]; }
+        }
+        return s;
+    }
+
+    /// worker: the CAD worker; work: a folder for the part's STEP file.
+    export fn call(op: Text, a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out =
+        if op == "force" { force(a) } else if op == "moment" { moment(a) } else if op == "gravity" { gravity(a) } else if op == "pressure" { pressure(a) }
+        else if op == "heat" { heat(a) } else if op == "spin" { spin(a) } else if op == "temperature" { temperature(a) } else if op == "point_force" { point_force(a) } else if op == "topology" { topology(a) }
+        else if op == "static" || op == "modal" { structural(op, a, worker, work) } else if op == "thermal" { thermal(a, worker, work) }
+        else if op == "check" { check(a) } else if op == "fatigue" { fatigue(a) } else if op == "creep_life" { creep_life(a) }
+        else if op == "creep" || op == "lcf" { hot_check(op, a) } else if op == "map" { stress_map(a) } else if op == "displacement" { displacement(a, worker, work) } else if op == "torsion" { torsion(a, worker, work) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.fea." + op + " is not worked out by the evaluator in Veyra yet") };
+}

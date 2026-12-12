@@ -1,0 +1,219 @@
+/// Static types, for the checker written in Veyra (roadmap item 178g): the same types as src/veyra/typesys.py,
+/// and the same names for them, since the names appear in every message the checker writes.
+module types {
+    import self.units as units;
+
+    /// A type. A record, enum or frame is named by its declaration's qualified name; a type the core language
+    /// does not know the inside of (a part, a robot, a joint) is `domain`, with the name it is shown by.
+    export enum Type {
+        /// A quantity: its dimension and kind ("" for none), whether it carries a tolerance, and whether it is an
+        /// Int (whole, dimensionless, overflow checked).
+        quantity(dim: units.Dim, kind: Text, tol: Bool, integer: Bool),
+        boolean,
+        text,
+        /// Array<T>; `known` is false for an empty [] whose element type is not known yet.
+        array(elem: Type, known: Bool),
+        map(key: Type, value: Type),
+        option(elem: Type, known: Bool),
+        result(ok: Type, ok_known: Bool, err: Type, err_known: Bool),
+        rec(qualified: Text, name: Text, fields: Array<FieldType>, targs: Array<Type>),
+        enumeration(qualified: Text, name: Text),
+        param(name: Text, bound: Text, owner: Text),
+        /// Point<F>, Vector<F> or Direction<F>; `frame` is the frame's qualified name.
+        framed(geo: Text, frame: Text),
+        /// a frame named where a value goes (the frame: of point()), a rotation, a transform between frames
+        frame_ref(qualified: Text),
+        rotation,
+        transform(src: Text, dst: Text),
+        /// clocks and what is measured on them (spec 6.6); quaternions, wrenches and twists (spec 6.4-6.5)
+        clock_ref(qualified: Text),
+        timestamp(clock: Text),
+        clock_map(src: Text, dst: Text),
+        measurement(elem: Type, clock: Text),
+        quaternion,
+        spatial(kind: Text, frame: Text),
+        /// A value of a standard domain (spec 14). `cls` is the typesys.py class it stands for (Part, Robot, Tree,
+        /// Opaque, ...); the other fields hold what the checker tracks for that class:
+        ///   kind    an opaque value's kind, a material's, component's or board's name, a view's name, a feature's or
+        ///           pin's name, an instance's id, a joint's kind, a joint vector's quantity, a signal's rate as written
+        ///   detail  an opaque value's detail, a feature's kind, a joint's name
+        ///   frame   the base or frame it belongs to (qualified)
+        ///   elems   the types inside (a signal's or sensor's element, the part of a view or instance)
+        ///   names   features, joint names, pins, ids, streams; `tags` their kinds, in the same order
+        ///   count   joints (-1 when not known); `flag` has_next, calibrated, or whether names are known
+        dom(cls: Text, kind: Text, detail: Text, frame: Text, elems: Array<Type>, names: Array<Text>, tags: Array<Text>,
+            count: Int, flag: Bool),
+        error,
+    }
+
+    /// A domain value of a class, with nothing tracked yet.
+    export fn dom(cls: Text) -> Type =
+        Type.dom(cls: cls, kind: "", detail: "", frame: "", elems: no_types, names: no_texts, tags: no_texts, count: -1, flag: false);
+
+    const no_types: Array<Type> = [];
+    const no_texts: Array<Text> = [];
+
+    /// An opaque domain value (a Motor, a Sketch), and its detail.
+    export fn opaque(kind: Text, detail: Text) -> Type =
+        Type.dom(cls: "Opaque", kind: kind, detail: detail, frame: "", elems: no_types, names: no_texts, tags: no_texts, count: -1, flag: false);
+
+    /// A domain value that belongs to a frame (a Robot<base>, a KeepOut<base>).
+    export fn framed_dom(cls: Text, frame: Text) -> Type =
+        Type.dom(cls: cls, kind: "", detail: "", frame: frame, elems: no_types, names: no_texts, tags: no_texts, count: -1, flag: false);
+
+    /// A domain value that holds other types (a Distribution<Mass>, a Sensor<Angle>).
+    export fn holding(cls: Text, elems: Array<Type>) -> Type =
+        Type.dom(cls: cls, kind: "", detail: "", frame: "", elems: elems, names: no_texts, tags: no_texts, count: -1, flag: false);
+
+    export fn is_dom(t: Type, cls: Text) -> Bool = match t { Type.dom(cls: c) => c == cls, _ => false };
+
+    export fn is_opaque(t: Type, kind: Text) -> Bool = match t { Type.dom(cls, kind: k) => cls == "Opaque" && k == kind, _ => false };
+
+    fn upper_first(s: Text) -> Text = if len(s) == 0 { s } else { upper_char(s[0]) + slice(s, 1, len(s)) };
+
+    fn upper_char(c: Text) -> Text = if code(c) >= 97 && code(c) <= 122 { char(code(c) - 32) } else { c };
+
+    /// How typesys.py writes a domain value.
+    fn dom_name(cls: Text, kind: Text, frame: Text, elems: Array<Type>, names: Array<Text>, tags: Array<Text>) -> Text {
+        const e = if len(elems) > 0 { name(elems[0]) } else { "?" };
+        const f = short(frame);
+        return if cls == "Opaque" { kind }
+            else if cls == "Part" { "Part" }
+            else if cls == "Material" { "Material(" + kind + ")" }
+            else if cls == "View" { upper_first(kind) + "View" }
+            else if cls == "Inertia" { "Inertia" }
+            else if cls == "Tree" { "Tree<" + f + ">" }
+            else if cls == "Signal" { if kind == "" { "Event<" + e + ">" } else { "Signal<" + e + ", " + kind + " Hz>" } }
+            else if cls == "Component" { "Component(" + kind + ")" }
+            else if cls == "OccupancyMap" { "OccupancyMap<" + f + ">" }
+            else if cls == "Series" { "Series" }
+            else if cls == "RunLog" { "RunLog" }
+            else if cls == "Estimate" { "Estimate<" + e + ">" }
+            else if cls == "Camera" { "Camera<" + f + ">" }
+            else if cls == "MarkerPose" { "MarkerPose<" + f + ">" }
+            else if cls == "Sensor" { "Sensor<" + e + ">" }
+            else if cls == "SensorStream" { "SensorStream<" + e + ">" }
+            else if cls == "Snapshot" { "BoardSnapshot(" + kind + ")" }
+            else if cls == "Distribution" { "Distribution<" + e + ">" }
+            else if cls == "Link" { "Link" }
+            else if cls == "MassProps" { "MassProperties" }
+            else if cls == "Instance" { "PartInstance(" + kind + ")" }
+            else if cls == "Assembly" { "Assembly" }
+            else if cls == "Features" { "Part.features" }
+            else if cls == "Feature" { "Feature(" + kind + ")" }
+            else if cls == "Joint" { "Joint" }
+            else if cls == "Robot" { "Robot<" + f + ">" }
+            else if cls == "KeepOut" { "KeepOut<" + f + ">" }
+            else if cls == "Trajectory" { "Trajectory<" + f + ">" }
+            else if cls == "ElecPart" { "ElectricalPart" }
+            else if cls == "Pins" { "ElectricalPart.pins" }
+            else if cls == "Pin" { "Pin(" + kind + ")" }
+            else if cls == "JointVector" {
+                (if kind == "effort" { "JointEfforts" } else if all([x == "revolute" for x in tags]) { "JointAngles" } else { "JointValues" })
+                + "<" + f + ">(" + join(names, ", ") + ")" }
+            else if cls == "Ref" { kind }
+            else { cls };
+    }
+
+    export record FieldType { name: Text; t: Type; }
+
+    export const scalar = Type.quantity(dim: units.dimless, kind: "", tol: false, integer: false);
+    export const int = Type.quantity(dim: units.dimless, kind: "", tol: false, integer: true);
+    export const angle = Type.quantity(dim: units.dimless, kind: "angle", tol: false, integer: false);
+
+    export fn is_error(t: Type) -> Bool = match t { Type.error => true, _ => false };
+
+    export fn is_int(t: Type) -> Bool = match t { Type.quantity(integer) => integer, _ => false };
+
+    // ---------------------------------------------------------------- names, as typesys.py writes them
+
+    /// The quantity types of the prelude, in units.py's order: the first that fits names a quantity.
+    export record Named { name: Text; dim: units.Dim; kind: Text; }
+
+    fn q(name: Text, m: Int, kg: Int, s: Int, a: Int, k: Int, kind: Text) -> Named =
+        Named(name: name, dim: units.Dim(m: m, kg: kg, s: s, a: a, k: k, mol: 0, cd: 0), kind: kind);
+
+    export const quantity_types = [
+        q("Scalar", 0, 0, 0, 0, 0, ""), q("Angle", 0, 0, 0, 0, 0, "angle"), q("Length", 1, 0, 0, 0, 0, ""),
+        q("Area", 2, 0, 0, 0, 0, ""), q("Volume", 3, 0, 0, 0, 0, ""), q("Mass", 0, 1, 0, 0, 0, ""),
+        q("Time", 0, 0, 1, 0, 0, ""), q("LinearSpeed", 1, 0, -1, 0, 0, ""), q("Acceleration", 1, 0, -2, 0, 0, ""),
+        q("AngularVelocity", 0, 0, -1, 0, 0, "angular_velocity"), q("AngularAcceleration", 0, 0, -2, 0, 0, ""),
+        q("RotationalStiffness", 2, 1, -2, 0, 0, ""), q("Frequency", 0, 0, -1, 0, 0, "frequency"),
+        q("Force", 1, 1, -2, 0, 0, ""), q("Torque", 2, 1, -2, 0, 0, "torque"), q("Energy", 2, 1, -2, 0, 0, "energy"),
+        q("Power", 2, 1, -3, 0, 0, ""), q("Pressure", -1, 1, -2, 0, 0, ""), q("Density", -3, 1, 0, 0, 0, ""),
+        q("Current", 0, 0, 0, 1, 0, ""), q("Voltage", 2, 1, -3, -1, 0, ""), q("Resistance", 2, 1, -3, -2, 0, ""),
+        q("Charge", 0, 0, 1, 1, 0, ""), q("Temperature", 0, 0, 0, 0, 1, "temperature"),
+        q("TemperatureDifference", 0, 0, 0, 0, 1, "temperature_difference"), q("VolumeFlow", 3, 0, -1, 0, 0, ""),
+        q("MassFlow", 0, 1, -1, 0, 0, ""), q("Momentum", 1, 1, -1, 0, 0, ""), q("AngularMomentum", 2, 1, -1, 0, 0, ""),
+        q("MomentOfInertia", 2, 1, 0, 0, 0, ""), q("GravitationalParameter", 3, 0, -2, 0, 0, ""),
+        q("Irradiance", 0, 1, -3, 0, 0, ""), q("ArealDensity", -2, 1, 0, 0, 0, ""),
+    ];
+
+    export fn same_dim(x: units.Dim, y: units.Dim) -> Bool =
+        x.m == y.m && x.kg == y.kg && x.s == y.s && x.a == y.a && x.k == y.k && x.mol == y.mol && x.cd == y.cd;
+
+    fn superscript(n: Int) -> Text {
+        const digits = ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
+        const written = text(abs(n));
+        return (if n < 0 { "⁻" } else { "" }) + join([digits[code(written[i]) - 48] for i in 0..len(written)], "");
+    }
+
+    /// A dimension as units.py describes it: "L M T⁻²", or "dimensionless".
+    export fn describe_dim(d: units.Dim) -> Text {
+        const powers = [d.m, d.kg, d.s, d.a, d.k, d.mol, d.cd];
+        const symbols = ["L", "M", "T", "I", "Θ", "N", "J"];
+        const parts = [if powers[i] == 1 { symbols[i] } else { symbols[i] + superscript(powers[i]) }
+                       for i in 0..7 if powers[i] != 0];
+        return if len(parts) == 0 { "dimensionless" } else { join(parts, " ") };
+    }
+
+    /// The prelude's name for a quantity, or its dimension described: "Length", "Quantity[L M] (torque)".
+    export fn type_name_for(d: units.Dim, kind: Text) -> Text {
+        const exact = [n.name for n in quantity_types if same_dim(n.dim, d) && n.kind == kind];
+        const plain = [n.name for n in quantity_types if same_dim(n.dim, d) && n.kind == ""];
+        const label = "Quantity[" + describe_dim(d) + "]";
+        return if len(exact) > 0 { exact[0] }
+            else if kind == "" && len(plain) > 0 { plain[0] }
+            else if kind != "" { label + " (" + kind + ")" }
+            else { label };
+    }
+
+    /// The last part of a qualified name: how a frame is shown.
+    /// A type argument as written: a frame by its name, anything else as its type.
+    fn targ_name(t: Type) -> Text = match t { Type.frame_ref(qualified) => short(qualified), _ => name(t) };
+
+    export fn short(q: Text) -> Text {
+        const parts = split(q, ".");
+        const last = parts[len(parts) - 1];
+        // a frame that is a function's type parameter is kept as "param:F"
+        return if starts_with(last, "param:") { slice(last, 6, len(last)) } else { last };
+    }
+
+    /// A type as the checker's messages write it.
+    export fn name(t: Type) -> Text = match t {
+        Type.quantity(dim, kind, tol, integer) =>
+            if integer { "Int" } else if tol { "Toleranced<" + type_name_for(dim, kind) + ">" } else { type_name_for(dim, kind) },
+        Type.boolean => "Bool",
+        Type.text => "Text",
+        Type.array(elem) => "Array<" + name(elem) + ">",
+        Type.map(key, value) => "Map<" + name(key) + ", " + name(value) + ">",
+        Type.option(elem, known) => "Option<" + (if known { name(elem) } else { "?" }) + ">",
+        Type.result(ok, ok_known, err, err_known) =>
+            "Result<" + (if ok_known { name(ok) } else { "?" }) + ", " + (if err_known { name(err) } else { "?" }) + ">",
+        Type.rec(name: n, targs) => if len(targs) > 0 { n + "<" + join([targ_name(a) for a in targs], ", ") + ">" } else { n },
+        Type.enumeration(name: n) => n,
+        Type.param(name: n) => n,
+        Type.framed(geo, frame) => geo + "<" + short(frame) + ">",
+        Type.frame_ref(qualified) => "frame " + short(qualified),
+        Type.rotation => "Rotation",
+        Type.transform(src, dst) => "Transform<" + short(src) + ", " + short(dst) + ">",
+        Type.clock_ref(qualified) => "clock " + short(qualified),
+        Type.timestamp(clock) => "Timestamp<" + short(clock) + ">",
+        Type.clock_map(src, dst) => "ClockMap<" + short(src) + ", " + short(dst) + ">",
+        Type.measurement(elem) => "Measurement<" + name(elem) + ">",
+        Type.quaternion => "Quaternion",
+        Type.spatial(kind, frame) => kind + "<" + short(frame) + ">",
+        Type.dom(cls, kind, frame, elems, names, tags) => dom_name(cls, kind, frame, elems, names, tags),
+        Type.error => "<error>",
+    };
+}

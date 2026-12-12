@@ -1,0 +1,281 @@
+/// `veyra setup LIBRARY` in Veyra, as src/veyra/clibs.py sets the C libraries up: the Veyra home's c/include and
+/// c/lib folders, which both compilers search for every @native module, filled from what pip installs.
+///
+///   gmsh    Gmsh's C header and library (pip install gmsh), and on Windows the import library MinGW links against
+///   lapack  the OpenBLAS numpy ships, and Veyra's header for it (runtime/vy_lapack.h)
+///   mujoco  the MuJoCo the Python package ships, its headers and Veyra's header for it (runtime/vy_mujoco.h)
+///   occt    the headers of the Open CASCADE inside Gmsh's library, downloaded for the version Gmsh reports, and
+///           Veyra's header for it (runtime/vy_occt.h)
+///
+/// Where pip put a package is asked of the Python pip installed it for (`python`, given), the one outside tool
+/// that knows; everything else is done here. A file is linked where it can be (Gmsh's library is about 90 MB),
+/// else copied; off Windows, a name Veyra links by (libgmsh.so) is a second name for the library itself.
+module setup {
+    import std.io as io;
+    import self.manifest as manifest;
+
+    /// What was done, line by line; or why it could not be (`why`, said as "error: ...").
+    export record Done { lines: Array<Text>; why: Text; }
+
+    fn failed(why: Text) -> Done = Done(lines: [], why: why);
+
+    fn walk(root: Text, rel: Text) -> Text = manifest.walk(root, rel);
+
+    fn home() -> Text = walk(manifest.veyra_home(), "c");
+
+    fn include() -> Text = walk(home(), "include");
+
+    fn lib() -> Text = walk(home(), "lib");
+
+    fn windows() -> Bool = io.env("OS") == "Windows_NT";
+
+    fn base_name(p: Text) -> Text {
+        const parts = split(join(split(p, "\\"), "/"), "/");
+        return parts[len(parts) - 1];
+    }
+
+    fn parent(p: Text) -> Text = walk(p, "..");
+
+    fn ok_of(r: Result<Int, Text>) -> Bool = match r { ok(_) => true, err(_) => false };
+
+    /// A file put in a folder: left as it is when one of its size is there, else linked, else copied.
+    fn place(src: Text, dst: Text) -> Bool {
+        const made = ok_of(io.make_dir(parent(dst)));
+        const same = io.exists(dst) && match io.size(dst) { ok(a) => match io.size(src) { ok(b) => a == b, err(_) => false }, err(_) => false };
+        const cleared = same || !io.exists(dst) || ok_of(io.remove(dst));
+        return made && (same || (cleared && (ok_of(io.link(src, dst)) || ok_of(io.copy(src, dst)))));
+    }
+
+    /// Veyra's own header for a library, placed afresh (it changes with Veyra).
+    fn fresh(runtime: Text, name: Text) -> Bool {
+        const made = ok_of(io.make_dir(include()));
+        const gone = !io.exists(walk(include(), name)) || ok_of(io.remove(walk(include(), name)));
+        return made && gone && ok_of(io.copy(walk(runtime, name), walk(include(), name)));
+    }
+
+    /// What a Python program printed, line by line, or none when it failed (the package is not installed).
+    fn asked(python: Text, program: Text) -> Array<Text> = match io.run(python, args: ["-c", program], limit: 300 s) {
+        ok(r) => if r.status == 0 { [trim(x) for x in split(r.output, "\n") if trim(x) != ""] } else { [] },
+        err(_) => [],
+    };
+
+    fn names_in(folder: Text) -> Array<Text> = match io.list(folder) { ok(ns) => ns, err(_) => [] };
+
+    /// Texts in code-point order, as Python sorts them.
+    fn sorted_texts(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const at = len([y for y in out if !before(x, y)]);
+            out = [out[k] for k in 0..at] + [x] + [out[k] for k in at..len(out)];
+        }
+        return out;
+    }
+
+    fn before(a: Text, b: Text) -> Bool {
+        const diff = [k for k in 0..min(len(a), len(b)) if a[k] != b[k]];
+        return if len(diff) > 0 { code(a[diff[0]]) < code(b[diff[0]]) } else { len(a) < len(b) };
+    }
+
+    fn contains(t: Text, part: Text) -> Bool = match find(t, part) { some(_) => true, none => false };
+
+    // ---------------------------------------------------------------- import libraries
+
+    /// On Windows, the import library MinGW links against for these functions of a DLL (made by dlltool);
+    /// elsewhere a name for Veyra that is the library itself. What was made, or why it could not be.
+    fn import_library(name: Text, library: Text, functions: Array<Text>) -> Done {
+        const def = walk(lib(), name + ".def");
+        const target = walk(lib(), "lib" + name + ".dll.a");
+        const wrote = windows() && ok_of(io.write_text(def, "LIBRARY \"" + base_name(library) + "\"\nEXPORTS\n" + join([f + "\n" for f in functions], "")));
+        const made = if windows() { io.run("dlltool", args: ["-d", def, "-l", target], limit: 300 s) } else { err("") };
+        const gone = !windows() || ok_of(io.remove(def));
+        const link_name = if ends_with(library, ".dylib") { "lib" + name + ".dylib" } else { "lib" + name + ".so" };
+        return if !windows() { if named(library, walk(lib(), link_name)) { Done(lines: [link_name + " -> " + base_name(library)], why: "") } else { failed("could not name " + library + " " + link_name) } }
+            else if !wrote { failed("could not write " + def) }
+            else { match made {
+                err(_) => failed("MinGW's dlltool is not on the PATH (it comes with the g++ Veyra builds with)"),
+                ok(r) => if r.status != 0 { failed("dlltool could not make the import library: " + trim(r.errors)) } else { Done(lines: ["lib" + name + ".dll.a -> " + lib()], why: "") },
+            } };
+    }
+
+    /// A second name for a library in its folder, put afresh.
+    fn named(library: Text, link: Text) -> Bool {
+        const gone = !io.exists(link) || ok_of(io.remove(link));
+        return gone && (ok_of(io.link(library, link)) || ok_of(io.copy(library, link)));
+    }
+
+    // ---------------------------------------------------------------- gmsh
+
+    fn setup_gmsh(python: Text) -> Done {
+        const said = asked(python, "import gmsh, sys; print(gmsh.libpath); print(sys.prefix)");
+        return if len(said) < 2 { failed("Gmsh is not installed: pip install gmsh") } else { gmsh_found(said[0], said[1]) };
+    }
+
+    fn gmsh_found(library: Text, prefix: Text) -> Done {
+        const folder = parent(library);
+        const candidates = [walk(walk(parent(folder), "include"), "gmshc.h"), walk(walk(prefix, "include"), "gmshc.h"), walk(walk(folder, "include"), "gmshc.h")];
+        const headers = [c for c in candidates if io.exists(c)];
+        const imp = walk(folder, "gmsh.dll.lib");
+        const name = base_name(library);
+        return if len(headers) == 0 { failed("Gmsh's C header (gmshc.h) is not beside its library (" + library + ")") }
+            else if windows() && !io.exists(imp) { failed("Gmsh's import library (gmsh.dll.lib) is not beside " + library) }
+            else if !place(headers[0], walk(include(), "gmshc.h")) || !place(library, walk(lib(), name)) { failed("could not place Gmsh in " + home()) }
+            else if windows() {
+                if place(imp, walk(lib(), "libgmsh.dll.a")) { Done(lines: ["gmshc.h -> " + include(), name + " -> " + lib(), "libgmsh.dll.a -> " + lib()], why: "") }
+                else { failed("could not place Gmsh's import library in " + lib()) }
+            }
+            else if name != "libgmsh.so" {
+                if named(walk(lib(), name), walk(lib(), "libgmsh.so")) { Done(lines: ["gmshc.h -> " + include(), name + " -> " + lib(), "libgmsh.so -> " + name], why: "") }
+                else { failed("could not name " + name + " libgmsh.so") }
+            }
+            else { Done(lines: ["gmshc.h -> " + include(), name + " -> " + lib()], why: "") };
+    }
+
+    fn gmsh_ready() -> Bool = io.exists(walk(include(), "gmshc.h")) && any([contains(n, "gmsh") for n in names_in(lib())]);
+
+    // ---------------------------------------------------------------- lapack
+
+    /// What vy_lapack.h calls, under the names numpy's OpenBLAS gives them (64-bit integers, a scipy_ prefix).
+    const lapack_functions = ["scipy_dgesv_64_", "scipy_cblas_dgemm64_", "scipy_dgeev_64_", "scipy_dgelsd_64_", "scipy_dgesdd_64_", "scipy_dpbsv_64_"];
+
+    fn is_library(name: Text) -> Bool = ends_with(name, ".dll") || ends_with(name, ".so") || ends_with(name, ".dylib") || contains(name, ".so.");
+
+    fn setup_lapack(python: Text, runtime: Text) -> Done {
+        const said = asked(python, "import numpy, os; print(os.path.dirname(os.path.realpath(numpy.__file__)))");
+        return if len(said) < 1 { failed("numpy is not installed: pip install numpy") } else { lapack_found(said[0], runtime) };
+    }
+
+    fn lapack_found(root: Text, runtime: Text) -> Done {
+        const libs = walk(parent(root), "numpy.libs");
+        const dylibs = walk(root, ".dylibs");
+        const found = sorted_texts([walk(libs, n) for n in names_in(libs) if starts_with(n, "libscipy_openblas64_")]
+                                   + [walk(dylibs, n) for n in names_in(dylibs) if starts_with(n, "libscipy_openblas64_")]);
+        const usable = [f for f in found if is_library(base_name(f))];
+        return if len(usable) == 0 { failed("numpy's OpenBLAS (libscipy_openblas64_...) is not beside numpy (" + root + ")") }
+            else if !fresh(runtime, "vy_lapack.h") || !place(usable[0], walk(lib(), base_name(usable[0]))) { failed("could not place OpenBLAS in " + home()) }
+            else { with_import(["vy_lapack.h -> " + include(), base_name(usable[0]) + " -> " + lib()], import_library("vylapack", walk(lib(), base_name(usable[0])), lapack_functions)) };
+    }
+
+    fn with_import(lines: Array<Text>, d: Done) -> Done = if d.why != "" { d } else { Done(lines: lines + d.lines, why: "") };
+
+    // ---------------------------------------------------------------- mujoco
+
+    /// What vy_mujoco.h calls.
+    const mujoco_functions = ["mj_loadXML", "mj_step", "mj_forward", "mj_deleteModel", "mj_makeData", "mj_deleteData", "mj_name2id",
+                              "mj_id2name", "mj_versionString", "mj_contactForce"];
+
+    fn setup_mujoco(python: Text, runtime: Text) -> Done {
+        const said = asked(python, "import mujoco, os; print(os.path.dirname(os.path.realpath(mujoco.__file__)))");
+        return if len(said) < 1 { failed("MuJoCo is not installed: pip install mujoco") } else { mujoco_found(said[0], runtime) };
+    }
+
+    fn mujoco_found(root: Text, runtime: Text) -> Done {
+        const ns = names_in(root);
+        const found = sorted_texts([walk(root, n) for n in ns if n == "mujoco.dll"] + [walk(root, n) for n in ns if starts_with(n, "libmujoco.so")]
+                                   + [walk(root, n) for n in ns if starts_with(n, "libmujoco") && ends_with(n, ".dylib")]);
+        const theirs = walk(walk(root, "include"), "mujoco");
+        const headers = walk(include(), "mujoco");
+        var placed = len(found) > 0 && io.exists(walk(theirs, "mujoco.h")) && ok_of(io.make_dir(headers));
+        if placed { for h in names_in(theirs) { if ends_with(h, ".h") { placed = placed && place(walk(theirs, h), walk(headers, h)); } } }
+        return if len(found) == 0 || !io.exists(walk(theirs, "mujoco.h")) { failed("the mujoco package has no library and headers beside it (" + root + ")") }
+            else if !placed || !fresh(runtime, "vy_mujoco.h") || !place(found[0], walk(lib(), base_name(found[0]))) { failed("could not place MuJoCo in " + home()) }
+            else { with_import(["mujoco/*.h -> " + include(), "vy_mujoco.h -> " + include(), base_name(found[0]) + " -> " + lib()],
+                               import_library("vymujoco", walk(lib(), base_name(found[0])), mujoco_functions)) };
+    }
+
+    // ---------------------------------------------------------------- occt
+
+    /// The version of the Open CASCADE inside pip's Gmsh, as Gmsh reports it (7.8.1), "" when it has none, or
+    /// "-" when Gmsh is not installed.
+    fn occt_version(python: Text) -> Text {
+        const said = asked(python, "import gmsh; gmsh.initialize(readConfigFiles=False); print(gmsh.option.getString('General.BuildInfo')); gmsh.finalize()");
+        const info = join(said, "\n");
+        const mark = "OCC version: ";
+        return if len(said) == 0 { "-" } else { match find(info, mark) {
+            none => "",
+            some(at) => version_at(info, at + len(mark)),
+        } };
+    }
+
+    /// Three numbers separated by dots, from k; "" when they are not there.
+    fn version_at(t: Text, k: Int) -> Text {
+        var end = k;
+        for i in k..len(t) { if end == i && (code(t[i]) >= 48 && code(t[i]) <= 57 || t[i] == ".") { end = i + 1; } }
+        const v = slice(t, k, end);
+        const parts = split(v, ".");
+        return if len(parts) >= 3 && all([p != "" for p in [parts[0], parts[1], parts[2]]]) { parts[0] + "." + parts[1] + "." + parts[2] } else { "" };
+    }
+
+    fn setup_occt(python: Text, runtime: Text) -> Done {
+        const version = if gmsh_ready() { occt_version(python) } else { "" };
+        return if !gmsh_ready() { failed("set up Gmsh first: veyra setup gmsh") }
+            else if version == "-" { failed("Gmsh is not installed: pip install gmsh") }
+            else if version == "" { failed("this Gmsh was built without Open CASCADE") }
+            else { occt_headers(version, runtime) };
+    }
+
+    fn occt_headers(version: Text, runtime: Text) -> Done {
+        const folder = walk(include(), "occt");
+        const stamp = walk(folder, "VERSION");
+        const current = match io.read_text(stamp) { ok(t) => trim(t) == version, err(_) => false };
+        const got = if current { Done(lines: [], why: "") } else { downloaded(version, folder, stamp) };
+        return if got.why != "" { got }
+            else if !fresh(runtime, "vy_occt.h") { failed("could not place vy_occt.h in " + include()) }
+            else { Done(lines: got.lines + ["vy_occt.h -> " + include()], why: "") };
+    }
+
+    const header_kinds = [".hxx", ".lxx", ".gxx", ".pxx"];
+
+    /// Open CASCADE's source for the version downloaded (curl) and its headers (the files under src/ of the kinds
+    /// above) put in `folder`, flat, as clibs.setup_occt puts them.
+    fn downloaded(version: Text, folder: Text, stamp: Text) -> Done {
+        const url = "https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V" + join(split(version, "."), "_") + ".tar.gz";
+        const work = folder + ".download";
+        const archive = walk(work, "occt.tar.gz");
+        const ready = ok_of(io.remove_tree(folder)) && ok_of(io.make_dir(folder)) && ok_of(io.remove_tree(work)) && ok_of(io.make_dir(work));
+        const fetched = if ready { io.run("curl", args: ["-fsSL", "-o", archive, url], limit: 1800 s) } else { err("could not make " + work) };
+        const fetch_why = match fetched { ok(r) => if r.status == 0 { "" } else { trim(r.errors) }, err(why) => why };
+        const unpacked = fetch_why == "" && extracted(archive, work);
+        const moved = unpacked && flattened(work, folder, false);
+        const cleared = ok_of(io.remove_tree(work));
+        const stamped = moved && ok_of(io.write_text(stamp, version + "\n"));
+        return if fetch_why != "" { failed("could not download Open CASCADE " + version + "'s headers (" + url + "): " + fetch_why) }
+            else if !unpacked { failed("could not unpack Open CASCADE " + version + "'s headers (tar)") }
+            else if !stamped { failed("could not place Open CASCADE " + version + "'s headers in " + folder) }
+            else { Done(lines: ["Open CASCADE " + version + "'s headers -> " + folder], why: if cleared { "" } else { "" }) };
+    }
+
+    /// The archive's headers unpacked in `work` (tar: GNU tar takes the patterns as wildcards when asked, bsdtar
+    /// always).
+    fn extracted(archive: Text, work: Text) -> Bool {
+        const patterns = ["*" + k for k in header_kinds];
+        const gnu = io.run("tar", args: ["-xzf", archive, "-C", work, "--wildcards"] + patterns, limit: 1800 s);
+        const first = match gnu { ok(r) => r.status == 0, err(_) => false };
+        const bsd = if first { gnu } else { io.run("tar", args: ["-xzf", archive, "-C", work] + patterns, limit: 1800 s) };
+        return match bsd { ok(r) => r.status == 0, err(_) => false };
+    }
+
+    /// Each header under a folder named src moved into `folder`, flat.
+    fn flattened(dir: Text, folder: Text, under_src: Bool) -> Bool {
+        var fine = true;
+        for n in names_in(dir) {
+            const p = walk(dir, n);
+            const is_dir = match io.list(p) { ok(_) => true, err(_) => false };
+            if is_dir { fine = fine && flattened(p, folder, under_src || n == "src"); }
+            else if under_src && any([ends_with(n, k) for k in header_kinds]) { fine = fine && ok_of(io.rename(p, walk(folder, n))); }
+        }
+        return fine;
+    }
+
+    // ---------------------------------------------------------------- the command
+
+    /// veyra --setup LIBRARY PYTHON RUNTIME: LIBRARY set up, what was done printed line by line (exit 0), or why
+    /// not said as an error (exit 1).
+    export fn run(library: Text, python: Text, runtime: Text) -> Int {
+        const d = if library == "gmsh" { setup_gmsh(python) } else if library == "lapack" { setup_lapack(python, runtime) }
+            else if library == "mujoco" { setup_mujoco(python, runtime) } else if library == "occt" { setup_occt(python, runtime) }
+            else { failed("'" + library + "'") };
+        for l in d.lines { io.print(l); }
+        if d.why != "" { io.print_error("error: " + d.why); }
+        return if d.why == "" { 0 } else { 1 };
+    }
+}

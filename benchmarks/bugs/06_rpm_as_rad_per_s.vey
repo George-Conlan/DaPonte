@@ -1,0 +1,6 @@
+// bug: a servo speed given as a rotation rate (rev/s) used as an angular velocity (rad/s)
+// expect: TYPE_KIND_MISMATCH
+module bug {
+    fn time_to_turn(angle: Angle, speed: AngularVelocity) -> Time = angle / speed;
+    export const t = time_to_turn(90 deg, 2 Hz);
+}

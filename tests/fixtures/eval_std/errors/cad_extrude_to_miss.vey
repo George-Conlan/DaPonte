@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const s = cad.extrude_to(cad.rect(10 mm, 6 mm, x: 0 mm, y: 100 mm), cad.box(size: [10 mm, 10 mm, 10 mm]));
+} }

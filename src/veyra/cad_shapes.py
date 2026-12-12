@@ -1,0 +1,830 @@
+"""std.cad's shaping operations (roadmap item 177c): the operations real parts are made with.
+
+Sketches beyond rectangles and circles: an outline of lines, arcs through a point, arcs tangent to the last
+segment and splines (`cad.outline(start:, segments: [cad.line(...), cad.arc(...), cad.tangent(...),
+cad.spline(...)])`), rounded rectangles, offsets, every sharp corner of a sketch rounded
+(`cad.round_corners(sketch, radius:)`, a sketch fillet), and any sketch placed on another plane (`cad.on(sketch, plane:
+"xz", at: 10 mm)`: on "xz" the sketch's x is X and its y is Z, at Y = at; on "yz" its x is Y and its y is Z, at X =
+at; on "xy" at Z = at), or on a part's face (`cad.on_face(sketch, part, face: "+z")`: the outermost flat face of the
+part that faces that way, the global origin's foot on it the sketch's origin; seen from outside the face the sketch's
+x runs to the right and its y up (Z on a side face, so the -y face is "xz"; Y on +z, -Y on -z), and its extrusion
+grows out of the face; a pocket is a symmetric extrusion cut from the part).
+
+Solids: extrude along the sketch plane's normal (+Z for "xy", -Y for "xz", +X for "yz"), symmetric about the plane
+if asked and with draft, or up to a part (`cad.extrude_to(sketch, part)`: on until it meets the part's first face,
+flat or curved, and joined to it: a boss or rib up to a round housing); loft through sketches on parallel or tilted planes; sweep a sketch along a smooth path
+through 3D points (the sketch is carried to the path's start, square to it); a tube, a round section along
+straight runs from point to point joined by bends of one radius (`cad.tube(path:, diameter:, bend:)`: a wire, a hose,
+a bent rod; the bend is the radius of the tube's centre line, twice its diameter unless given, or `bends:` one
+radius for each corner, in order: the conductors of a flat cable, each bent round the same centre); shell a part to a wall thickness, open
+on one side or closed; rotate, mirror (keeping the original unless told not to), circular and linear patterns;
+an involute spur gear (20 deg pressure angle) from its module and tooth count.
+
+A part made by these keeps its material; features (named bores, pockets, slots) carry through operations that do
+not move them (shell, union with a pattern's copies) and are dropped by those that do (rotate, mirror), which say
+so: place a part with asm.place to move it with its features.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from . import typesys as T
+
+T.NAMEABLE_OPAQUE.update({"Sketch", "Segment"})  # so functions can take and return them
+
+SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
+    # segments of an outline
+    "line": (("to", "length2", True),),
+    "arc": (("to", "length2", True), ("through", "length2", True)),
+    "tangent": (("to", "length2", True),),
+    "spline": (("to", "length2", True), ("through", "points2", False)),
+    # sketches
+    "outline": (("start", "length2", True), ("segments", "segments", True)),
+    "rounded_rect": (("width", "length", True), ("height", "length", True), ("radius", "length", True),
+                     ("x", "length", False), ("y", "length", False)),
+    "offset": (("sketch", "sketch", True), ("distance", "length", True)),
+    "round_corners": (("sketch", "sketch", True), ("radius", "length", True)),
+    "on": (("sketch", "sketch", True), ("plane", "plane_name", True), ("at", "length", False)),
+    "on_face": (("sketch", "sketch", True), ("part", "part", True), ("face", "face_name", True)),
+    # solids
+    "extrude_to": (("sketch", "sketch", True), ("part", "part", True)),
+    "loft": (("sketches", "sketches", True), ("ruled", "bool", False)),
+    "sweep": (("sketch", "sketch", True), ("path", "points3", True)),
+    # a round section along straight runs joined by bends of one radius: a wire, a hose, a bent rod
+    "tube": (("path", "points3", True), ("diameter", "length", True), ("bend", "length", False), ("bends", "any", False)),
+    "shell": (("part", "part", True), ("thickness", "length", True), ("open", "face_name", False)),
+    "rotate": (("part", "part", True), ("axis", "axis", True), ("angle", "angle", True),
+               ("about", "length3", False)),
+    "mirror": (("part", "part", True), ("plane", "plane_name", True), ("keep", "bool", False)),
+    "circular": (("part", "part", True), ("count", "count", True), ("axis", "axis", False)),
+    "linear": (("part", "part", True), ("count", "count", True), ("step", "length3", True)),
+    "named": (("part", "part", True), ("name", "text", True)),
+    "spur_gear": (("gear_module", "length", True), ("teeth", "count", True), ("width", "length", True),
+                  ("bore", "length", False)),
+}
+SEGMENTS = ("line", "arc", "tangent", "spline")
+SKETCH_OPS = ("outline", "rounded_rect", "offset", "on", "on_face", "round_corners")
+PLANES = ("xy", "xz", "yz")
+FACES = ("+x", "-x", "+y", "-y", "+z", "-z", "none")
+EDGE_SETS = ("top", "bottom", "vertical", "all", "|x", "|y", "|z", "+x", "-x", "+y", "-y", "+z", "-z", "circular",
+             "straight", "convex", "concave")
+
+
+@dataclass
+class Segment:
+    kind: str
+    to: tuple  # mm
+    through: tuple = ()  # mm points
+
+    def veyra_fmt(self) -> str:
+        return f"Segment({self.kind} to ({self.to[0]:g} mm, {self.to[1]:g} mm))"
+
+    def veyra_key(self):
+        return ("segment", self.kind, self.to, self.through)
+
+
+def ret_type(fn: str) -> T.Type:
+    if fn in SEGMENTS:
+        return T.OpaqueType("Segment")
+    if fn in SKETCH_OPS:
+        return T.OpaqueType("Sketch")
+    return T.PartType(frozenset())
+
+
+def plane(name: str, at_mm: float = 0.0, *face):
+    """The CadQuery plane for a sketch plane: the sketch's (x, y) mapped as the module says. A face's plane is
+    ("face", origin, x direction, normal), each a 3-tuple in mm."""
+    import cadquery as cq
+
+    if name == "face":
+        origin, x_dir, normal = at_mm, *face
+        return cq.Plane(origin=origin, xDir=x_dir, normal=normal)
+    if name == "xy":
+        return cq.Plane(origin=(0, 0, at_mm), xDir=(1, 0, 0), normal=(0, 0, 1))
+    if name == "xz":
+        return cq.Plane(origin=(0, at_mm, 0), xDir=(1, 0, 0), normal=(0, -1, 0))  # y up: Z
+    return cq.Plane(origin=(at_mm, 0, 0), xDir=(0, 1, 0), normal=(1, 0, 0))     # x: Y, y: Z
+
+
+def _mm(q) -> float:
+    return q.n * 1000.0
+
+
+def _int(v) -> int:
+    return int(round(getattr(v, "n", v)))
+
+
+def _pt(v) -> tuple:
+    return (_mm(v[0]), _mm(v[1]))
+
+
+def tube_path(pts: list, r, cad_error):
+    """The centre line of a tube through `pts` (mm) with bends of radius r: ([("line" | "arc", start, middle, end)],
+    its length in mm). Each corner is rounded by an arc tangent to both runs; a straight-through point adds nothing.
+    r is one radius, or a list of one per corner (per point but the first and last)."""
+    def sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    def add(a, b, k=1.0): return (a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k)
+    def norm(a): return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    def unit(a): return (a[0] / norm(a), a[1] / norm(a), a[2] / norm(a))
+
+    if len(pts) < 2:
+        raise cad_error("CAD_INVALID", "a tube's path needs at least two points")
+    for k in range(1, len(pts)):
+        if norm(sub(pts[k], pts[k - 1])) < 1e-9:
+            raise cad_error("CAD_INVALID", f"points {k} and {k + 1} of the tube's path are the same point")
+    radii = list(r) if isinstance(r, (list, tuple)) else [r] * max(0, len(pts) - 2)
+    if len(radii) != max(0, len(pts) - 2):
+        raise cad_error("CAD_INVALID", f"a tube through {len(pts)} points has {max(0, len(pts) - 2)} corners, but "
+                        f"{len(radii)} bends were given", help="give one radius for each point but the first and last")
+    # a point the path runs straight through is not a corner: the runs either side are one run
+    kept, kept_r = [pts[0]], [0.0]
+    for k in range(1, len(pts) - 1):
+        d1, d2 = unit(sub(pts[k], kept[-1])), unit(sub(pts[k + 1], pts[k]))
+        if d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2] < 1.0 - 1e-12:
+            kept.append(pts[k])
+            kept_r.append(radii[k - 1])
+    pts = kept + [pts[-1]]
+    rs = kept_r + [0.0]
+    # how much of each run a corner's bend takes: the tangent length r tan(turn / 2), from the corner along both runs
+    turns, takes = [0.0] * len(pts), [0.0] * len(pts)
+    for k in range(1, len(pts) - 1):
+        d1, d2 = unit(sub(pts[k], pts[k - 1])), unit(sub(pts[k + 1], pts[k]))
+        turn = math.acos(max(-1.0, min(1.0, d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2])))
+        if turn > math.pi - 1e-6:
+            raise cad_error("CAD_INVALID", f"the tube's path doubles back at point {k + 1}",
+                            help="a tube cannot turn straight back on itself: add a point to the side for it to go round")
+        turns[k] = turn
+        takes[k] = rs[k] * math.tan(turn / 2) if turn > 1e-9 else 0.0
+    for k in range(1, len(pts)):
+        run_len = norm(sub(pts[k], pts[k - 1]))
+        need = takes[k - 1] + takes[k]
+        if need > run_len + 1e-9:
+            raise cad_error("CAD_INVALID", f"the run from point {k} to point {k + 1} is {run_len:g} mm long, too short "
+                            f"for its bends of radius {max(rs[k - 1], rs[k]):g} mm (they need {need:g} mm)",
+                            help="move the points apart, or give a smaller bend:")
+    edges, length, cur = [], 0.0, pts[0]
+    for k in range(1, len(pts)):
+        d1 = unit(sub(pts[k], pts[k - 1]))
+        if k == len(pts) - 1 or takes[k] == 0.0:
+            if k == len(pts) - 1:
+                edges.append(("line", cur, None, pts[k]))
+                length += norm(sub(pts[k], cur))
+            continue  # a point the path runs straight through: the line goes on to the next corner
+        d2 = unit(sub(pts[k + 1], pts[k]))
+        a, b = add(pts[k], d1, -takes[k]), add(pts[k], d2, takes[k])
+        inward = unit(sub(d2, d1))  # from the corner toward the bend's centre
+        mid = add(pts[k], inward, rs[k] / math.cos(turns[k] / 2) - rs[k])
+        if norm(sub(a, cur)) > 1e-9:
+            edges.append(("line", cur, None, a))
+            length += norm(sub(a, cur))
+        edges.append(("arc", a, mid, b))
+        length += rs[k] * turns[k]
+        cur = b
+    return edges, length
+
+
+def run(op: str, a: dict, sketch_val, part_val, cad_error):
+    import cadquery as cq
+
+    if op in SEGMENTS:
+        thr = ()
+        if op == "arc":
+            thr = (_pt(a["through"]),)
+        elif op == "spline" and a.get("through"):
+            thr = tuple(_pt(p) for p in a["through"])
+        return Segment(op, _pt(a["to"]), thr)
+    if op == "outline":
+        start = _pt(a["start"])
+        segs: list = list(a["segments"])
+        if not segs:
+            raise cad_error("CAD_INVALID", "an outline needs at least one segment after its start")
+        pts = [start] + [p for s in segs for p in (*s.through, s.to)]
+        if segs[0].kind == "tangent":
+            raise cad_error("CAD_INVALID", "an outline cannot start with a tangent arc: there is nothing to be "
+                            "tangent to", help="start with cad.line(...) or cad.arc(...)")
+
+        def draw(wp, segs=segs, start=start):
+            w = wp.moveTo(*start)
+            for s in segs:
+                if s.kind == "line":
+                    w = w.lineTo(*s.to)
+                elif s.kind == "arc":
+                    w = w.threePointArc(s.through[0], s.to)
+                elif s.kind == "tangent":
+                    w = w.tangentArcPoint(s.to, relative=False)
+                else:
+                    w = w.spline(list(s.through) + [s.to], includeCurrent=True)
+            if math.dist(segs[-1].to, start) > 1e-9:
+                w = w.lineTo(*start)
+            return w.close()
+
+        return _sketch_of("outline", draw, pts, sketch_val)
+    if op == "rounded_rect":
+        w, h, r = _mm(a["width"]), _mm(a["height"]), _mm(a["radius"])
+        cx = _mm(a["x"]) if a.get("x") is not None else 0.0
+        cy = _mm(a["y"]) if a.get("y") is not None else 0.0
+        if w <= 0 or h <= 0 or r <= 0:
+            raise cad_error("CAD_INVALID", "a rounded rectangle's width, height and radius must be positive")
+        if 2 * r >= min(w, h):
+            raise cad_error("CAD_INVALID", f"a corner radius of {r:g} mm does not fit a {w:g} x {h:g} mm rectangle",
+                            help="the radius must be less than half the shorter side")
+        x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+        k = r * (1 - math.sqrt(0.5))
+
+        def draw(wp):
+            return (wp.moveTo(x0 + r, y0).lineTo(x1 - r, y0).threePointArc((x1 - k, y0 + k), (x1, y0 + r))
+                    .lineTo(x1, y1 - r).threePointArc((x1 - k, y1 - k), (x1 - r, y1))
+                    .lineTo(x0 + r, y1).threePointArc((x0 + k, y1 - k), (x0, y1 - r))
+                    .lineTo(x0, y0 + r).threePointArc((x0 + k, y0 + k), (x0 + r, y0)).close())
+
+        return _sketch_of("rounded_rect", draw, [(x0, y0), (x1, y1)], sketch_val)
+    if op == "offset":
+        s = a["sketch"]
+        d = _mm(a["distance"])
+        out = sketch_val(s.kind, lambda wp, s=s, d=d: s.draw(wp).offset2D(d, "arc"), s.x, s.y, s.width, s.height,
+                         s.xmin_mm - max(d, 0.0))
+        out.plane = getattr(s, "plane", ("xy", 0.0))
+        return out
+    if op == "round_corners":
+        return _round_corners(a["sketch"], _mm(a["radius"]), sketch_val, cad_error, cq)
+    if op == "on":
+        s = a["sketch"]
+        out = sketch_val(s.kind, s.draw, s.x, s.y, s.width, s.height, s.xmin_mm)
+        out.plane = (a["plane"], _mm(a["at"]) if a.get("at") is not None else 0.0)
+        return out
+    if op == "on_face":
+        s = a["sketch"]
+        out = sketch_val(s.kind, s.draw, s.x, s.y, s.width, s.height, s.xmin_mm)
+        out.plane = _face_plane(a["part"], a["face"], cad_error)
+        return out
+    if op == "extrude_to":
+        s, p = a["sketch"], a["part"]
+        try:
+            out = p.shape.copyWorkplane(cq.Workplane(plane(*getattr(s, "plane", ("xy", 0.0)))))
+            out = s.draw(out).extrude("next")
+            solid = out.val()
+            if not solid.isValid() or len(solid.Solids()) != 1:
+                raise ValueError("the result is not one solid")
+        except Exception as err:  # CadQuery: "Couldn't find a face to extrude/cut to"
+            raise cad_error("CAD_OPERATION_FAILED", f"extruding up to the part failed ({err})",
+                            help="the sketch must face the part: extruded along its plane's normal (+Z for xy, -Y for "
+                                 "xz, +X for yz) it has to run into the part") from None
+        return part_val(cq.Workplane("XY").newObject([solid]), dict(p.features))
+    if op == "loft":
+        sks = list(a["sketches"])
+        if len(sks) < 2:
+            raise cad_error("CAD_INVALID", f"a loft needs at least two sketches, found {len(sks)}")
+        wires = [_wire(s, cq) for s in sks]
+        try:
+            solid = cq.Solid.makeLoft(wires, bool(a.get("ruled", False)))
+            if not solid.isValid():
+                raise ValueError("invalid solid")
+        except Exception as err:  # OCC reports a failed loft in several ways
+            raise cad_error("CAD_OPERATION_FAILED", f"the loft through {len(sks)} sketches failed ({err})",
+                            help="each sketch must be one closed outline, on its own plane, in order along the loft")
+        return part_val(cq.Workplane("XY").newObject([solid]))
+    if op == "sweep":
+        pts = [tuple(_mm(c) for c in p) for p in a["path"]]
+        if len(pts) < 2:
+            raise cad_error("CAD_INVALID", "a sweep's path needs at least two points")
+        vs = [cq.Vector(*p) for p in pts]
+        edge = cq.Edge.makeLine(vs[0], vs[1]) if len(vs) == 2 else cq.Edge.makeSpline(vs)
+        path = cq.Wire.assembleEdges([edge])
+        t = edge.tangentAt(0)
+        ref = cq.Vector(0, 0, 1) if abs(t.z) < 0.9 else cq.Vector(1, 0, 0)
+        xdir = ref.cross(t).normalized()
+        start = cq.Plane(origin=vs[0], xDir=xdir, normal=t)
+        prof = a["sketch"].draw(cq.Workplane(start)).val()
+        try:
+            solid = cq.Solid.sweep(prof, [], path, makeSolid=True, isFrenet=True)
+            if not solid.isValid():
+                raise ValueError("invalid solid")
+        except Exception as err:
+            raise cad_error("CAD_OPERATION_FAILED", f"the sweep failed ({err})",
+                            help="the path must bend more gently than the sketch is wide")
+        return part_val(cq.Workplane("XY").newObject([solid]))
+    if op == "tube":
+        pts = [tuple(_mm(c) for c in p) for p in a["path"]]
+        d = _mm(a["diameter"])
+        r = _mm(a["bend"]) if a.get("bend") is not None else 2.0 * d
+        if d <= 0:
+            raise cad_error("CAD_INVALID", "a tube's diameter must be positive")
+        if a.get("bends") is not None:
+            try:
+                r = [_mm(v) for v in a["bends"]]
+            except Exception:
+                raise cad_error("CAD_INVALID", "a tube's bends: are lengths, one for each corner, e.g. [6 mm, 7.2 mm]")
+        for rr in (r if isinstance(r, list) else [r]):
+            if rr < d / 2:
+                raise cad_error("CAD_INVALID", f"a bend of radius {rr:g} mm is tighter than the tube allows: a tube "
+                                f"{d:g} mm across cannot bend more tightly than {d / 2:g} mm at its centre line",
+                                help="give a larger bend:, or a thinner tube")
+        edges, _ = tube_path(pts, r, cad_error)
+        import cadquery as cq
+
+        made = []
+        for kind, pa, pm, pb in edges:
+            va, vb = cq.Vector(*pa), cq.Vector(*pb)
+            made.append(cq.Edge.makeLine(va, vb) if kind == "line" else cq.Edge.makeThreePointArc(va, cq.Vector(*pm), vb))
+        path = cq.Wire.assembleEdges(made)
+        t = made[0].tangentAt(0)
+        ref = cq.Vector(0, 0, 1) if abs(t.z) < 0.9 else cq.Vector(1, 0, 0)
+        start = cq.Plane(origin=cq.Vector(*pts[0]), xDir=ref.cross(t).normalized(), normal=t)
+        prof = cq.Workplane(start).circle(d / 2).val()
+        try:
+            solid = cq.Solid.sweep(prof, [], path, makeSolid=True, isFrenet=True)
+            if not solid.isValid():
+                raise ValueError("invalid solid")
+        except Exception as err:
+            raise cad_error("CAD_OPERATION_FAILED", f"the tube could not be made ({err})",
+                            help="a path that crosses itself, or runs closer to itself than the tube is wide, has no solid")
+        return part_val(cq.Workplane("XY").newObject([solid]))
+    if op == "shell":
+        p = a["part"]
+        th = _mm(a["thickness"])
+        if th <= 0:
+            raise cad_error("CAD_INVALID", "a shell's wall thickness must be positive")
+        side = a.get("open") or "none"
+        solid = p.shape.val()
+        try:
+            if side == "none":
+                new = p.shape.shell(-th).val()  # the solid itself on the stack: a closed shell
+            else:
+                sel = {"+x": ">X", "-x": "<X", "+y": ">Y", "-y": "<Y", "+z": ">Z", "-z": "<Z"}[side]
+                new = p.shape.faces(sel).shell(-th).val()
+            if not new.isValid() or new.Volume() <= 0:
+                raise ValueError("invalid solid")
+        except Exception as err:
+            # Open CASCADE's shell gives up on some blends (a fillet on a loft): hollow the part instead by
+            # cutting out its inward offset, carried out through the open side
+            new = _hollow(solid, th, side, cq)
+            if new is None:
+                raise cad_error("CAD_OPERATION_FAILED", f"shelling to a {th:g} mm wall failed ({err})",
+                                help="the wall must be thinner than half the part's thinnest section") from None
+        return part_val(cq.Workplane("XY").newObject([new]), dict(p.features))
+    if op == "rotate":
+        p = a["part"]
+        ax = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[a["axis"]]
+        o = tuple(_mm(c) for c in a["about"]) if a.get("about") is not None else (0.0, 0.0, 0.0)
+        deg = math.degrees(a["angle"].n)
+        shape = p.shape.rotate(o, (o[0] + ax[0], o[1] + ax[1], o[2] + ax[2]), deg)
+        return part_val(shape)
+    if op == "mirror":
+        p = a["part"]
+        m = p.shape.mirror(a["plane"].upper())
+        keep = a.get("keep")
+        if keep is None or keep:
+            return part_val(p.shape.union(m), dict(p.features))
+        return part_val(m)
+    if op == "circular":
+        p = a["part"]
+        n = _int(a["count"])
+        if n < 2:
+            raise cad_error("CAD_INVALID", f"a circular pattern needs at least 2 copies, found {n}")
+        ax = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[a.get("axis") or "z"]
+        shape = p.shape
+        for k in range(1, n):
+            shape = shape.union(p.shape.rotate((0, 0, 0), ax, 360.0 * k / n))
+        return part_val(shape, dict(p.features))
+    if op == "linear":
+        p = a["part"]
+        n = _int(a["count"])
+        if n < 2:
+            raise cad_error("CAD_INVALID", f"a linear pattern needs at least 2 copies, found {n}")
+        step = tuple(_mm(c) for c in a["step"])
+        shape = p.shape
+        for k in range(1, n):
+            shape = shape.union(p.shape.translate((step[0] * k, step[1] * k, step[2] * k)))
+        return part_val(shape, dict(p.features))
+    if op == "named":
+        import re
+
+        name = a["name"].strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.+-]*", name or "-"):
+            raise cad_error("CAD_INVALID", f"'{name}' cannot name a part: use letters, digits, spaces, . _ + -",
+                            help="it becomes a file name in SolidWorks and other CAD tools")
+        p = a["part"]
+        out = part_val(p.shape, dict(p.features), p.material)
+        out.title = name
+        return out
+    if op == "spur_gear":
+        m, z, w = _mm(a["gear_module"]), _int(a["teeth"]), _mm(a["width"])
+        if z < 6 or m <= 0 or w <= 0:
+            raise cad_error("CAD_INVALID", "a spur gear needs at least 6 teeth and a positive module and width")
+        pts = gear_profile(m, z)
+        shape = cq.Workplane("XY").polyline(pts).close().extrude(w).translate((0, 0, -w / 2))
+        if a.get("bore") is not None:
+            b = _mm(a["bore"])
+            if b >= 2 * (m * z / 2 - 1.25 * m):
+                raise cad_error("CAD_INVALID", f"a {b:g} mm bore is larger than the gear's root circle")
+            shape = shape.cut(cq.Workplane("XY").circle(b / 2).extrude(w + 2).translate((0, 0, -w / 2 - 1)))
+        return part_val(shape)
+    raise AssertionError(op)
+
+
+def _hollow(solid, th: float, side: str, cq):
+    """The solid less its inward offset by `th` (every wall `th` thick), opened through `side` by carrying the
+    offset out past that face; None if the offset cannot be made."""
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
+
+    try:
+        mk = BRepOffsetAPI_MakeOffsetShape()
+        mk.PerformBySimple(solid.wrapped, -th)
+        shell = cq.Shape.cast(mk.Shape())
+        shells = shell.Shells() if hasattr(shell, "Shells") else []
+        inner = cq.Solid.makeSolid(shells[0]) if shells else shell
+        if inner.Volume() < 0:
+            inner = cq.Solid(inner.wrapped.Reversed())
+        taken = inner.Volume()
+        if side != "none":
+            k = "xyz".index(side[1])
+            bb = solid.BoundingBox()
+            span = (bb.xlen, bb.ylen, bb.zlen)[k] + 2 * th
+            d = [0.0, 0.0, 0.0]
+            d[k] = span if side[0] == "+" else -span
+            inner = inner.fuse(inner.translate(cq.Vector(*d)))
+        out = solid.cut(inner)
+        # the cut must take the inner offset out: one solid, no more than the part less it (Open CASCADE's cut can
+        # come back valid but in pieces that keep most of the part, as on a loft with a filleted top)
+        kept = out.isValid() and len(out.Solids()) == 1 and 0 < out.Volume() <= solid.Volume() - taken + 1e-6 * solid.Volume()
+        return out if kept else None
+    except Exception:  # OCC's offset fails on shapes it cannot offset; the caller reports it
+        return None
+
+
+def _sharp_vertices(wire, cq, degrees: float = 1.0) -> list:
+    """The corners of a closed wire where the outline turns (not where a tangent arc joins smoothly)."""
+    edges = wire.Edges()
+    out = []
+    for v in wire.Vertices():
+        p = cq.Vector(v.toTuple())
+        ts = []
+        for e in edges:
+            for u in (0.0, 1.0):
+                if (e.positionAt(u) - p).Length < 1e-6:
+                    ts.append(e.tangentAt(u).normalized())
+        if len(ts) != 2:
+            continue
+        # smooth where the two edges' tangent lines agree (whichever way each edge runs)
+        cos = min(1.0, abs(ts[0].dot(ts[1])))
+        if math.degrees(math.acos(cos)) > degrees:
+            out.append(v)
+    return out
+
+
+def _round_corners(s, r: float, sketch_val, cad_error, cq):
+    """A sketch with every sharp corner rounded to radius r (a sketch fillet), drawn in the sketch's own plane."""
+    if r <= 0:
+        raise cad_error("CAD_INVALID", "a corner radius must be positive")
+    base = s.draw(cq.Workplane("XY")).val()
+    if not isinstance(base, cq.Wire):
+        raise cad_error("CAD_INVALID", "only a single closed outline can have its corners rounded")
+    corners = _sharp_vertices(base, cq)
+    if not corners:
+        raise cad_error("CAD_INVALID", f"this {s.kind} has no sharp corners to round",
+                        help="a circle or an outline already smooth all round needs no corner radius")
+    try:
+        face = cq.Face.makeFromWires(base).fillet2D(r, corners)
+        wire = face.outerWire()
+        if not face.isValid() or face.Area() <= 0:
+            raise ValueError("invalid face")
+    except Exception as err:  # OCC refuses a radius bigger than the sides next to a corner
+        raise cad_error("CAD_OPERATION_FAILED", f"rounding {len(corners)} corner(s) to {r:g} mm failed ({err})",
+                        help="the radius must be smaller than the sides on either side of every corner")
+
+    def draw(wp, wire=wire):
+        return wp.newObject([wire.transformShape(wp.plane.rG)]).toPending()
+
+    out = sketch_val(s.kind, draw, s.x, s.y, s.width, s.height, s.xmin_mm)
+    out.plane = getattr(s, "plane", ("xy", 0.0))
+    return out
+
+
+def _wire(s, cq):
+    return s.draw(cq.Workplane(plane(*getattr(s, "plane", ("xy", 0.0))))).val()
+
+
+# the sketch's x direction on a face facing each way, so that seen from outside the face x runs to the right and y
+# up: on a side face y is Z (the -y face is cad.on's "xz"); on +z, x is X and y is Y; on -z, x is X and y is -Y
+_FACE_X = {"+x": (0, 1, 0), "-x": (0, -1, 0), "+y": (-1, 0, 0), "-y": (1, 0, 0), "+z": (1, 0, 0), "-z": (1, 0, 0)}
+
+
+def _face_plane(part, face: str, cad_error) -> tuple:
+    """("face", origin, x, normal) for the part's outermost flat face facing `face`: its plane, the origin the global
+    origin's foot on it, so the sketch keeps the global coordinates of that plane."""
+    if face not in _FACE_X:
+        raise cad_error("CAD_INVALID", f"a sketch goes on a face facing +x, -x, +y, -y, +z or -z, not {face!r}")
+    axis = "xyz".index(face[1])
+    sign = 1.0 if face[0] == "+" else -1.0
+    normal = tuple(sign if i == axis else 0.0 for i in range(3))
+    best = None
+    for f in part.shape.val().Faces():
+        if f.geomType() != "PLANE":
+            continue
+        n = f.normalAt(f.Center()).toTuple()
+        if sum(a * b for a, b in zip(n, normal)) < 1 - 1e-9:
+            continue
+        d = f.Center().toTuple()[axis] * sign
+        if best is None or d > best:
+            best = d
+    if best is None:
+        raise cad_error("CAD_INVALID", f"the part has no flat face facing {face}",
+                        help="a sketch goes on a flat face square to an axis; for another plane use cad.on")
+    origin = tuple(best * sign if i == axis else 0.0 for i in range(3))
+    return ("face", origin, _FACE_X[face], normal)
+
+
+def _sketch_of(kind, draw, pts, sketch_val):
+    from .evaluator import Q
+    from . import units
+
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    L = units.dim(L=1)
+
+    def q(v):
+        return Q(v / 1000.0, L)
+
+    return sketch_val(kind, draw, q((min(xs) + max(xs)) / 2), q((min(ys) + max(ys)) / 2), q(max(xs) - min(xs)),
+                      q(max(ys) - min(ys)), min(xs))
+
+
+def gear_profile(m: float, z: int, pressure_deg: float = 20.0, steps: int = 10) -> list:
+    """An involute spur gear's outline (mm), tooth by tooth: the root circle, each flank's involute from the base
+    circle (or the root, if that is larger) to the tip, and the tip land."""
+    a = math.radians(pressure_deg)
+    r = m * z / 2
+    rb = r * math.cos(a)
+    ra = r + m
+    rf = r - 1.25 * m
+    inv = lambda t: math.tan(t) - t  # noqa: E731
+    # half the tooth's angular thickness at the pitch circle is pi / (2 z); at radius rr it is that plus
+    # inv(a) - inv(acos(rb / rr))
+    half_pitch = math.pi / (2 * z) + inv(a)
+    r0 = max(rb, rf)
+    pts = []
+    for k in range(z):
+        c = 2 * math.pi * k / z
+        flank = []
+        for i in range(steps + 1):
+            rr = r0 + (ra - r0) * i / steps
+            phi = math.acos(min(1.0, rb / rr))
+            flank.append((rr, half_pitch - inv(phi)))
+        # the root before this tooth, the rising flank, the tip, the falling flank
+        if rf < r0:
+            pts.append(_polar(rf, c - flank[0][1]))
+        pts += [_polar(rr, c - th) for rr, th in flank]
+        pts += [_polar(rr, c + th) for rr, th in reversed(flank)]
+        if rf < r0:
+            pts.append(_polar(rf, c + flank[0][1]))
+    return pts
+
+
+def _polar(r, t):
+    return (r * math.cos(t), r * math.sin(t))
+
+
+def convexity(solid, edges, cq, eps: float = 0.02) -> dict:
+    """Each sharp edge of a solid as "convex" (an outside edge: the material's corner is less than 180 degrees,
+    as on a box) or "concave" (an inside corner, as where a pocket's wall meets its floor); edges where the two
+    faces meet smoothly (a fillet's boundary) are neither. Step eps mm from the edge's middle along one face's
+    outward normal and against the other's: outside the solid for a convex edge, inside it for a concave one."""
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+
+    m = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, m)
+    out = {}
+    for e in edges:
+        if not m.Contains(e.wrapped):
+            continue
+        faces = []
+        for f in m.FindFromKey(e.wrapped):
+            if not any(f.IsSame(g) for g in faces):
+                faces.append(f)
+        if len(faces) != 2:
+            continue  # a seam, or an edge of one face only
+        p = e.positionAt(0.5)
+        n1, n2 = (cq.Face(f).normalAt(p) for f in faces)
+        if n1.getAngle(n2) < math.radians(5):
+            continue  # tangent faces: no corner
+        q = p + (n1 - n2).normalized() * eps
+        out[id(e)] = "concave" if solid.isInside(q, 1e-6) else "convex"
+    return out
+
+
+def _slab(wall):
+    """A wall's mid-plane (a point on it and its unit normal) and its thickness: from two flat sides that face
+    opposite ways and make up most of its surface, as a blade's, a rib's or a fin's do. None for anything else (a
+    post's two flat ends are not its sides)."""
+    flats = sorted([f for f in wall.Faces() if f.geomType() == "PLANE"], key=lambda f: -f.Area())
+    total = sum(f.Area() for f in wall.Faces())
+    for i, a in enumerate(flats):
+        na = a.normalAt()
+        for b in flats[i + 1:]:
+            if na.dot(b.normalAt()) < -0.9999 and a.Area() + b.Area() >= 0.5 * total:
+                gap = (b.Center() - a.Center()).dot(na)
+                if abs(gap) > 1e-6:
+                    return a.Center() + na * (gap / 2), na, abs(gap)
+    return None
+
+
+def _section(shape, origin, normal, cq):
+    """Where a plane cuts a shape: its edges."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+
+    sec = BRepAlgoAPI_Section(shape.wrapped, gp_Pln(gp_Pnt(*origin.toTuple()), gp_Dir(*normal.toTuple())), False)
+    sec.Approximation(True)
+    sec.Build()
+    return cq.Shape.cast(sec.Shape())
+
+
+def _common(a, b, cq):
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+
+    c = BRepAlgoAPI_Common(a.wrapped, b.wrapped)
+    c.Build()
+    return cq.Shape.cast(c.Shape())
+
+
+def _ball(b: float, r: float, fall: float):
+    """The rolling ball on one side of a wall's root, in the section across the wall (u from the wall's middle, v up
+    from the base's tangent plane under it). The base is taken as a circle across the wall, falling `fall` below
+    its tangent plane at u = b + r (flat when it does not fall). Returns the ball's centre and the points where it
+    touches the wall and the base."""
+    if fall <= 1e-9:
+        return (b + r, r), (b, r), (b + r, 0.0)
+    rho = (b + r) ** 2 / (2 * fall)  # the base's radius across the wall
+    if rho <= b + 1e-9:
+        rho = b + 1e-9
+    vc = math.sqrt((rho + r) ** 2 - (b + r) ** 2) - rho
+    k = rho / (rho + r)
+    return (b + r, vc), (b, vc), ((b + r) * k, -rho + (vc + rho) * k)
+
+
+def _section_ring(at, b: float, r: float, falls: tuple, cq):
+    """A root fillet's section across a wall of thickness 2b: the rolling ball's round on each side, from where it
+    touches the base up to where it touches the wall, the top across the wall, and the bottom a little below the
+    base so the two overlap. `at(u, v)` places a section point; falls are the base's fall on the left and right."""
+    (cl, wl, tl), (cr, wr, tr) = _ball(b, r, falls[0]), _ball(b, r, falls[1])
+    left = lambda p: (-p[0], p[1])  # noqa: E731
+    cl, wl, tl = left(cl), left(wl), left(tl)
+    sink = max(0.0, -tl[1], -tr[1]) + 0.1 * r
+
+    def mid(c, p, q):  # the point of the ball's circle half-way between p and q
+        dx, dy = (p[0] - c[0]) + (q[0] - c[0]), (p[1] - c[1]) + (q[1] - c[1])
+        d = math.hypot(dx, dy)
+        return c[0] + r * dx / d, c[1] + r * dy / d
+
+    edges = [cq.Edge.makeLine(at(tl[0], -sink), at(tr[0], -sink)),
+             cq.Edge.makeLine(at(tr[0], -sink), at(*tr)),
+             cq.Edge.makeThreePointArc(at(*tr), at(*mid(cr, tr, wr)), at(*wr)),
+             cq.Edge.makeLine(at(*wr), at(*wl)),
+             cq.Edge.makeThreePointArc(at(*wl), at(*mid(cl, wl, tl)), at(*tl)),
+             cq.Edge.makeLine(at(*tl), at(tl[0], -sink))]
+    return cq.Wire.assembleEdges(edges)
+
+
+class _Inside:
+    """Whether points lie inside a solid, with the solid's classifier built once (asking the solid each time
+    builds it again for every point)."""
+
+    def __init__(self, solid):
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+
+        self.c = BRepClass3d_SolidClassifier(solid.wrapped)
+
+    def __call__(self, p) -> bool:
+        from OCP.gp import gp_Pnt
+        from OCP.TopAbs import TopAbs_IN, TopAbs_ON
+
+        self.c.Perform(gp_Pnt(p.x, p.y, p.z), 1e-6)
+        return self.c.State() in (TopAbs_IN, TopAbs_ON)
+
+
+def _fall(inside, q, n, up, dist: float, r: float) -> float:
+    """How far the base lies below its tangent plane at q, `dist` across the wall (along n): 0 where it does not fall
+    away (a flat base, or one rising across the wall, which buries the round's end instead)."""
+    corner = q + n * dist
+    if inside(corner) or not inside(corner - up * (2 * r)):
+        return 0.0
+    lo, hi = 0.0, 2 * r  # outside at lo, inside at hi: halved to well under a micron, so neighbouring sections
+    for _ in range(32):   # along the root agree and the swept surface is smooth
+        m = (lo + hi) / 2
+        if inside(corner - up * m):
+            hi = m
+        else:
+            lo = m
+    return (lo + hi) / 2
+
+
+def root_fillet(base, walls, r: float, cq):
+    """Thin walls (blades, ribs, fins: each with two parallel flat sides) joined to a base with a fillet of radius r
+    on both sides of each wall's root, and the whole made one solid. The fillet is built, not rolled by the kernel
+    (which fails where thin walls stand on a curved hub): along the line where each wall's mid-plane cuts the base,
+    one section across the wall is swept, square to the wall, mitred where the line turns a corner, and trimmed
+    flush with the wall's ends. The section is the rolling ball's round, touching the wall and the base, with the
+    base taken as a circle across the wall of the greatest curvature measured along that root (each side on its
+    own): exact on a flat base; where the base is flatter than that, the round stands slightly low and its foot
+    runs into the base instead of touching it. Returns the solid and the most the base falls below its tangent
+    plane across a fillet's width (0 on a flat base). Raises ValueError naming what is wrong."""
+    strips, most = [], 0.0
+    inside = _Inside(base)
+    for k, wall in enumerate(walls.Solids(), start=1):
+        sl = _slab(wall)
+        if sl is None:
+            raise ValueError(f"wall {k} has no two parallel flat sides (a blade, rib or fin of even thickness)")
+        mid, n, t = sl
+        b = t / 2
+        edges = _common(_section(base, mid, n, cq), wall, cq).Edges()
+        if not edges:
+            raise ValueError(f"wall {k} does not meet the base")
+        outline = cq.Wire.combine(_section(wall, mid, n, cq).Edges())
+        foot = max((cq.Face.makeFromWires(w) for w in outline if w.IsClosed()), key=lambda f: f.Area())
+        prism = cq.Solid.extrudeLinear(foot.translate(-n * (b + r + 1.0)), n * (t + 2 * r + 2.0))
+        for path in cq.Wire.combine(edges):
+            p0 = path.startPoint()
+            up0 = n.cross(path.tangentAt(0)).normalized()
+            if inside(p0 + up0 * (r * 0.5)):
+                up0 = -up0
+            # the base's fall across the wall on each side, the greatest of it along the root
+            falls = [0.0, 0.0]
+            count = max(3, min(24, int(math.ceil(path.Length() / max(r, 0.5))) + 1))
+            for j in range(count):
+                q, tq = path.positionAt(j / (count - 1)), path.tangentAt(j / (count - 1))
+                up = n.cross(tq).normalized()
+                up = up if up.dot(up0) >= 0 else -up
+                falls[0] = max(falls[0], _fall(inside, q, n, up, -(b + r), r))
+                falls[1] = max(falls[1], _fall(inside, q, n, up, b + r, r))
+            most = max(most, *falls)
+            ring = _section_ring(lambda u, v: p0 + n * u + up0 * v, b, r, tuple(falls), cq)
+            strip = None
+            for corner in ("right", "transformed", "round"):  # how the sweep turns a corner of the root
+                try:
+                    strip = cq.Solid.sweep(ring, [], path, True, False, None, corner)
+                except Exception:  # the kernel signals a sweep it cannot make with an exception
+                    strip = None
+                if strip is not None and strip.isValid() and strip.Volume() > 0:
+                    break
+                strip = None
+            if strip is None:
+                raise ValueError(f"the fillet along wall {k}'s root could not be swept")
+            strips.append(_common(strip, prism, cq))
+    out = _fuse_all([base, *walls.Solids(), *strips], cq)
+    if not out.isValid():
+        raise ValueError("joining the fillets to the walls and the base gave an invalid solid")
+    return out, most
+
+
+def _fuse_all(shapes: list, cq):
+    """One solid from many. The kernel's fuse is not reliable on these shapes either way: fused one at a time or in
+    one operation, either can come back invalid or in pieces on a given model (in one operation, a hub with eight
+    blades comes back in pieces from Open CASCADE 7.9, and as one valid solid that has lost material from 7.8). So
+    both are tried, one at a time first, each repaired if slightly invalid, and the first that is one valid solid
+    whose volume is at least the base's and at most the parts' total is kept. Raises ValueError when neither is."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.ShapeFix import ShapeFix_Shape
+    from OCP.TopTools import TopTools_ListOfShape
+
+    def at_once():
+        first, rest = TopTools_ListOfShape(), TopTools_ListOfShape()
+        first.Append(shapes[0].wrapped)
+        for x in shapes[1:]:
+            rest.Append(x.wrapped)
+        fuse = BRepAlgoAPI_Fuse()
+        fuse.SetArguments(first)
+        fuse.SetTools(rest)
+        fuse.Build()
+        return cq.Shape.cast(fuse.Shape()) if fuse.IsDone() else None
+
+    def one_by_one():
+        out = shapes[0]
+        for x in shapes[1:]:
+            out = out.fuse(x)
+        return out
+
+    lo, hi = shapes[0].Volume(), sum(x.Volume() for x in shapes)
+    for way in (one_by_one, at_once):
+        try:
+            out = way()
+        except Exception:  # the kernel signals a failed boolean with an exception
+            continue
+        if out is None:
+            continue
+        out = out.clean()
+        if not BRepCheck_Analyzer(out.wrapped).IsValid():
+            fx = ShapeFix_Shape(out.wrapped)
+            fx.Perform()
+            out = cq.Shape.cast(fx.Shape())
+        solids = out.Solids()
+        if len(solids) == 1 and solids[0].isValid() and lo * (1 - 1e-9) <= solids[0].Volume() <= hi * (1 + 1e-9):
+            return solids[0]
+    raise ValueError("the fillets could not be joined to the walls and the base as one solid")
+
+
+__all__ = ["SIGNATURES", "Segment", "run", "ret_type", "gear_profile", "EDGE_SETS", "PLANES", "FACES", "convexity",
+           "root_fillet"]

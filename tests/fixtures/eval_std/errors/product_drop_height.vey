@@ -1,0 +1,18 @@
+// A bar dropped onto its end, screened by the energy method from a static study
+module bar {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        export const bar = mat.assign(cad.translate(cad.box(size: [60 mm, 10 mm, 10 mm]), x: 30 mm), mat.named("6061-t6"));
+    }
+    export @test module check {
+        import std.fea as fea;
+        import std.product as prod;
+        export const s = fea.static(part: parts.bar, supports: ["-x"], loads: [fea.force(on: "+x", force: [0 N, 0 N, -50 N])], mesh: 6 mm, levels: 1);
+        export const fall = prod.drop(s, load: 50 N, mass: 0.2 kg, height: 0 m);
+        export const peak = fall.peak_force;
+        export const stress = fall.peak_stress;
+        export const sf = fall.safety;
+        export const said = fall.report;
+    }
+}

@@ -1,0 +1,13 @@
+// A convergent-divergent nozzle run by OpenFOAM and compared with 1D theory
+module t {
+export @test module jet {
+    import std.cfd as cfd;
+    export const run = cfd.nozzle(inlet: 40 mm, throat: 20 mm, exit: 36 mm, converging: 40 mm, diverging: 80 mm,
+                                  supply: 2 bar, supply_temp: 300 K, back: 1.6 bar, cells: 80, flow_times: 10);
+    export const shock = run.shock_at;
+    export const theory = run.theory_shock_at;
+    export const exit = run.exit_mach;
+    export const error = run.mach_error;
+    export const regime = run.regime;
+}
+}

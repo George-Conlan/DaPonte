@@ -1,0 +1,35 @@
+// Blueprints, assembly drawings and drawing sets: shown by the part's size, the items an assembly lists (instances
+// of one part are one item, a part with its own name one item wherever it is placed) and the pages a set has
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    import std.assembly as asm;
+    import std.material as mat;
+    export const plate = mat.assign(cad.box([80 mm, 40 mm, 6 mm]), mat.named("pla"));
+    export const post = cad.cylinder(radius: 5 mm, height: 30 mm);
+    export const cap = cad.box([80 mm, 20 mm, 4 mm]);
+    export const bolt = cad.named(cad.cylinder(radius: 1.5 mm, height: 12 mm), "M3x12 bolt");
+    export const other_bolt = cad.named(cad.cylinder(radius: 1.5 mm, height: 12 mm), "M3x12 bolt");
+    export const bracket = cad.hole(cad.box([30.25 mm, 12.5 mm, 7.125 mm]), x: 0 mm, y: 0 mm, diameter: 4 mm, name: "h1");
+    export const frame = asm.assembly([
+        asm.place(plate, id: "plate"),
+        asm.place(post, id: "post_left", at: [-30 mm, 0 mm, 18 mm]),
+        asm.place(post, id: "post_right", at: [30 mm, 0 mm, 18 mm]),
+        asm.place(cap, id: "cap", at: [0 mm, 0 mm, 35 mm]),
+        asm.place(bolt, id: "bolt_a", at: [-20 mm, 0 mm, 40 mm]),
+        asm.place(other_bolt, id: "bolt_b", at: [20 mm, 0 mm, 40 mm])]);
+}
+export @cad module sheets {
+    import std.drawing as drw;
+    export const ad = drw.assembly_drawing(parts.frame, name: "frame", title: "Frame", style: "blue");
+    export const items = ad.items;
+    export const count = ad.parts;
+    export const still = drw.assembly_drawing(parts.frame, name: "frame_flat", explode: 0);
+    export const bp = drw.blueprint(parts.plate, name: "plate");
+    export const odd = drw.blueprint(parts.bracket, name: "bracket", title: "Bracket", material: "PETG", sheet: "A4");
+    export const set = drw.drawing_set([bp, odd], name: "frame_set", assemblies: [ad, still]);
+    export const pages = set.pages;
+    export const one = drw.drawing_set([odd], name: "one", style: "blue");
+    export const one_pages = one.pages;
+}
+}

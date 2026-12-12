@@ -1,0 +1,42 @@
+// A single-board computer and its enclosure (roadmap item 125): the board's memory traces at 50 ohm and matched,
+// its 5 V input trace sized for current, the SoC core rail's decoupling against its target impedance, and the
+// enclosure fan keeping every junction below its limit on a 35 degC day. Every model states its assumptions in its
+// report; see the spec, roadmap item 125.
+
+module sbc_enclosure {
+    export module board {
+        import std.electronics as elx;
+
+        // DDR data lines: 0.35 mm traces over 0.18 mm of FR-4 prepreg, 1 oz copper, 50 ps edges
+        export const ddr = elx.microstrip(width: 0.35 mm, height: 0.18 mm, thickness: 35 um, permittivity: 4.3,
+                                          rise: 50 ps);
+        export const ddr_impedance = elx.impedance_check(ddr, target: 50 ohm, tolerance: 0.1);
+        export const byte_lane = elx.length_match(ddr, lengths: [41.2 mm, 41.9 mm, 42.4 mm, 41.6 mm], skew: 10 ps);
+        export const input_trace = elx.trace_width(current: 3 A, thickness: 35 um, temp_rise: 10 delta_K);
+
+        const c10 = elx.capacitor(c: 10 uF, esr: 4 mohm, esl: 0.6 nH, count: 4);
+        const c1 = elx.capacitor(c: 1 uF, esr: 10 mohm, esl: 0.4 nH, count: 10);
+        const c100n = elx.capacitor(c: 0.1 uF, esr: 20 mohm, esl: 0.3 nH, count: 16);
+        // a first try with two bulk capacitors peaks above target near 50 kHz, where the regulator's inductance
+        // resonates with them; four bring the peak down
+        export const first_try = elx.pdn(voltage: 0.9 V, ripple: 0.03, transient: 3 A, bandwidth: 50 MHz,
+            regulator_resistance: 2 mohm, regulator_inductance: 20 nH,
+            capacitors: [elx.capacitor(c: 220 uF, esr: 6 mohm, esl: 1.5 nH, count: 2), c10, c1, c100n]);
+        export const core_rail = elx.pdn(voltage: 0.9 V, ripple: 0.03, transient: 3 A, bandwidth: 50 MHz,
+            regulator_resistance: 2 mohm, regulator_inductance: 20 nH,
+            capacitors: [elx.capacitor(c: 220 uF, esr: 6 mohm, esl: 1.5 nH, count: 4), c10, c1, c100n]);
+    }
+
+    export module enclosure {
+        import std.electronics as elx;
+
+        // air enters past the regulator, crosses the SoC's heatsink and the memory, and leaves past the radio
+        export const cooling = elx.thermal(
+            components: [elx.component(name: "PMIC", power: 1.2 W, theta_ja: 30 [K/W], max_junction: 125 degC),
+                         elx.component(name: "SoC", power: 6 W, theta_ja: 9 [K/W], max_junction: 105 degC),
+                         elx.component(name: "DRAM", power: 1 W, theta_ja: 25 [K/W], max_junction: 95 degC),
+                         elx.component(name: "Wi-Fi", power: 0.8 W, theta_ja: 35 [K/W], max_junction: 105 degC)],
+            fan_flows: [0 [L/s], 2 [L/s], 4 [L/s], 6 [L/s]], fan_pressures: [30 Pa, 22 Pa, 10 Pa, 0 Pa],
+            resistance: 1e6 [Pa*s^2/m^6], inlet: 35 degC);
+    }
+}

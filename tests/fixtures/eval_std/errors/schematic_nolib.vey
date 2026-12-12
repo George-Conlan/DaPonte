@@ -1,0 +1,6 @@
+module t {
+export @electrical module m {
+    import std.schematic as sch;
+    export const x = sch.part("R9", "Devise:R");
+}
+}

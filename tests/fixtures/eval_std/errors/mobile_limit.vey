@@ -1,0 +1,14 @@
+module t {
+frame floor;
+export @mechanics module m {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    export const arm = mech.chain(base: floor, joints: [
+        mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 1 kg,
+                      com: [200 mm, 0 mm, 0 mm], radius: 20 mm)
+    ], tool: [300 mm, 0 mm, 0 mm]);
+    export const base = kin.drive(kind: "mecanum", wheel_radius: 50 mm, track: 400 mm, wheelbase: 500 mm, mass: 20 kg);
+    export const picker = kin.mobile(drive: base, arm: arm, mount: [0 mm, 0 mm, 300 mm], base_com_height: 150 mm);
+    export const c = kin.tip_check(picker, [120 deg]);
+}
+}

@@ -1,0 +1,24 @@
+module robot {
+clock board;
+export @sensor module joint {
+    import std.sensor as sensor;
+    import std.estimate as est;
+    const enc = sensor.define(name: "encoder", range: [-10 rad, 10 rad], clock: board, rate: 100 Hz,
+                              sigma: 0.01 rad, calibration: "enc-1");
+    const imu = sensor.define(name: "imu", range: [-3 rad, 3 rad], clock: board, rate: 50 Hz, latency: 5 ms,
+                              sigma: 0.03 rad, calibration: "imu-2");
+    const e_log = sensor.recording(enc, file: "est_enc.csv", column: "angle_rad");
+    const i_log = sensor.recording(imu, file: "est_imu.csv", column: "angle_rad");
+    export const fused = est.kalman(streams: [e_log, i_log], model: "constant_velocity", process_noise: 5 [rad/s^2]);
+    export const walk = est.kalman(streams: [i_log], model: "constant", process_noise: 0.2 [rad/s]);
+    export const now = est.at(fused, timestamp(1.5 s, clock: board));
+    export const later = est.at(fused, timestamp(2.7 s, clock: board));
+    export const early = est.at(fused, timestamp(-1 s, clock: board));
+    export const still = est.at(walk, timestamp(0.333 s, clock: board));
+    export const angle = match now { ok(m) => m.value, err(_) => 0 rad };
+    export const sigma = match later { ok(m) => m.sigma, err(_) => none };
+    export const why = match early { ok(_) => "", err(e) => e };
+    export const m = est.linear_model(states: ["angle", "rate"], F: [[1, 0.01], [0, 1]], H: [[1, 0]]);
+    export const m3 = est.linear_model(states: ["x", "v", "a"], F: [[1, 0.1, 0.005], [0, 1, 0.1], [0, 0, 1]], H: [[0, 0, 1], [1, 0, 0]]);
+}
+}

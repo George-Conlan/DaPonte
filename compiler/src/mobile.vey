@@ -1,0 +1,149 @@
+/// Mobile manipulators worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_mobile.py works
+/// them out: an arm mounted on a wheeled base, whether it tips over (the centre of mass of base, links and payload
+/// against the wheels' rectangle, the pivot moved by h a / g when the base accelerates), and the least straight
+/// drive toward a target after which the arm reaches it.
+module mobile {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+    import self.drive as drive;
+    import self.nav as nav;
+
+    const g0 = 9.80665;
+    const pi = 3.141592653589793;
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn ns_of(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    /// x as Python's repr(round(x, 3)) writes it.
+    fn rounded_repr(x: Scalar) -> Text {
+        const y = match parse_number(val.fixed_text(x, 3)) { some(v) => v, none => x };
+        const t = text(y, exact: true);
+        const dot = match find(t, ".") { some(_) => true, none => false };
+        const exp = match find(t, "e") { some(_) => true, none => false };
+        return if dot || exp || t == "inf" || t == "-inf" || t == "nan" { t } else { t + ".0" };
+    }
+
+    export fn define(a: Map<Text, val.Value>) -> mech.Out {
+        const arm = mech.robot_of(mech.arg(a, "arm"));
+        const d = drive.drive_of(mech.arg(a, "drive"));
+        const mount = ns_of(mech.arg(a, "mount"));
+        const h = mech.q_arg(a, "base_com_height", val.zero_q).n;
+        const report = text(len(mech.movable(arm))) + "-joint arm on a " + d.kind + " base, mounted at (" + join([rounded_repr(c * 1000.0) for c in mount], ", ") + ") mm";
+        return if h < 0.0 { mech.fail("TYPE_MISMATCH", "base_com_height is a height above the floor") }
+            else {
+                mech.gave(val.thing("MobileManipulator", "MobileManipulator(" + report + ")",
+                                    put(put(put(put(put(val.no_values, "report", val.Value.words(t: report)), "@drive", mech.arg(a, "drive")), "@arm", mech.arg(a, "arm")),
+                                            "@mount", val.Value.seq(items: [num(c) for c in mount])), "@base_h", num(h))))
+            };
+    }
+
+    record Mob { drive: drive.Drive; arm: val.Robot; mount: Array<Scalar>; base_h: Scalar; }
+
+    fn mob_of(v: val.Value) -> Mob =
+        Mob(drive: drive.drive_of(val.member_of(v, "@drive")), arm: mech.robot_of(val.member_of(v, "@arm")), mount: ns_of(val.member_of(v, "@mount")),
+            base_h: val.q_of(val.member_of(v, "@base_h")).n);
+
+    /// [x, y, z, mass] of every arm link and the payload, in the base frame.
+    fn arm_masses(m: Mob, q: Array<Scalar>, payload: Scalar) -> Array<Array<Scalar>> {
+        var o = [0.0, 0.0, 0.0];
+        var r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        const vs = mech.expand_n(m.arm, q);
+        var out: Array<Array<Scalar>> = [];
+        for k in 0..len(m.arm.joints) {
+            const j = m.arm.joints[k];
+            o = mech.plus3(o, mech.mv(r, [c.n for c in j.offset]));
+            const v = mech.zeroed(j, vs[k]);
+            if j.kind == "revolute" { r = mech.mm(r, mech.rot_n(j.axis, v)); }
+            else if j.kind == "prismatic" { o = mech.plus3(o, mech.mv(r, [c * v for c in mech.axis_n(j.axis)])); }
+            const com = mech.plus3(o, mech.mv(r, [c.n for c in j.com]));
+            out = out + [[com[0] + m.mount[0], com[1] + m.mount[1], com[2] + m.mount[2], j.mass.n]];
+        }
+        const tip = mech.pose(m.arm, q).tip;
+        return out + (if payload != 0.0 { [[tip[0] + m.mount[0], tip[1] + m.mount[1], tip[2] + m.mount[2], payload]] } else { [] });
+    }
+
+    fn g4(x: Scalar) -> Text = val.g_sig(x, 4);
+
+    export fn tip_check(a: Map<Text, val.Value>) -> mech.Out {
+        const m = mob_of(mech.arg(a, "mobile"));
+        const q = ns_of(mech.arg(a, "q"));
+        const lim = mech.limits(m.arm, [val.Q(val.scalar(x), kind: "angle") for x in q]);
+        return if lim.code != "" { lim } else { tipped(m, q, mech.q_arg(a, "payload", val.zero_q).n, mech.q_arg(a, "accel", val.zero_q).n) };
+    }
+
+    fn tipped(m: Mob, q: Array<Scalar>, payload: Scalar, accel: Scalar) -> mech.Out {
+        const pts = [[0.0, 0.0, m.base_h, m.drive.mass]] + arm_masses(m, q, payload);
+        var tw = 0.0;
+        for p in pts { tw = tw + p[3]; }
+        const c = [sum_of([p[i] * p[3] for p in pts]) / tw for i in 0..3];
+        const spots = drive.spots(m.drive);
+        const xs = [s[0] for s in spots];
+        const ys = [s[1] for s in spots];
+        const flat = val.highest(xs) - val.lowest(xs) < 0.000000001;
+        const half = (if m.drive.wheelbase != 0.0 { m.drive.wheelbase } else { m.drive.track }) / 2.0;
+        const x0 = if flat { -half } else { val.lowest(xs) };
+        const x1 = if flat { half } else { val.highest(xs) };
+        const y0 = val.lowest(ys);
+        const y1 = val.highest(ys);
+        const shift = c[2] * accel / g0;
+        const cases = [[c[0] - shift, c[1]], [c[0] + shift, c[1]], [c[0], c[1] + shift], [c[0], c[1] - shift]];
+        const names = ["forward", "backward", "sideways", "sideways"];
+        const margins = [min(min(p[0] - x0, x1 - p[0]), min(p[1] - y0, y1 - p[1])) for p in cases];
+        var best = 0;
+        for k in 1..4 { if margins[k] < margins[best] || (margins[k] == margins[best] && [1, 0, 2, 2][k] < [1, 0, 2, 2][best]) { best = k; } }
+        const margin = margins[best];
+        const msg = "centre of mass at (" + g4(c[0] * 1000.0) + ", " + g4(c[1] * 1000.0) + ", " + g4(c[2] * 1000.0) + ") mm over a " + g4((x1 - x0) * 1000.0) + " x "
+            + g4((y1 - y0) * 1000.0) + " mm wheel base; with " + val.g_text(accel) + " m/s^2 the closest edge is " + val.g_sig(abs(margin) * 1000.0, 3) + " mm "
+            + (if margin > 0.0 { "away" } else { "PAST the edge" }) + " (" + names[best] + "); total " + val.g_sig(tw, 3) + " kg; rigid base, flat floor, payload at the tool";
+        return mech.gave(val.Value.verdict(status: if margin > 0.0 { "pass" } else { "fail" }, message: msg));
+    }
+
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn mm_q(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), unit: units.parse("mm")));
+
+    fn deg_q(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), kind: "angle", unit: units.parse("deg")));
+
+    export fn place_base(a: Map<Text, val.Value>) -> mech.Out {
+        const m = mob_of(mech.arg(a, "mobile"));
+        const target = ns_of(mech.arg(a, "target"));
+        const heading = val.r_atan2(target[1], target[0]);
+        const dist = nav_hypot(target[0], target[1]);
+        const step = 0.01;
+        const count = floor((dist + 0.000000001) / step) + 2;
+        var found = false;
+        var stop = false;
+        var out = val.Value.empty;
+        for k in 0..count {
+            const d = (0.0 + k) * step;
+            if !found && !stop && d <= dist + 0.000000001 {
+                const bx = d * val.r_cos(heading);
+                const by = d * val.r_sin(heading);
+                const dx = target[0] - bx;
+                const dy = target[1] - by;
+                const c = val.r_cos(-heading);
+                const s = val.r_sin(-heading);
+                const local = [c * dx - s * dy - m.mount[0], s * dx + c * dy - m.mount[1], target[2] - m.mount[2]];
+                const sol = mech.solve(m.arm, [], mech.Goal(target: local, axis: [], aim: [], orient: []));
+                if sol.code == "" {
+                    found = true;
+                    out = val.thing("BasePlacement", "BasePlacement(drive " + g4(d * 1000.0) + " mm to (" + g4(bx * 1000.0) + ", " + g4(by * 1000.0) + ") mm facing "
+                                                     + g4(mech.degrees_of(heading)) + " deg)",
+                                    put(put(put(put(put(val.no_values, "x", mm_q(bx)), "y", mm_q(by)), "travel", mm_q(d)), "heading", deg_q(heading)),
+                                        "q", val.Value.seq(items: [deg_q(x) for x in sol.q])));
+                } else if sol.code == "IK_UNREACHABLE" && nav_hypot(local[0], local[1]) < 0.000000001 { stop = true; }
+            }
+        }
+        return mech.gave(val.Value.res(ok: found, inner: if found { out } else {
+            val.Value.words(t: "no base position on the straight line toward the target lets the arm reach it (target height " + g4(target[2] * 1000.0)
+                               + " mm, arm mounted at " + g4(m.mount[2] * 1000.0) + " mm)") }));
+    }
+
+    fn nav_hypot(x: Scalar, y: Scalar) -> Scalar = nav.py_hypot(x, y);
+}

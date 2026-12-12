@@ -1,0 +1,8 @@
+module b {
+frame lab;
+export @mechanics module base {
+    import std.kinematics as kin;
+    export const dm = kin.drive(kind: "mecanum", wheel_radius: 50 mm, track: 400 mm, mass: 10 kg, wheelbase: 300 mm);
+    export const a1 = kin.body_velocity(dm, wheels: [10 rpm, 20 rpm, 30 rpm]);
+}
+}

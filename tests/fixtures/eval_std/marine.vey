@@ -1,0 +1,53 @@
+// Underwater vehicles: buoyancy and righting from CAD hulls, frontal areas from their triangles, thruster
+// allocation (blind motions, saturation, misses) and top speeds
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const hull = cad.box(size: [300 mm, 200 mm, 150 mm]);
+}
+// not printed: a curved part's size as Python shows it grows once it has been triangulated (a known issue)
+@cad module round {
+    import std.cad as cad;
+    export const pod = cad.sphere(radius: 90 mm);
+    export const can = cad.translate(cad.cylinder(radius: 60 mm, height: 250 mm), x: 15 mm, z: 20 mm);
+}
+export module rov {
+    import std.marine as sea;
+    export const vehicle = sea.vehicle(name: "bench ROV", hull: parts.hull, mass: 8 kg, com: [0 mm, 0 mm, -30 mm], cd: 0.9);
+    const level = sea.vehicle(name: "level ROV", hull: parts.hull, mass: 8 kg, com: [0 mm, 0 mm, 0 mm], cd: 0.9);
+    export const heavy = sea.vehicle(name: "sinker", hull: round.pod, mass: 5 kg, com: [0 mm, 0 mm, 20 mm], water: "salt");
+    export const tube = sea.vehicle(name: "tube", hull: round.can, mass: 2 kg, com: [15 mm, 0 mm, 5 mm], cd: 0.8);
+    export const thrusters = [sea.thruster(at: [120 mm, 80 mm, 0 mm], direction: [0.7071067811865476, -0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [120 mm, -80 mm, 0 mm], direction: [0.7071067811865476, 0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [-120 mm, 80 mm, 0 mm], direction: [0.7071067811865476, 0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [-120 mm, -80 mm, 0 mm], direction: [0.7071067811865476, -0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [0 mm, 90 mm, 0 mm], direction: [0, 0, 1], max: 20 N),
+        sea.thruster(at: [0 mm, -90 mm, 0 mm], direction: [0, 0, 1], max: 20 N)];
+    export const flat = [sea.thruster(at: [120 mm, 80 mm, 0 mm], direction: [0.7071067811865476, -0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [120 mm, -80 mm, 0 mm], direction: [0.7071067811865476, 0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [-120 mm, 80 mm, 0 mm], direction: [0.7071067811865476, 0.7071067811865476, 0], max: 20 N),
+        sea.thruster(at: [-120 mm, -80 mm, 0 mm], direction: [0.7071067811865476, -0.7071067811865476, 0], max: 20 N)];
+    export const odd = [sea.thruster(at: [100 mm, 0 mm, 10 mm], direction: [3, 1, 0.5], max: 15 N),
+        sea.thruster(at: [-100 mm, 20 mm, -10 mm], direction: [1, -2, 0], max: 12.5 N),
+        sea.thruster(at: [0 mm, 0 mm, 40 mm], direction: [0, 0, -1], max: 9 N)];
+    export const go = sea.allocate(vehicle, thrusters, force: [20 N, 0 N, 0 N]);
+    export const go_level = sea.allocate(level, thrusters, force: [20 N, 0 N, 0 N]);
+    export const hard = sea.allocate(level, thrusters, force: [70 N, 0 N, 0 N]);
+    export const nose = sea.allocate(level, thrusters, force: [0 N, 0 N, 0 N], moment: [0 [N*m], 1 [N*m], 0 [N*m]]);
+    export const turn = sea.allocate(level, thrusters, force: [0 N, 0 N, 0 N], moment: [0 [N*m], 0 [N*m], 2 [N*m]]);
+    export const flat_go = sea.allocate(level, flat, force: [10 N, 5 N, 0 N]);
+    export const flat_up = sea.allocate(level, flat, force: [0 N, 0 N, 5 N]);
+    export const odd_go = sea.allocate(tube, odd, force: [5 N, 1 N, -2 N], moment: [0 [N*m], 0.1 [N*m], 0 [N*m]]);
+    export const top = sea.top_speed(vehicle, thrusters);
+    export const top_level = sea.top_speed(level, thrusters);
+    export const top_flat = sea.top_speed(level, flat);
+    export const top_tube = sea.top_speed(tube, odd);
+    export const top_pod = sea.top_speed(heavy, thrusters);
+    export const drag = sea.drag(vehicle, speed: 1.5 [m/s]);
+    export const drag_pod = sea.drag(heavy, speed: 0.4 [m/s]);
+    export const net = vehicle.net_buoyancy;
+    export const lift = heavy.buoyancy;
+    export const right = tube.righting;
+    export const said = heavy.report;
+}
+}

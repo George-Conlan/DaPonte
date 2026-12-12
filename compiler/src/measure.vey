@@ -1,0 +1,217 @@
+/// std.measure's inspect worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_measure.py works
+/// it out: a measurement against a feature's specified tolerance under an explicit decision rule, the measurement's
+/// own uncertainty kept apart from the manufacturing tolerance. ("guard_band" passes only with the whole uncertainty
+/// band inside the specification and fails only with it wholly outside; "simple" ignores the uncertainty.)
+module measure {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.dynamics as dyn;
+    import self.units as units;
+
+    // ---------------------------------------------------------------- calibration (std_measure.fit_offsets)
+
+    /// One pose of a calibration dataset: every movable joint's value (rad) and where the tool was measured (m).
+    record Pose { q: Array<Scalar>; at: Array<Scalar>; }
+
+    record Data { poses: Array<Pose>; code: Text; message: Text; help: Text; }
+
+    /// The dataset (`content`, the file `name`) as std_measure._read reads it: a header row, then a row per pose;
+    /// blank lines and lines starting with # skipped.
+    fn read_data(content: Text, name: Text, names: Array<Text>) -> Data {
+        var header: Array<Text> = [];
+        var started = false;
+        var rows: Array<Array<Text>> = [];
+        for line in split(content, "\n") {
+            if trim(line) != "" && !starts_with(line, "#") {
+                const cells = [trim(c) for c in split(line, ",")];
+                if !started { header = cells; started = true; } else { rows = rows + [cells]; }
+            }
+        }
+        const need = ["q_" + n + "_rad" for n in names] + ["x_m", "y_m", "z_m"];
+        const missing = [c for c in need if !any([h == c for h in header])];
+        const idx = [first_index(header, c) for c in need];
+        var poses: Array<Pose> = [];
+        var bad = 0;
+        for k in 0..len(rows) {
+            const r = rows[k];
+            const got = [if i < len(r) { match parse_number(r[i]) { some(x) => [x], none => [] } } else { [] } for i in idx];
+            if bad == 0 && any([len(g) == 0 for g in got]) { bad = k + 1; }
+            if bad == 0 { poses = poses + [Pose(q: [got[i][0] for i in 0..len(names)], at: [got[i][0] for i in len(names)..len(need)])]; }
+        }
+        return if len(missing) > 0 { Data(poses: [], code: "REPLAY_STREAM_MISSING", message: name + " has no column(s) " + join(missing, ", "),
+                                          help: "a calibration dataset needs every joint's value and the measured tool x_m, y_m, z_m") }
+            else if bad > 0 { Data(poses: [], code: "REPLAY_INVALID", message: name + ", data row " + text(bad) + ": not a number where one is expected", help: "") }
+            else { Data(poses: poses, code: "", message: "", help: "") };
+    }
+
+    fn first_index(xs: Array<Text>, x: Text) -> Int {
+        var at = -1;
+        for k in 0..len(xs) { if at < 0 && xs[k] == x { at = k; } }
+        return at;
+    }
+
+    /// Each pose's tool position less the measured one, the fitted offsets `p` added to the joints `idx`.
+    fn residuals(robot: val.Robot, poses: Array<Pose>, idx: Array<Int>, p: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for pose in poses {
+            var qq = pose.q;
+            for k in 0..len(idx) { qq = [if i == idx[k] { qq[i] + p[k] } else { qq[i] } for i in 0..len(qq)]; }
+            const tip = mech.pose(robot, qq).tip;
+            out = out + [tip[c] - pose.at[c] for c in 0..3];
+        }
+        return out;
+    }
+
+    fn dot_sum(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = val.py_sum([a[i] * b[i] for i in 0..len(a)]);
+
+    fn singular() -> mech.Out =
+        mech.fail_help("DYNAMICS_SINGULAR", "the mass matrix is singular here: a joint drives no mass or inertia, so its acceleration is undefined",
+                       "give every moving link a mass (and inertia) before asking for forward dynamics");
+
+    /// meas.fit_offsets: each listed joint's zero offset fitted by Gauss-Newton on the forward kinematics, a pair
+    /// the data cannot tell apart refused, and each offset given a ±2σ band from the residuals.
+    export fn fit_offsets(a: Map<Text, val.Value>, content: Text, file: Text) -> mech.Out {
+        const robot = mech.robot_of(mech.arg(a, "robot"));
+        const names = [j.name for j in mech.movable(robot)];
+        const fit = [val.text_value(x) for x in val.items_of(mech.arg(a, "joints"))];
+        const unknown = [n for n in fit if !any([x == n for x in names])];
+        const data = if len(unknown) == 0 && all([j.kind == "revolute" for j in mech.movable(robot)]) { read_data(content, file, names) }
+                     else { Data(poses: [], code: "", message: "", help: "") };
+        return if !all([j.kind == "revolute" for j in mech.movable(robot)]) { mech.fail("TYPE_NOT_YET_SUPPORTED", "fit_offsets supports revolute joints in this version") }
+            else if len(unknown) > 0 { mech.fail("MEMBER_UNDEFINED", "this robot has no joint named " + join(unknown, ", ")) }
+            else if data.code != "" { if data.help != "" { mech.fail_help(data.code, data.message, data.help) } else { mech.fail(data.code, data.message) } }
+            else if 3 * len(data.poses) <= len(fit) { mech.fail("MEASURE_NOT_IDENTIFIABLE", text(len(data.poses)) + " pose(s) cannot determine " + text(len(fit)) + " offset(s)") }
+            else { fitted(robot, data.poses, fit, [first_index(names, f) for f in fit], file) };
+    }
+
+    fn fitted(robot: val.Robot, poses: Array<Pose>, fit: Array<Text>, idx: Array<Int>, file: Text) -> mech.Out {
+        const n = len(fit);
+        const m = 3 * len(poses);
+        var p = [0.0 for _ in 0..n];
+        var jtj: Array<Array<Scalar>> = [];
+        var going = true;
+        var why = "";
+        var stuck = false;
+        for _ in 0..30 {
+            if going {
+                const r0 = residuals(robot, poses, idx, p);
+                var jac: Array<Array<Scalar>> = [];
+                for k in 0..n {
+                    const rk = residuals(robot, poses, idx, [if i == k { p[i] + 0.0000001 } else { p[i] } for i in 0..n]);
+                    jac = jac + [[(rk[i] - r0[i]) / 0.0000001 for i in 0..m]];
+                }
+                jtj = [[dot_sum(jac[x], jac[y]) for y in 0..n] for x in 0..n];
+                const ev = dyn.eigenvalues(jtj);
+                if ev[0] <= 0.000000001 * max(ev[n - 1], 1.0e-300) {
+                    why = alike(jac, fit);
+                    going = false;
+                } else {
+                    const g = [dot_sum(jac[k], r0) for k in 0..n];
+                    const step = dyn.solve(jtj, [0.0 - x for x in g]);
+                    if step.singular { stuck = true; going = false; }
+                    else {
+                        p = [p[k] + step.x[k] for k in 0..n];
+                        if max_abs(step.x) < 0.000000000001 { going = false; }
+                    }
+                }
+            }
+        }
+        return if why != "" { mech.fail_help("MEASURE_NOT_IDENTIFIABLE", "the data cannot tell the offsets apart: " + why,
+                                             "add poses where those joints move the tool differently, or fit fewer offsets") }
+            else if stuck { singular() }
+            else { banded(robot, poses, fit, idx, p, jtj, file) };
+    }
+
+    fn max_abs(xs: Array<Scalar>) -> Scalar {
+        var most = 0.0;
+        for x in xs { most = max(most, abs(x)); }
+        return most;
+    }
+
+    /// The pair of parameters whose effects on the tool are most alike, said as std_measure says it.
+    fn alike(jac: Array<Array<Scalar>>, fit: Array<Text>) -> Text {
+        const n = len(fit);
+        var best_c = -1.0;
+        var best_a = 0;
+        var best_b = 1;
+        for x in 0..n {
+            for y in x + 1..n {
+                const na0 = sqrt(dot_sum(jac[x], jac[x]));
+                const nb0 = sqrt(dot_sum(jac[y], jac[y]));
+                const na = if na0 == 0.0 { 1.0e-300 } else { na0 };
+                const nb = if nb0 == 0.0 { 1.0e-300 } else { nb0 };
+                const c = abs(dot_sum(jac[x], jac[y])) / (na * nb);
+                // Python's max over (c, a, b): the larger c, then the later pair
+                if c > best_c || (c == best_c && (x > best_a || (x == best_a && y > best_b))) { best_c = c; best_a = x; best_b = y; }
+            }
+        }
+        return if n > 1 { fit[best_a] + " and " + fit[best_b] + " move the tool the same way in these poses" } else { fit[0] + " does not move the tool in these poses" };
+    }
+
+    /// The fitted offsets with their ±2σ bands, the residual and where the data came from.
+    fn banded(robot: val.Robot, poses: Array<Pose>, fit: Array<Text>, idx: Array<Int>, p: Array<Scalar>, jtj: Array<Array<Scalar>>, file: Text) -> mech.Out {
+        const n = len(fit);
+        const m = 3 * len(poses);
+        const r = residuals(robot, poses, idx, p);
+        const ssr = dot_sum(r, r);
+        const sigma2 = ssr / (0.0 + m - n);
+        const cols = [dyn.solve(jtj, [if rr == j { 1.0 } else { 0.0 } for rr in 0..n]) for j in 0..n];
+        const deg = units.lookup("deg");
+        var offsets: Array<val.Q> = [];
+        for k in 0..n {
+            const band = 2.0 * sqrt(max(sigma2 * (if cols[k].singular { 0.0 } else { cols[k].x[k] }), 0.0));
+            const plain = val.Q(val.Q(val.scalar(p[k]), kind: "angle"), unit: deg);
+            offsets = offsets + [if band > 0.0 { val.Q(plain, c: put(val.no_bands, "fit " + fit[k] + " offset (2σ)", val.Band(lo: -band, hi: band)),
+                                                       iv: some(val.Band(lo: p[k] - band, hi: p[k] + band))) } else { plain }];
+        }
+        const rms = sqrt(ssr / (0.0 + len(poses)));
+        const shown = "Calibration(" + join([fit[k] + " " + val.fmt_quantity(offsets[k], true) for k in 0..n], ", ") + "; RMS residual "
+                      + val.fmt_num(rms * 1000.0, 3) + " mm over " + text(len(poses)) + " poses)";
+        const report = "fitted zero offsets for " + join(fit, ", ") + " from " + text(len(poses)) + " poses in " + file + "; RMS residual " + val.g_sig(rms * 1000.0, 3) + " mm";
+        const singular_cols = any([c.singular for c in cols]);
+        return if singular_cols { singular() }
+            else { mech.gave(val.thing("Calibration", shown, put(put(put(put(put(val.no_values, "offsets", val.Value.seq(items: [val.number(o) for o in offsets])),
+                "rms", val.number(mech.shown_q(mech.length_q(rms), "mm"))), "samples", val.number(val.int_q(len(poses)))), "report", val.Value.words(t: report)),
+                "@names", val.Value.seq(items: [val.Value.words(t: f) for f in fit])))) };
+    }
+
+    /// meas.apply: the robot with each fitted joint's zero offset added.
+    export fn apply(a: Map<Text, val.Value>) -> mech.Out {
+        const robot = mech.robot_of(mech.arg(a, "robot"));
+        const cal = mech.arg(a, "calibration");
+        const names = [val.text_value(x) for x in val.items_of(val.member_of(cal, "@names"))];
+        const offs = [val.q_of(x).n for x in val.items_of(val.member_of(cal, "offsets"))];
+        return mech.gave(val.Value.robot(r: val.Robot(robot, joints: [if any([x == j.name for x in names]) { val.Joint(j, zero: j.zero + offs[first_index(names, j.name)]) } else { j }
+                                                                       for j in robot.joints])));
+    }
+
+    fn mm(x: Scalar) -> Text = val.g_sig(x * 1000.0, 4) + " mm";
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    export fn inspect(a: Map<Text, val.Value>) -> mech.Out {
+        const feature = mech.arg(a, "feature");
+        const name = val.text_value(val.member_of(feature, "name"));
+        const dimension = mech.text_arg(a, "dimension", "");
+        const rule = mech.text_arg(a, "rule", "");
+        const given = match val.member_of(feature, dimension) { val.Value.number(q) => [q], _ => [] };
+        const spec = if len(given) > 0 { given[0] } else { val.zero_q };
+        const r = val.analyze(spec.c);
+        const lo = spec.n + r.wc_lower;
+        const hi = spec.n + r.wc_upper;
+        const measured = mech.q_arg(a, "measured", val.zero_q);
+        const m = measured.n;
+        const u = val.analyze(measured.c);
+        const ulo = m + u.wc_lower;
+        const uhi = m + u.wc_upper;
+        const head = name + " " + dimension + ": measured " + mm(m) + " (uncertainty " + mm(ulo) + " to " + mm(uhi) + "), specified " + mm(lo) + " to " + mm(hi) + ": ";
+        const inside = lo <= m && m <= hi;
+        return if len(given) == 0 || len(spec.c) == 0 {
+                mech.fail("INSPECTION_NO_TOLERANCE", "the " + dimension + " of '" + name + "' has no tolerance in the design, so there is nothing to inspect against" + mech.help_mark + "give the feature a toleranced size in the design, e.g. diameter: 8 mm ± 0.02 mm") }
+            else if rule == "simple" {
+                verdict(if inside { "pass" } else { "fail" }, head + (if inside { "inside" } else { "outside" }) + " (simple acceptance: the measurement uncertainty is not taken into account)") }
+            else if lo <= ulo && uhi <= hi { verdict("pass", head + "conforms with the whole uncertainty band inside (guard band)") }
+            else if uhi < lo || ulo > hi { verdict("fail", head + "does not conform, the whole uncertainty band is outside (guard band)") }
+            else { verdict("unknown", head + "the uncertainty band straddles the limit, so conformance cannot be decided (guard band); measure more precisely") };
+    }
+}

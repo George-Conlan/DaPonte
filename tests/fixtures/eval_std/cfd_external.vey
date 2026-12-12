@@ -1,0 +1,16 @@
+// Flow past parts: drag and lift, frontal areas rasterised along x, one mesh and two
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const block = cad.box(size: [40 mm, 30 mm, 20 mm]);
+    export const rod = cad.rotate(cad.cylinder(radius: 10 mm, height: 40 mm), axis: "y", angle: 90 deg);
+}
+export @test module aero {
+    import std.cfd as cfd;
+    export const box_flow = cfd.external(part: parts.block, speed: 15 [m/s], mesh: 6 mm, levels: 1, iterations: 40);
+    export const drag = box_flow.drag;
+    export const area = box_flow.area;
+    export const rod_flow = cfd.external(part: parts.rod, speed: 10 [m/s], mesh: 6 mm, levels: 2, refine: 1.5, iterations: 30, tolerance: 0.2);
+    export const water = cfd.external(part: parts.block, speed: 1 [m/s], fluid: "water", mesh: 8 mm, levels: 1, iterations: 25, area: 6 [cm^2]);
+}
+}

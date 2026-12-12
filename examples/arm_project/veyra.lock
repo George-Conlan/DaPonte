@@ -1,0 +1,11 @@
+# veyra.lock: written by `veyra lock`. Commit it; do not edit it by hand.
+version = 1
+
+[[package]]
+name = "robot_math"
+version = "0.1.0"
+edition = "robotics-1"
+source = "path+../robot_math"
+digest = "sha256:21af0d7ea0d72de2c5742b23495e4e3039613817940ed2b9a8685c5eb9e87e3d"
+development = true
+dependencies = []

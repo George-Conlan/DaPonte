@@ -1,0 +1,49 @@
+module schematics {
+    export @electrical module power {
+        import std.schematic as sch;
+        const fp0805 = "Capacitor_SMD:C_0805_2012Metric";
+        export const j1 = sch.part("J1", "Connector_Generic:Conn_01x02", footprint: "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical", value: "5V in");
+        export const board = sch.schematic(name: "power_board", title: "5 V to 3.3 V with a sensor buffer",
+            parts: [j1,
+                sch.part("U1", "Regulator_Linear:AMS1117-3.3", footprint: "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
+                sch.part("C1", "Device:C", footprint: fp0805, value: "10u"),
+                sch.part("C2", "Device:C", footprint: fp0805, value: "22u"),
+                sch.part("R1", "Device:R", footprint: "Resistor_SMD:R_0805_2012Metric", value: "1k"),
+                sch.part("D1", "Device:LED", footprint: "LED_SMD:LED_0805_2012Metric", value: "green"),
+                sch.part("U2", "Amplifier_Operational:LM358", footprint: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"),
+                sch.part("J2", "Connector_Generic:Conn_01x03", footprint: "Connector_JST:JST_XH_B3B-XH-A_1x03_P2.50mm_Vertical", value: "sensor")],
+            nets: [
+                sch.net("+5V", ["J1.1", "U1.VI", "C1.1", "U2.V+"], driven: true),
+                sch.net("GND", ["J1.2", "U1.GND", "C1.2", "C2.2", "D1.K", "U2.V-", "J2.3"], driven: true),
+                sch.net("+3V3", ["U1.VO", "C2.1", "R1.1", "J2.1"]),
+                sch.net("LED_A", ["R1.2", "D1.A"]),
+                sch.net("SENSE", ["J2.2", "U2.3"]),
+                sch.net("BUF", ["U2.1", "U2.2"])],
+            unused: ["U2.5", "U2.6", "U2.7"]);
+        export const rules = sch.check(board);
+        export const kicad = sch.erc(board);
+        export const n1 = sch.net("VCC", ["U1.VO"], voltage: 3.3 V ± 0.1 V);
+        export const r9 = sch.rating("U2.V+", max: 32 V);
+        export const lg = sch.logic("J2.2", "lvcmos33", "output");
+        export const rep = board.report;
+
+        export const loose = sch.schematic(name: "loose", parts: [
+                sch.part("U1", "Regulator_Linear:AMS1117-3.3", footprint: "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
+                sch.part("R1", "Device:R", footprint: "Capacitor_SMD:C_0805_2012Metric"),
+                sch.part("R2", "Device:R", footprint: "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
+                sch.part("U2", "Amplifier_Operational:LM358", footprint: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm")],
+            nets: [sch.net("VIN", ["U1.VI", "R1.1"]), sch.net("OUT", ["U2.1", "U2.7", "R2.1"]), sch.net("ONE", ["R1.2"])]);
+        export const loose_rules = sch.check(loose);
+        export const loose_kicad = sch.erc(loose);
+
+        export const levels = sch.schematic(name: "levels", parts: [
+                sch.part("J1", "Connector_Generic:Conn_01x04", footprint: "Connector_JST:JST_XH_B4B-XH-A_1x04_P2.50mm_Vertical"),
+                sch.part("J2", "Connector_Generic:Conn_01x04", footprint: "Connector_JST:JST_XH_B4B-XH-A_1x04_P2.50mm_Vertical")],
+            nets: [sch.net("V5", ["J1.1", "J2.1"], driven: true, voltage: 5 V ± 0.25 V), sch.net("SIG", ["J1.2", "J2.2"], voltage: 3.3 V),
+                   sch.net("SIG2", ["J1.3", "J2.3"]), sch.net("GND", ["J1.4", "J2.4"], driven: true)],
+            ratings: [sch.rating("J2.1", max: 3.6 V), sch.rating("J2.2", max: 5.5 V), sch.rating("J2.3", max: 3.6 V)],
+            logic: [sch.logic("J1.2", "cmos5", "output"), sch.logic("J2.2", "lvcmos33", "input"), sch.logic("J1.3", "lvcmos18", "output"),
+                    sch.logic("J2.3", "ttl5", "input")]);
+        export const level_rules = sch.check(levels);
+    }
+}

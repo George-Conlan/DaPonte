@@ -1,0 +1,267 @@
+/// C functions called by the evaluator in Veyra (roadmap item 178j): a constant, `veyra run` and `veyra eval` call
+/// the C functions of an @native module as a native program does, and as src/veyra/native_ffi.py calls them for the
+/// Python evaluator.
+///
+/// Each @native module is built once into a shared library: a small C++ file that includes the module's header
+/// (or writes prototypes from the Veyra types, as the native compiler does) and gives each C function an exported
+/// wrapper, compiled with the module's sources and linked with its libraries. With a C header (".h"), the wrapper
+/// calls through vy_ffi.hpp, which reads the C function's own types from the header. Inputs and results cross the
+/// wrapper as text, read and written by vy_ffi.hpp's TextReader and TextWriter: numbers separated by spaces, a
+/// Scalar written with 17 digits (so it comes back exactly), a Bool as 0 or 1, a Text as its count of characters
+/// and their numbers, an array as its count and its items. io.call_library calls a wrapper.
+///
+/// The library is kept in the Veyra home under native/ffi/<key>, the key a hash of that file, vy_ffi.hpp, the
+/// header and sources, and the flags, so a change to any of them builds it again.
+module cffi {
+    import std.io as io;
+    import self.syntax as ast;
+    import self.types as types;
+    import self.checker as checker;
+    import self.values as val;
+    import self.manifest as manifest;
+    import self.sha256 as sha;
+
+    /// What a C function gave, or why it could not be called.
+    export record Called { ok: Bool; v: val.Value; why: Text; }
+
+    fn failed(why: Text) -> Called = Called(ok: false, v: val.Value.empty, why: why);
+
+    fn sym(ck: checker.Ck, q: Text) -> checker.Sym = match get(ck.symbols, q) {
+        some(s) => s,
+        none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: ast.Decl.frame(span: ast.Span(start: 0, end: 0), name: "", name_span: ast.Span(start: 0, end: 0), exported: false, kind: "", doc: none)),
+    };
+
+    fn sig_of(ck: checker.Ck, q: Text) -> checker.Sig = match get(ck.sigs, q) {
+        some(s) => s,
+        none => checker.Sig(params: [], ret: types.Type.error, generic: false),
+    };
+
+    fn is_int(t: types.Type) -> Bool = match t { types.Type.quantity(integer) => integer, _ => false };
+
+    fn windows() -> Bool = io.env("OS") == "Windows_NT";
+
+    /// The C functions of a module: its functions without a body, in the order declared.
+    fn c_functions(ck: checker.Ck, scope: Text) -> Array<Text> {
+        const members = match get(ck.scopes, scope) { some(s) => s.members, none => [:] };
+        return [q for q in ck.order if has_value(members, q) && sym(ck, q).kind == "fn" && match sym(ck, q).decl {
+            ast.Decl.function(body) => match body { ast.Body.nobody => true, _ => false }, _ => false }];
+    }
+
+    fn has_value(m: Map<Text, Text>, q: Text) -> Bool = any([v == q for v in values(m)]);
+
+    // ---------------------------------------------------------------- the wrapper
+
+    /// How a value of this type crosses: the TextReader and TextWriter function of vy_ffi.hpp.
+    fn part(t: types.Type) -> Text = match t {
+        types.Type.array(elem) => match elem {
+            types.Type.array(elem: inner) => if is_int(inner) { "integer_arrays" } else { "real_arrays" },
+            _ => if is_int(elem) { "integers" } else { "reals" },
+        },
+        types.Type.text => "text",
+        types.Type.boolean => "boolean",
+        _ => if is_int(t) { "integer" } else { "real" },
+    };
+
+    /// The types of what a C function gives, in order: a record's fields, or the one value.
+    fn results(ck: checker.Ck, t: types.Type) -> Array<types.Type> = match t {
+        types.Type.rec(qualified) => [f.t for f in match get(ck.records, qualified) { some(fs) => fs, none => [] }],
+        _ => [t],
+    };
+
+    fn c_type(t: types.Type) -> Text = match t {
+        types.Type.text => "const char*", types.Type.boolean => "bool",
+        _ => if is_int(t) { "int64_t" } else { "double" },
+    };
+
+    /// The C++ the library is built from: the module's declarations, and an exported wrapper per C function.
+    fn wrapper(ck: checker.Ck, n: checker.Native, fns: Array<Text>, adapter: Text) -> Text {
+        const h = n.header;
+        const system = starts_with(h, "<") && ends_with(h, ">");
+        const c_header = checker.c_header(h);
+        var lines = ["#include <cstdint>", "#include <cstddef>", "#include <string>"];
+        if system { lines = lines + (if c_header { ["extern \"C\" {", "#include " + h, "}"] } else { ["#include " + h] }); }
+        else if h != "" {
+            const local = checker.absolute_in(n.folder, h);
+            lines = lines + (if ends_with(h, ".h") { ["extern \"C\" {", "#include \"" + local + "\"", "}"] } else { ["#include \"" + local + "\""] });
+        } else {
+            for q in fns {
+                const s = sig_of(ck, q);
+                lines = lines + ["extern \"C\" " + c_type(s.ret) + " " + sym(ck, q).name + "(" + join([c_type(p.t) for p in s.params], ", ") + ");"];
+            }
+        }
+        lines = lines + ["#include \"" + adapter + "\""];
+        const exported = if windows() { "__declspec(dllexport) " } else { "__attribute__((visibility(\"default\"))) " };
+        lines = lines + ["extern \"C\" " + exported + "void vy_ffi_release(void* p) { std::free(p); }"];
+        const free = if n.free == "" { "nullptr" } else { "(vy_ffi::Free)&::" + n.free };
+        for q in fns {
+            const s = sig_of(ck, q);
+            const name = sym(ck, q).name;
+            const ps = s.params;
+            var body = ["    vy_ffi::TextReader vy_in{in};"];
+            body = body + ["    auto a" + text(i) + " = vy_in." + part(ps[i].t) + "();" for i in 0..len(ps)];
+            const call = if c_header { "    auto vy_r = vy_ffi::call(&::" + name + ", " + free + join([", a" + text(i) for i in 0..len(ps)], "") + ");" }
+                else { "    auto vy_r = vy_ffi::result_value(::" + name + "(" + join([match ps[i].t { types.Type.text => "a" + text(i) + ".c_str()", _ => "a" + text(i) } for i in 0..len(ps)], ", ") + "));" };
+            const rs = results(ck, s.ret);
+            body = body + [call, "    static_assert(std::tuple_size_v<decltype(vy_r)> == " + text(len(rs)) + ", \"C function " + name
+                           + " gives a different number of results than its Veyra declaration (" + text(len(rs)) + ")\");",
+                           "    vy_ffi::TextWriter vy_out;"];
+            body = body + ["    vy_out." + part(rs[i]) + "(std::get<" + text(i) + ">(vy_r));" for i in 0..len(rs)];
+            lines = lines + ["extern \"C\" " + exported + "char* vy_fft_" + name + "(const char* in, size_t* n) {"] + body + ["    return vy_out.done(n);", "}"];
+        }
+        return join(lines, "\n") + "\n";
+    }
+
+    // ---------------------------------------------------------------- the library
+
+    /// The library built from a module (or found built), or why it could not be.
+    record Built { path: Text; folders: Array<Text>; why: Text; }
+
+    fn joined(folder: Text, name: Text) -> Text = manifest.walk(folder, name);
+
+    /// The folder g++ is in (its DLLs, MinGW's own, are found there), or "" when it is not on PATH.
+    fn gxx_folder() -> Text {
+        const sep = if windows() { ";" } else { ":" };
+        const exe = if windows() { "g++.exe" } else { "g++" };
+        return match first([d for d in split(io.env("PATH"), sep) if d != "" && io.exists(joined(d, exe))]) { some(d) => d, none => "" };
+    }
+
+    fn library(ck: checker.Ck, scope: Text) -> Built {
+        const n = checker.native_of(ck, scope);
+        const runtime = joined(checker.folder_of(ck.stdlib), "runtime");
+        const adapter_path = join(split(joined(runtime, "vy_ffi.hpp"), "\\"), "/");
+        const adapter = match io.read_text(adapter_path) { ok(t) => t, err(_) => "" };
+        const cpp = wrapper(ck, n, c_functions(ck, scope), adapter_path);
+        const home = joined(manifest.veyra_home(), "c");
+        const clib = join(split(joined(home, "lib"), "\\"), "/");
+        const cinc = join(split(joined(home, "include"), "\\"), "/");
+        const clib_flags = (if io.exists(cinc) { ["-I" + cinc] } else { [] })
+            + (if io.exists(cinc + "/occt") { ["-I" + cinc + "/occt"] } else { [] })
+            + (if io.exists(clib) { ["-L" + clib] } else { [] });
+        const flags = ["-I" + d for d in n.include] + ["-L" + d for d in n.library_paths] + clib_flags + ["-l" + x for x in n.libraries];
+        const header_file = if n.header != "" && !starts_with(n.header, "<") { [checker.absolute_in(n.folder, n.header)] } else { [] };
+        var whole = cpp + "\u{0}" + join(flags, "\u{0}") + "\u{0}" + adapter;
+        for f in n.sources + header_file {
+            const pieces = split(f, "/");
+            whole = whole + "\u{0}" + pieces[len(pieces) - 1] + "\u{0}" + match io.read_text(f) { ok(t) => t, err(_) => "" };
+        }
+        const key = slice(sha.hex(whole), 0, 16);
+        const folder = joined(joined(joined(manifest.veyra_home(), "native"), "ffi"), key);
+        const name = if windows() { "vy_fft.dll" } else { "vy_fft.so" };
+        const lib = joined(folder, name);
+        const gxx = gxx_folder();
+        const folders = n.library_paths + [n.folder, clib] + (if gxx == "" { [] } else { [gxx] });
+        return if io.exists(lib) { Built(path: lib, folders: folders, why: "") }
+            else if adapter == "" { Built(path: "", folders: [], why: "no vy_ffi.hpp in " + runtime) }
+            else { build(cpp, n, flags, folder, name, folders) };
+    }
+
+    fn build(cpp: Text, n: checker.Native, flags: Array<Text>, folder: Text, name: Text, folders: Array<Text>) -> Built {
+        const work = folder + ".building";
+        const cleared = match io.remove_tree(work) { ok(_) => true, err(_) => false };
+        const made = cleared && match io.make_dir(work) { ok(_) => true, err(_) => false };
+        const source = joined(work, "vy_fft.cpp");
+        const wrote = made && match io.write_text(source, cpp) { ok(_) => true, err(_) => false };
+        const c_files = [f for f in n.sources if ends_with(f, ".c")];
+        var as_c: Array<Text> = [];
+        for f in c_files { as_c = as_c + ["-x", "c", f]; }  // g++ takes "-x c" for the next file only
+        const args = ["-shared", "-O2", "-std=c++17", "-o", joined(work, name), source] + [f for f in n.sources if !ends_with(f, ".c")]
+            + as_c + (if len(c_files) > 0 { ["-x", "none"] } else { [] }) + flags
+            + (if windows() { ["-static-libgcc", "-static-libstdc++"] } else { ["-fPIC"] + ["-Wl,-rpath," + d for d in folders] });
+        return if !wrote { Built(path: "", folders: [], why: "cannot write to " + work) } else { match io.run("g++", args: args, limit: 1800 s) {
+            err(_) => Built(path: "", folders: [], why: "no C++ compiler (g++) to build its C code with"),
+            ok(r) => if r.status != 0 { gave_up(work, r.errors + r.output) } else { placed(work, folder, name, folders) },
+        } };
+    }
+
+    /// The first errors g++ gave (a static assertion's own message first), each once.
+    fn gave_up(work: Text, said: Text) -> Built {
+        const cleared = match io.remove_tree(work) { ok(_) => true, err(_) => false };
+        const lines = split(join(split(said, "\r\n"), "\n"), "\n");
+        const mark = "static assertion failed: ";
+        const asserted = [slice(x, match find(x, mark) { some(i) => i, none => 0 } + len(mark), len(x)) for x in lines if match find(x, mark) { some(_) => true, none => false }];
+        const errors = if len(asserted) > 0 { asserted } else if any([contains(x, "error") for x in lines]) { [x for x in lines if contains(x, "error")] } else { lines };
+        var once: Array<Text> = [];
+        for x in [errors[i] for i in 0..min(3, len(errors))] { if !any([y == x for y in once]) { once = once + [x]; } }
+        return Built(path: "", folders: [], why: "g++ could not build its C code: " + join(once, " / ") + (if cleared { "" } else { "" }));
+    }
+
+    fn contains(t: Text, part: Text) -> Bool = match find(t, part) { some(_) => true, none => false };
+
+    /// The built folder moved into place (one built at the same time elsewhere is kept).
+    fn placed(work: Text, folder: Text, name: Text, folders: Array<Text>) -> Built {
+        const moved = match io.rename(work, folder) { ok(_) => true, err(_) => false };
+        const cleared = moved || match io.remove_tree(work) { ok(_) => true, err(_) => false };
+        return Built(path: joined(folder, name), folders: folders, why: if cleared { "" } else { "" });
+    }
+
+    // ---------------------------------------------------------------- the call
+
+    /// What a value gives the wrapper: its numbers, as TextReader reads them.
+    fn put(t: types.Type, v: val.Value) -> Array<Text> = match v {
+        val.Value.flag(b) => [if b { "1" } else { "0" }],
+        val.Value.words(t: s) => [text(len(s))] + [text(code(s[i])) for i in 0..len(s)],
+        val.Value.seq(items) => [text(len(items))] + flat([put(elem_of(t), x) for x in items]),
+        val.Value.number(q) => [if is_int(t) { if q.whole { text(q.i) } else { text(val.whole_part(q.n)) } } else { text(q.n, exact: true) }],
+        _ => ["0"],
+    };
+
+    fn elem_of(t: types.Type) -> types.Type = match t { types.Type.array(elem) => elem, _ => types.Type.error };
+
+    fn flat(xs: Array<Array<Text>>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { out = out + x; }
+        return out;
+    }
+
+    /// A value read from what the wrapper gave, and where the next one starts.
+    record Taken { v: val.Value; at: Int; }
+
+    fn word(ws: Array<Text>, at: Int) -> Text = if at < len(ws) { ws[at] } else { "0" };
+
+    fn count(ws: Array<Text>, at: Int) -> Int = match parse_int(word(ws, at)) { some(k) => k, none => 0 };
+
+    fn take(t: types.Type, ws: Array<Text>, at: Int) -> Taken = match t {
+        types.Type.boolean => Taken(v: val.Value.flag(b: word(ws, at) != "0"), at: at + 1),
+        types.Type.text => Taken(v: val.Value.words(t: join([char(count(ws, at + 1 + k)) for k in 0..count(ws, at)], "")), at: at + 1 + count(ws, at)),
+        types.Type.array(elem) => taken_items(elem, ws, at + 1, count(ws, at)),
+        _ => Taken(v: val.number(if is_int(t) { val.int_q(count(ws, at)) } else { val.scalar(match parse_number(word(ws, at)) { some(x) => x, none => 0.0 }) }), at: at + 1),
+    };
+
+    fn taken_items(elem: types.Type, ws: Array<Text>, start: Int, n: Int) -> Taken {
+        var at = start;
+        var items: Array<val.Value> = [];
+        for _ in 0..n {
+            const one = take(elem, ws, at);
+            items = items + [one.v];
+            at = one.at;
+        }
+        return Taken(v: val.Value.seq(items: items), at: at);
+    }
+
+    /// The C function q called with its arguments (by parameter name): its value, or why it could not be called.
+    export fn call(ck: checker.Ck, q: Text, args: Map<Text, val.Value>) -> Called {
+        const s = sig_of(ck, q);
+        const built = library(ck, sym(ck, q).scope);
+        const given = flat([put(p.t, match get(args, p.name) { some(v) => v, none => val.Value.empty }) for p in s.params]);
+        return if built.why != "" { failed(built.why) } else { match io.call_library(built.path, "vy_fft_" + sym(ck, q).name, join(given, " "), built.folders) {
+            err(why) => failed(why),
+            ok(out) => Called(ok: true, v: read_back(ck, s.ret, [w for w in split(trim(out), " ") if w != ""]), why: ""),
+        } };
+    }
+
+    fn read_back(ck: checker.Ck, ret: types.Type, ws: Array<Text>) -> val.Value {
+        const rs = results(ck, ret);
+        var at = 0;
+        var fields: Array<val.Value> = [];
+        for t in rs {
+            const one = take(t, ws, at);
+            fields = fields + [one.v];
+            at = one.at;
+        }
+        return match ret {
+            types.Type.rec(qualified, name) => val.Value.rec(q: qualified, name: name,
+                names: [f.name for f in match get(ck.records, qualified) { some(fs) => fs, none => [] }], fields: fields),
+            _ => if len(fields) > 0 { fields[0] } else { val.Value.empty },
+        };
+    }
+}

@@ -1,0 +1,19 @@
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const plate = cad.hole(cad.extrude(cad.rect(100 mm, 60 mm), 3 mm), x: 20 mm, y: 0 mm, diameter: 10 mm, name: "mount");
+    export const slotted = cad.slot(cad.extrude(cad.rect(80 mm, 40 mm), 3 mm), x: 5 mm, y: 2 mm, length: 30 mm, width: 8 mm, name: "track", angle: 30 deg);
+    export const disc = cad.extrude(cad.circle(25 mm), 3 mm);
+    export const tri = cad.extrude(cad.polygon([[0 mm, 0 mm], [70 mm, 0 mm], [10 mm, 40 mm]]), 3 mm);
+}
+export @fabricate(process: laser) module cut {
+    import std.laser as laser;
+    const k40 = laser.cutter(name: "test laser", bed: [400 mm, 300 mm], kerf: 0.2 mm);
+    const bare = laser.cutter(name: "bare", bed: [400 mm, 300 mm], kerf: 0 mm);
+    const ply = laser.sheet(size: [300 mm, 200 mm], thickness: 3 mm, material: "birch plywood");
+    export const job = laser.job(parts: [parts.plate, parts.slotted, parts.disc, parts.tri], sheet: ply, cutter: k40);
+    export const tight = laser.job(parts: [parts.slotted, parts.disc], sheet: ply, cutter: bare, spacing: 5 mm);
+    export const used = job.utilization;
+    export const count = job.parts;
+}
+}

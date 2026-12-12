@@ -1,0 +1,139 @@
+{
+  "name": "veyra",
+  "displayName": "Veyra",
+  "description": "Veyra robotics language: highlighting, live checking, hover, go to definition, completion, references and impact via the Veyra language server",
+  "version": "0.4.2",
+  "publisher": "veyra-local",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onDebug",
+    "onDebugResolve:veyra",
+    "onLanguage:veyra"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In Restricted Mode Veyra files get highlighting and their icon; the language server and commands (which run Python) start once you trust the folder.",
+      "restrictedConfigurations": [
+        "veyra.pythonPath",
+        "veyra.compilerPath"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Highlighting only: the language server needs files on disk."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "veyra",
+        "aliases": [
+          "Veyra",
+          "veyra"
+        ],
+        "extensions": [
+          ".vey"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/veyra-light.svg",
+          "dark": "./icons/veyra-dark.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "veyra",
+        "scopeName": "source.veyra",
+        "path": "./syntaxes/veyra.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Veyra",
+      "properties": {
+        "veyra.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Python interpreter used to run the Veyra checker."
+        },
+        "veyra.compilerPath": {
+          "type": "string",
+          "default": "",
+          "description": "Folder containing the veyra package (the repository's src folder). Empty = search upward from the open file for src/veyra, then use the compiler bundled with this extension."
+        },
+        "veyra.checkOnType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check while typing (debounced). When false, check only on open and save."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "veyra.eval",
+        "title": "Veyra: Evaluate Current File"
+      },
+      {
+        "command": "veyra.check",
+        "title": "Veyra: Check Current File"
+      },
+      {
+        "command": "veyra.test",
+        "title": "Veyra: Run Tests in Current File"
+      },
+      {
+        "command": "veyra.showImpact",
+        "title": "Veyra: Impact of Constant at Cursor"
+      },
+      {
+        "command": "veyra.restartServer",
+        "title": "Veyra: Restart Language Server"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "veyra"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "veyra",
+        "label": "Veyra",
+        "languages": [
+          "veyra"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .vey file to evaluate under the debugger.",
+                "default": "${file}"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "veyra",
+            "request": "launch",
+            "name": "Debug Veyra file",
+            "program": "${file}"
+          }
+        ]
+      }
+    ]
+  }
+}

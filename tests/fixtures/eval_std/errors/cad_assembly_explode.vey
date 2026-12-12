@@ -1,0 +1,14 @@
+// An assembly drawing moves its parts out at most ten times their distance from the centre
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    import std.assembly as asm;
+    export const post = cad.cylinder(radius: 5 mm, height: 30 mm);
+    export const frame = asm.assembly([asm.place(post, id: "post_left", at: [-30 mm, 0 mm, 0 mm]),
+                                       asm.place(post, id: "post_right", at: [30 mm, 0 mm, 0 mm])]);
+}
+export @cad module sheets {
+    import std.drawing as drw;
+    export const x = drw.assembly_drawing(parts.frame, name: "x", explode: 20);
+}
+}

@@ -1,0 +1,37 @@
+/// A warehouse with two mobile robots and one charging dock: plan the morning's deliveries so every robot keeps
+/// a reserve, check the plan, and size the fleet for the afternoon's steady rate.
+module fleet_demo {
+    frame floor;
+
+    export @navigate module warehouse {
+        import std.map as map;
+        import std.navigate as nav;
+        import std.fleet as fleet;
+
+        const hall = map.grid(frame: floor, resolution: 200 mm, size: [30 m, 16 m], revision: "hall-2026-11",
+            obstacles: [map.box(center: point(10 m, 8 m, 0 m, frame: floor), size: [1 m, 10 m]),
+                        map.box(center: point(20 m, 8 m, 0 m, frame: floor), size: [1 m, 10 m])]);
+        const base = nav.base(name: "amr", wheel_radius: 75 mm, track: 450 mm, max_speed: 1.2 [m/s],
+                              max_turn: 90 [deg/s], footprint: 400 mm, localization: "lidar on a mapped floor");
+        export const amr = fleet.robot(base: base, battery: 200 [W*h], drive_power: 150 W, idle_power: 40 W,
+                                       charge_power: 250 W);
+
+        const dock = fleet.dock("dock", at: point(2 m, 2 m, 0 m, frame: floor), chargers: 1);
+        const inbound = fleet.station("inbound", at: point(2 m, 14 m, 0 m, frame: floor));
+        const rack_a = fleet.station("rack_a", at: point(15 m, 3 m, 0 m, frame: floor));
+        const rack_b = fleet.station("rack_b", at: point(15 m, 13 m, 0 m, frame: floor));
+        const packing = fleet.station("packing", at: point(28 m, 8 m, 0 m, frame: floor));
+
+        export const morning = fleet.plan(hall, places: [dock, inbound, rack_a, rack_b, packing],
+            units: [fleet.unit("r1", amr, at: "dock", charge: 0.9), fleet.unit("r2", amr, at: "dock", charge: 0.21)],
+            jobs: [fleet.job("stock_a", from: "inbound", to: "rack_a", due: 10 min),
+                   fleet.job("stock_b", from: "inbound", to: "rack_b", due: 12 min),
+                   fleet.job("order_1", from: "rack_a", to: "packing", due: 8 min),
+                   fleet.job("order_2", from: "rack_b", to: "packing", due: 15 min),
+                   fleet.job("order_3", from: "rack_a", to: "packing", ready: 5 min, due: 20 min)]);
+        /// Every job on time, no robot below its reserve, the dock's one charger never double-booked.
+        export const ok = fleet.check(morning);
+        /// How many robots for 40 orders an hour from rack A to packing.
+        export const afternoon = fleet.size(hall, amr, dock: dock, from: rack_a, to: packing, rate: 40 / 1 h);
+    }
+}

@@ -1,0 +1,24 @@
+// Physical parts of the arm. Synthetic numbers (spec 2.1) until measured.
+
+module parts {
+    export enum Source { synthetic, catalog, measured }
+
+    export record Link {
+        length: Length;
+        mass: Mass;
+        data: Source;
+    }
+
+    export record Servo {
+        stall_torque: Torque;
+        data: Source;
+    }
+
+    export const forearm_length = 180 mm ± 0.15 mm;
+
+    export const upper_arm = Link(length: 160 mm ± 0.10 mm, mass: 0.120 kg, data: Source.synthetic);
+    export const forearm   = Link(length: forearm_length,   mass: 0.084 kg, data: Source.synthetic);
+    export const payload   = 0.050 kg;
+
+    export const shoulder_servo = Servo(stall_torque: torque(0.48 [N*m]), data: Source.synthetic);
+}

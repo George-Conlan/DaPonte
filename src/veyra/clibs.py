@@ -1,0 +1,284 @@
+"""C libraries set up for Veyra (roadmap item 178j): the Veyra home's c/include and c/lib folders, which both
+compilers search for every @native module (as /usr/local is searched), so a standard module names a library by
+its name alone (`header: "<gmshc.h>", libraries: ["gmsh"]`) on every computer.
+
+`veyra setup gmsh` fills them from the Gmsh that pip installs (pip install gmsh): its C header, its library, and,
+on Windows, the import library MinGW links against (Gmsh ships it, as gmsh.dll.lib).
+
+`veyra setup lapack` fills them with the OpenBLAS numpy ships (its LAPACK and BLAS), and Veyra's header for it
+(runtime/vy_lapack.h), so the evaluator in Veyra's numeric worker makes the calls numpy makes, to the last digit;
+on Windows, also an import library for the functions the header names (made by MinGW's dlltool).
+
+`veyra setup mujoco` fills them with the MuJoCo the Python package ships (pip install mujoco): its headers, its
+library, Veyra's header for it (runtime/vy_mujoco.h), and on Windows an import library made the same way, so the
+evaluator in Veyra's simulation worker steps the MuJoCo the Python evaluator steps.
+
+`veyra setup occt` places the headers of the Open CASCADE inside Gmsh's library (Gmsh exports it), downloaded for
+the version Gmsh reports, in c/include/occt, and Veyra's header for it (runtime/vy_occt.h), so the evaluator in
+Veyra's mesh worker triangulates parts as CadQuery does for the Python evaluator. Needs `veyra setup gmsh` first.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+
+def home() -> Path:
+    from .extensions import home as veyra_home
+
+    return veyra_home() / "c"
+
+
+def include() -> Path:
+    return home() / "include"
+
+
+def lib() -> Path:
+    return home() / "lib"
+
+
+def flags() -> list:
+    """What g++ is given for the libraries set up here (nothing when none are)."""
+    out = []
+    if include().is_dir():
+        out.append("-I" + include().as_posix())
+    if (include() / "occt").is_dir():
+        out.append("-I" + (include() / "occt").as_posix())
+    if lib().is_dir():
+        out.append("-L" + lib().as_posix())
+    return out
+
+
+def place(src: Path, dst: Path) -> None:
+    """A file put in the folder: linked when it can be (Gmsh's library is about 90 MB), else copied."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        if dst.stat().st_size == src.stat().st_size:
+            return
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def setup_gmsh() -> list:
+    """Gmsh's C API put where Veyra finds it; what was done, line by line. Raises LookupError when pip's Gmsh is
+    not installed."""
+    try:
+        import gmsh  # noqa: PLC0415  (pip install gmsh)
+    except ImportError as e:  # pragma: no cover  (depends on the computer)
+        raise LookupError("Gmsh is not installed: pip install gmsh") from e
+    library = Path(gmsh.libpath)
+    candidates = [library.parent.parent / "include" / "gmshc.h", Path(sys.prefix) / "include" / "gmshc.h",
+                  library.parent / "include" / "gmshc.h"]
+    header = next((c for c in candidates if c.is_file()), None)
+    if header is None:  # pragma: no cover
+        raise LookupError(f"Gmsh's C header (gmshc.h) is not beside its library ({library})")
+    place(header, include() / "gmshc.h")
+    place(library, lib() / library.name)
+    done = [f"gmshc.h -> {include()}", f"{library.name} -> {lib()}"]
+    if sys.platform == "win32":
+        imp = library.parent / "gmsh.dll.lib"
+        if not imp.is_file():  # pragma: no cover
+            raise LookupError(f"Gmsh's import library (gmsh.dll.lib) is not beside {library}")
+        place(imp, lib() / "libgmsh.dll.a")
+        done.append(f"libgmsh.dll.a -> {lib()}")
+    elif library.name != "libgmsh.so":
+        link = lib() / "libgmsh.so"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(library.name)
+        done.append(f"libgmsh.so -> {library.name}")
+    return done
+
+
+def gmsh_ready() -> bool:
+    return (include() / "gmshc.h").is_file() and any(lib().glob("*gmsh*"))
+
+
+# what vy_lapack.h calls, under the names numpy's OpenBLAS gives them (64-bit integers, a scipy_ prefix)
+LAPACK_FUNCTIONS = ("scipy_dgesv_64_", "scipy_cblas_dgemm64_", "scipy_dgeev_64_", "scipy_dgelsd_64_", "scipy_dgesdd_64_",
+                    "scipy_dpbsv_64_")
+
+
+def setup_lapack() -> list:
+    """numpy's OpenBLAS and Veyra's header for it put where Veyra finds them; what was done, line by line. Raises
+    LookupError when numpy's OpenBLAS (or, on Windows, MinGW's dlltool) cannot be found."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        import numpy  # noqa: PLC0415
+    except ImportError as e:  # pragma: no cover  (depends on the computer)
+        raise LookupError("numpy is not installed: pip install numpy") from e
+    root = Path(numpy.__file__).resolve().parent
+    found = sorted([*(root.parent / "numpy.libs").glob("libscipy_openblas64_*"), *(root / ".dylibs").glob("libscipy_openblas64_*")])
+    library = next((f for f in found if f.suffix in (".dll", ".so", ".dylib") or ".so." in f.name), None)
+    if library is None:  # pragma: no cover
+        raise LookupError(f"numpy's OpenBLAS (libscipy_openblas64_...) is not beside numpy ({root})")
+    header = include() / "vy_lapack.h"  # always written afresh: Veyra's own header changes with Veyra
+    header.parent.mkdir(parents=True, exist_ok=True)
+    header.unlink(missing_ok=True)
+    shutil.copy2(Path(__file__).resolve().parent / "runtime" / "vy_lapack.h", header)
+    place(library, lib() / library.name)
+    done = [f"vy_lapack.h -> {include()}", f"{library.name} -> {lib()}"]
+    if sys.platform == "win32":
+        dlltool = shutil.which("dlltool")
+        if dlltool is None:  # pragma: no cover
+            raise LookupError("MinGW's dlltool is not on the PATH (it comes with the g++ Veyra builds with)")
+        definition = lib() / "vylapack.def"
+        definition.write_text(f'LIBRARY "{library.name}"\nEXPORTS\n' + "".join(f + "\n" for f in LAPACK_FUNCTIONS),
+                              encoding="utf-8")
+        made = subprocess.run([dlltool, "-d", str(definition), "-l", str(lib() / "libvylapack.dll.a")], capture_output=True,
+                              text=True)
+        definition.unlink(missing_ok=True)
+        if made.returncode != 0:  # pragma: no cover
+            raise LookupError(f"dlltool could not make the import library: {made.stderr.strip()}")
+        done.append(f"libvylapack.dll.a -> {lib()}")
+    else:
+        link = lib() / ("libvylapack.dylib" if library.suffix == ".dylib" else "libvylapack.so")
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(library.name)
+        done.append(f"{link.name} -> {library.name}")
+    return done
+
+
+def current(header: str) -> bool:
+    """Whether Veyra's own header for a library is placed and is this Veyra's (an older one may lack a function the
+    worker calls; setting the library up again places it afresh)."""
+    placed = include() / header
+    ours = Path(__file__).resolve().parent / "runtime" / header
+    return placed.is_file() and placed.read_bytes() == ours.read_bytes()
+
+
+def lapack_ready() -> bool:
+    return current("vy_lapack.h") and any(lib().glob("libvylapack*"))
+
+
+def _import_library(name: str, library: Path, functions: tuple) -> str:
+    """On Windows, the import library MinGW links against for these functions of a DLL (made by dlltool); elsewhere
+    a link named for Veyra to the library itself. What was made."""
+    import subprocess  # noqa: PLC0415
+
+    if sys.platform == "win32":
+        dlltool = shutil.which("dlltool")
+        if dlltool is None:  # pragma: no cover
+            raise LookupError("MinGW's dlltool is not on the PATH (it comes with the g++ Veyra builds with)")
+        definition = lib() / f"{name}.def"
+        definition.write_text(f'LIBRARY "{library.name}"\nEXPORTS\n' + "".join(f + "\n" for f in functions), encoding="utf-8")
+        made = subprocess.run([dlltool, "-d", str(definition), "-l", str(lib() / f"lib{name}.dll.a")], capture_output=True,
+                              text=True)
+        definition.unlink(missing_ok=True)
+        if made.returncode != 0:  # pragma: no cover
+            raise LookupError(f"dlltool could not make the import library: {made.stderr.strip()}")
+        return f"lib{name}.dll.a -> {lib()}"
+    link = lib() / (f"lib{name}.dylib" if library.suffix == ".dylib" else f"lib{name}.so")
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(library.name)
+    return f"{link.name} -> {library.name}"
+
+
+# what vy_mujoco.h calls
+MUJOCO_FUNCTIONS = ("mj_loadXML", "mj_step", "mj_forward", "mj_deleteModel", "mj_makeData", "mj_deleteData", "mj_name2id",
+                    "mj_id2name", "mj_versionString", "mj_contactForce")
+
+
+def setup_mujoco() -> list:
+    """The MuJoCo the Python package ships, its headers and Veyra's header for it put where Veyra finds them; what
+    was done, line by line. Raises LookupError when the mujoco package (or, on Windows, MinGW's dlltool) cannot be
+    found."""
+    try:
+        import mujoco  # noqa: PLC0415
+    except ImportError as e:  # pragma: no cover  (depends on the computer)
+        raise LookupError("MuJoCo is not installed: pip install mujoco") from e
+    root = Path(mujoco.__file__).resolve().parent
+    found = sorted([*root.glob("mujoco.dll"), *root.glob("libmujoco.so*"), *root.glob("libmujoco*.dylib")])
+    library = next(iter(found), None)
+    if library is None or not (root / "include" / "mujoco" / "mujoco.h").is_file():  # pragma: no cover
+        raise LookupError(f"the mujoco package has no library and headers beside it ({root})")
+    headers = include() / "mujoco"
+    headers.mkdir(parents=True, exist_ok=True)
+    for h in (root / "include" / "mujoco").glob("*.h"):
+        place(h, headers / h.name)
+    header = include() / "vy_mujoco.h"  # always written afresh: Veyra's own header changes with Veyra
+    header.unlink(missing_ok=True)
+    shutil.copy2(Path(__file__).resolve().parent / "runtime" / "vy_mujoco.h", header)
+    place(library, lib() / library.name)
+    return [f"mujoco/*.h -> {include()}", f"vy_mujoco.h -> {include()}", f"{library.name} -> {lib()}",
+            _import_library("vymujoco", lib() / library.name, MUJOCO_FUNCTIONS)]
+
+
+def mujoco_ready() -> bool:
+    return current("vy_mujoco.h") and any(lib().glob("libvymujoco*"))
+
+
+def occt_version() -> str:
+    """The version of the Open CASCADE inside pip's Gmsh, as Gmsh reports it (e.g. 7.8.1)."""
+    import re  # noqa: PLC0415
+
+    try:
+        import gmsh  # noqa: PLC0415
+    except ImportError as e:  # pragma: no cover
+        raise LookupError("Gmsh is not installed: pip install gmsh") from e
+    started = not gmsh.isInitialized()
+    if started:
+        gmsh.initialize(readConfigFiles=False, interruptible=False)
+    try:
+        info = gmsh.option.getString("General.BuildInfo")
+    finally:
+        if started:
+            gmsh.finalize()
+    found = re.search(r"OCC version: (\d+)\.(\d+)\.(\d+)", info)
+    if found is None:  # pragma: no cover
+        raise LookupError("this Gmsh was built without Open CASCADE")
+    return ".".join(found.groups())
+
+
+def setup_occt() -> list:
+    """The headers of the Open CASCADE inside Gmsh's library (downloaded once, for the version Gmsh reports) and
+    Veyra's header for it put where Veyra finds them; what was done, line by line. Raises LookupError when Gmsh is
+    not set up or the headers cannot be downloaded."""
+    import tarfile  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    if not gmsh_ready():
+        raise LookupError("set up Gmsh first: veyra setup gmsh")
+    version = occt_version()
+    folder = include() / "occt"
+    stamp = folder / "VERSION"
+    done = []
+    if not (stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == version):
+        url = f"https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V{version.replace('.', '_')}.tar.gz"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        with tempfile.TemporaryDirectory() as work:
+            archive = Path(work) / "occt.tar.gz"
+            try:
+                urllib.request.urlretrieve(url, archive)
+            except OSError as e:  # pragma: no cover  (no network)
+                raise LookupError(f"could not download Open CASCADE {version}'s headers ({url}): {e}") from e
+            with tarfile.open(archive) as tar:
+                for member in tar:
+                    name = Path(member.name)
+                    if member.isfile() and "src" in name.parts and name.suffix in (".hxx", ".lxx", ".gxx", ".pxx"):
+                        source = tar.extractfile(member)
+                        (folder / name.name).write_bytes(source.read())
+        stamp.write_text(version + "\n", encoding="utf-8")
+        done.append(f"Open CASCADE {version}'s headers -> {folder}")
+    header = include() / "vy_occt.h"  # always written afresh: Veyra's own header changes with Veyra
+    header.unlink(missing_ok=True)
+    shutil.copy2(Path(__file__).resolve().parent / "runtime" / "vy_occt.h", header)
+    return done + [f"vy_occt.h -> {include()}"]
+
+
+def occt_ready() -> bool:
+    return current("vy_occt.h") and (include() / "occt" / "Standard_Version.hxx").is_file() and gmsh_ready()
+
+
+LIBRARIES = {"gmsh": setup_gmsh, "lapack": setup_lapack, "mujoco": setup_mujoco, "occt": setup_occt}

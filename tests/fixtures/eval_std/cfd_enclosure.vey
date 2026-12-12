@@ -1,0 +1,15 @@
+// Airflow through an enclosure: the pressure drop and system resistance, empty and with components in the way
+module t {
+export @test module air {
+    import std.cfd as cfd;
+    export const fan_box = cfd.enclosure(size: [100 mm, 60 mm, 40 mm], flow: 1.5 [L/s], mesh: 5 mm, iterations: 200);
+    export const chip = cfd.block(center: [50 mm, 30 mm, 10 mm], size: [20 mm, 20 mm, 8 mm]);
+    export const crowded = cfd.enclosure(size: [100 mm, 60 mm, 40 mm], flow: 1.5 [L/s], mesh: 5 mm, iterations: 200,
+        blocks: [chip, cfd.block(center: [75 mm, 20 mm, 25 mm], size: [10 mm, 30 mm, 20 mm])]);
+    export const slow = cfd.enclosure(size: [80 mm, 40 mm, 20 mm], flow: 0.2 [L/s], mesh: 4 mm, iterations: 100);
+    export const drop = crowded.pressure_drop;
+    export const k = crowded.resistance;
+    export const re = slow.reynolds;
+    export const settled = crowded.converged;
+}
+}

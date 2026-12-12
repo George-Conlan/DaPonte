@@ -1,0 +1,7 @@
+module t {
+    import std.aircraft as ac;
+    const w = ac.surface(name: "w", airfoil: ac.naca("0012"), span: 10 m, root_chord: 1.5 m, tip_chord: 1.5 m, at: [0 m, 0 m, 0 m], panels: 6, chordwise: 1);
+    const p = ac.aircraft(name: "p", surfaces: [w], mass: 900 kg, cg: [0.3 m, 0 m, 0 m]);
+    const pr = ac.propeller(name: "tiny", diameter: 0.3 m, blades: 2, pitch: 0.2 m, chord_root: 30 mm, chord_tip: 15 mm);
+    export const pm = ac.prop_match(p, pr, speed: 55 [m/s]);
+}

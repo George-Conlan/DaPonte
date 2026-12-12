@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const s = cad.on_face(cad.circle(2 mm), cad.box(size: [10 mm, 10 mm, 10 mm]), face: "top");
+} }

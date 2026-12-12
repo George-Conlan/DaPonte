@@ -1,0 +1,9 @@
+module t {
+export @electrical module m {
+    import std.schematic as sch;
+    export const b = sch.schematic(name: "tb", parts: [
+        sch.part("J1", "Connector_Generic:Conn_01x02", footprint: "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical"),
+        sch.part("R1", "Device:R", footprint: "Resistor_SMD:R_0805_2012Metric", value: "10k")],
+        nets: [sch.net("A", ["J1.1", "R1.1"]), sch.net("A", ["J1.2", "R1.2"])]);
+}
+}

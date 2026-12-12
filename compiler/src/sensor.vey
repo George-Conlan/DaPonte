@@ -1,0 +1,186 @@
+/// std.sensor worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_sensor.py works it out:
+/// sensors with a range, clock, rate, latency and calibration; recordings read from a CSV (`t_s` and one column, a
+/// blank, nan or "missing" cell a missing reading); the newest reading available at a time as a Measurement, or the
+/// state that stops it (dropout, stale, saturated); and a recording's health against its nominal rate.
+module sensor {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.spatial as spatial;
+    import self.units as units;
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn hidden(v: val.Value, k: Text) -> Scalar = val.q_of(val.member_of(v, k)).n;
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    fn name_of(v: val.Value) -> Text = val.text_value(val.member_of(v, "@name"));
+
+    // ---------------------------------------------------------------- sensors
+
+    export fn define(a: Map<Text, val.Value>) -> mech.Out {
+        const range = val.items_of(mech.arg(a, "range"));
+        const lo = if len(range) == 2 { val.q_of(range[0]) } else { val.zero_q };
+        const hi = if len(range) == 2 { val.q_of(range[1]) } else { val.zero_q };
+        const rate = mech.q_arg(a, "rate", val.zero_q).n;
+        const lat = mech.q_arg(a, "latency", val.zero_q).n;
+        const name = mech.text_arg(a, "name", "");
+        const cal = mech.text_arg(a, "calibration", "");
+        const sigma = if mech.given(a, "sigma") { [mech.arg(a, "sigma")] } else { [] };
+        return if lo.n >= hi.n || rate <= 0.0 { mech.fail("SENSOR_INVALID", "a sensor needs range low < high and a positive rate") }
+            else if lat < 0.0 { mech.fail("SENSOR_INVALID", "latency cannot be negative") }
+            else {
+                mech.gave(val.thing("Sensor", "Sensor(" + name + ": " + val.fmt_quantity(lo, true) + " to " + val.fmt_quantity(hi, true) + ", " + val.g_text(rate) + " Hz, latency "
+                                    + val.g_text(lat * 1000.0) + " ms, calibration " + cal + ")",
+                                    put(put(put(put(put(put(put(put(val.no_values, "@name", words(name)), "@lo", val.number(lo)), "@hi", val.number(hi)), "@rate", num(rate)),
+                                                    "@latency", num(lat)), "@sigma", val.Value.opt(present: len(sigma) > 0, inner: sigma)), "@calibration", words(cal)),
+                                        "@clock", mech.arg(a, "clock"))))
+            };
+    }
+
+    // ---------------------------------------------------------------- recordings
+
+    fn trimmed(t: Text) -> Text = val.text_value(words(trim(t)));
+
+    /// sensor.recording: the CSV's text (as read), the file's name. Missing readings are kept as flags.
+    export fn recording(a: Map<Text, val.Value>, content: Text, fname: Text) -> mech.Out {
+        const column = mech.text_arg(a, "column", "");
+        const lines = split(content, "\n");
+        var header: Array<Text> = [];
+        var times: Array<Scalar> = [];
+        var values: Array<Scalar> = [];
+        var present: Array<Bool> = [];
+        var code = "";
+        var message = "";
+        var ti = 0;
+        var vi = 0;
+        for k in 0..len(lines) {
+            const line = if ends_with(lines[k], char(13)) { slice(lines[k], 0, len(lines[k]) - 1) } else { lines[k] };
+            if code == "" && trim(line) != "" && !starts_with(line, "#") {
+                const cells = [trim(c) for c in split(line, ",")];
+                if len(header) == 0 {
+                    header = cells;
+                    const missing = [c for c in ["t_s", column] if !any([h == c for h in cells])];
+                    if len(missing) > 0 { code = "REPLAY_STREAM_MISSING"; message = fname + " has no column(s) " + join(missing, ", "); }
+                    for j in 0..len(cells) {
+                        if cells[j] == "t_s" && !any([cells[i] == "t_s" for i in 0..j]) { ti = j; }
+                        if cells[j] == column && !any([cells[i] == column for i in 0..j]) { vi = j; }
+                    }
+                } else {
+                    const t = if ti < len(cells) { parse_number(cells[ti]) } else { none };
+                    const read = match t { some(_) => true, none => false };
+                    const x = match t { some(v) => v, none => 0.0 };
+                    if !read { code = "REPLAY_INVALID"; message = fname + " line " + text(k + 1) + ": time is not a number"; }
+                    else if len(times) > 0 && x <= times[len(times) - 1] {
+                        code = "REPLAY_INVALID";
+                        message = fname + " line " + text(k + 1) + ": time " + val.g_text(x) + " s does not increase";
+                    } else {
+                        const cell = if vi < len(cells) { cells[vi] } else { "" };
+                        const gap = cell == "" || cell == "nan" || cell == "NaN" || cell == "missing";
+                        times = times + [x];
+                        values = values + [if gap { 0.0 } else { match parse_number(cell) { some(v) => v, none => 0.0 } }];
+                        present = present + [!gap];
+                    }
+                }
+            }
+        }
+        const s = mech.arg(a, "sensor");
+        return if code != "" { mech.fail(code, message) }
+            else {
+                mech.gave(val.thing("SensorStream", "SensorStream(" + name_of(s) + " from " + fname + ": " + text(len(times)) + " samples)",
+                                    put(put(put(put(put(val.no_values, "@sensor", s), "@times", val.Value.seq(items: [num(x) for x in times])),
+                                                "@values", val.Value.seq(items: [num(x) for x in values])), "@present", val.Value.seq(items: [val.Value.flag(b: p) for p in present])),
+                                        "@source", words(fname))))
+            };
+    }
+
+    fn times_of(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(val.member_of(v, "@times"))];
+
+    fn values_of(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(val.member_of(v, "@values"))];
+
+    fn present_of(v: val.Value) -> Array<Bool> = [val.bool_of(x) for x in val.items_of(val.member_of(v, "@present"))];
+
+    fn saturated(s: val.Value, v: Scalar) -> Bool {
+        const lo = hidden(s, "@lo");
+        const hi = hidden(s, "@hi");
+        const span = hi - lo;
+        return v <= lo + 1.0e-9 * abs(span) || v >= hi - 1.0e-9 * abs(span);
+    }
+
+    // ---------------------------------------------------------------- readings
+
+    fn sigma_of(v: val.Value) -> Array<val.Value> = match v { val.Value.opt(inner) => inner, _ => [] };
+
+    fn refused(reason: Text) -> mech.Out = mech.gave(val.Value.res(ok: false, inner: words(reason)));
+
+    export fn at(a: Map<Text, val.Value>) -> mech.Out {
+        const stream = mech.arg(a, "stream");
+        const s = val.member_of(stream, "@sensor");
+        const times = times_of(stream);
+        const values = values_of(stream);
+        const present = present_of(stream);
+        const t = val.q_of(val.member_of(mech.arg(a, "t"), "time")).n;
+        const max_age = mech.q_arg(a, "max_age", val.zero_q).n;
+        const lat = hidden(s, "@latency");
+        const name = name_of(s);
+        var usable = 0;
+        for k in 0..len(times) { if times[k] <= t - lat { usable = k + 1; } }
+        for k in 0..len(times) { if usable > 0 && !present[usable - 1] { usable = usable - 1; } }
+        const ts = if usable > 0 { times[usable - 1] } else { 0.0 };
+        const v = if usable > 0 { values[usable - 1] } else { 0.0 };
+        const age = t - ts;
+        const lo = val.q_of(val.member_of(s, "@lo"));
+        const clock = val.member_of(s, "@clock");
+        const cq = mech.frame_q(clock);
+        const cn = mech.frame_name(clock);
+        const sigma = sigma_of(val.member_of(s, "@sigma"));
+        return if usable == 0 {
+                refused("dropout: no reading from " + name + " is available at " + val.g_text(t) + " s" + (if lat != 0.0 { " (its latency is " + val.g_text(lat * 1000.0) + " ms)" } else { "" })) }
+            else if age > max_age + 1.0e-12 {
+                refused("stale: the newest reading from " + name + " was taken at " + val.g_text(ts) + " s, " + val.g_sig(age * 1000.0, 4) + " ms before " + val.g_text(t)
+                        + " s, older than max_age " + val.g_text(max_age * 1000.0) + " ms") }
+            else if saturated(s, v) { refused("saturated: " + name + " read " + val.g_text(v) + " at " + val.g_text(ts) + " s, the edge of its range, so the true value is unknown") }
+            else {
+                mech.gave(val.Value.res(ok: true, inner: spatial.measurement_value(val.number(val.Q(val.scalar(v), dim: lo.dim, kind: lo.kind, unit: lo.unit)),
+                                                                                  spatial.time_value(cq, cn, val.Q(val.scalar(ts), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("s"))), name,
+                                                                                  val.text_value(val.member_of(s, "@calibration")), sigma, [])))
+            };
+    }
+
+    export fn health(a: Map<Text, val.Value>) -> mech.Out {
+        const stream = mech.arg(a, "stream");
+        const s = val.member_of(stream, "@sensor");
+        const times = times_of(stream);
+        const values = values_of(stream);
+        const present = present_of(stream);
+        const name = name_of(s);
+        const source = val.text_value(val.member_of(stream, "@source"));
+        const rate = hidden(s, "@rate");
+        const n = len(times);
+        return if n < 2 { verdict("unknown", name + ": " + text(n) + " sample(s) in " + source + ", too few to judge its rate") }
+            else { judged(s, times, values, present, name, source, rate) };
+    }
+
+    fn judged(s: val.Value, times: Array<Scalar>, values: Array<Scalar>, present: Array<Bool>, name: Text, source: Text, rate: Scalar) -> mech.Out {
+        const n = len(times);
+        const span = times[n - 1] - times[0];
+        const observed = (0.0 + n - 1) / span;
+        const gaps = [k for k in 0..n - 1 if times[k + 1] - times[k] > 2.0 / rate];
+        var longest = 0.0;
+        for k in gaps { longest = max(longest, times[k + 1] - times[k]); }
+        const missing = len([p for p in present if !p]);
+        const sat = len([k for k in 0..n if present[k] && saturated(s, values[k])]);
+        const lines = [text(n) + " samples over " + val.g_text(span) + " s: " + val.g_sig(observed, 4) + " Hz observed, " + val.g_text(rate) + " Hz nominal"]
+            + (if len(gaps) > 0 { [text(len(gaps)) + " dropout(s), longest " + val.g_sig(longest * 1000.0, 4) + " ms (first at " + val.g_text(times[gaps[0]]) + " s)"] } else { [] })
+            + (if missing > 0 { [text(missing) + " sample(s) recorded as missing"] } else { [] })
+            + (if sat > 0 { [text(sat) + " saturated sample(s)"] } else { [] });
+        const bad = len(gaps) > 0 || abs(observed - rate) > 0.1 * rate;
+        return verdict(if bad { "fail" } else if missing > 0 || sat > 0 { "unknown" } else { "pass" }, name + " (" + source + "): " + join(lines, "; "));
+    }
+
+    export fn call(name: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if name == "define" { define(a) } else if name == "at" { at(a) } else if name == "health" { health(a) }
+        else { mech.fail("NOT_EVALUATED", "sensor." + name + " is not worked out by the evaluator in Veyra yet") };
+}

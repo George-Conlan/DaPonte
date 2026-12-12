@@ -1,0 +1,204 @@
+/// Quaternions, named Euler conventions, wrenches and twists (spec 6.4-6.5), and clocks, timestamps, clock
+/// mappings and measurements (spec 6.6), worked out by the evaluator in Veyra (roadmap item 178k) as
+/// src/veyra/spatial.py and timing.py work them: every operation on quantities, so tolerances flow through.
+module spatial {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const unit_tolerance = 1e-6;
+    const zero_norm = 1e-9;
+
+    fn one() -> val.Q = val.scalar(1.0);
+    fn two() -> val.Q = val.scalar(2.0);
+    fn nums(qs: Array<val.Q>) -> val.Value = val.Value.seq(items: [val.number(q) for q in qs]);
+    fn qs_of(v: val.Value) -> Array<val.Q> = [val.q_of(x) for x in val.items_of(v)];
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    export fn is_a(v: val.Value, cls: Text) -> Bool = match v { val.Value.thing(cls: c) => c == cls, _ => false };
+
+    // ---------------------------------------------------------------- quaternions
+
+    fn quat_value(c: Array<val.Q>) -> val.Value =
+        val.Value.thing(cls: "Quaternion", shown: "Quaternion[w, x, y, z](" + join([val.fmt_num(q.n, 6) for q in c], ", ") + ")",
+                        names: ["w", "x", "y", "z"], fields: [val.number(q) for q in c]);
+
+    fn quat_of(v: val.Value) -> Array<val.Q> = [val.q_of(val.member_of(v, k)) for k in ["w", "x", "y", "z"]];
+
+    /// The square root of a sum of squares, or why there is none (a tolerance on a zero).
+    fn root(ss: val.Q) -> mech.Out =
+        if ss.n < 0.0 { mech.fail("NUMERIC_NONFINITE", "sqrt of a negative value") }
+        else if ss.n == 0.0 && len(ss.c) > 0 { mech.fail("TOLERANCE_PROPAGATION_UNSUPPORTED", "sqrt() is not differentiable at 0") }
+        else { mech.gave(val.number(val.sqrt_q(ss))) };
+
+    export fn quaternion(c: Array<val.Q>, normalize: Bool) -> mech.Out {
+        const r = root(val.q_sum([val.qmul(x, x) for x in c]));
+        const norm = val.q_of(r.v);
+        return if r.code != "" { r }
+            else if norm.n < zero_norm { mech.fail("QUATERNION_INVALID", "this quaternion's norm is " + val.g_sig(norm.n, 3) + ": too close to zero to be a rotation" + mech.note_mark + "norms below " + val.g_text(zero_norm) + " are always rejected (spec 6.4)") }
+            else if abs(norm.n - 1.0) > unit_tolerance && !normalize { mech.fail("QUATERNION_NOT_UNIT", "this quaternion's norm is " + val.g_sig(norm.n, 9) + ", not 1" + mech.note_mark + "a rotation quaternion must have norm 1 within " + val.g_text(unit_tolerance) + mech.help_mark + "fix the components, or write normalize: true to scale it to length 1") }
+            else { mech.gave(quat_value(if normalize { [val.qdiv(x, norm) for x in c] } else { c })) };
+    }
+
+    fn t2(a: val.Q, b: val.Q) -> val.Q = val.qmul(two(), val.qmul(a, b));
+
+    /// The rotation matrix of a unit quaternion, row by row.
+    export fn quat_to_rot(v: val.Value) -> Array<val.Q> {
+        const q = quat_of(v);
+        const w = q[0];
+        const x = q[1];
+        const y = q[2];
+        const z = q[3];
+        return [val.qsub(one(), val.qadd(t2(y, y), t2(z, z))), val.qsub(t2(x, y), t2(z, w)), val.qadd(t2(x, z), t2(y, w)),
+                val.qadd(t2(x, y), t2(z, w)), val.qsub(one(), val.qadd(t2(x, x), t2(z, z))), val.qsub(t2(y, z), t2(x, w)),
+                val.qsub(t2(x, z), t2(y, w)), val.qadd(t2(y, z), t2(x, w)), val.qsub(one(), val.qadd(t2(x, x), t2(y, y)))];
+    }
+
+    /// Shepperd's method: the largest of w, x, y, z is divided by, for accuracy; the result has w >= 0.
+    export fn rot_to_quat(m: Array<val.Q>) -> mech.Out {
+        const tr = val.qadd(val.qadd(m[0], m[4]), m[8]);
+        const cands = [tr.n, m[0].n, m[4].n, m[8].n];
+        var k = 0;
+        for j in 1..4 { if cands[j] > cands[k] { k = j; } }
+        const i = if k == 0 { 0 } else { k - 1 };
+        const j = (i + 1) % 3;
+        const kk = (i + 2) % 3;
+        const r = if k == 0 { root(val.qadd(tr, one())) } else { root(val.qadd(val.qsub(m[4 * i], val.qadd(m[4 * j], m[4 * kk])), one())) };
+        const s = val.qmul(val.q_of(r.v), two());
+        const quarter = val.qmul(s, val.scalar(0.25));
+        const c = if k == 0 { [quarter, val.qdiv(val.qsub(m[7], m[5]), s), val.qdiv(val.qsub(m[2], m[6]), s), val.qdiv(val.qsub(m[3], m[1]), s)] }
+            else { part_quat(m, s, quarter, i, j, kk) };
+        return if r.code != "" { r } else { mech.gave(quat_value(if c[0].n < 0.0 { [val.qneg(x) for x in c] } else { c })) };
+    }
+
+    fn part_quat(m: Array<val.Q>, s: val.Q, quarter: val.Q, i: Int, j: Int, kk: Int) -> Array<val.Q> {
+        const vj = val.qdiv(val.qadd(m[3 * j + i], m[3 * i + j]), s);
+        const vk = val.qdiv(val.qadd(m[3 * kk + i], m[3 * i + kk]), s);
+        const w = val.qdiv(val.qsub(m[3 * kk + j], m[3 * j + kk]), s);
+        const v = [if i == 0 { quarter } else if j == 0 { vj } else { vk }, if i == 1 { quarter } else if j == 1 { vj } else { vk },
+                   if i == 2 { quarter } else if j == 2 { vj } else { vk }];
+        return [w] + v;
+    }
+
+    /// A rotation by a named convention, "zyx-intrinsic": about z, then the new y, then the newer x; "-extrinsic"
+    /// turns about the fixed axes in that order.
+    export fn euler(convention: Text, angles: Array<val.Q>) -> mech.Out {
+        const intrinsic = ends_with(convention, "intrinsic");
+        const mats0 = [val.rot_axis(slice(convention, k, k + 1), angles[k]) for k in 0..3 if k < len(angles)];
+        const mats = if intrinsic || len(mats0) < 3 { mats0 } else { [mats0[2], mats0[1], mats0[0]] };
+        return if len(angles) != 3 { mech.fail("EULER_CONVENTION_INVALID", "an Euler rotation takes 3 angles, found " + text(len(angles))) }
+            else { mech.gave(val.Value.rot(m: val.rot_compose(mats[2], val.rot_compose(mats[1], mats[0])))) };
+    }
+
+    // ---------------------------------------------------------------- wrenches and twists
+
+    fn names_of(kind: Text) -> Array<Text> = if kind == "Wrench" { ["moment", "force"] } else { ["angular", "linear"] };
+
+    fn spatial_value(kind: Text, frame: Text, fname: Text, angular: Array<val.Q>, linear: Array<val.Q>, about: val.Value) -> val.Value {
+        const ns = names_of(kind);
+        const comps = "[" + join([val.fmt_quantity(c, false) for c in angular], ", ") + "]";
+        const comps2 = "[" + join([val.fmt_quantity(c, false) for c in linear], ", ") + "]";
+        const at = join([val.fmt_quantity(c, false) for c in val.vec_of(about)], ", ");
+        return val.Value.thing(cls: kind, shown: kind + "<" + fname + ">(" + ns[0] + " " + comps + ", " + ns[1] + " " + comps2 + ", about (" + at + "))",
+                               names: [ns[0], ns[1], "about", "@frame", "@fname"],
+                               fields: [nums(angular), nums(linear), about, words(frame), words(fname)]);
+    }
+
+    fn kind_of(v: val.Value) -> Text = match v { val.Value.thing(cls) => cls, _ => "" };
+    fn angular_of(v: val.Value) -> Array<val.Q> = qs_of(val.member_of(v, names_of(kind_of(v))[0]));
+    fn linear_of(v: val.Value) -> Array<val.Q> = qs_of(val.member_of(v, names_of(kind_of(v))[1]));
+
+    /// wrench(force:, moment:, about:) or twist(angular:, linear:, about:): about a point of a frame.
+    export fn spatial(n: Text, b: Map<Text, val.Value>) -> mech.Out {
+        const kind = if n == "wrench" { "Wrench" } else { "Twist" };
+        const ns = names_of(kind);
+        const ang = qs_of(mech.arg(b, ns[0]));
+        const lin = qs_of(mech.arg(b, ns[1]));
+        const about = mech.arg(b, "about");
+        const frame = match about { val.Value.vec(frame) => frame, _ => "" };
+        const fname = match about { val.Value.vec(fname) => fname, _ => "" };
+        return if len(ang) != 3 { mech.fail("TYPE_MISMATCH", n + "(): '" + ns[0] + "' needs exactly 3 values (x, y, z)") }
+            else if len(lin) != 3 { mech.fail("TYPE_MISMATCH", n + "(): '" + ns[1] + "' needs exactly 3 values (x, y, z)") }
+            else { mech.gave(spatial_value(kind, frame, fname, ang, lin, about)) };
+    }
+
+    fn cross(a: Array<val.Q>, b: Array<val.Q>) -> Array<val.Q> =
+        [val.qsub(val.qmul(a[1], b[2]), val.qmul(a[2], b[1])), val.qsub(val.qmul(a[2], b[0]), val.qmul(a[0], b[2])),
+         val.qsub(val.qmul(a[0], b[1]), val.qmul(a[1], b[0]))];
+
+    /// The same wrench or twist about another point of its frame: M' = M + (p_old - p_new) x F; v' = v + w x (p_new - p_old).
+    export fn moved_to(s: val.Value, p: val.Value) -> val.Value {
+        const kind = kind_of(s);
+        const old = val.vec_of(val.member_of(s, "about"));
+        const now = val.vec_of(p);
+        const ang = angular_of(s);
+        const lin = linear_of(s);
+        return if kind == "Wrench" {
+                spatial_value(kind, text_of(s, "@frame"), text_of(s, "@fname"), [val.qadd(ang[k], cross([val.qsub(old[j], now[j]) for j in 0..3], lin)[k]) for k in 0..3], lin, p) }
+            else { spatial_value(kind, text_of(s, "@frame"), text_of(s, "@fname"), ang, [val.qadd(lin[k], cross(ang, [val.qsub(now[j], old[j]) for j in 0..3])[k]) for k in 0..3], p) };
+    }
+
+    fn text_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    /// Two wrenches (or twists) added: only about the same point.
+    export fn added(a: val.Value, b: val.Value) -> mech.Out {
+        const pa = val.vec_of(val.member_of(a, "about"));
+        const pb = val.vec_of(val.member_of(b, "about"));
+        var gap = 0.0;
+        for k in 0..3 { if abs(pa[k].n - pb[k].n) > gap { gap = abs(pa[k].n - pb[k].n); } }
+        const kind = kind_of(a);
+        return if gap > 1e-12 { mech.fail("REFERENCE_POINT_MISMATCH", (if kind == "Wrench" { "these wrenches" } else { "these twists" })
+                                         + " are taken about different points (" + val.g_sig(gap * 1000.0, 4) + " mm apart)" + mech.note_mark + (if kind == "Wrench" { "adding them as numbers would give a wrong moment" } else { "adding them as numbers would give a wrong velocity" }) + mech.help_mark + "move one first, e.g. b.moved_to(a.about) (spec 6.5)") }
+            else { mech.gave(spatial_value(kind, text_of(a, "@frame"), text_of(a, "@fname"), [val.qadd(angular_of(a)[k], angular_of(b)[k]) for k in 0..3],
+                                           [val.qadd(linear_of(a)[k], linear_of(b)[k]) for k in 0..3], val.member_of(a, "about"))) };
+    }
+
+    /// A wrench or twist expressed in another frame by a transform's rotation, about the transformed point.
+    export fn transformed(r: Array<val.Q>, s: val.Value, dst: Text, dst_name: Text, about: val.Value) -> val.Value =
+        spatial_value(kind_of(s), dst, dst_name, val.rot_apply(r, angular_of(s)), val.rot_apply(r, linear_of(s)), about);
+
+    // ---------------------------------------------------------------- clocks and measurements
+
+    export fn time_value(clock: Text, cname: Text, t: val.Q) -> val.Value =
+        val.Value.thing(cls: "Timestamp", shown: "Timestamp<" + cname + ">(" + val.fmt_quantity(t, true) + ")", names: ["time", "@clock", "@cname"],
+                        fields: [val.number(t), words(clock), words(cname)]);
+
+    fn t_of(v: val.Value) -> val.Q = val.q_of(val.member_of(v, "time"));
+
+    export fn clock_map_value(src: Text, sname: Text, dst: Text, dname: Text, offset: val.Q, drift: val.Q) -> val.Value =
+        val.Value.thing(cls: "ClockMap", shown: "ClockMap<" + sname + ", " + dname + ">(offset " + val.fmt_quantity(offset, true) + ", drift " + val.fmt_num(drift.n, 4) + ")",
+                        names: ["@src", "@sname", "@dst", "@dname", "@offset", "@drift"],
+                        fields: [words(src), words(sname), words(dst), words(dname), val.number(offset), val.number(drift)]);
+
+    export fn measurement_value(value: val.Value, at: val.Value, sensor: Text, calibration: Text, sigma: Array<val.Value>, bound: Array<val.Value>) -> val.Value {
+        const unc = if len(sigma) > 0 { "σ " + val.fmt_quantity(val.q_of(sigma[0]), true) } else if len(bound) > 0 { "± " + val.fmt_quantity(val.q_of(bound[0]), true) + " (bound)" } else { "± None (bound)" };
+        return val.Value.thing(cls: "Measurement", shown: "Measurement(" + val.fmt_value(value) + ", " + unc + ", at " + val.fmt_value(at) + ", sensor " + val.py_repr(sensor)
+                                                          + ", calibration " + val.py_repr(calibration) + ")",
+                               names: ["value", "at", "sensor", "calibration", "sigma", "bound"],
+                               fields: [value, at, words(sensor), words(calibration), val.Value.opt(present: len(sigma) > 0, inner: sigma),
+                                        val.Value.opt(present: len(bound) > 0, inner: bound)]);
+    }
+
+    /// Timestamp arithmetic: the checker has already fixed which combinations are allowed.
+    export fn time_binary(op: Text, a: val.Value, b: val.Value) -> val.Value =
+        if is_a(a, "Timestamp") && is_a(b, "Timestamp") {
+            if op == "-" { val.number(val.qsub(t_of(a), t_of(b))) }
+            else { val.Value.flag(b: if op == "<" { t_of(a).n < t_of(b).n } else if op == "<=" { t_of(a).n <= t_of(b).n } else if op == ">" { t_of(a).n > t_of(b).n }
+                                     else if op == ">=" { t_of(a).n >= t_of(b).n } else if op == "==" { t_of(a).n == t_of(b).n } else { t_of(a).n != t_of(b).n }) } }
+        else if is_a(a, "Timestamp") { time_value(text_of(a, "@clock"), text_of(a, "@cname"), if op == "+" { val.qadd(t_of(a), val.q_of(b)) } else { val.qsub(t_of(a), val.q_of(b)) }) }
+        else { time_value(text_of(b, "@clock"), text_of(b, "@cname"), val.qadd(val.q_of(a), t_of(b))) };
+
+    /// t_dst = t_src * (1 + drift) + offset.
+    export fn clock_apply(m: val.Value, ts: val.Value) -> val.Value =
+        time_value(text_of(m, "@dst"), text_of(m, "@dname"), val.qadd(val.qmul(t_of(ts), val.qadd(one(), val.q_of(val.member_of(m, "@drift")))), val.q_of(val.member_of(m, "@offset"))));
+
+    /// t_src = (t_dst - offset) / (1 + drift) = t_dst * (1 + d') + o'.
+    export fn clock_inverse(m: val.Value) -> mech.Out {
+        const offset = val.q_of(val.member_of(m, "@offset"));
+        const k = val.qadd(one(), val.q_of(val.member_of(m, "@drift")));
+        const inv = val.qdiv(one(), k);
+        return if k.n == 0.0 { mech.fail("NUMERIC_DIVISION_BY_ZERO", "division by zero" + mech.note_mark + "the divisor evaluated to exactly zero") }
+            else { mech.gave(clock_map_value(text_of(m, "@dst"), text_of(m, "@dname"), text_of(m, "@src"), text_of(m, "@sname"),
+                                             val.qsub(val.Q(val.scalar(0.0), dim: offset.dim), val.qmul(offset, inv)), val.qsub(inv, one()))) };
+    }
+}

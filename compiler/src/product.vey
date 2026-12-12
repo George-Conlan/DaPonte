@@ -1,0 +1,159 @@
+/// std.product worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_product.py works it out:
+/// vessels (bodies of revolution: an outer radius against height, a wall and a base), what they hold to the rim
+/// (the inner profile's frustums, exactly), and their CAD part (the wall's section revolved by the CAD worker).
+/// Mold checks and drop estimates are not worked out here yet.
+module product {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.cad as cad;
+    import self.nav as nav;
+
+    const pi = 3.141592653589793;
+
+    record Vessel { name: Text; rs: Array<Scalar>; zs: Array<Scalar>; wall: Scalar; base: Scalar; }
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn nums(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    /// The inner profile: the wall in from the outside, and the base up from the bottom.
+    fn inner_r(v: Vessel) -> Array<Scalar> = [max(r - v.wall, 0.0) for r in v.rs];
+
+    fn inner_z(v: Vessel) -> Array<Scalar> = [max(z, v.base) for z in v.zs];
+
+    fn capacity(v: Vessel) -> Scalar {
+        const rs = inner_r(v);
+        const zs = inner_z(v);
+        var total = 0.0;
+        for k in 0..len(rs) - 1 {
+            const h = zs[k + 1] - zs[k];
+            if h > 0.0 { total = total + pi * h / 3.0 * (rs[k] * rs[k] + rs[k] * rs[k + 1] + rs[k + 1] * rs[k + 1]); }
+        }
+        return total;
+    }
+
+    fn widest(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x > m { m = x; } }
+        return m;
+    }
+
+    fn report(v: Vessel) -> Text =
+        v.name + ": holds " + val.g_sig(capacity(v) * 1.0e6, 4) + " mL to the rim, " + val.g_sig(v.zs[len(v.zs) - 1] * 1000.0, 4) + " mm tall, widest "
+        + val.g_sig(widest(v.rs) * 2000.0, 4) + " mm, wall " + val.g_text(v.wall * 1000.0) + " mm, base " + val.g_text(v.base * 1000.0)
+        + " mm; body of revolution, capacity integrated exactly over the inner profile";
+
+    fn vessel_value(v: Vessel) -> val.Value =
+        val.Value.thing(cls: "Vessel", shown: "Vessel(" + report(v) + ")", names: ["capacity", "report", "@name", "@rs", "@zs", "@wall", "@base"],
+                        fields: [val.number(val.Q(val.scalar(capacity(v)), dim: val.dm(3, 0, 0, 0, 0), unit: units.parse("mL"))), words(report(v)), words(v.name),
+                                 val.Value.seq(items: [num(r) for r in v.rs]), val.Value.seq(items: [num(z) for z in v.zs]), num(v.wall), num(v.base)]);
+
+    fn vessel_of(x: val.Value) -> Vessel =
+        Vessel(name: val.text_value(val.member_of(x, "@name")), rs: nums(val.member_of(x, "@rs")), zs: nums(val.member_of(x, "@zs")),
+               wall: val.q_of(val.member_of(x, "@wall")).n, base: val.q_of(val.member_of(x, "@base")).n);
+
+    fn invalid(why: Text) -> mech.Out = mech.fail("PRODUCT_INVALID", why);
+
+    fn vessel(a: Map<Text, val.Value>) -> mech.Out {
+        const rs = nums(mech.arg(a, "radii"));
+        const zs = nums(mech.arg(a, "heights"));
+        const w = val.q_of(mech.arg(a, "wall")).n;
+        const b = val.q_of(mech.arg(a, "base")).n;
+        const pairs = len(rs) == len(zs) && len(rs) >= 2;
+        const rising = pairs && zs[0] == 0.0 && all([zs[k + 1] >= zs[k] for k in 0..len(zs) - 1]) && all([r > 0.0 for r in rs]);
+        return if !rising { invalid("radii and heights pair up (at least two), heights start at 0 and never fall, radii positive") }
+            else if w <= 0.0 || b <= 0.0 || w >= min(rs) || b >= zs[len(zs) - 1] { invalid("the wall is thinner than the narrowest radius and the base thinner than the height") }
+            else { mech.gave(vessel_value(Vessel(name: mech.text_arg(a, "name", ""), rs: rs, zs: zs, wall: w, base: b))) };
+    }
+
+    /// The wall's section in the XZ plane (mm): out along the base, up the outside, back down the inside, revolved.
+    fn part(v: Vessel, worker: Text) -> mech.Out {
+        const ir = inner_r(v);
+        const iz = inner_z(v);
+        const poly = [[0.0, 0.0]] + [[v.rs[k] * 1000.0, v.zs[k] * 1000.0] for k in 0..len(v.rs)]
+            + [[ir[len(ir) - 1 - k] * 1000.0, iz[len(iz) - 1 - k] * 1000.0] for k in 0..len(ir)] + [[0.0, v.base * 1000.0]];
+        var clean = [poly[0]];
+        for p in poly { if nav.dist(p, clean[len(clean) - 1]) > 1.0e-6 { clean = clean + [p]; } }
+        return cad.made("revolve " + text(2.0 * pi, exact: true) + " poly " + text(len(clean)) + " " + join([text(p[0], exact: true) + " " + text(p[1], exact: true) for p in clean], " "),
+                        [], worker);
+    }
+
+    // ---------------------------------------------------------------- mold checks
+
+    fn given(a: Map<Text, val.Value>, k: Text) -> Bool = match get(a, k) { some(v) => match v { val.Value.empty => false, _ => true }, none => false };
+
+    /// Whether a part can be molded (Python's std_product mold_check): draft, wall and undercut samples the CAD
+    /// worker takes over each face, judged for the process.
+    fn mold_check(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const p = cad.part_of(mech.arg(a, "part"));
+        const process = if given(a, "process") { val.text_value(mech.arg(a, "process")) } else { "injection" };
+        const pull = if given(a, "pull") { [val.q_of(v).n for v in val.items_of(mech.arg(a, "pull"))] } else { [0.0, 0.0, 1.0] };
+        const draft = if given(a, "min_draft") { val.q_of(mech.arg(a, "min_draft")).n } else { 1.0 * (pi / 180.0) };
+        const min_wall = (if given(a, "min_wall") { val.q_of(mech.arg(a, "min_wall")).n } else { 0.8e-3 }) * 1000.0;
+        const ratio = if given(a, "max_wall_ratio") { val.q_of(mech.arg(a, "max_wall_ratio")).n } else { 3.0 };
+        const n = if given(a, "samples") { floor(val.q_of(mech.arg(a, "samples")).n) } else { 5 };
+        const r = cad.ask(worker, ["mold " + join([text(x, exact: true) for x in pull + [draft]], " ") + " " + text(n) + " " + p.shape]);
+        const w = if r.code == "" { cad.words(r.lines[0]) } else { [] };
+        const ok = r.code == "" && len(w) == 8 && w[0] == "mold";
+        const samples = if ok { floor(cad.num(w[1])) } else { 0 };
+        const low = if ok { floor(cad.num(w[2])) } else { 0 };
+        const worst = if ok { cad.num(w[3]) } else { 0.0 };
+        const under = if ok { floor(cad.num(w[4])) } else { 0 };
+        const walls = if ok { floor(cad.num(w[5])) } else { 0 };
+        const thin = if ok { cad.num(w[6]) } else { 0.0 };
+        const thick = if ok { cad.num(w[7]) } else { 0.0 };
+        const wall_problems = (if walls > 0 && thin < min_wall - 1.0e-6 { ["thinnest wall " + val.g_sig(thin, 3) + " mm, below the " + val.g_text(min_wall) + " mm minimum"] } else { [] })
+            + (if walls > 0 && thick / thin > ratio { ["walls range " + val.g_sig(thin, 3) + ".." + val.g_sig(thick, 3) + " mm, more than " + val.g_text(ratio) + ":1 (sink marks and warping)"] } else { [] });
+        const mold_problems = if process != "injection" { [] }
+            else { (if low > 0 { [text(low) + " sampled points on faces with less than " + val.g_text(draft * (180.0 / pi)) + " deg draft (least " + val.g_sig(worst, 2) + " deg)"] } else { [] })
+                   + (if under > 0 { [text(under) + " sampled points are undercuts along the pull direction: the mold cannot withdraw without side actions"] } else { [] }) };
+        const problems = wall_problems + mold_problems;
+        const summary = process + " molding: " + text(samples) + " surface samples" + (if walls > 0 { "; walls " + val.g_sig(thin, 3) + ".." + val.g_sig(thick, 3) + " mm" } else { "" });
+        const tail = "; sampled check: features smaller than the sample spacing can be missed";
+        const failed_line = r.code == "" && len(w) > 0 && w[0] == "fail";
+        return if r.code != "" { mech.fail(r.code, r.message) }
+            else if failed_line { mech.fail(if len(w) > 1 { w[1] } else { "CAD_OPERATION_FAILED" }, join([w[k] for k in 2..len(w)], " ")) }
+            else if !ok { mech.fail("CAD_OPERATION_FAILED", "the CAD worker's mold check could not be read: " + r.lines[0]) }
+            else if len(problems) > 0 { mech.gave(val.Value.verdict(status: "fail", message: join(problems, "; ") + tail)) }
+            else { mech.gave(val.Value.verdict(status: "pass", message: summary + tail)) };
+    }
+
+    /// A drop from the height, by the energy method on a static study: the study's stiffness under `load` taken as a
+    /// spring, its peak force where the fall's energy is stored, and the stress scaled to it.
+    fn drop(a: Map<Text, val.Value>) -> mech.Out {
+        const s = mech.arg(a, "study");
+        const load = val.q_of(mech.arg(a, "load")).n;
+        const m = val.q_of(mech.arg(a, "mass")).n;
+        const h = val.q_of(mech.arg(a, "height")).n;
+        const disp = val.q_of(val.member_of(s, "max_displacement")).n;
+        return if load <= 0.0 || m <= 0.0 || h <= 0.0 || disp <= 0.0 { invalid("positive load, mass and height, and a study that moved") }
+            else { mech.gave(dropped(s, load, m, h, disp)) };
+    }
+
+    fn dropped(s: val.Value, load: Scalar, m: Scalar, h: Scalar, disp: Scalar) -> val.Value {
+        const stress = val.q_of(val.member_of(s, "@stress")).n * 1.0e6;
+        const yield_s = val.q_of(val.member_of(s, "@yield")).n;
+        const has_yield = yield_s > 0.0;
+        const k = load / disp;
+        const f = sqrt(2.0 * m * 9.80665 * h * k);
+        const sigma = stress * f / load;
+        const safety = if has_yield { yield_s / sigma } else { 0.0 * exp(1000.0) };
+        const sf = if has_yield { ", safety " + val.g_sig(safety, 3) + " against yield" } else { ", no yield strength to compare" };
+        const report = val.g_text(m) + " kg from " + val.g_text(h) + " m: peak force " + val.g_sig(f, 5) + " N, peak stress " + val.g_sig(sigma / 1.0e6, 4)
+            + " MPa" + sf + "; energy method from a static study (elastic, undamped, quasi-static), a screening estimate, not an impact simulation";
+        return val.thing("Drop", "Drop(" + report + ")",
+            ["peak_force": val.number(val.Q(val.scalar(f), dim: val.dm(1, 1, -2, 0, 0), unit: units.parse("N"))),
+             "peak_stress": val.number(val.Q(val.scalar(sigma), dim: val.dm(-1, 1, -2, 0, 0), unit: units.parse("MPa"))),
+             "safety": num(safety), "report": words(report)]);
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
+        if op == "vessel" { vessel(a) }
+        else if op == "part" { part(vessel_of(mech.arg(a, "vessel")), worker) }
+        else if op == "mold_check" { mold_check(a, worker) }
+        else if op == "drop" { drop(a) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.product." + op + " is not worked out by the evaluator in Veyra yet") };
+}

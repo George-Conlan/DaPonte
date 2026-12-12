@@ -1,0 +1,272 @@
+/// std.composite worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_composite.py and
+/// composite.py work it out: plies, laminates by classical laminate theory (the ABD matrices from each ply's
+/// transformed reduced stiffness), their in-plane engineering constants, Tsai-Wu first-ply failure under running
+/// loads and moments, and the buckling stress of a long simply supported plate. A matrix is its rows; it is
+/// inverted and solved by elimination with partial pivoting, as LAPACK does for numpy.
+module composite {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+
+    const pi = 3.141592653589793;
+
+    fn fail(message: Text) -> mech.Out = mech.fail("COMPOSITE_INVALID", message);
+
+    fn pressure(x: Scalar, unit: Text) -> val.Value =
+        val.number(val.Q(val.scalar(x), dim: units.Dim(m: -1, kg: 1, s: -2, a: 0, k: 0, mol: 0, cd: 0), unit: units.parse(unit)));
+
+    fn length(x: Scalar) -> val.Value =
+        val.number(val.Q(val.scalar(x), dim: units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), unit: units.lookup("mm")));
+
+    fn degrees(x: Scalar) -> Scalar = mech.degrees_of(x);
+
+    // ---------------------------------------------------------------- plies
+
+    /// A ply: E1, E2, G12, nu12, Xt, Xc, Yt, Yc, S and its thickness, in SI.
+    record Ply { name: Text; p: Array<Scalar>; }
+
+    const carbon_ply = Ply(name: "carbon/epoxy (AS4/3501-6 class, approximate)",
+                           p: [142.0e9, 10.3e9, 7.2e9, 0.27, 2280.0e6, 1440.0e6, 57.0e6, 228.0e6, 71.0e6, 0.125e-3]);
+
+    fn numbers(xs: Array<Scalar>) -> val.Value = val.Value.seq(items: [val.number(val.scalar(x)) for x in xs]);
+
+    fn scalars(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn ply_value(p: Ply) -> val.Value =
+        val.thing("Ply", "Ply(" + p.name + ": E1 " + val.g_text(p.p[0] / 1.0e9) + " GPa, E2 " + val.g_text(p.p[1] / 1.0e9) + " GPa, t "
+                  + val.g_text(p.p[9] * 1000.0) + " mm)",
+                  put(put(val.no_values, "@name", val.Value.words(t: p.name)), "@p", numbers(p.p)));
+
+    fn ply_of(v: val.Value) -> Ply = Ply(name: val.text_value(val.member_of(v, "@name")), p: scalars(val.member_of(v, "@p")));
+
+    /// The reduced stiffness of a ply along its own axes.
+    fn q_ply(p: Ply) -> Array<Array<Scalar>> {
+        const nu21 = p.p[3] * p.p[1] / p.p[0];
+        const d = 1.0 - p.p[3] * nu21;
+        return [[p.p[0] / d, p.p[3] * p.p[1] / d, 0.0], [p.p[3] * p.p[1] / d, p.p[1] / d, 0.0], [0.0, 0.0, p.p[2]]];
+    }
+
+    // ---------------------------------------------------------------- matrices
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(a) { s = s + a[k] * b[k]; }
+        return s;
+    }
+
+    fn column(b: Array<Array<Scalar>>, j: Int) -> Array<Scalar> = [r[j] for r in b];
+
+    fn prod(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for r in a { out = out + [[dot(r, column(b, j)) for j in 0..len(b[0])]]; }
+        return out;
+    }
+
+    fn apply(a: Array<Array<Scalar>>, x: Array<Scalar>) -> Array<Scalar> = [dot(r, x) for r in a];
+
+    fn swap(rows: Array<Array<Scalar>>, i: Int, j: Int) -> Array<Array<Scalar>> =
+        [if k == i { rows[j] } else if k == j { rows[i] } else { rows[k] } for k in 0..len(rows)];
+
+    fn put_row(rows: Array<Array<Scalar>>, i: Int, row: Array<Scalar>) -> Array<Array<Scalar>> =
+        [if k == i { row } else { rows[k] } for k in 0..len(rows)];
+
+    /// Solves a x = b for every column of b: LU with partial pivoting (a row's multiplier is its entry times the
+    /// pivot's reciprocal, as dgetf2 takes it), then the two triangles column by column (as dgetrs).
+    fn solve(a0: Array<Array<Scalar>>, b0: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(a0);
+        var a = a0;
+        var b = b0;
+        for c in 0..n {
+            var p = c;
+            for r in c + 1..n { if abs(a[r][c]) > abs(a[p][c]) { p = r; } }
+            if p != c {
+                a = swap(a, c, p);
+                b = swap(b, c, p);
+            }
+            const inv = 1.0 / a[c][c];
+            for r in c + 1..n {
+                const l = a[r][c] * inv;
+                const ar = a[r];
+                const ac = a[c];
+                a = put_row(a, r, [if j == c { l } else if j > c { ar[j] - l * ac[j] } else { ar[j] } for j in 0..n]);
+                const br = b[r];
+                const bc = b[c];
+                b = put_row(b, r, [br[j] - l * bc[j] for j in 0..len(br)]);
+            }
+        }
+        for step in 0..n {
+            const r = n - 1 - step;
+            const d = a[r][r];
+            const br = b[r];
+            const x = [v / d for v in br];
+            b = put_row(b, r, x);
+            for i in 0..r {
+                const u = a[i][r];
+                const bi = b[i];
+                b = put_row(b, i, [bi[j] - x[j] * u for j in 0..len(bi)]);
+            }
+        }
+        return b;
+    }
+
+    fn eye(n: Int) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..n { out = out + [[if j == i { 1.0 } else { 0.0 } for j in 0..n]]; }
+        return out;
+    }
+
+    fn inv(a: Array<Array<Scalar>>) -> Array<Array<Scalar>> = solve(a, eye(len(a)));
+
+    /// Stress transformation from laminate (x, y) to ply (1, 2) axes.
+    fn t_of(th: Scalar) -> Array<Array<Scalar>> {
+        const c = mech.r_cos(th);
+        const s = mech.r_sin(th);
+        return [[c * c, s * s, 2.0 * s * c], [s * s, c * c, -2.0 * s * c], [-s * c, s * c, c * c - s * s]];
+    }
+
+    const r_mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]];
+
+    fn qbar(p: Ply, th: Scalar) -> Array<Array<Scalar>> {
+        const t = t_of(th);
+        return prod(prod(prod(prod(inv(t), q_ply(p)), r_mat), t), inv(r_mat));
+    }
+
+    // ---------------------------------------------------------------- laminates
+
+    fn thickness(p: Ply, angles: Array<Scalar>) -> Scalar = p.p[9] * (0.0 + len(angles));
+
+    fn z_of(p: Ply, angles: Array<Scalar>) -> Array<Scalar> {
+        const h = thickness(p, angles);
+        return [-h / 2.0 + (0.0 + k) * p.p[9] for k in 0..len(angles) + 1];
+    }
+
+    fn add_scaled(m: Array<Array<Scalar>>, q: Array<Array<Scalar>>, f: Scalar, d: Scalar) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..3 {
+            const mi = m[i];
+            const qi = q[i];
+            out = out + [[mi[j] + qi[j] * f / d for j in 0..3]];
+        }
+        return out;
+    }
+
+    /// The 6 x 6 ABD matrix: [[A, B], [B, D]].
+    fn abd(p: Ply, angles: Array<Scalar>) -> Array<Array<Scalar>> {
+        const z = z_of(p, angles);
+        const zero = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        var a = zero;
+        var b = zero;
+        var d = zero;
+        for k in 0..len(angles) {
+            const qb = qbar(p, angles[k]);
+            const z0 = z[k];
+            const z1 = z[k + 1];
+            a = add_scaled(a, qb, z1 - z0, 1.0);
+            b = add_scaled(b, qb, z1 * z1 - z0 * z0, 2.0);
+            d = add_scaled(d, qb, z1 * z1 * z1 - z0 * z0 * z0, 3.0);
+        }
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..3 { out = out + [a[i] + b[i]]; }
+        for i in 0..3 { out = out + [b[i] + d[i]]; }
+        return out;
+    }
+
+    /// Effective in-plane Ex, Ey, Gxy and nu_xy.
+    fn engineering(p: Ply, angles: Array<Scalar>) -> Array<Scalar> {
+        const m = abd(p, angles);
+        const h = thickness(p, angles);
+        const inner = inv([[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]]);
+        const a = [[x * h for x in r] for r in inner];
+        return [1.0 / a[0][0], 1.0 / a[1][1], 1.0 / a[2][2], -a[0][1] / a[0][0]];
+    }
+
+    fn report(p: Ply, angles: Array<Scalar>) -> Text {
+        const e = engineering(p, angles);
+        return "[" + join([val.g_text(degrees(x)) for x in angles], ", ") + "] of " + p.name + ": " + val.g_sig(thickness(p, angles) * 1000.0, 4)
+            + " mm, Ex " + val.g_sig(e[0] / 1.0e9, 4) + " GPa, Ey " + val.g_sig(e[1] / 1.0e9, 4) + " GPa, Gxy " + val.g_sig(e[2] / 1.0e9, 4)
+            + " GPa, nu_xy " + val.fixed_text(e[3], 3) + "; classical laminate theory";
+    }
+
+    fn laminate_value(p: Ply, angles: Array<Scalar>) -> val.Value {
+        const e = engineering(p, angles);
+        const rep = report(p, angles);
+        const m0 = put(put(put(val.no_values, "thickness", length(thickness(p, angles))), "ex", pressure(e[0], "GPa")), "ey", pressure(e[1], "GPa"));
+        const m1 = put(put(put(m0, "gxy", pressure(e[2], "GPa")), "nu_xy", val.number(val.scalar(e[3]))), "report", val.Value.words(t: rep));
+        return val.thing("Laminate", "Laminate(" + rep + ")", put(put(m1, "@ply", ply_value(p)), "@angles", numbers(angles)));
+    }
+
+    // ---------------------------------------------------------------- first-ply failure
+
+    /// The load factor at first-ply failure (Tsai-Wu), the ply's index (-1 when no ply fails) and its angle.
+    fn first_ply(p: Ply, angles: Array<Scalar>, loads: Array<Scalar>) -> Array<Scalar> {
+        const m = abd(p, angles);
+        const strains = column(solve(m, [[x] for x in loads]), 0);
+        const z = z_of(p, angles);
+        const f1 = 1.0 / p.p[4] - 1.0 / p.p[5];
+        const f2 = 1.0 / p.p[6] - 1.0 / p.p[7];
+        const f11 = 1.0 / (p.p[4] * p.p[5]);
+        const f22 = 1.0 / (p.p[6] * p.p[7]);
+        const f66 = 1.0 / (p.p[8] * p.p[8]);
+        const f12 = -0.5 * sqrt(f11 * f22);
+        var best = [0.0, -1.0, 0.0];
+        for k in 0..len(angles) {
+            const th = angles[k];
+            const qb = qbar(p, th);
+            const t = t_of(th);
+            for zz in [z[k], z[k + 1]] {
+                const eps = [strains[i] + zz * strains[i + 3] for i in 0..3];
+                const s = apply(t, apply(qb, eps));
+                const a = f11 * s[0] * s[0] + f22 * s[1] * s[1] + f66 * s[2] * s[2] + 2.0 * f12 * s[0] * s[1];
+                const b = f1 * s[0] + f2 * s[1];
+                if a > 0.0 || b > 0.0 {
+                    const lam = if a > 0.0 { (-b + sqrt(b * b + 4.0 * a)) / (2.0 * a) } else { 1.0 / b };
+                    if best[1] < 0.0 || lam < best[0] { best = [lam, 0.0 + k, th]; }
+                }
+            }
+        }
+        return best;
+    }
+
+    fn check(a: Map<Text, val.Value>) -> mech.Out {
+        const lam = mech.arg(a, "laminate");
+        const p = ply_of(val.member_of(lam, "@ply"));
+        const angles = scalars(val.member_of(lam, "@angles"));
+        const loads = [mech.q_arg(a, k, val.zero_q).n for k in ["nx", "ny", "nxy", "mx", "my", "mxy"]];
+        const need = mech.q_arg(a, "min_factor", val.scalar(1.5)).n;
+        const best = if any([x != 0.0 for x in loads]) { first_ply(p, angles, loads) } else { [0.0, -1.0, 0.0] };
+        const failed = best[1] >= 0.0;
+        const where = if failed { "ply " + text(floor(best[1]) + 1) + " at " + val.g_text(degrees(best[2])) + " deg" } else { "no ply" };
+        const factor = if failed { val.g_sig(best[0], 3) } else { "inf" };
+        return if !any([x != 0.0 for x in loads]) { fail("give at least one running load or moment") }
+            else { mech.gave(val.Value.verdict(status: if !failed || best[0] >= need { "pass" } else { "fail" },
+                                               message: "first-ply failure (Tsai-Wu) at " + factor + " x the load, in " + where + "; needed " + val.g_text(need)
+                                                        + "; linear, no progressive damage")) };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const strengths = [mech.q_arg(a, k, val.zero_q).n for k in ["e1", "e2", "g12", "xt", "xc", "yt", "yc", "s", "thickness"]];
+        const nu = mech.q_arg(a, "nu12", val.zero_q).n;
+        const angles = [val.q_of(x).n for x in val.items_of(mech.arg(a, "angles"))];
+        const symmetric = mech.given(a, "symmetric") && val.bool_of(mech.arg(a, "symmetric"));
+        const k = mech.q_arg(a, "k", val.scalar(4.0)).n;
+        const t = mech.q_arg(a, "thickness", val.zero_q).n;
+        const w = mech.q_arg(a, "width", val.zero_q).n;
+        const e = mech.q_arg(a, "stiffness", val.zero_q).n;
+        const pr = mech.q_arg(a, "poisson", val.zero_q).n;
+        return if op == "carbon" { mech.gave(ply_value(carbon_ply)) }
+            else if op == "ply" {
+                if any([x <= 0.0 for x in strengths]) || !(0.0 <= nu && nu < 1.0) { fail("ply moduli, strengths (as positive magnitudes) and thickness are positive") }
+                else { mech.gave(ply_value(Ply(name: mech.text_arg(a, "name", ""), p: [strengths[0], strengths[1], strengths[2], nu, strengths[3], strengths[4],
+                                                                                       strengths[5], strengths[6], strengths[7], strengths[8]]))) }
+            }
+            else if op == "laminate" {
+                if len(angles) == 0 { fail("a laminate has at least one ply") }
+                else { mech.gave(laminate_value(ply_of(mech.arg(a, "ply")), if symmetric { angles + [angles[len(angles) - 1 - i] for i in 0..len(angles)] } else { angles })) }
+            }
+            else if op == "buckling" {
+                if t <= 0.0 || w <= 0.0 || k <= 0.0 { fail("positive thickness, width and buckling coefficient") }
+                else { mech.gave(pressure(k * (pi * pi) * e / (12.0 * (1.0 - pr * pr)) * ((t / w) * (t / w)), "MPa")) }
+            }
+            else { check(a) };
+    }
+}

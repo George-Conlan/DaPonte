@@ -1,0 +1,35 @@
+// Planar reach of a two-link arm with toleranced link lengths and joint play.
+// Synthetic dimensions (spec 2.1): not a real arm's measurements.
+//
+//   python -m veyra eval examples/arm_reach.vey
+//   python -m veyra impact examples/arm_reach.vey forearm_length --to "220 mm ± 0.15 mm"
+
+module arm_reach {
+    export const upper_arm_length = 160 mm ± 0.10 mm;
+    export const forearm_length   = 180 mm ± 0.15 mm;
+
+    // Pose being studied: shoulder raised 30°, elbow bent 45°.
+    const shoulder_angle = 30 deg ± 0.3 deg;   // backlash in the shoulder servo
+    const elbow_angle    = 45 deg;
+
+    // Forward kinematics of the tool point in the base frame (planar).
+    fn tip_x(l1: Length, l2: Length, q1: Angle, q2: Angle) -> Length =
+        l1 * cos(q1) + l2 * cos(q1 + q2);
+
+    fn tip_y(l1: Length, l2: Length, q1: Angle, q2: Angle) -> Length =
+        l1 * sin(q1) + l2 * sin(q1 + q2);
+
+    export const tool_x = tip_x(upper_arm_length, forearm_length, shoulder_angle, elbow_angle);
+    export const tool_y = tip_y(upper_arm_length, forearm_length, shoulder_angle, elbow_angle);
+
+    // A check: the tool must clear a 280 mm tall fixture even at the bottom of its tolerance band.
+    export const clears_fixture = lower(tool_y) > 280 mm;
+
+    // Gravity torque at the shoulder from the forearm's mass, treated as a point at mid-length.
+    const forearm_mass = 0.084 kg;
+    const g0 = 9.81 [m/s^2];
+    export const shoulder_torque: Toleranced<Torque> = forearm_mass * g0 * (upper_arm_length * cos(shoulder_angle)
+        + forearm_length / 2 * cos(shoulder_angle + elbow_angle));
+    export const servo_stall: Torque = torque(0.135 [N*m]);
+    export const servo_has_margin = upper(shoulder_torque) < servo_stall;
+}

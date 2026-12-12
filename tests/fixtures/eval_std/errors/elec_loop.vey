@@ -1,0 +1,10 @@
+@electrical
+module e {
+    import std.electrical as elec;
+    const a = elec.converter(name: "a", input_min: 4 V, input_max: 6 V, output: 5 V, max_current: 2 A);
+    const b = elec.converter(name: "b", input_min: 4 V, input_max: 6 V, output: 5 V, max_current: 2 A);
+    const dev = elec.part(name: "dev", pins: [elec.pin(name: "vin", kind: "power_in", min: 4.5 V, max: 5.5 V, draw: 0.5 A), elec.pin(name: "gnd", kind: "ground")]);
+    export const c = elec.circuit(parts: [a, b, dev], wires: [
+        elec.wire(from: a.pins.out, to: b.pins.vin), elec.wire(from: b.pins.out, to: a.pins.vin), elec.wire(from: b.pins.out, to: dev.pins.vin),
+        elec.wire(from: a.pins.gnd, to: b.pins.gnd), elec.wire(from: b.pins.gnd, to: dev.pins.gnd)]);
+}

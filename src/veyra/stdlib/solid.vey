@@ -1,0 +1,461 @@
+/// std.solid: solids from OpenCascade, written in Veyra (roadmap item 178j). A solid is a value: how it is made
+/// (boxes, cylinders, outlines extruded or revolved, moved, joined, cut, rounded), and OpenCascade works it out,
+/// through Gmsh's C API, when it is measured. The same shapes as std.cad, made the same way (sizes in mm, a box
+/// and a cylinder centred on the origin, an outline revolved about Z with x the radius), so the two agree.
+///
+///     import std.solid as solid;
+///     const plate = solid.fillet(solid.box(size: [60 mm, 40 mm, 6 mm]), edges: "vertical", radius: 5 mm);
+///     const drilled = solid.cut(plate, solid.translate(solid.cylinder(radius: 4 mm, height: 10 mm), x: 20 mm));
+///     export const v = solid.volume(drilled);       // Volume
+///     export const m = solid.mass(drilled, density: 2.7 [g/cm^3]);
+///
+/// It needs Gmsh's C API set up for Veyra: `pip install gmsh`, then `veyra setup gmsh`. Gmsh is GPL software that
+/// Veyra calls and does not include.
+module solid {
+    /// Gmsh's C API (gmshc.h): the functions std.solid calls. Each gives its error code (ierr) last.
+    @native(header: "<gmshc.h>", libraries: ["gmsh"], free: "gmshFree")
+    module occ {
+        export record Started { argv: Text; ierr: Int; }
+        export record Tagged { tag: Int; ierr: Int; }
+        export record Flag { on: Int; ierr: Int; }
+        export record Shapes { dim_tags: Array<Int>; ierr: Int; }
+        export record Booled { dim_tags: Array<Int>; map: Array<Array<Int>>; ierr: Int; }
+        export record Amount { value: Scalar; ierr: Int; }
+        export record Centre { x: Scalar; y: Scalar; z: Scalar; ierr: Int; }
+        export record Box { x0: Scalar; y0: Scalar; z0: Scalar; x1: Scalar; y1: Scalar; z1: Scalar; ierr: Int; }
+
+        export fn gmshIsInitialized() -> Flag;
+        export fn gmshInitialize(argc: Int, read_config: Int, run: Int) -> Started;
+        export fn gmshFinalize() -> Int;
+        export fn gmshOptionSetNumber(name: Text, value: Scalar) -> Int;
+        export fn gmshModelAdd(name: Text) -> Int;
+        export fn gmshModelOccAddBox(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, dz: Scalar, tag: Int) -> Tagged;
+        export fn gmshModelOccAddCylinder(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, dz: Scalar, r: Scalar,
+                                          tag: Int, angle: Scalar) -> Tagged;
+        export fn gmshModelOccAddSphere(x: Scalar, y: Scalar, z: Scalar, r: Scalar, tag: Int, angle1: Scalar, angle2: Scalar,
+                                        angle3: Scalar) -> Tagged;
+        export fn gmshModelOccAddPoint(x: Scalar, y: Scalar, z: Scalar, size: Scalar, tag: Int) -> Tagged;
+        export fn gmshModelOccAddLine(start: Int, end: Int, tag: Int) -> Tagged;
+        export fn gmshModelOccAddCircle(x: Scalar, y: Scalar, z: Scalar, r: Scalar, tag: Int, angle1: Scalar, angle2: Scalar,
+                                        z_axis: Array<Scalar>, x_axis: Array<Scalar>) -> Tagged;
+        export fn gmshModelOccAddCurveLoop(curves: Array<Int>, tag: Int) -> Tagged;
+        export fn gmshModelOccAddPlaneSurface(wires: Array<Int>, tag: Int) -> Tagged;
+        export fn gmshModelOccExtrude(dim_tags: Array<Int>, dx: Scalar, dy: Scalar, dz: Scalar, elements: Array<Int>,
+                                      heights: Array<Scalar>, recombine: Int) -> Shapes;
+        export fn gmshModelOccRevolve(dim_tags: Array<Int>, x: Scalar, y: Scalar, z: Scalar, ax: Scalar, ay: Scalar, az: Scalar,
+                                      angle: Scalar, elements: Array<Int>, heights: Array<Scalar>, recombine: Int) -> Shapes;
+        export fn gmshModelOccTranslate(dim_tags: Array<Int>, dx: Scalar, dy: Scalar, dz: Scalar) -> Int;
+        export fn gmshModelOccFuse(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelOccCut(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelOccIntersect(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelOccFillet(volumes: Array<Int>, curves: Array<Int>, radii: Array<Scalar>, remove: Int) -> Shapes;
+        export fn gmshModelOccChamfer(volumes: Array<Int>, curves: Array<Int>, surfaces: Array<Int>, distances: Array<Scalar>,
+                                      remove: Int) -> Shapes;
+        export fn gmshModelOccSynchronize() -> Int;
+        export fn gmshModelGetBoundary(dim_tags: Array<Int>, combined: Int, oriented: Int, recursive: Int) -> Shapes;
+        export record Near { upward: Array<Int>; downward: Array<Int>; ierr: Int; }
+        export fn gmshModelGetAdjacencies(dim: Int, tag: Int) -> Near;
+        export fn gmshModelMeshGenerate(dim: Int) -> Int;
+        export fn gmshWrite(file: Text) -> Int;
+        export record Nodes { tags: Array<Int>; coord: Array<Scalar>; parametric: Array<Scalar>; ierr: Int; }
+        export fn gmshModelMeshGetNodes(dim: Int, tag: Int, boundary: Int, parametric: Int) -> Nodes;
+        export record Elements { tags: Array<Int>; nodes: Array<Int>; ierr: Int; }
+        export fn gmshModelMeshGetElementsByType(kind: Int, tag: Int, task: Int, tasks: Int) -> Elements;
+        export fn gmshModelOccGetMass(dim: Int, tag: Int) -> Amount;
+        export fn gmshModelOccGetCenterOfMass(dim: Int, tag: Int) -> Centre;
+        export fn gmshModelOccGetBoundingBox(dim: Int, tag: Int) -> Box;
+    }
+
+    const pi = 3.141592653589793;
+
+    /// A closed outline on a plane, centred on (x, y) for a rectangle and a circle.
+    export enum Outline {
+        rect(width: Length, height: Length, x: Length, y: Length),
+        circle(radius: Length, x: Length, y: Length),
+        polygon(points: Array<Array<Length>>),
+    }
+
+    /// How a solid is made.
+    export enum Shape {
+        box(x: Length, y: Length, z: Length),
+        cylinder(radius: Length, height: Length),
+        sphere(radius: Length),
+        extruded(outline: Outline, height: Length),
+        revolved(outline: Outline, angle: Angle),
+        moved(shape: Shape, x: Length, y: Length, z: Length),
+        joined(a: Shape, b: Shape),
+        cut(a: Shape, b: Shape),
+        common(a: Shape, b: Shape),
+        rounded(shape: Shape, edges: Text, radius: Length),
+        bevelled(shape: Shape, edges: Text, size: Length),
+    }
+
+    // ---------------------------------------------------------------- making shapes
+
+    /// A box of the three sizes, centred on the origin.
+    export fn box(size: Array<Length>) -> Shape {
+        require(len(size) == 3 && size[0] > 0 mm && size[1] > 0 mm && size[2] > 0 mm, "box dimensions must be positive",
+                code: "CAD_INVALID");
+        return Shape.box(x: size[0], y: size[1], z: size[2]);
+    }
+
+    /// A cylinder about Z, centred on the origin.
+    export fn cylinder(radius: Length, height: Length) -> Shape {
+        require(radius > 0 mm && height > 0 mm, "cylinder radius and height must be positive", code: "CAD_INVALID");
+        return Shape.cylinder(radius: radius, height: height);
+    }
+
+    export fn sphere(radius: Length) -> Shape {
+        require(radius > 0 mm, "sphere radius must be positive", code: "CAD_INVALID");
+        return Shape.sphere(radius: radius);
+    }
+
+    export fn rect(width: Length, height: Length, x: Length = 0 mm, y: Length = 0 mm) -> Outline {
+        require(width > 0 mm && height > 0 mm, "a rectangle's sides must be positive", code: "CAD_INVALID");
+        return Outline.rect(width: width, height: height, x: x, y: y);
+    }
+
+    export fn circle(radius: Length, x: Length = 0 mm, y: Length = 0 mm) -> Outline {
+        require(radius > 0 mm, "a circle's radius must be positive", code: "CAD_INVALID");
+        return Outline.circle(radius: radius, x: x, y: y);
+    }
+
+    /// A closed outline through the points ([x, y] each), in order.
+    export fn polygon(points: Array<Array<Length>>) -> Outline {
+        require(len(points) >= 3 && all([len(p) == 2 for p in points]), "a polygon has at least three [x, y] points",
+                code: "CAD_INVALID");
+        return Outline.polygon(points: points);
+    }
+
+    /// The outline on the XY plane, pushed up Z by the height.
+    export fn extrude(sketch: Outline, height: Length) -> Shape {
+        require(height > 0 mm, "extrude height must be positive", code: "CAD_INVALID");
+        return Shape.extruded(outline: sketch, height: height);
+    }
+
+    /// The outline on the XZ plane (x the radius, y the height) spun about Z.
+    export fn revolve(sketch: Outline, angle: Angle = 360 deg) -> Shape {
+        require(angle > 0 deg && angle <= 360 deg, "revolve angle must be more than 0 deg and at most 360 deg", code: "CAD_INVALID");
+        require(least_x(sketch) >= 0 mm, "the profile crosses the axis: keep every point at x >= 0", code: "CAD_INVALID");
+        return Shape.revolved(outline: sketch, angle: angle);
+    }
+
+    export fn translate(part: Shape, x: Length = 0 mm, y: Length = 0 mm, z: Length = 0 mm) -> Shape =
+        Shape.moved(shape: part, x: x, y: y, z: z);
+
+    export fn union(a: Shape, b: Shape) -> Shape = Shape.joined(a: a, b: b);
+    export fn cut(a: Shape, b: Shape) -> Shape = Shape.cut(a: a, b: b);
+    export fn intersect(a: Shape, b: Shape) -> Shape = Shape.common(a: a, b: b);
+
+    const edge_sets = ["all", "vertical", "top", "bottom"];
+
+    /// The chosen edges rounded: "all", "vertical" (parallel to Z), "top" or "bottom".
+    export fn fillet(part: Shape, edges: Text, radius: Length) -> Shape {
+        require(any([e == edges for e in edge_sets]), "edges is one of " + join(edge_sets, ", "), code: "CAD_INVALID");
+        require(radius > 0 mm, "fillet size must be positive", code: "CAD_INVALID");
+        return Shape.rounded(shape: part, edges: edges, radius: radius);
+    }
+
+    export fn chamfer(part: Shape, edges: Text, size: Length) -> Shape {
+        require(any([e == edges for e in edge_sets]), "edges is one of " + join(edge_sets, ", "), code: "CAD_INVALID");
+        require(size > 0 mm, "chamfer size must be positive", code: "CAD_INVALID");
+        return Shape.bevelled(shape: part, edges: edges, size: size);
+    }
+
+    fn least_x(o: Outline) -> Length = match o {
+        Outline.rect(width, x) => x - width / 2,
+        Outline.circle(radius, x) => x - radius,
+        Outline.polygon(points) => min([p[0] for p in points]),
+    };
+
+    // ---------------------------------------------------------------- working a shape out in Gmsh
+
+    fn mm(x: Length) -> Scalar = x / 1 mm;
+
+    /// What was made: the volumes' tags, and the sum of Gmsh's error codes on the way (0 when all went well).
+    record Made { tags: Array<Int>; ierr: Int; }
+
+    fn pairs(dim: Int, tags: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for t in tags { out = out + [dim, t]; }
+        return out;
+    }
+
+    /// The tags of the volumes among Gmsh's (dim, tag) pairs.
+    fn volumes(dim_tags: Array<Int>) -> Array<Int> = [dim_tags[2 * k + 1] for k in 0..floor(len(dim_tags) / 2) if dim_tags[2 * k] == 3];
+
+    /// A face of the outline on the XY plane (or, for `upright`, the XZ plane with y as Z): its tag and the errors.
+    fn face(o: Outline, upright: Bool) -> occ.Tagged = match o {
+        Outline.rect(width, height, x, y) => polygon_face([[x - width / 2, y - height / 2], [x + width / 2, y - height / 2],
+                                                          [x + width / 2, y + height / 2], [x - width / 2, y + height / 2]], upright),
+        Outline.circle(radius, x, y) => circle_face(mm(x), mm(y), mm(radius), upright),
+        Outline.polygon(points) => polygon_face(points, upright),
+    };
+
+    fn circle_face(x: Scalar, y: Scalar, r: Scalar, upright: Bool) -> occ.Tagged {
+        const c = if upright { occ.gmshModelOccAddCircle(x, 0.0, y, r, -1, 0.0, 2.0 * pi, [0.0, -1.0, 0.0], []) }
+                  else { occ.gmshModelOccAddCircle(x, y, 0.0, r, -1, 0.0, 2.0 * pi, [], []) };
+        const loop = occ.gmshModelOccAddCurveLoop([c.tag], -1);
+        const f = occ.gmshModelOccAddPlaneSurface([loop.tag], -1);
+        return occ.Tagged(tag: f.tag, ierr: c.ierr + loop.ierr + f.ierr);
+    }
+
+    fn polygon_face(points: Array<Array<Length>>, upright: Bool) -> occ.Tagged {
+        var corners: Array<Int> = [];
+        var ierr = 0;
+        for p in points {
+            const at = if upright { occ.gmshModelOccAddPoint(mm(p[0]), 0.0, mm(p[1]), 0.0, -1) }
+                       else { occ.gmshModelOccAddPoint(mm(p[0]), mm(p[1]), 0.0, 0.0, -1) };
+            corners = corners + [at.tag];
+            ierr = ierr + at.ierr;
+        }
+        var sides: Array<Int> = [];
+        for k in 0..len(corners) {
+            const side = occ.gmshModelOccAddLine(corners[k], corners[(k + 1) % len(corners)], -1);
+            sides = sides + [side.tag];
+            ierr = ierr + side.ierr;
+        }
+        const loop = occ.gmshModelOccAddCurveLoop(sides, -1);
+        const f = occ.gmshModelOccAddPlaneSurface([loop.tag], -1);
+        return occ.Tagged(tag: f.tag, ierr: ierr + loop.ierr + f.ierr);
+    }
+
+    fn one(t: occ.Tagged) -> Made = Made(tags: [t.tag], ierr: t.ierr);
+
+    fn make(s: Shape) -> Made = match s {
+        Shape.box(x, y, z) => one(occ.gmshModelOccAddBox(-mm(x) / 2.0, -mm(y) / 2.0, -mm(z) / 2.0, mm(x), mm(y), mm(z), -1)),
+        Shape.cylinder(radius, height) => one(occ.gmshModelOccAddCylinder(0.0, 0.0, -mm(height) / 2.0, 0.0, 0.0, mm(height), mm(radius), -1, 2.0 * pi)),
+        Shape.sphere(radius) => one(occ.gmshModelOccAddSphere(0.0, 0.0, 0.0, mm(radius), -1, -pi / 2.0, pi / 2.0, 2.0 * pi)),
+        Shape.extruded(outline, height) => swept(face(outline, false), height, 0 deg),
+        Shape.revolved(outline, angle) => swept(face(outline, true), 0 mm, angle),
+        Shape.moved(shape, x, y, z) => moved(make(shape), x, y, z),
+        Shape.joined(a, b) => booled(make(a), make(b), "fuse"),
+        Shape.cut(a, b) => booled(make(a), make(b), "cut"),
+        Shape.common(a, b) => booled(make(a), make(b), "intersect"),
+        Shape.rounded(shape, edges, radius) => edged(make(shape), edges, mm(radius), true),
+        Shape.bevelled(shape, edges, size) => edged(make(shape), edges, mm(size), false),
+    };
+
+    fn swept(f: occ.Tagged, height: Length, angle: Angle) -> Made {
+        const out = if angle > 0 deg { occ.gmshModelOccRevolve([2, f.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, angle / 1 rad, [], [], 0) }
+                    else { occ.gmshModelOccExtrude([2, f.tag], 0.0, 0.0, mm(height), [], [], 0) };
+        return Made(tags: volumes(out.dim_tags), ierr: f.ierr + out.ierr);
+    }
+
+    fn moved(m: Made, x: Length, y: Length, z: Length) -> Made =
+        Made(tags: m.tags, ierr: m.ierr + occ.gmshModelOccTranslate(pairs(3, m.tags), mm(x), mm(y), mm(z)));
+
+    fn booled(a: Made, b: Made, how: Text) -> Made {
+        const out = if how == "fuse" { occ.gmshModelOccFuse(pairs(3, a.tags), pairs(3, b.tags), -1, 1, 1) }
+                    else if how == "cut" { occ.gmshModelOccCut(pairs(3, a.tags), pairs(3, b.tags), -1, 1, 1) }
+                    else { occ.gmshModelOccIntersect(pairs(3, a.tags), pairs(3, b.tags), -1, 1, 1) };
+        return Made(tags: volumes(out.dim_tags), ierr: a.ierr + b.ierr + out.ierr);
+    }
+
+    /// The edges of the volumes that a set names, as std.cad chooses them: "vertical" are parallel to Z, "top" and
+    /// "bottom" lie in the highest and lowest planes of the volumes' bounding box.
+    fn chosen_edges(m: Made, which: Text) -> Made {
+        const synced = occ.gmshModelOccSynchronize();
+        const faces = occ.gmshModelGetBoundary(pairs(3, m.tags), 0, 0, 0);
+        const curves = occ.gmshModelGetBoundary(faces.dim_tags, 0, 0, 0);
+        var tags: Array<Int> = [];
+        for k in 0..floor(len(curves.dim_tags) / 2) {
+            const t = curves.dim_tags[2 * k + 1];
+            const c = if t < 0 { -t } else { t };
+            if !any([x == c for x in tags]) { tags = tags + [c]; }
+        }
+        var lo = 1.0e30;
+        var hi = -1.0e30;
+        var ierr = m.ierr + synced + faces.ierr + curves.ierr;
+        for v in m.tags {
+            const b = occ.gmshModelOccGetBoundingBox(3, v);
+            lo = if b.z0 < lo { b.z0 } else { lo };
+            hi = if b.z1 > hi { b.z1 } else { hi };
+            ierr = ierr + b.ierr;
+        }
+        const eps = 1.0e-6 * (if hi - lo > 1.0 { hi - lo } else { 1.0 });
+        var out: Array<Int> = [];
+        for c in tags {
+            const b = occ.gmshModelOccGetBoundingBox(1, c);
+            ierr = ierr + b.ierr;
+            const vertical = b.x1 - b.x0 < eps && b.y1 - b.y0 < eps;
+            const wanted = which == "all" || (which == "vertical" && vertical) || (which == "top" && b.z0 > hi - eps)
+                           || (which == "bottom" && b.z1 < lo + eps);
+            if wanted { out = out + [c]; }
+        }
+        return Made(tags: out, ierr: ierr);
+    }
+
+    /// For each edge, a face it bounds (a chamfer's distance is measured on it; the first, as the sizes are equal).
+    fn faces_beside(curves: Array<Int>) -> Made {
+        var out: Array<Int> = [];
+        var ierr = 0;
+        for c in curves {
+            const near = occ.gmshModelGetAdjacencies(1, c);
+            out = out + [if len(near.upward) > 0 { near.upward[0] } else { 0 }];
+            ierr = ierr + near.ierr;
+        }
+        return Made(tags: out, ierr: ierr);
+    }
+
+    fn edged(m: Made, which: Text, size: Scalar, round: Bool) -> Made {
+        const edges = chosen_edges(m, which);
+        require(len(edges.tags) > 0, "no " + which + " edges to " + (if round { "fillet" } else { "chamfer" }), code: "CAD_OPERATION_FAILED");
+        const faces = if round { Made(tags: [], ierr: 0) } else { faces_beside(edges.tags) };
+        const out = if round { occ.gmshModelOccFillet(m.tags, edges.tags, [size], 1) }
+                    else { occ.gmshModelOccChamfer(m.tags, edges.tags, faces.tags, [size for c in edges.tags], 1) };
+        require(out.ierr + faces.ierr == 0 && len(volumes(out.dim_tags)) > 0, (if round { "fillet" } else { "chamfer" }) + " of " + text(size)
+                + " mm failed: it must be smaller than the faces next to the edges it changes", code: "CAD_OPERATION_FAILED");
+        return Made(tags: volumes(out.dim_tags), ierr: edges.ierr);
+    }
+
+    /// Gmsh started afresh and quiet, with one empty model.
+    fn begun() -> Int {
+        const was = occ.gmshIsInitialized();
+        const ended = if was.on != 0 { occ.gmshFinalize() } else { 0 };
+        const started = occ.gmshInitialize(0, 0, 0);
+        return was.ierr + ended + started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0)
+            + occ.gmshOptionSetNumber("General.Verbosity", 0.0) + occ.gmshModelAdd("veyra");
+    }
+
+    /// The shape made in a fresh model and synchronized: its volumes, with every error code met.
+    fn built(s: Shape) -> Made {
+        const start = begun();
+        const m = make(s);
+        const synced = occ.gmshModelOccSynchronize();
+        require(len(m.tags) > 0, "the shape has no volume left (a cut that removes everything?)", code: "CAD_OPERATION_FAILED");
+        return Made(tags: m.tags, ierr: start + m.ierr + synced);
+    }
+
+    /// Gmsh finished with, once every error code met is known to be 0 (each measure ends with this).
+    fn checked(m: Made, more: Int) -> Int {
+        require(m.ierr + more == 0, "OpenCascade (through Gmsh) could not make the shape", code: "CAD_OPERATION_FAILED");
+        return occ.gmshFinalize();
+    }
+
+    // ---------------------------------------------------------------- measuring
+
+    /// The solid's volume.
+    export fn volume(part: Shape) -> Volume {
+        const m = built(part);
+        var v = 0.0;
+        var ierr = 0;
+        for t in m.tags {
+            const a = occ.gmshModelOccGetMass(3, t);
+            v = v + a.value;
+            ierr = ierr + a.ierr;
+        }
+        const done = checked(m, ierr);
+        return v * 1 [mm^3];
+    }
+
+    /// The solid's mass at a density.
+    export fn mass(part: Shape, density: Density) -> Mass = volume(part) * density;
+
+    /// The area of the solid's surface.
+    export fn area(part: Shape) -> Area {
+        const m = built(part);
+        const faces = occ.gmshModelGetBoundary(pairs(3, m.tags), 1, 0, 0);
+        var a = 0.0;
+        var ierr = faces.ierr;
+        for k in 0..floor(len(faces.dim_tags) / 2) {
+            const t = faces.dim_tags[2 * k + 1];
+            const s = occ.gmshModelOccGetMass(2, if t < 0 { -t } else { t });
+            a = a + s.value;
+            ierr = ierr + s.ierr;
+        }
+        const done = checked(m, ierr);
+        return a * 1 [mm^2];
+    }
+
+    /// The centre of the solid's volume, [x, y, z].
+    export fn center(part: Shape) -> Array<Length> {
+        const m = built(part);
+        var v = 0.0;
+        var x = 0.0;
+        var y = 0.0;
+        var z = 0.0;
+        var ierr = 0;
+        for t in m.tags {
+            const a = occ.gmshModelOccGetMass(3, t);
+            const c = occ.gmshModelOccGetCenterOfMass(3, t);
+            v = v + a.value;
+            x = x + a.value * c.x;
+            y = y + a.value * c.y;
+            z = z + a.value * c.z;
+            ierr = ierr + a.ierr + c.ierr;
+        }
+        const done = checked(m, ierr);
+        return [x / v * 1 mm, y / v * 1 mm, z / v * 1 mm];
+    }
+
+    // ---------------------------------------------------------------- meshing
+
+    /// A tetrahedral mesh of a solid, for a finite-element solver: node numbers and their positions, and each
+    /// element's nodes (4 a tetrahedron, or 10 when quadratic, in Gmsh's order: CalculiX's C3D10 swaps the last two).
+    export record Mesh {
+        nodes: Array<Int>;
+        positions: Array<Array<Length>>;
+        elements: Array<Array<Int>>;
+        quadratic: Bool;
+        fn node_count(self) -> Int = len(self.nodes);
+        fn element_count(self) -> Int = len(self.elements);
+    }
+
+    /// The solid meshed with tetrahedra no larger than `size` (quadratic ones, for bending, unless `linear`).
+    export fn mesh(part: Shape, size: Length, linear: Bool = false) -> Mesh {
+        require(size > 0 mm, "the mesh size must be positive", code: "CAD_INVALID");
+        const m = built(part);
+        const set = occ.gmshOptionSetNumber("Mesh.MeshSizeMax", mm(size)) + occ.gmshOptionSetNumber("Mesh.ElementOrder", if linear { 1.0 } else { 2.0 })
+            + occ.gmshOptionSetNumber("Mesh.Algorithm3D", 1.0) + occ.gmshOptionSetNumber("General.NumThreads", 1.0);
+        const made = occ.gmshModelMeshGenerate(3);
+        const nodes = occ.gmshModelMeshGetNodes(-1, -1, 0, 0);
+        const per = if linear { 4 } else { 10 };
+        const tets = occ.gmshModelMeshGetElementsByType(if linear { 4 } else { 11 }, -1, 0, 1);
+        const done = checked(m, set + made + nodes.ierr + tets.ierr);
+        require(len(tets.tags) > 0, "the mesh has no tetrahedra", code: "CAD_OPERATION_FAILED");
+        return Mesh(nodes: nodes.tags,
+                    positions: [[nodes.coord[3 * k] * 1 mm, nodes.coord[3 * k + 1] * 1 mm, nodes.coord[3 * k + 2] * 1 mm] for k in 0..len(nodes.tags)],
+                    elements: [slice_ints(tets.nodes, per * k, per * (k + 1)) for k in 0..len(tets.tags)], quadratic: !linear);
+    }
+
+    fn slice_ints(xs: Array<Int>, start: Int, end: Int) -> Array<Int> = [xs[k] for k in start..end];
+
+    // ---------------------------------------------------------------- writing
+
+    /// The solid written to a file, by its extension: ".step" or ".stp" (OpenCascade's exact geometry), ".brep",
+    /// or ".stl" (a triangle mesh of its surface, about 24 triangles around a full circle). Gives the path, or why
+    /// it could not be written. A program's work: writing is a side effect.
+    export fn write(part: Shape, path: Text) -> Result<Text, Text> {
+        const lower = path;
+        const kinds = [".step", ".stp", ".brep", ".stl"];
+        return if !any([ends_with(lower, k) for k in kinds]) { err("write a .step, .stp, .brep or .stl file, not " + path) }
+            else { written(built(part), path, ends_with(lower, ".stl")) };
+    }
+
+    fn written(m: Made, path: Text, mesh: Bool) -> Result<Text, Text> {
+        const fine = if mesh { occ.gmshOptionSetNumber("Mesh.MeshSizeFromCurvature", 24.0) + occ.gmshModelMeshGenerate(2) } else { 0 };
+        const wrote = occ.gmshWrite(path);
+        const done = occ.gmshFinalize();
+        return if m.ierr + fine != 0 { err("OpenCascade (through Gmsh) could not make the shape") }
+            else if wrote != 0 { err("Gmsh could not write " + path) } else { ok(path) };
+    }
+
+    /// The solid's bounding box: its lowest and highest corners.
+    export record Bounds { low: Array<Length>; high: Array<Length>; }
+
+    export fn bounds(part: Shape) -> Bounds {
+        const m = built(part);
+        var lo = [1.0e30, 1.0e30, 1.0e30];
+        var hi = [-1.0e30, -1.0e30, -1.0e30];
+        var ierr = 0;
+        for t in m.tags {
+            const b = occ.gmshModelOccGetBoundingBox(3, t);
+            lo = [if b.x0 < lo[0] { b.x0 } else { lo[0] }, if b.y0 < lo[1] { b.y0 } else { lo[1] }, if b.z0 < lo[2] { b.z0 } else { lo[2] }];
+            hi = [if b.x1 > hi[0] { b.x1 } else { hi[0] }, if b.y1 > hi[1] { b.y1 } else { hi[1] }, if b.z1 > hi[2] { b.z1 } else { hi[2] }];
+            ierr = ierr + b.ierr;
+        }
+        const done = checked(m, ierr);
+        return Bounds(low: [c * 1 mm for c in lo], high: [c * 1 mm for c in hi]);
+    }
+}

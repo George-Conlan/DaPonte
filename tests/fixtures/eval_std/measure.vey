@@ -1,0 +1,36 @@
+module mfx {
+
+export @cad module parts {
+
+    import std.cad as cad;
+
+    export const p = cad.hole(cad.box(size: [60 mm, 30 mm, 8 mm]), x: 0 mm, y: 0 mm, diameter: 8 mm ± 0.02 mm, name: "bore");
+
+    export const q = cad.hole(cad.box(size: [60 mm, 30 mm, 8 mm]), x: 10 mm, y: 0 mm, diameter: 6 mm ± 0.05 mm, name: "pin");
+
+}
+
+@measure module qc {
+
+    import std.measure as meas;
+
+    export const a = meas.inspect(parts.p.features.bore, dimension: "diameter", measured: measured(8.005 mm ± 0.004 mm, source: "bore gauge"), rule: "guard_band");
+
+    export const b = meas.inspect(parts.p.features.bore, dimension: "diameter", measured: measured(8.018 mm ± 0.004 mm, source: "bore gauge"), rule: "guard_band");
+
+    export const c = meas.inspect(parts.p.features.bore, dimension: "diameter", measured: measured(8.03 mm ± 0.004 mm, source: "bore gauge"), rule: "guard_band");
+
+    export const d = meas.inspect(parts.p.features.bore, dimension: "diameter", measured: measured(8.018 mm ± 0.004 mm, source: "bore gauge"), rule: "simple");
+
+    export const e = meas.inspect(parts.p.features.bore, dimension: "diameter", measured: measured(7.97 mm ± 0.004 mm, source: "bore gauge"), rule: "simple");
+
+    export const f = meas.inspect(parts.q.features.pin, dimension: "diameter", measured: measured(6.04 mm ± 0.01 mm, source: "caliper"), rule: "guard_band");
+
+    export const g = meas.inspect(parts.q.features.pin, dimension: "diameter", measured: 5.97 mm, rule: "guard_band");
+
+}
+
+export @test module show {
+    export const all = [qc.a, qc.b, qc.c, qc.d, qc.e, qc.f, qc.g];
+}
+}

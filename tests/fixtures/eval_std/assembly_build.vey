@@ -1,0 +1,22 @@
+// An assembly built as STEP and STL: parts used more than once, a named part, materials and colours, turned and reoriented instances
+module as1 {
+export @cad module q {
+    import std.cad as cad;
+    import std.assembly as asm;
+    import std.material as mat;
+    const blue = mat.material(name: "anodised blue", density: 2700 [kg/m^3], colour: "#1B3F86", finish: "anodised");
+    export const base = mat.assign(cad.box([120 mm, 60 mm, 6 mm]), mat.named("6061-t6"));
+    export const motor = cad.named(mat.assign(cad.cylinder(radius: 14 mm, height: 30 mm), blue), name: "NEMA 11 motor");
+    export const arm = mat.assign(cad.box([50 mm, 10 mm, 4 mm]), mat.named("petg"));
+    export const tower = cad.box([10 mm, 10 mm, 40 mm]);
+    export const frame = asm.assembly([
+        asm.place(base, id: "base"),
+        asm.place(motor, id: "motor_left", at: [-40 mm, 0 mm, 18 mm]),
+        asm.place(motor, id: "motor_right", at: [40 mm, 0 mm, 18 mm], rotate: 90 deg),
+        asm.place(arm, id: "arm_1", at: [-40 mm, 20 mm, 40 mm], rotate: 30 deg),
+        asm.place(arm, id: "arm_2", at: [40 mm, 20 mm, 40 mm], rotate: -30 deg),
+        asm.place(tower, id: "tower_front_left", at: [-55 mm, -25 mm, 23 mm]),
+        asm.place(tower, id: "tower_back_right", at: [55 mm, 25 mm, 23 mm]),
+        asm.place(tower, id: "post", at: [0 mm, 25 mm, 8 mm], orientation: rot_y(90 deg))]);
+}
+}

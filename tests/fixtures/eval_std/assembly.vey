@@ -1,0 +1,34 @@
+module asm_test { export @cad module c {
+    import std.cad as cad;
+    import std.assembly as asm;
+    import std.material as mat;
+    const petg = mat.named("petg");
+    // symmetric about its own XZ plane: the same part serves both sides
+    const bar = mat.assign(cad.translate(cad.box(size: [40 mm, 10 mm, 10 mm]), x: 20 mm), petg);
+    // an L with its foot to +Y and +Z: no plane of symmetry, so the left one is printed mirrored
+    const ell = mat.assign(cad.union(cad.box(size: [20 mm, 4 mm, 4 mm]), cad.translate(cad.box(size: [4 mm, 12 mm, 4 mm]),
+                                                                                   x: 8 mm, y: 4 mm, z: 2 mm)), petg);
+    const plate = cad.hole(cad.box(size: [80 mm, 40 mm, 6 mm]), x: 20 mm, y: 0 mm, diameter: 8 mm ± 0.05 mm, name: "post");
+    export const base = asm.place(plate, id: "plate");
+    export const pin = asm.place(cad.cylinder(radius: 4 mm, height: 20 mm), id: "pin", at: base.features.post);
+    export const side = asm.place(bar, id: "side", at: [0 mm, 50 mm, 0 mm], rotate: 90 deg);
+    export const up = asm.place(bar, id: "up", at: [0 mm, 0 mm, 30 mm], orientation: rot_y(-90 deg));
+    export const turned_post = asm.place(plate, id: "p2", at: [100 mm, 0 mm, 0 mm], rotate: 90 deg).features.post;
+    export const rig = asm.assembly([base, pin, side, up]);
+    export const bumping = asm.assembly([asm.place(bar, id: "a"), asm.place(bar, id: "b", at: [30 mm, 5 mm, 0 mm])]);
+    export const clash = asm.overlap(bumping);
+    export const apart = asm.clear(rig);
+    const right = asm.posable(asm.assembly([asm.place(bar, id: "link", at: [0 mm, 30 mm, 0 mm]),
+                                            asm.place(ell, id: "hand", at: [50 mm, 30 mm, 0 mm])]),
+        joints: [asm.joint(name: "yaw", at: [0 mm, 30 mm, 0 mm], axis: [0, 0, 1], parts: ["link", "hand"])]);
+    export const pair = asm.merge([right, asm.move(asm.mirror(right, plane: "xz", prefix: "l_"), by: [0 mm, 60 mm, 0 mm])]);
+    const two = asm.assembly([asm.place(bar, id: "a"), asm.place(bar, id: "b", at: [45 mm, 0 mm, 0 mm])]);
+    export const arm = asm.posable(two, joints: [
+        asm.joint(name: "base", at: [0 mm, 0 mm, 0 mm], axis: [0, 0, 1], parts: ["a"], range: [-90 deg, 90 deg]),
+        asm.joint(name: "elbow", at: [45 mm, 0 mm, 0 mm], axis: [0, 0, 1], parts: ["b"], parent: "base", range: [-90 deg, 90 deg])]);
+    export const bent = asm.pose(arm, joints: ["base", "elbow"], angles: [30 deg, 120 deg - 30 deg]);
+    export const folded = asm.pose(arm, joints: ["elbow"], angles: [-90 deg]);
+    export const tip = asm.point(bent, of: "b", at: [40 mm, 0 mm, 5 mm]);
+    export const heading = asm.direction(bent, of: "b", along: [1, 0, 0]);
+    export const wires = asm.group([bar, cad.translate(bar, y: 20 mm)], prefix: "wire_");
+} }

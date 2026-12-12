@@ -1,0 +1,6 @@
+// bug: mass typed as a bare number meaning grams, used where kilograms are assumed
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    fn gravity_torque(mass: Mass, arm: Length) -> Torque = torque(mass * 9.81 [m/s^2] * arm);
+    export const load = gravity_torque(84, 200 mm);
+}

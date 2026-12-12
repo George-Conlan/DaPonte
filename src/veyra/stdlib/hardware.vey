@@ -1,0 +1,425 @@
+/// std.hardware: bought parts as solid models, written in Veyra (roadmap item 177a): servos, ball bearings, timing
+/// pulleys and belts, socket-head screws, and controller boards, so an assembly shows the robot as it will be built
+/// and the clearance check (`asm.clear`) sees the parts that are really there.
+///
+/// Sizes are the makers' published figures where they publish them (each one says where it is from); the figures no
+/// maker publishes (a servo's flange hole spacing, the height of its flange) are the usual values for the size and
+/// are marked so: measure your own part before you print a mount for it. Every part's mass is the maker's figure,
+/// not its volume times a density: a servo is a case full of gears and a motor.
+///
+/// Every part is modelled where it is easiest to place: a servo with its output shaft on the Z axis and the top of
+/// its case at z = 0 (the body below, the spline above); a bearing, pulley or screw with its axis on Z, a bearing or
+/// pulley centred on z = 0, a screw's head on z = 0 and its shank down -Z; a board flat, its top face at z = 0.
+@cad module hardware {
+    import std.cad as cad;
+    import std.material as mat;
+
+    const pi = 3.141592653589793;
+
+    /// A bought part's material: its maker's mass spread over the modelled volume, so the assembly's mass and
+    /// inertia are right; the name is what the part is made of, for the eye.
+    fn as_bought(part: Part, name: Text, mass: Mass, title: Text) -> Part =
+        cad.named(mat.assign(part, mat.material(name: name, density: mass / cad.volume(part))), title);
+
+    /// A hobby servo: the case, the mounting flange either side with its four holes, the output boss and spline,
+    /// and the cable leaving the far end. `offset` is the shaft's distance from the middle of the case.
+    fn servo_body(length: Length, width: Length, height: Length, flange_length: Length, flange_z: Length,
+                  flange_thick: Length, hole_span: Length, hole_pitch: Length, hole: Length, offset: Length,
+                  boss: Length, boss_height: Length, spline: Length, spline_height: Length) -> Part {
+        const case = cad.translate(cad.fillet(cad.box(size: [length, width, height]), edges: "vertical",
+                                              radius: 1 mm), x: -offset, z: -height / 2);
+        const flange0 = cad.translate(cad.box(size: [flange_length, width, flange_thick]), x: -offset,
+                                      z: -height + flange_z + flange_thick / 2);
+        // two holes at each end, `hole_pitch` apart; a micro servo's one (hole_pitch 0)
+        const f1 = cad.hole(flange0, x: -offset + hole_span / 2, y: hole_pitch / 2, diameter: hole, name: "mount_1");
+        const f2 = cad.hole(f1, x: -offset - hole_span / 2, y: hole_pitch / 2, diameter: hole, name: "mount_2");
+        const f3 = if hole_pitch > 0 mm {
+            cad.hole(f2, x: -offset + hole_span / 2, y: -hole_pitch / 2, diameter: hole, name: "mount_3") } else { f2 };
+        const flange = if hole_pitch > 0 mm {
+            cad.hole(f3, x: -offset - hole_span / 2, y: -hole_pitch / 2, diameter: hole, name: "mount_4") } else { f3 };
+        const top = cad.translate(cad.cylinder(radius: boss / 2, height: boss_height), z: boss_height / 2);
+        const shaft = cad.translate(cad.cylinder(radius: spline / 2, height: spline_height),
+                                    z: boss_height + spline_height / 2);
+        const cable = cad.translate(cad.box(size: [6 mm, 7 mm, 4 mm]), x: -offset - length / 2 - 3 mm,
+                                    z: -height + 6 mm);
+        return cad.union(cad.union(cad.union(cad.union(case, flange), top), shaft), cable);
+    }
+
+    /// DSServo DS3218MG (standard size, 20 kg cm). Case 40 x 20 x 40.5 mm and 60 g (DS3218MG datasheet); the
+    /// flange, its holes and the shaft's offset are the usual standard-servo figures, not published: measure yours.
+    export fn ds3218mg() -> Part =
+        as_bought(servo_body(length: 40 mm, width: 20 mm, height: 40.5 mm, flange_length: 54.5 mm,
+                             flange_z: 28 mm, flange_thick: 2.5 mm, hole_span: 49.5 mm, hole_pitch: 10 mm,
+                             hole: 4.5 mm, offset: 10 mm, boss: 13 mm, boss_height: 2.5 mm, spline: 5.9 mm,
+                             spline_height: 4 mm),
+                  "servo: black case, aluminium top", 60 g, "DS3218MG");
+
+    /// DSServo DS3235 (standard size, coreless, 32 kg cm at 6 V). Case 40 x 20 mm, 40.4 mm to the top of its cap,
+    /// the flange 54.5 mm long with holes 49.5 x 10 mm, 27.7 mm up from the bottom, and 60 g: all from the DS3235
+    /// datasheet's drawing. The shaft's offset from the middle of the case is the usual figure, not published.
+    export fn ds3235() -> Part =
+        as_bought(servo_body(length: 40 mm, width: 20 mm, height: 40.4 mm, flange_length: 54.5 mm,
+                             flange_z: 27.7 mm, flange_thick: 2.5 mm, hole_span: 49.5 mm, hole_pitch: 10 mm,
+                             hole: 4.5 mm, offset: 10 mm, boss: 13 mm, boss_height: 2.5 mm, spline: 5.9 mm,
+                             spline_height: 4 mm),
+                  "servo: black case, blue band", 60 g, "DS3235");
+
+    /// TowerPro MG996R (standard size, 11 kg cm). Case 40.7 x 19.7 x 42.9 mm and 55 g (MG996R datasheet); the
+    /// flange, its holes and the shaft's offset are the usual standard-servo figures, not published: measure yours.
+    export fn mg996r() -> Part =
+        as_bought(servo_body(length: 40.7 mm, width: 19.7 mm, height: 42.9 mm, flange_length: 54 mm,
+                             flange_z: 29 mm, flange_thick: 2.5 mm, hole_span: 49 mm, hole_pitch: 10 mm,
+                             hole: 4.5 mm, offset: 10 mm, boss: 12 mm, boss_height: 3 mm, spline: 5.8 mm,
+                             spline_height: 4 mm),
+                  "servo: black case", 55 g, "MG996R");
+
+    /// TowerPro MG90S (micro, 2.2 kg cm). Case 22.8 x 12.2 x 28.5 mm and 13.4 g (MG90S datasheet); the flange, its
+    /// holes and the shaft's offset are the usual micro-servo figures, not published: measure yours.
+    export fn mg90s() -> Part =
+        as_bought(servo_body(length: 22.8 mm, width: 12.2 mm, height: 28.5 mm, flange_length: 32.5 mm,
+                             flange_z: 18.5 mm, flange_thick: 2 mm, hole_span: 27.8 mm, hole_pitch: 0 mm,
+                             hole: 2 mm, offset: 5.9 mm, boss: 11.8 mm, boss_height: 4 mm, spline: 4.8 mm,
+                             spline_height: 3 mm),
+                  "servo: black case", 13.4 g, "MG90S");
+
+    /// TowerPro SG90 (micro, 1.8 kg cm, plastic gears). Case 22.2 x 11.8 mm and 9 g (TowerPro's SG90 datasheet); the
+    /// case's height, the flange, its holes and the shaft's offset are the usual micro-servo figures, not published
+    /// in a form to check against: measure yours.
+    export fn sg90() -> Part =
+        as_bought(servo_body(length: 22.2 mm, width: 11.8 mm, height: 22.7 mm, flange_length: 32.2 mm,
+                             flange_z: 15.9 mm, flange_thick: 2 mm, hole_span: 27.6 mm, hole_pitch: 0 mm,
+                             hole: 2 mm, offset: 5.9 mm, boss: 11.8 mm, boss_height: 4 mm, spline: 4.8 mm,
+                             spline_height: 3 mm),
+                  "servo: blue case", 9 g, "SG90");
+
+    /// Feetech STS3032 (micro bus servo, 4.5 kg cm at 6 V, magnetic encoder). Case 23.2 x 12.1 x 28.5 mm and 20 g
+    /// (the distributors' listings, e.g. Switch Science 8043); the flange, its holes and the shaft's offset are the
+    /// usual micro-servo figures, not published: measure yours.
+    export fn sts3032() -> Part =
+        as_bought(servo_body(length: 23.2 mm, width: 12.1 mm, height: 28.5 mm, flange_length: 32.5 mm,
+                             flange_z: 18.5 mm, flange_thick: 2 mm, hole_span: 27.8 mm, hole_pitch: 0 mm,
+                             hole: 2 mm, offset: 5.9 mm, boss: 11.8 mm, boss_height: 4 mm, spline: 4.8 mm,
+                             spline_height: 3 mm),
+                  "servo: black case", 20 g, "STS3032");
+
+    /// Feetech SCS0009 (micro bus servo, 2.3 kg cm at 6 V). Case 23.2 x 12.1 x 25.25 mm (Seeed Studio's SCS0009
+    /// datasheet); 13.2 g as a bill of materials lists it (the maker publishes no mass: weigh yours); the flange, its
+    /// holes and the shaft's offset are the usual micro-servo figures, not published: measure yours.
+    export fn scs0009() -> Part =
+        as_bought(servo_body(length: 23.2 mm, width: 12.1 mm, height: 25.25 mm, flange_length: 32.5 mm,
+                             flange_z: 16 mm, flange_thick: 2 mm, hole_span: 27.8 mm, hole_pitch: 0 mm,
+                             hole: 2 mm, offset: 5.9 mm, boss: 11.8 mm, boss_height: 4 mm, spline: 4.8 mm,
+                             spline_height: 3 mm),
+                  "servo: black case", 13.2 g, "SCS0009");
+
+    /// Robotis Dynamixel XL430-W250 (bus servo, 1.4 N m stall and 57 rev/min at 11.1 V, 258.5:1, 12-bit magnetic
+    /// encoder). Case 28.5 x 46.5 x 34 mm (width x height x depth) and 57.2 g, Robotis's e-manual; it publishes the
+    /// horn and the tapped mounts only in a drawing behind a sign-in, so where the shaft sits along the case, the
+    /// horn's size and the M2.5 mounts (four on each side and four underneath, 32 mm apart along the case) are the
+    /// usual figures for the size, not checked against it: measure yours before you print a frame for it. The case
+    /// has no flange: frames screw into its tapped sides.
+    export fn xl430_w250() -> Part {
+        const len = 46.5 mm;
+        const wide = 28.5 mm;
+        const deep = 34 mm;
+        const off = 11.25 mm;  // the shaft's distance from the middle of the case
+        const block = cad.translate(cad.box(size: [len, wide, deep]), x: -off, z: -deep / 2);
+        const case = cad.fillet(cad.fillet(block, edges: "vertical", radius: 2.5 mm), edges: "all", radius: 1 mm);
+        const boss = cad.translate(cad.cylinder(6 mm, 2 mm), z: 1 mm);
+        const horn = cad.chamfer(cad.translate(cad.cylinder(10 mm, 3 mm), z: 3.5 mm), edges: "top", size: 0.5 mm);
+        const body = cad.union(cad.union(case, boss), horn);
+        const a0 = -off - 16 mm;  // the mounts' two places along the case
+        const a1 = -off + 16 mm;
+        // the sides: on -y a point is (x, z); on +y it is (-x, z)
+        const left = cad.holes(body, at: [[a0, -8 mm], [a1, -8 mm], [a0, -26 mm],
+                                          [a1, -26 mm]], thread: "M2.5", depth: 5 mm, face: "-y", name: "left");
+        const right = cad.holes(left, at: [[-a0, -8 mm], [-a1, -8 mm], [-a0, -26 mm],
+                                           [-a1, -26 mm]], thread: "M2.5", depth: 5 mm, face: "+y", name: "right");
+        const under = cad.holes(right, at: [[a0, 8 mm], [a1, 8 mm], [a0, -8 mm], [a1, -8 mm]],
+                                thread: "M2.5", depth: 5 mm, face: "-z", name: "under");
+        // the horn: a screw at its centre and four M2 on an 16 mm circle
+        const hub = cad.hole(under, x: 0 mm, y: 0 mm, diameter: 2.6 mm, depth: 4 mm, name: "horn_screw");
+        const ring = cad.holes(hub, at: [[8 mm, 0 mm], [0 mm, 8 mm], [-8 mm, 0 mm], [0 mm, -8 mm]], thread: "M2",
+                               depth: 2.5 mm, name: "horn");
+        return as_bought(ring, "servo: black case", 57.2 g, "XL430-W250");
+    }
+
+    /// A deep-groove ball bearing in section, turned: outer and inner rings with the shield between them recessed a
+    /// little, the corners broken. ISO 15 sizes; masses the makers' (SKF) figures.
+    fn ball_bearing(bore: Length, outside: Length, width: Length, mass: Mass, title: Text) -> Part {
+        const r1 = bore / 2;
+        const r4 = outside / 2;
+        const ring = (r4 - r1) / 4;
+        const c = 0.3 mm;
+        const h = width / 2;
+        const s = h - 0.3 mm;  // the shield's face
+        const section = cad.polygon([
+            [r1 + c, -h], [r1 + ring, -h], [r1 + ring, -s], [r4 - ring, -s], [r4 - ring, -h], [r4 - c, -h],
+            [r4, -h + c], [r4, h - c], [r4 - c, h], [r4 - ring, h], [r4 - ring, s], [r1 + ring, s],
+            [r1 + ring, h], [r1 + c, h], [r1, h - c], [r1, -h + c]]);
+        return as_bought(cad.revolve(section), "bearing steel", mass, title);
+    }
+
+    /// 608-2Z: 8 mm bore, 22 mm outside, 7 mm wide, 12 g (ISO 15; SKF 608-2Z).
+    export fn bearing_608() -> Part = ball_bearing(8 mm, 22 mm, 7 mm, 12 g, "608-2Z");
+    /// 625-2Z: 5 mm bore, 16 mm outside, 5 mm wide, 5 g (ISO 15; SKF 625-2Z).
+    export fn bearing_625() -> Part = ball_bearing(5 mm, 16 mm, 5 mm, 5 g, "625-2Z");
+    /// 61802-2Z: 15 mm bore, 24 mm outside, 5 mm wide, about 5.5 g (ISO 15 thin section; SKF 61802-2Z). For a
+    /// joint turning on a 15 mm shaft.
+    export fn bearing_61802() -> Part = ball_bearing(15 mm, 24 mm, 5 mm, 5.5 g, "61802-2Z");
+
+    /// A GT2 (2 mm pitch) timing pulley for a 6 mm belt: pitch diameter teeth x 2 mm / pi, the tooth tips 0.254 mm
+    /// inside it (Gates' GT2 figures); flanges either side, a hub on one, a bore through. Aluminium.
+    export fn gt2_pulley(teeth: Int, bore: Length = 5 mm) -> Part {
+        require(teeth >= 12, "a GT2 pulley has at least 12 teeth", code: "CAD_INVALID");
+        const pd = teeth * 2 mm / pi;
+        const tip = pd / 2 - 0.254 mm;
+        const flange = tip + 2 mm;
+        const hub = flange - 0.5 mm;
+        const section = cad.polygon([
+            [bore / 2, -4.5 mm], [flange, -4.5 mm], [flange, -3.5 mm], [tip, -3.5 mm], [tip, 3.5 mm], [flange, 3.5 mm],
+            [flange, 4.5 mm], [hub, 4.5 mm], [hub, 11.5 mm], [bore / 2, 11.5 mm]]);
+        return cad.named(mat.assign(cad.revolve(section), mat.named("6061-t6")), "GT2 pulley " + text(teeth) + "T");
+    }
+
+    /// The pitch diameter of a GT2 pulley.
+    export fn gt2_pitch_diameter(teeth: Int) -> Length = teeth * 2 mm / pi;
+
+    /// The straight spans' outline for a belt round pitch radii `ra` and `rb` (`centres` apart), offset `e` from
+    /// the pitch line, as a prism `height` tall centred on z = 0.
+    fn spans(ra: Length, rb: Length, centres: Length, e: Length, height: Length) -> Part {
+        const phi = asin((rb - ra) / centres);
+        const ca = cos(phi);
+        const sa = sin(phi);
+        return cad.translate(cad.extrude(cad.polygon([
+            [-(ra + e) * sa, (ra + e) * ca], [centres - (rb + e) * sa, (rb + e) * ca],
+            [centres - (rb + e) * sa, -(rb + e) * ca], [-(ra + e) * sa, -(ra + e) * ca]]), height: height),
+            z: -height / 2);
+    }
+
+    fn loop_shape(ra: Length, rb: Length, centres: Length, e: Length, height: Length) -> Part =
+        cad.union(cad.union(cad.cylinder(radius: ra + e, height: height),
+                            cad.translate(cad.cylinder(radius: rb + e, height: height), x: centres)),
+                  spans(ra, rb, centres, e, height));
+
+    /// A closed GT2 belt, 6 mm wide and 1.38 mm thick (Gates), wrapped round two pulleys whose pitch circles are
+    /// `centres` apart along +X (the first on the origin): the arcs on the pitch circles and the two straight spans
+    /// tangent to both. It lies in the XY plane, centred on z = 0, as the pulleys do.
+    export fn gt2_belt(teeth_a: Int, teeth_b: Int, centres: Length) -> Part {
+        const ra = teeth_a * 2 mm / pi / 2;
+        const rb = teeth_b * 2 mm / pi / 2;
+        require(centres > ra + rb, "the pulleys are closer than their pitch radii: they would touch",
+                code: "CAD_INVALID");
+        const t = 1.38 mm;
+        const ring = cad.cut(loop_shape(ra, rb, centres, t / 2, 6 mm), loop_shape(ra, rb, centres, -t / 2, 8 mm));
+        return as_bought(ring, "neoprene belt, black", 1.2 g / 100 mm * belt_length(teeth_a, teeth_b, centres),
+                         "GT2 belt " + text(belt_length(teeth_a, teeth_b, centres), unit: "mm", significant: 3) + " 6 mm wide");
+    }
+
+    /// A GT2 belt's pitch length round two pulleys (open drive): L = 2 C cos(phi) + pi (ra + rb) + 2 phi (rb - ra).
+    export fn belt_length(teeth_a: Int, teeth_b: Int, centres: Length) -> Length {
+        const ra = teeth_a * 2 mm / pi / 2;
+        const rb = teeth_b * 2 mm / pi / 2;
+        const phi = asin((rb - ra) / centres);
+        return 2 * centres * cos(phi) + pi * (ra + rb) + 2 * radians(phi) * (rb - ra);
+    }
+
+    /// An ISO 4762 socket-head cap screw: the head `head` across and `k` tall, its top edge chamfered, with a hex
+    /// socket `socket` across flats and `depth` deep; the shank `d` across (threads are not drawn). Black-oxide steel.
+    fn cap_screw(d: Length, head: Length, k: Length, socket: Length, depth: Length, length: Length,
+                 title: Text) -> Part {
+        const cap = cad.chamfer(cad.translate(cad.cylinder(radius: head / 2, height: k), z: k / 2), edges: "top",
+                                size: d / 12);
+        const a = socket / 2 / cos(30 deg);  // the socket's corners
+        const f = socket / 2;
+        const hex = cad.extrude(cad.polygon([[a, 0 mm], [a / 2, f], [-a / 2, f], [-a, 0 mm], [-a / 2, -f],
+                                             [a / 2, -f]]), height: depth + 1 mm);
+        const shank = cad.translate(cad.cylinder(radius: d / 2, height: length), z: -length / 2);
+        const screw = cad.union(cad.cut(cap, cad.translate(hex, z: k - depth)), shank);
+        return cad.named(mat.assign(screw, mat.named("1018")), title);
+    }
+
+    // ISO 4762's head diameter and height (the largest), socket across flats, and least socket depth, each size.
+    // A counterbore that takes the head: M2 4.4 x 2.4 mm, M2.5 5.4 x 2.9, M3 6.5 x 3.4, M4 8 x 4.4, M5 10 x 5.4,
+    // M6 11 x 6.4, M8 15 x 8.6 (DIN 974-1), round a clearance hole of 2.4, 2.9, 3.4, 4.5, 5.5, 6.6 or 9 mm (ISO 273,
+    // medium).
+
+    /// An ISO 4762 M2 cap screw, `length` under the head (the length it is sold by).
+    export fn m2_screw(length: Length) -> Part = cap_screw(2 mm, 3.8 mm, 2 mm, 1.5 mm, 1 mm, length, "M2 SHCS");
+    /// An ISO 4762 M2.5 cap screw.
+    export fn m2_5_screw(length: Length) -> Part =
+        cap_screw(2.5 mm, 4.5 mm, 2.5 mm, 2 mm, 1.1 mm, length, "M2.5 SHCS");
+    /// An ISO 4762 M3 cap screw.
+    export fn m3_screw(length: Length) -> Part = cap_screw(3 mm, 5.5 mm, 3 mm, 2.5 mm, 1.3 mm, length, "M3 SHCS");
+    /// An ISO 4762 M4 cap screw.
+    export fn m4_screw(length: Length) -> Part = cap_screw(4 mm, 7 mm, 4 mm, 3 mm, 2 mm, length, "M4 SHCS");
+    /// An ISO 4762 M5 cap screw.
+    export fn m5_screw(length: Length) -> Part = cap_screw(5 mm, 8.5 mm, 5 mm, 4 mm, 2.5 mm, length, "M5 SHCS");
+    /// An ISO 4762 M6 cap screw.
+    export fn m6_screw(length: Length) -> Part = cap_screw(6 mm, 10 mm, 6 mm, 5 mm, 3 mm, length, "M6 SHCS");
+    /// An ISO 4762 M8 cap screw.
+    export fn m8_screw(length: Length) -> Part = cap_screw(8 mm, 13 mm, 8 mm, 6 mm, 4 mm, length, "M8 SHCS");
+
+    /// An ISO 10642 countersunk (flat) head screw, socket drive: the 90 degree head `head` across at the top, flush
+    /// with z = 0 in a countersink that size, the hex socket `socket` across flats and `depth` deep; `length` is
+    /// overall, head included, as flat heads are sold.
+    fn flat_screw(d: Length, head: Length, socket: Length, depth: Length, length: Length, title: Text) -> Part {
+        const sink = (head - d) / 2;  // 90 degrees: as deep as the head overhangs the shank
+        const cone = cad.revolve(cad.polygon([[0 mm, 0 mm], [head / 2, 0 mm], [d / 2, -sink], [0 mm, -sink]]));
+        const a = socket / 2 / cos(30 deg);
+        const f = socket / 2;
+        const hex = cad.extrude(cad.polygon([[a, 0 mm], [a / 2, f], [-a / 2, f], [-a, 0 mm], [-a / 2, -f],
+                                             [a / 2, -f]]), height: depth + 1 mm);
+        const shank = cad.translate(cad.cylinder(radius: d / 2, height: length - sink), z: -sink - (length - sink) / 2);
+        const screw = cad.union(cad.cut(cone, cad.translate(hex, z: -depth)), shank);
+        return cad.named(mat.assign(screw, mat.named("1018")), title);
+    }
+
+    // ISO 10642's head diameter (the theoretical sharp-edged one, which the countersink is cut to), socket across
+    // flats and least socket depth, each size.
+
+    /// An ISO 10642 M3 flat-head screw, `length` overall; countersink it with `countersink: 6.72 mm` round a 3.4 mm hole.
+    export fn m3_flat_screw(length: Length) -> Part = flat_screw(3 mm, 6.72 mm, 2 mm, 1.1 mm, length, "M3 FHCS");
+    /// An ISO 10642 M4 flat-head screw; countersink 8.96 mm round a 4.5 mm hole.
+    export fn m4_flat_screw(length: Length) -> Part = flat_screw(4 mm, 8.96 mm, 2.5 mm, 1.5 mm, length, "M4 FHCS");
+    /// An ISO 10642 M5 flat-head screw; countersink 11.2 mm round a 5.5 mm hole.
+    export fn m5_flat_screw(length: Length) -> Part = flat_screw(5 mm, 11.2 mm, 3 mm, 1.9 mm, length, "M5 FHCS");
+    /// An ISO 10642 M6 flat-head screw; countersink 13.44 mm round a 6.6 mm hole.
+    export fn m6_flat_screw(length: Length) -> Part = flat_screw(6 mm, 13.44 mm, 4 mm, 2.2 mm, length, "M6 FHCS");
+
+    /// An ISO 4032 hex nut, `s` across flats and `m` thick, both faces chamfered at 30 degrees from the corners in to
+    /// `0.9 s` as nuts are; the bore its nominal size (threads are not drawn). Centred on z = 0, its axis on Z.
+    fn hex_nut(d: Length, s: Length, m: Length, title: Text) -> Part {
+        const a = s / 2 / cos(30 deg);  // the corners
+        const f = s / 2;
+        const hex = cad.translate(cad.extrude(cad.polygon([[a, 0 mm], [a / 2, f], [-a / 2, f], [-a, 0 mm],
+                                                           [-a / 2, -f], [a / 2, -f]]), height: m), z: -m / 2);
+        const r0 = 0.45 * s;
+        const out = a + 1 mm;
+        const rise = (out - r0) * tan(30 deg);
+        const top = cad.revolve(cad.polygon([[r0, m / 2], [out, m / 2], [out, m / 2 - rise]]));
+        const bottom = cad.revolve(cad.polygon([[r0, -m / 2], [out, -m / 2 + rise], [out, -m / 2]]));
+        const bore = cad.cylinder(radius: d / 2, height: m + 2 mm);
+        const nut = cad.cut(cad.cut(cad.cut(hex, top), bottom), bore);
+        return cad.named(mat.assign(nut, mat.named("1018")), title);
+    }
+
+    /// ISO 4032 hex nuts, M2 to M8 (across flats and the largest thickness from the standard's table).
+    export fn m2_nut() -> Part = hex_nut(2 mm, 4 mm, 1.6 mm, "M2 nut");
+    /// An ISO 4032 M2.5 nut.
+    export fn m2_5_nut() -> Part = hex_nut(2.5 mm, 5 mm, 2 mm, "M2.5 nut");
+    /// An ISO 4032 M3 nut.
+    export fn m3_nut() -> Part = hex_nut(3 mm, 5.5 mm, 2.4 mm, "M3 nut");
+    /// An ISO 4032 M4 nut.
+    export fn m4_nut() -> Part = hex_nut(4 mm, 7 mm, 3.2 mm, "M4 nut");
+    /// An ISO 4032 M5 nut.
+    export fn m5_nut() -> Part = hex_nut(5 mm, 8 mm, 4.7 mm, "M5 nut");
+    /// An ISO 4032 M6 nut.
+    export fn m6_nut() -> Part = hex_nut(6 mm, 10 mm, 5.2 mm, "M6 nut");
+    /// An ISO 4032 M8 nut.
+    export fn m8_nut() -> Part = hex_nut(8 mm, 13 mm, 6.8 mm, "M8 nut");
+
+    /// Espressif ESP32-S3-DevKitC-1: the 62.74 x 25.4 mm board (Espressif's PCB drawing), 1.6 mm thick; the
+    /// ESP32-S3-WROOM-1 module (18 x 25.5 x 3.1 mm, its datasheet) flush with one end, the two USB-C sockets at the
+    /// other, standing 1 mm proud of the edge, and the two 22-pin headers under the long edges, 2.54 mm pitch. Black solder mask.
+    export fn esp32_s3_devkitc_1() -> Part {
+        const pcb = cad.translate(cad.box(size: [62.74 mm, 25.4 mm, 1.6 mm]), z: -0.8 mm);
+        const wroom = cad.translate(cad.box(size: [25.5 mm, 18 mm, 3.1 mm]), x: 62.74 mm / 2 - 25.5 mm / 2,
+                                     z: 1.55 mm);
+        const usb = cad.box(size: [7.3 mm, 8.9 mm, 3.2 mm]);
+        const usb_a = cad.translate(usb, x: -62.74 mm / 2 + 7.3 mm / 2 - 1 mm, y: 6.5 mm, z: 1.6 mm);
+        const usb_b = cad.translate(usb, x: -62.74 mm / 2 + 7.3 mm / 2 - 1 mm, y: -6.5 mm, z: 1.6 mm);
+        const header = cad.box(size: [22 * 2.54 mm, 2.5 mm, 8.5 mm]);
+        const headers = cad.union(cad.translate(header, y: 11.43 mm, z: -5.85 mm),
+                                  cad.translate(header, y: -11.43 mm, z: -5.85 mm));
+        const parts = cad.union(cad.union(cad.union(cad.union(pcb, wroom), usb_a), usb_b), headers);
+        return as_bought(parts, "circuit board: black solder mask", 9 g, "ESP32-S3-DevKitC-1");
+    }
+
+    /// Raspberry Pi Pico (and Pico W, Pico 2: the same board outline). The 51 x 21 mm board, 1 mm thick, with four
+    /// 2.1 mm holes on a 47 x 11.4 mm pattern centred on it (the Pico datasheet's mechanical drawing); the micro-USB
+    /// socket at one end, 1.3 mm proud of the edge, and the RP2040 in the middle. The socket's size and the 3 g mass
+    /// are the usual figures, not the datasheet's. Centred on the board, its top at z = 0, the USB end at -x.
+    export fn raspberry_pi_pico() -> Part {
+        const pcb0 = cad.translate(cad.box(size: [51 mm, 21 mm, 1 mm]), z: -0.5 mm);
+        const pcb = cad.holes(pcb0, at: [[-23.5 mm, -5.7 mm], [23.5 mm, -5.7 mm], [-23.5 mm, 5.7 mm],
+                                         [23.5 mm, 5.7 mm]], diameter: 2.1 mm, name: "mount");
+        const usb = cad.translate(cad.box(size: [5.6 mm, 8 mm, 2.8 mm]), x: -51 mm / 2 + 5.6 mm / 2 - 1.3 mm,
+                                  z: 1.4 mm);
+        const chip = cad.translate(cad.box(size: [7 mm, 7 mm, 0.9 mm]), z: 0.45 mm);
+        return as_bought(cad.union(cad.union(pcb, usb), chip), "circuit board: green solder mask", 3 g,
+                         "Raspberry Pi Pico");
+    }
+
+    /// Arduino Uno R3. The 68.6 x 53.4 mm board and 25 g (Arduino's technical specifications), 1.6 mm thick, with
+    /// its four 3.2 mm holes where Arduino's drawing puts them (from the corner by the power jack: 13.97, 2.54;
+    /// 15.24, 50.8; 66.04, 7.62; 66.04, 35.56 mm); the USB-B socket and the power jack at the -x edge, standing
+    /// proud of it as they do, and the header strips along both long edges. The sockets' sizes and overhang are
+    /// approximate: measure yours before a tight fit. Centred on the board, its top at z = 0.
+    export fn arduino_uno_r3() -> Part {
+        const x0 = -68.6 mm / 2;
+        const y0 = -53.4 mm / 2;
+        const pcb0 = cad.translate(cad.box(size: [68.6 mm, 53.4 mm, 1.6 mm]), z: -0.8 mm);
+        const pcb = cad.holes(pcb0, at: [[x0 + 13.97 mm, y0 + 2.54 mm], [x0 + 15.24 mm, y0 + 50.8 mm],
+                                         [x0 + 66.04 mm, y0 + 7.62 mm], [x0 + 66.04 mm, y0 + 35.56 mm]],
+                              diameter: 3.2 mm, name: "mount");
+        const usb = cad.translate(cad.box(size: [16 mm, 12 mm, 11 mm]), x: x0 + 8 mm - 6.2 mm, y: y0 + 38.1 mm,
+                                  z: 5.5 mm);
+        const jack = cad.translate(cad.box(size: [14 mm, 9 mm, 11 mm]), x: x0 + 7 mm - 1.8 mm, y: y0 + 7.6 mm,
+                                   z: 5.5 mm);
+        const strip = cad.box(size: [42 mm, 2.5 mm, 8.5 mm]);
+        const headers = cad.union(cad.translate(strip, x: x0 + 42 mm, y: y0 + 51.3 mm, z: 4.25 mm),
+                                  cad.translate(strip, x: x0 + 46 mm, y: y0 + 2.1 mm, z: 4.25 mm));
+        return as_bought(cad.union(cad.union(cad.union(pcb, usb), jack), headers),
+                         "circuit board: blue solder mask", 25 g, "Arduino Uno R3");
+    }
+
+    /// Adafruit 16-channel 12-bit PWM servo driver (PCA9685, product 815). The 62.5 x 25.4 mm board and 5.5 g
+    /// (Adafruit's product page), 1.6 mm thick, with a 2.5 mm hole in each corner; the sixteen 3-pin servo headers
+    /// in four blocks along one long edge and the screw terminal for the servo supply. The holes' places and the
+    /// headers' are approximate: measure yours. Centred on the board, its top at z = 0.
+    export fn pca9685_board() -> Part {
+        const pcb0 = cad.translate(cad.box(size: [62.5 mm, 25.4 mm, 1.6 mm]), z: -0.8 mm);
+        const hx = 62.5 mm / 2 - 2.5 mm;
+        const hy = 25.4 mm / 2 - 2.5 mm;
+        const pcb = cad.holes(pcb0, at: [[-hx, -hy], [hx, -hy], [-hx, hy], [hx, hy]], diameter: 2.5 mm,
+                              name: "mount");
+        // 16 x 3 pins, 2.54 mm pitch, in a band 40.6 mm long beside the -y edge
+        const pins = cad.translate(cad.box(size: [16 * 2.54 mm, 3 * 2.54 mm, 8.5 mm]), x: 2 mm,
+                                   y: -25.4 mm / 2 + 3 * 2.54 mm / 2 + 4.5 mm, z: 4.25 mm);
+        const terminal = cad.translate(cad.box(size: [7.6 mm, 7.5 mm, 10 mm]), y: 25.4 mm / 2 - 3.75 mm - 1 mm,
+                                       z: 5 mm);
+        return as_bought(cad.union(cad.union(pcb, pins), terminal), "circuit board: blue solder mask", 5.5 g,
+                         "PCA9685 servo driver");
+    }
+
+    /// Raspberry Pi 5. The board 85 x 56 mm with four 2.7 mm holes on a 58 x 49 mm pattern, 3.5 mm in from the
+    /// corner at the header's end (Raspberry Pi's mechanical drawing); the 40-pin header along the long edge by
+    /// those holes; the two USB stacks and the Ethernet socket at the short edge opposite. The ports' sizes and
+    /// places are approximate, the 1.6 mm board the usual thickness and the 46 g a common measured mass: Raspberry
+    /// Pi publishes none of them, so measure and weigh yours before a tight fit. Centred on the board, its top at
+    /// z = 0, x along the long edge with the ports at +x.
+    export fn raspberry_pi_5() -> Part {
+        const pcb0 = cad.translate(cad.extrude(cad.rounded_rect(85 mm, 56 mm, 3 mm), 1.6 mm), z: -1.6 mm);
+        // the holes from the corner at -x, -y: 3.5 mm in, then 58 mm along and 49 mm across
+        const x0 = -85 mm / 2 + 3.5 mm;
+        const y0 = -56 mm / 2 + 3.5 mm;
+        const h1 = cad.hole(pcb0, x: x0, y: y0, diameter: 2.7 mm, name: "mount_1");
+        const h2 = cad.hole(h1, x: x0 + 58 mm, y: y0, diameter: 2.7 mm, name: "mount_2");
+        const h3 = cad.hole(h2, x: x0, y: y0 + 49 mm, diameter: 2.7 mm, name: "mount_3");
+        const pcb = cad.hole(h3, x: x0 + 58 mm, y: y0 + 49 mm, diameter: 2.7 mm, name: "mount_4");
+        // the 40-pin header between the holes along the +y edge, its pins 8.5 mm tall
+        const header = cad.translate(cad.box(size: [20 * 2.54 mm, 2 * 2.54 mm, 8.5 mm]), x: x0 + 29 mm,
+                                     y: y0 + 49 mm, z: 4.25 mm);
+        // the ports at the +x edge, overhanging it by 2 mm as the sockets do
+        const usb = cad.box(size: [17.5 mm, 13.5 mm, 16 mm]);
+        const usb_a = cad.translate(usb, x: 85 mm / 2 - 17.5 mm / 2 + 2 mm, y: -56 mm / 2 + 9 mm, z: 8 mm);
+        const usb_b = cad.translate(usb, x: 85 mm / 2 - 17.5 mm / 2 + 2 mm, y: -56 mm / 2 + 27 mm, z: 8 mm);
+        const ethernet = cad.translate(cad.box(size: [21 mm, 16 mm, 13.5 mm]), x: 85 mm / 2 - 21 mm / 2 + 2 mm,
+                                       y: -56 mm / 2 + 45.75 mm, z: 6.75 mm);
+        // the processor under its heat spreader, in the middle of the board
+        const soc = cad.translate(cad.box(size: [17 mm, 17 mm, 2.4 mm]), x: -2 mm, y: -3 mm, z: 1.2 mm);
+        const parts = cad.union(cad.union(cad.union(cad.union(cad.union(pcb, header), usb_a), usb_b), ethernet), soc);
+        return as_bought(parts, "circuit board: green solder mask", 46 g, "Raspberry Pi 5");
+    }
+}

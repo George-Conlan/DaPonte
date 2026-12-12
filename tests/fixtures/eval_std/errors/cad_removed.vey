@@ -1,0 +1,6 @@
+@cad module p {
+    import std.cad as cad;
+    const bar = cad.box(size: [100 mm, 30 mm, 6 mm]);
+    const plate = cad.hole(bar, x: 30 mm, y: 0 mm, diameter: 10 mm, name: "bore");
+    export const x = cad.cut(plate, cad.translate(cad.box(size: [20 mm, 20 mm, 20 mm]), x: 30 mm));
+}

@@ -1,0 +1,10 @@
+module w {
+frame base;
+export @mechanics module m {
+    import std.mechanics as mech;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg)
+    ], tool: [150 mm, 0 mm, 0 mm]);
+    export const w = mech.workspace(arm, samples: 0, seed: 1);
+}
+}

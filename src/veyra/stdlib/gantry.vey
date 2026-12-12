@@ -1,0 +1,371 @@
+/// std.gantry: Cartesian gantries, written in Veyra (roadmap item 168; first in Python, item 155). Belt-driven and
+/// ball-screw linear axes, and the beams that carry them: CNC routers, 3D printers, plotters, pick-and-place
+/// machines, Cartesian robots.
+///
+///     import std.gantry as gan;
+///     export const x = gan.belt_axis(travel: 600 mm, pulley_teeth: 20, pitch: 2 mm, moving_mass: 1.5 kg, motor: m,
+///                                    tension: 120 N, stiffness: 60 kN, steps_per_rev: 200, microsteps: 16);
+///     export const z = gan.screw_axis(travel: 150 mm, lead: 5 mm, diameter: 12 mm, root: 9.8 mm, length: 250 mm,
+///                                     supports: "fixed_supported", moving_mass: 3 kg, motor: m, rating: 4.5 kN,
+///                                     vertical: true);
+///     export const fast = gan.axis_check(x, speed: 300 [mm/s], accel: 3 [m/s^2], force: 5 N);
+///     export const plunge = gan.axis_check(z, speed: 20 [mm/s], accel: 0.5 [m/s^2], force: 200 N, hours: 5000 h);
+///     export const bridge = gan.beam(length: 800 mm, width: 40 mm, height: 80 mm, wall: 3 mm, material: "aluminium");
+///     export const sag = gan.beam_check(bridge, load: 60 N, max_deflection: 0.05 mm);
+///
+/// Belt axes. One pulley turn moves the carriage teeth x pitch. Thrust is motor torque / pulley radius. The belt's
+/// `tension:` is its allowable working tension and `stiffness:` its stiffness per unit strain (both from the belt's
+/// datasheet: they vary too much by make and width to guess); the carriage on the belt is a spring of stiffness
+/// EA (1 / a + 1 / b) for spans a and b either side of it, softest in the middle of travel, so the lowest natural
+/// frequency is there. Without those values the belt checks are unknown, not passed.
+///
+/// Ball-screw axes. One screw turn moves the nut `lead`. Thrust is 2 pi efficiency torque / lead. The screw's
+/// critical speed and buckling load follow the manufacturers' formulas for its end supports (free, supported or fixed
+/// at each end): n = lambda d_root / L^2 x 10^7 rpm (lambda 3.4, 9.7, 15.1, 21.9 for fixed-free, supported-supported,
+/// fixed-supported, fixed-fixed) with a 0.8 safety factor, and P = eta d_root^4 / L^2 x 10^4 N (eta 1.3, 5.1, 10.2,
+/// 20.3) with 0.5; d n at most 70,000 (mm x rpm). Rated life is (C_a / (f_w F))^3 x 10^6 revolutions, f_w = 1.2.
+///
+/// Each axis's motor sees the load's inertia reflected through the drive, m r^2 for a pulley, m (lead / 2 pi)^2 for a
+/// screw, plus the rotor's when given; the torque for an acceleration includes it. A vertical axis also lifts the
+/// moving mass. Beams: a simply supported tube of the given wall, sagging under a central load and its own weight
+/// (5 w L^4 / 384 E I + F L^3 / 48 E I).
+module gantry {
+    const g = 9.80665 [m/s^2];
+    const pi = 3.141592653589793;
+
+    /// x to n significant figures (3, 4 or 6: text() takes its precision as written).
+    fn num(x: Scalar, n: Int) -> Text =
+        if n == 3 { text(x, significant: 3) } else { if n == 4 { text(x, significant: 4) } else { text(x, significant: 6) } };
+    fn rpm_of(w: AngularVelocity) -> Scalar = w / 1 rpm;
+
+    /// A whole number with thousands separators: 70000 is "70,000".
+    fn commas(x: Scalar) -> Text {
+        var rest = round(abs(x));
+        var out = "";
+        var first = true;
+        for k in 0..7 {
+            if first || rest > 0 {
+                const group = rest - floor(rest / 1000) * 1000;
+                rest = floor(rest / 1000);
+                const digits = text(group, digits: 0);
+                const padded = if rest > 0 && group < 10 { "00" + digits } else {
+                    if rest > 0 && group < 100 { "0" + digits } else { digits } };
+                out = padded + (if first { "" } else { "," }) + out;
+                first = false;
+            }
+        }
+        return out;
+    }
+
+    fn hours_text(h: Scalar) -> Text = if h > 1000000 { "over 1,000,000 h" } else { commas(h) + " h" };
+
+    /// The end-support factors: lambda for the critical speed, eta for buckling.
+    fn lambda(supports: Text) -> Scalar =
+        if supports == "fixed_free" { 3.4 } else { if supports == "supported_supported" { 9.7 }
+        else { if supports == "fixed_supported" { 15.1 } else { 21.9 } } };
+    fn eta(supports: Text) -> Scalar =
+        if supports == "fixed_free" { 1.3 } else { if supports == "supported_supported" { 5.1 }
+        else { if supports == "fixed_supported" { 10.2 } else { 20.3 } } };
+    fn hyphened(supports: Text) -> Text =
+        if supports == "fixed_free" { "fixed-free" } else { if supports == "supported_supported" { "supported-supported" }
+        else { if supports == "fixed_supported" { "fixed-supported" } else { "fixed-fixed" } } };
+
+    /// A linear axis: a belt ("belt") or a ball screw ("screw") driving a carriage of `moving_mass`.
+    export record LinearAxis {
+        kind: Text;
+        travel: Length; moving_mass: Mass; motor: Option<Motor>; rotor_inertia: MomentOfInertia;
+        steps: Int;          // steps per motor turn, microsteps included
+        vertical: Bool; friction: Scalar; efficiency: Scalar;
+        travel_per_rev: Length;  // the carriage's travel per motor turn
+        resolution: Length;      // per step
+        tension: Option<Force>; belt_stiffness: Option<Force>;           // a belt's
+        diameter: Length; root: Length; length: Length; supports: Text;  // a screw's
+        rating: Option<Force>; screw_inertia: MomentOfInertia;
+        report: Text;
+
+        /// The effective lever: travel per radian of motor turn.
+        fn radius(self) -> Length = self.travel_per_rev / (2 * pi);
+
+        /// The load's inertia at the motor shaft (with the rotor's, and the screw's own).
+        fn reflected_inertia(self) -> MomentOfInertia =
+            self.moving_mass * self.radius * self.radius + self.rotor_inertia + self.screw_inertia;
+
+        /// The screw's critical speed, with its 0.8 safety factor: a belt has none.
+        fn critical_speed(self) -> AngularVelocity {
+            require(self.kind == "screw", "critical speed is a ball screw's, not a belt's", code: "GANTRY_UNKNOWN");
+            return lambda(self.supports) * (self.root / 1 mm) / ((self.length / 1 mm) * (self.length / 1 mm))
+                   * 10000000 * 0.8 * 1 rpm;
+        }
+
+        /// The screw's buckling load, with its 0.5 safety factor: a belt has none.
+        fn buckling(self) -> Force {
+            require(self.kind == "screw", "buckling is a ball screw's, not a belt's", code: "GANTRY_UNKNOWN");
+            const root = self.root / 1 mm;
+            return eta(self.supports) * root * root * root * root / ((self.length / 1 mm) * (self.length / 1 mm))
+                   * 10000 * 0.5 * 1 N;
+        }
+
+        /// The carriage on the belt at mid travel (the softest place): it needs the belt's stiffness.
+        fn natural_frequency(self) -> Frequency {
+            const k = match self.belt_stiffness { some(s) => s, none => 0 N };
+            require(self.kind == "belt" && k > 0 N, "a belt axis needs the belt's stiffness: for its natural frequency",
+                    code: "GANTRY_UNKNOWN");
+            const span = self.travel / 2 + 30 mm;
+            const spring = (k * (1 / span + 1 / span)) / 1 [N/m];
+            return sqrt(spring / (self.moving_mass / 1 kg)) / (2 * pi) * 1 Hz;
+        }
+
+        /// The motor's continuous torque as thrust at the carriage.
+        fn thrust(self) -> Force {
+            const t = match self.motor { some(m) => m.continuous, none => 0 [N*m] };
+            require(t > 0 [N*m], "no motor: give the axis a motor", code: "GANTRY_UNKNOWN");
+            return t * self.efficiency / self.radius;
+        }
+
+        /// The carriage at the motor's top speed (a screw's held below its critical speed).
+        fn max_speed(self) -> LinearSpeed {
+            const n = match self.motor { some(m) => match m.max_speed { some(w) => w, none => 0 rpm }, none => 0 rpm };
+            require(n > 0 rpm, "no motor speed: give the motor a max_speed", code: "GANTRY_UNKNOWN");
+            const top = if self.kind == "screw" && self.critical_speed < n { self.critical_speed } else { n };
+            return top * self.radius / 1 rad;
+        }
+    }
+
+    fn axis(kind: Text, travel: Length, moving_mass: Mass, motor: Option<Motor>, rotor_inertia: MomentOfInertia,
+            steps_per_rev: Int, microsteps: Int, vertical: Bool, friction: Scalar, efficiency: Scalar,
+            per_rev: Length, tension: Option<Force>, stiffness: Option<Force>, diameter: Length, root: Length,
+            length: Length, supports: Text, rating: Option<Force>) -> LinearAxis {
+        require(travel > 0 mm, "travel must be positive", code: "GANTRY_INVALID");
+        require(moving_mass > 0 kg, "moving_mass must be positive", code: "GANTRY_INVALID");
+        require(steps_per_rev >= 1, "steps_per_rev must be at least 1", code: "GANTRY_INVALID");
+        require(microsteps >= 1, "microsteps must be at least 1", code: "GANTRY_INVALID");
+        const steps = steps_per_rev * microsteps;
+        const res = per_rev / steps;
+        const inertia: MomentOfInertia = if kind == "screw" { pi * 7850 [kg/m^3] * length * (diameter / 2) ^ 4 / 2 }
+            else { 0 [kg*m^2] };
+        const a = LinearAxis(kind: kind, travel: travel, moving_mass: moving_mass, motor: motor,
+            rotor_inertia: rotor_inertia, steps: steps, vertical: vertical, friction: friction, efficiency: efficiency,
+            travel_per_rev: per_rev, resolution: res, tension: tension, belt_stiffness: stiffness,
+            diameter: diameter, root: root, length: length, supports: supports, rating: rating,
+            screw_inertia: inertia, report: "");
+        const micro = num(res / 1 um, 3);
+        const frequency = match stiffness { some(k) => ", " + num(a.natural_frequency / 1 Hz, 3) + " Hz at mid travel",
+                                            none => "" };
+        const report = if kind == "belt" {
+            "BeltAxis(" + num(travel / 1 mm, 6) + " mm, " + num(per_rev / 1 mm, 6) + " mm per pulley turn, " + micro
+            + " µm per step" + frequency + ")" } else {
+            "ScrewAxis(" + num(travel / 1 mm, 6) + " mm, lead " + num(per_rev / 1 mm, 6) + " mm, " + micro
+            + " µm per step; critical speed " + num(rpm_of(a.critical_speed), 4) + " rpm, buckling "
+            + num(a.buckling / 1 N, 4) + " N (" + hyphened(supports) + "))" };
+        return LinearAxis(kind: kind, travel: travel, moving_mass: moving_mass, motor: motor,
+            rotor_inertia: rotor_inertia, steps: steps, vertical: vertical, friction: friction, efficiency: efficiency,
+            travel_per_rev: per_rev, resolution: res, tension: tension, belt_stiffness: stiffness,
+            diameter: diameter, root: root, length: length, supports: supports, rating: rating,
+            screw_inertia: inertia, report: report);
+    }
+
+    fn positive(f: Option<Force>) -> Bool = match f { some(x) => x > 0 N, none => true };
+
+    export fn belt_axis(pulley_teeth: Int, pitch: Length, travel: Length, moving_mass: Mass,
+                        tension: Option<Force> = none, stiffness: Option<Force> = none, motor: Option<Motor> = none,
+                        rotor_inertia: MomentOfInertia = 0 [kg*m^2], steps_per_rev: Int = 200, microsteps: Int = 1,
+                        vertical: Bool = false, friction: Scalar = 0.01) -> LinearAxis {
+        require(pitch > 0 mm, "pitch must be positive", code: "GANTRY_INVALID");
+        require(positive(tension), "tension must be positive", code: "GANTRY_INVALID");
+        require(positive(stiffness), "stiffness must be positive", code: "GANTRY_INVALID");
+        require(pulley_teeth >= 1, "pulley_teeth must be at least 1", code: "GANTRY_INVALID");
+        return axis("belt", travel, moving_mass, motor, rotor_inertia, steps_per_rev, microsteps, vertical, friction,
+                    0.95, pulley_teeth * pitch, tension, stiffness, 0 mm, 0 mm, 0 mm, "", none);
+    }
+
+    export fn screw_axis(lead: Length, diameter: Length, travel: Length, moving_mass: Mass, root: Option<Length> = none,
+                         length: Option<Length> = none, supports: Text = "fixed_supported", efficiency: Scalar = 0.9,
+                         rating: Option<Force> = none, motor: Option<Motor> = none,
+                         rotor_inertia: MomentOfInertia = 0 [kg*m^2], steps_per_rev: Int = 200, microsteps: Int = 1,
+                         vertical: Bool = false, friction: Scalar = 0.01) -> LinearAxis {
+        require(supports == "fixed_free" || supports == "supported_supported" || supports == "fixed_supported"
+                || supports == "fixed_fixed",
+                "supports is one of: fixed_free, supported_supported, fixed_supported, fixed_fixed",
+                code: "GANTRY_INVALID");
+        require(lead > 0 mm, "lead must be positive", code: "GANTRY_INVALID");
+        require(diameter > 0 mm, "diameter must be positive", code: "GANTRY_INVALID");
+        const r = match root { some(x) => x, none => 0.8 * diameter };
+        const l = match length { some(x) => x, none => travel + 3 * diameter + 50 mm };
+        require(r > 0 mm, "root must be positive", code: "GANTRY_INVALID");
+        require(l > 0 mm, "length must be positive", code: "GANTRY_INVALID");
+        require(positive(rating), "rating must be positive", code: "GANTRY_INVALID");
+        require(r < diameter, "the root diameter is smaller than the screw's diameter", code: "GANTRY_INVALID");
+        require(l >= travel, "the screw's length between supports must cover its travel", code: "GANTRY_INVALID");
+        return axis("screw", travel, moving_mass, motor, rotor_inertia, steps_per_rev, microsteps, vertical, friction,
+                    efficiency, lead, none, none, diameter, r, l, supports, rating);
+    }
+
+    /// One line of a check: its mark and what it found.
+    record Line { status: Text; text: Text; }
+
+    fn line(ok: Bool, text: Text) -> Line = Line(status: if ok { "pass" } else { "fail" }, text: text);
+    fn mark(status: Text) -> Text = if status == "pass" { "✓" } else { if status == "fail" { "✗" } else { "?" } };
+
+    const no_lines: Array<Line> = [];
+    const no_notes: Array<Text> = [];
+
+    /// The motor's lines: torque held and accelerating the reflected inertia, and its speed.
+    fn motor_lines(axis: LinearAxis, m: Motor, load: Force, accel: Acceleration, speed: LinearSpeed) -> Array<Line> {
+        const nm = 1 [N*m];
+        const steady: Torque = load * axis.radius / axis.efficiency;
+        const accel_t: Torque = steady + axis.reflected_inertia * accel / axis.radius;
+        const cont = m.continuous;
+        const peak = match m.peak { some(p) => p, none => cont };
+        const n = speed / axis.radius * 1 rad;
+        return [line(steady <= cont, "steady torque " + num(steady / nm, 3) + " N·m against " + num(cont / nm, 3)
+                     + " N·m continuous"),
+                line(accel_t <= peak, "accelerating torque " + num(accel_t / nm, 3) + " N·m against "
+                     + num(peak / nm, 3) + " N·m (reflected inertia " + num(axis.reflected_inertia / 1 [kg*mm^2], 3)
+                     + " kg·mm² at the motor)")]
+            + match m.max_speed { none => no_lines, some(top) => [line(n <= top, "motor at " + num(rpm_of(n), 4)
+                                                                      + " rpm of " + num(rpm_of(top), 4) + " rpm")] };
+    }
+
+    /// A screw's rated life in hours at a thrust and a screw speed.
+    fn life_hours(rating: Force, thrust: Force, n: AngularVelocity) -> Scalar {
+        const f = if thrust > 0.000000001 N { thrust } else { 0.000000001 N };
+        const ratio = rating / (1.2 * f);
+        return ratio * ratio * ratio * 1000000 / (n / 1 [rad/s] / (2 * pi)) / 3600;
+    }
+
+    /// A screw's lines: its speed against the critical speed, d n, buckling and (with a rating) its rated life.
+    fn screw_lines(axis: LinearAxis, speed: LinearSpeed, thrust: Force, hours: Option<Time>) -> Array<Line> {
+        const n = speed / axis.radius * 1 rad;
+        const cs = axis.critical_speed;
+        const dn = axis.diameter / 1 mm * rpm_of(n);
+        const bk = axis.buckling;
+        return [line(n <= cs, "screw at " + num(rpm_of(n), 4) + " rpm, critical speed " + num(rpm_of(cs), 4) + " rpm ("
+                     + hyphened(axis.supports) + ", x0.8)"),
+                line(dn <= 70000, "d n " + commas(dn) + " (at most 70,000)"),
+                line(thrust <= bk, num(thrust / 1 N, 4) + " N of thrust against " + num(bk / 1 N, 4) + " N buckling (x0.5)")]
+            + match axis.rating {
+                none => match hours { none => no_lines,
+                                      some(h) => [Line(status: "unknown",
+                                                       text: "no dynamic load rating (rating:): life unknown")] },
+                some(c) => match hours { none => no_lines,
+                    some(asked) => [line(life_hours(c, thrust, n) * 3600 >= asked / 1 s, "rated life "
+                                     + hours_text(life_hours(c, thrust, n)) + " at " + num(thrust / 1 N, 4) + " N and "
+                                     + num(rpm_of(n), 4) + " rpm (at least " + commas(asked / 1 h) + " h asked)")] } };
+    }
+
+    fn screw_notes(axis: LinearAxis, speed: LinearSpeed, thrust: Force, hours: Option<Time>) -> Array<Text> =
+        match axis.rating {
+            none => no_notes,
+            some(c) => match hours {
+                some(h) => no_notes,
+                none => ["- rated life " + hours_text(life_hours(c, thrust, speed / axis.radius * 1 rad))
+                         + " at this load and speed"] } };
+
+    fn belt_lines(axis: LinearAxis, thrust: Force) -> Array<Line> =
+        match axis.tension {
+            none => [Line(status: "unknown", text: "no allowable belt tension (tension:): the belt's load is unknown")],
+            some(t) => [line(thrust <= t, "belt carries " + num(thrust / 1 N, 4) + " N of " + num(t / 1 N, 4)
+                             + " N allowable")] };
+
+    fn belt_notes(axis: LinearAxis) -> Array<Text> =
+        match axis.belt_stiffness {
+            none => no_notes,
+            some(k) => ["- natural frequency " + num(axis.natural_frequency / 1 Hz, 3)
+                        + " Hz at mid travel (keep motion well below it)"] };
+
+    /// The axis at a speed and acceleration with a process force: the motor's torque (steady, and accelerating
+    /// the reflected inertia) and speed; a screw's critical speed, d n, buckling and rated life; a belt's tension.
+    export fn axis_check(axis: LinearAxis, speed: LinearSpeed, accel: Acceleration, force: Force = 0 N,
+                         hours: Option<Time> = none) -> TestResult {
+        require(speed > 0 [m/s], "speed must be positive", code: "GANTRY_INVALID");
+        const w = axis.moving_mass * g;
+        // steady: the process force, rolling friction (unless vertical) and lifting (if vertical)
+        const load: Force = force + (if axis.vertical { w } else { axis.friction * w });
+        const thrust_needed: Force = load + axis.moving_mass * accel;
+        const screw = axis.kind == "screw";
+        const lines = match axis.motor {
+                none => [Line(status: "unknown", text: "no motor model: torque and speed unknown")],
+                some(m) => motor_lines(axis, m, load, accel, speed) }
+            + (if screw { screw_lines(axis, speed, thrust_needed, hours) } else { belt_lines(axis, thrust_needed) });
+        const notes = if screw { screw_notes(axis, speed, thrust_needed, hours) } else { belt_notes(axis) };
+        var failed = false;
+        var unknown = false;
+        var body = "";
+        for l in lines {
+            if l.status == "fail" { failed = true; }
+            if l.status == "unknown" { unknown = true; }
+            body = body + "\n  " + mark(l.status) + " " + l.text;
+        }
+        for t in notes { body = body + "\n  " + t; }
+        const overall = if failed { "fail" } else { if unknown { "unknown" } else { "pass" } };
+        const decided: Option<Bool> = if overall == "unknown" { none } else { some(overall == "pass") };
+        return verdict(decided, (if screw { "ball-screw" } else { "belt" }) + " axis at " + num(speed / 1 [mm/s], 4)
+            + " mm/s and " + num(accel / 1 [m/s^2], 3) + " m/s², " + num(force / 1 N, 4) + " N of process force"
+            + (if axis.vertical { ", vertical" } else { "" }) + ": " + overall
+            + " (rigid guides, rolling friction 0.01 unless given)" + body);
+    }
+
+    /// A simply supported tube beam.
+    export record Beam {
+        length: Length; width: Length; height: Length; wall: Length; material: Text;
+        stiffness: Pressure;      // E
+        mass: Mass;
+        deflection: Length;       // under its own weight
+        report: Text;
+    }
+
+    fn modulus(material: Text) -> Pressure =
+        if material == "aluminium" { 69 GPa } else { if material == "steel" { 200 GPa } else { 193 GPa } };
+    fn density(material: Text) -> Density =
+        if material == "aluminium" { 2700 [kg/m^3] } else { if material == "steel" { 7850 [kg/m^3] } else { 8000 [kg/m^3] } };
+
+    /// I of the tube, in m^4 as a plain number.
+    fn second_moment_of(width: Length, height: Length, wall: Length) -> Scalar {
+        const w = width / 1 m;
+        const h = height / 1 m;
+        const t = wall / 1 m;
+        return (w * h * h * h - (w - 2 * t) * (h - 2 * t) * (h - 2 * t) * (h - 2 * t)) / 12;
+    }
+
+    /// The tube's sag at mid-span under a central load and its own weight.
+    export fn sag(beam: Beam, load: Force) -> Length {
+        const i = second_moment_of(beam.width, beam.height, beam.wall);
+        const l = beam.length / 1 m;
+        const e = beam.stiffness / 1 Pa;
+        const area = (beam.width / 1 m) * (beam.height / 1 m) - (beam.width / 1 m - 2 * beam.wall / 1 m)
+                     * (beam.height / 1 m - 2 * beam.wall / 1 m);
+        const weight = density(beam.material) / 1 [kg/m^3] * area * (g / 1 [m/s^2]);  // N/m
+        return (5 * weight * l * l * l * l / (384 * e * i) + (load / 1 N) * l * l * l / (48 * e * i)) * 1 m;
+    }
+
+    export fn beam(length: Length, width: Length, height: Length, wall: Length, material: Text = "aluminium") -> Beam {
+        require(material == "aluminium" || material == "steel" || material == "stainless",
+                "material is one of: aluminium, steel, stainless", code: "GANTRY_INVALID");
+        require(length > 0 mm, "length must be positive", code: "GANTRY_INVALID");
+        require(width > 0 mm, "width must be positive", code: "GANTRY_INVALID");
+        require(height > 0 mm, "height must be positive", code: "GANTRY_INVALID");
+        require(wall > 0 mm, "wall must be positive", code: "GANTRY_INVALID");
+        require(2 * wall < width && 2 * wall < height, "the wall must be thinner than half the width and height",
+                code: "GANTRY_INVALID");
+        const area = width * height - (width - 2 * wall) * (height - 2 * wall);
+        const mass = density(material) * area * length;
+        const i = second_moment_of(width, height, wall);
+        const b = Beam(length: length, width: width, height: height, wall: wall, material: material,
+                       stiffness: modulus(material), mass: mass, deflection: 0 mm, report: "");
+        const own = sag(b, 0 N);
+        return Beam(length: length, width: width, height: height, wall: wall, material: material,
+                    stiffness: modulus(material), mass: mass, deflection: own,
+                    report: "Beam(" + num(length / 1 mm, 6) + " mm " + material + " tube, " + num(mass / 1 kg, 3)
+                        + " kg, I " + num(i * 1000000000000, 4) + " mm^4; sags " + num(own / 1 um, 3)
+                        + " µm under its own weight, simply supported)");
+    }
+
+    /// The beam's sag under a central load and its own weight, within `max_deflection`.
+    export fn beam_check(beam: Beam, load: Force, max_deflection: Length) -> TestResult {
+        const d = sag(beam, load);
+        const ok = d <= max_deflection;
+        return verdict(ok, "sags " + num(d / 1 um, 3) + " µm with " + num(load / 1 N, 4) + " N at mid-span and its "
+            + "own weight (" + (if ok { "within" } else { "beyond" }) + " " + num(max_deflection / 1 um, 3)
+            + " µm; simply supported, bending only)");
+    }
+}

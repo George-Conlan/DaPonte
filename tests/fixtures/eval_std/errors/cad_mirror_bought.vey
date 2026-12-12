@@ -1,0 +1,10 @@
+// A bought part (it has its maker's name) with no plane of symmetry has no mirror image anyone sells
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    import std.assembly as asm;
+    export const bracket = cad.named(cad.cut(cad.box([30 mm, 20 mm, 10 mm]), cad.translate(cad.box([10 mm, 10 mm, 10 mm]), x: 8 mm, y: 6 mm, z: 6 mm)), "Angle bracket");
+    export const side = asm.assembly([asm.place(bracket, id: "bracket", at: [40 mm, 0 mm, 0 mm])]);
+    export const both = asm.mirror(side, plane: "yz", prefix: "left_");
+}
+}

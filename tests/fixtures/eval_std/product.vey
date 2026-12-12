@@ -1,0 +1,9 @@
+module product_demo {
+    import std.product as prod;
+    export const bottle = prod.vessel(name: "bottle", radii: [36 mm, 36 mm, 30 mm, 14 mm, 14 mm],
+                                      heights: [0 mm, 170 mm, 200 mm, 225 mm, 240 mm], wall: 1.2 mm, base: 2 mm);
+    export const volume = bottle.capacity;
+    export const cup = prod.vessel(name: "cup", radii: [30 mm, 40 mm], heights: [0 mm, 90 mm], wall: 2 mm, base: 3 mm);
+    export const shape = prod.part(bottle);
+    export const cup_shape = prod.part(cup);
+}

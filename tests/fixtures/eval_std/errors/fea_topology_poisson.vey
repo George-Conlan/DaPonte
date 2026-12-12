@@ -1,0 +1,12 @@
+module t {
+export @cad module parts {
+    import std.material as mat;
+    export const odd = mat.material(name: "odd", density: 2 [g/cm^3], stiffness: 50 GPa);
+}
+export @test module concept {
+    import std.fea as fea;
+    export const layout = fea.topology(width: 120 mm, height: 40 mm, thickness: 5 mm, material: parts.odd,
+        supports: ["left"], loads: [fea.point_force(at: [120 mm, 20 mm], force: [0 N, -1000 N])],
+        volume_fraction: 0.4, resolution: 2 mm);
+}
+}

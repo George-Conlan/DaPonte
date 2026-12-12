@@ -1,0 +1,27 @@
+// Assembly drawings (ballooned, then exploded; on A3 and spread out), a blueprint and a drawing set of them
+module ad1 {
+export @cad module p {
+    import std.cad as cad;
+    import std.assembly as asm;
+    import std.material as mat;
+    const base = cad.hole(cad.box([90 mm, 50 mm, 8 mm]), x: 0 mm, y: 0 mm, diameter: 12 mm, name: "bore");
+    export const plate = mat.assign(base, mat.named("6061-t6"));
+    export const pin = cad.cylinder(radius: 4 mm, height: 36 mm);
+    export const bridge = cad.box([90 mm, 16 mm, 5 mm]);
+    export const rig = asm.assembly([
+        asm.place(plate, id: "plate"),
+        asm.place(pin, id: "pin_front_left", at: [-35 mm, -15 mm, 22 mm]),
+        asm.place(pin, id: "pin_back_left", at: [-35 mm, 15 mm, 22 mm]),
+        asm.place(pin, id: "pin_front_right", at: [35 mm, -15 mm, 22 mm]),
+        asm.place(bridge, id: "bridge", at: [0 mm, 0 mm, 42.5 mm])]);
+}
+export @cad module s {
+    import std.drawing as drw;
+    export const ad = drw.assembly_drawing(p.rig, name: "rig", title: "Test rig", style: "blue");
+    export const ad2 = drw.assembly_drawing(p.rig, name: "rig_wide", explode: 2.5, sheet: "A3");
+    export const bp = drw.blueprint(p.plate, name: "plate");
+    export const set = drw.drawing_set([bp], name: "rig_set", title: "Rig", assemblies: [ad]);
+    export const r = ad.report;
+    export const sr = set.report;
+}
+}

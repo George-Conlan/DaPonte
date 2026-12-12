@@ -1,0 +1,15 @@
+// A small reusable library package. Other packages list it under [dependencies].
+
+@library module robot_math {
+    const g0 = 9.81 [m/s^2];
+
+    // Torque about a pivot from a point mass at a horizontal distance.
+    export fn gravity_torque(mass: Mass, lever: Length) -> Torque = torque(mass * g0 * lever);
+
+    // Planar two-link forward kinematics (tool point in the base plane).
+    export fn reach_x(l1: Length, l2: Length, q1: Angle, q2: Angle) -> Length =
+        l1 * cos(q1) + l2 * cos(q1 + q2);
+
+    export fn reach_y(l1: Length, l2: Length, q1: Angle, q2: Angle) -> Length =
+        l1 * sin(q1) + l2 * sin(q1 + q2);
+}

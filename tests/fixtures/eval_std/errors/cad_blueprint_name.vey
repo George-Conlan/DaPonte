@@ -1,0 +1,11 @@
+// A blueprint's name is a file name: no spaces
+module t {
+export @cad module parts {
+    import std.cad as cad;
+    export const block = cad.box([60 mm, 40 mm, 30 mm]);
+}
+export @cad module sheets {
+    import std.drawing as drw;
+    export const x = drw.blueprint(parts.block, name: "a b");
+}
+}

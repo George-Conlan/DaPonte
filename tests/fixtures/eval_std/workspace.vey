@@ -1,0 +1,29 @@
+module w {
+frame base;
+export @mechanics module m {
+    import std.mechanics as mech;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg),
+        mech.revolute("elbow", axis: "z", offset: [200 mm ± 0.1 mm, 0 mm, 0 mm], lower: -150 deg, upper: 150 deg)
+    ], tool: [150 mm, 0 mm, 0 mm]);
+    export const arm3 = mech.chain(base: base, joints: [
+        mech.revolute("yaw", axis: "z", offset: [0 mm, 0 mm, 50 mm ± 0.2 mm], lower: -170 deg, upper: 170 deg),
+        mech.prismatic("lift", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: 0 mm, upper: 300 mm),
+        mech.revolute("wrist", axis: "y", offset: [120 mm ± 0.05 mm, 10 mm ± 0.02 mm, 0 mm], lower: -60 deg, upper: 60 deg)
+    ], tool: [40 mm, 0 mm, 0 mm ± 0.1 mm]);
+    export const w = mech.workspace(arm, samples: 400, seed: 7);
+    export const reach = w.max_reach;
+    export const bound = w.reach_bound;
+    export const dev = w.worst_deviation;
+    export const cov = w.coverage;
+    export const lo = w.lowest;
+    export const hi = w.highest;
+    export const at = w.worst_at;
+    export const n = w.samples;
+    export const w3 = mech.workspace(arm3, samples: 250, seed: 11, method: "rss");
+    export const at3 = w3.worst_at;
+    export const lo3 = w3.lowest;
+    export const hi3 = w3.highest;
+    export const w4 = mech.workspace(arm3, samples: 1, seed: 0);
+}
+}

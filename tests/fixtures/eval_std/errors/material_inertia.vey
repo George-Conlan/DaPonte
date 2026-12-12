@@ -1,0 +1,4 @@
+@cad module p {
+    import std.material as mat;
+    export const t = mat.inertia(ixx: 0.01 [kg*m^2], iyy: 0.01 [kg*m^2], izz: 0.05 [kg*m^2]);
+}

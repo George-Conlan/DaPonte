@@ -1,0 +1,4 @@
+module t {
+    import std.vehicle as veh;
+    const corner = veh.double_wishbone(upper_front: [150 mm, 450 mm, 480 mm], upper_rear: [-150 mm, 450 mm, 480 mm], upper_ball: [0 mm, 680 mm, 460 mm], lower_front: [150 mm, 300 mm, 140 mm], lower_rear: [150 mm, 300 mm, 140 mm], lower_ball: [0 mm, 720 mm, 120 mm], tie_inner: [-120 mm, 320 mm, 280 mm], tie_outer: [-120 mm, 700 mm, 280 mm], wheel_centre: [0 mm, 780 mm, 300 mm], contact: [0 mm, 800 mm, 0 mm]);
+}

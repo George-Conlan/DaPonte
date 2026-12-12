@@ -1,0 +1,12 @@
+module t {
+export @cad module m {
+    import std.material as mat;
+    export const al = mat.named("6061-t6");
+}
+export @test module concept {
+    import std.fea as fea;
+    export const layout = fea.topology(width: 120 mm, height: 40 mm, thickness: 5 mm, material: m.al,
+        supports: ["left"], loads: [fea.point_force(at: [120 mm, 20 mm], force: [0 N, -1000 N])],
+        volume_fraction: 1.5, resolution: 2 mm);
+}
+}

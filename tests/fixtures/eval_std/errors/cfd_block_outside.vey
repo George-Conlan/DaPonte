@@ -1,0 +1,8 @@
+// A component block lies inside the enclosure, measured from its -x, -y, -z corner
+module t {
+export @test module air {
+    import std.cfd as cfd;
+    export const box = cfd.enclosure(size: [100 mm, 60 mm, 40 mm], flow: 1 [L/s], mesh: 5 mm,
+        blocks: [cfd.block(center: [95 mm, 30 mm, 20 mm], size: [20 mm, 10 mm, 10 mm])]);
+}
+}

@@ -1,0 +1,43 @@
+module engine_fx {
+    import std.engine as eng;
+
+    export const v8 = eng.engine(name: "5.7 V8", bore: 101.6 mm, stroke: 88.4 mm, rod: 154.9 mm,
+        reciprocating: 850 g, banks: [-45 deg, 45 deg], spacing: 111.8 mm,
+        cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg), eng.cylinder(2, bank: 1, pin: 0 deg),
+                    eng.cylinder(3, bank: 0, pin: 90 deg), eng.cylinder(4, bank: 1, pin: 90 deg),
+                    eng.cylinder(5, bank: 0, pin: 270 deg), eng.cylinder(6, bank: 1, pin: 270 deg),
+                    eng.cylinder(7, bank: 0, pin: 180 deg), eng.cylinder(8, bank: 1, pin: 180 deg)],
+        firing_order: [1, 3, 7, 8, 6, 2, 4, 5]);
+    export const shake = eng.balance(v8, rpm: 6000 rpm);
+    export const gaps = eng.firing(v8);
+    export const torque_run = eng.cycle(v8, rpm: 4000 rpm, compression: 10.5);
+    export const redline = eng.cycle(v8, rpm: 6500 rpm, compression: 10.5);
+    export const cold = eng.cycle(v8, rpm: 3000 rpm, compression: 9, heat_loss: false, fuel: "e85", afr: 9.8, spark: -20 deg, burn: 40 deg, intake_temp: 20 degC, ve: 0.95);
+    export const peak_bar = torque_run.peak_pressure;
+    export const rod_pull = redline.rod_tension;
+    export const shove = torque_run.rod_compression;
+    export const pwr = redline.power;
+    export const eff = torque_run.efficiency;
+    export const tq = torque_run.torque;
+
+    export const i4 = eng.engine(name: "inline four", bore: 86 mm, stroke: 86 mm, rod: 143.5 mm, reciprocating: 450 g,
+        banks: [0 deg], spacing: 91 mm,
+        cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg), eng.cylinder(2, bank: 0, pin: 180 deg),
+                    eng.cylinder(3, bank: 0, pin: 180 deg), eng.cylinder(4, bank: 0, pin: 0 deg)],
+        firing_order: [1, 3, 4, 2]);
+    export const i4_shake = eng.balance(i4, rpm: 7000 rpm);
+    export const i4_free = i4_shake.free_force;
+    export const i4_couple = i4_shake.free_couple;
+    export const i4_gaps = eng.firing(i4);
+    export const i4_size = i4.displacement;
+    export const one = eng.cylinder(3, bank: 0, pin: 180 deg, throw: 2);
+
+    export const single = eng.engine(name: "single", bore: 52 mm, stroke: 58 mm, rod: 100 mm, reciprocating: 180 g,
+        banks: [0 deg], spacing: 0 mm, cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg)]);
+    export const single_shake = eng.balance(single, rpm: 9000 rpm);
+    export const twin = eng.engine(name: "flat twin", bore: 101 mm, stroke: 73 mm, rod: 125 mm, reciprocating: 600 g,
+        banks: [-90 deg, 90 deg], spacing: 40 mm,
+        cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg), eng.cylinder(2, bank: 1, pin: 180 deg)], firing_order: [1, 2]);
+    export const twin_shake = eng.balance(twin, rpm: 5000 rpm);
+    export const twin_gaps = eng.firing(twin);
+}

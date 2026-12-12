@@ -1,0 +1,65 @@
+// An arm on smart CAN drives (roadmap item 157): an ODrive on the base, a CubeMars quasi-direct-drive actuator on the
+// shoulder and an industrial CANopen (CiA 402) servo drive on the elbow, all on one bus from an ESP32.
+//
+//   python -m veyra eval  examples/can_arm.vey
+//   python -m veyra build examples/can_arm.vey     the ESP32's firmware and brain/can_arm_link.py
+//
+// Wire the ESP32 to the bus through a CAN transceiver (SN65HVD230 or similar), terminate both ends with 120 ohm,
+// and set each drive's node id with its maker's tool first. The drives' numbers are synthetic placeholders.
+
+module can_arm {
+    frame base;
+
+    export @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("base", axis: "z", offset: [0 mm, 0 mm, 100 mm], lower: -170 deg, upper: 170 deg),
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 50 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("elbow", axis: "y", offset: [300 mm, 0 mm, 0 mm], lower: -140 deg, upper: 140 deg)
+        ], tool: [250 mm, 0 mm, 0 mm]);
+    }
+
+    export @control(rate: 200 Hz, max_input_age: 100 ms) module drive {
+        import std.control as control;
+        export record Joints { base: Angle; shoulder: Angle; elbow: Angle; }
+        export record State { at: Joints; }
+        export record Input { target: Joints; age: Time; }
+        export record Step { state: State; command: Joints; stale: Bool; }
+        const most = 0.5 deg;  // per tick: 100 deg/s at 200 Hz
+        fn toward(now: Angle, goal: Angle) -> Angle =
+            if goal - now > most { now + most } else { if now - goal > most { now - most } else { goal } };
+        export const initial = State(at: Joints(base: 0 deg, shoulder: 0 deg, elbow: 0 deg));
+        export fn tick(state: State, input: Input) -> Step {
+            const next = Joints(base: toward(state.at.base, input.target.base),
+                                shoulder: toward(state.at.shoulder, input.target.shoulder),
+                                elbow: toward(state.at.elbow, input.target.elbow));
+            return Step(state: State(at: next), command: next, stale: false);
+        }
+        export fn on_stale(state: State) -> Step = Step(state: state, command: state.at, stale: true);
+        export const artifact = control.controller();
+    }
+
+    export @device module drives {
+        import std.driver as drv;
+        import std.device as device;
+        import std.firmware as fw;
+
+        /// An ODrive on a 9:1 planetary: its position is in motor turns, so the binding's ratio is 9.
+        export const odrive = drv.can_servo(name: "ODrive S1", protocol: "odrive", range: [-1600 deg, 1600 deg],
+                                            rate: 200 Hz);
+        /// A CubeMars AK80-9 in MIT mode: the ranges its firmware packs values into, from its datasheet.
+        export const ak80 = drv.can_servo(name: "AK80-9", protocol: "cubemars_mit", range: [-180 deg, 180 deg],
+                                          rate: 200 Hz, p_max: synthetic(12.5 rad), v_max: synthetic(50 [rad/s]),
+                                          t_max: synthetic(18 [N*m]), kp: 40, kd: 1);
+        /// A CiA 402 servo drive with a 17-bit encoder.
+        export const servo = drv.can_servo(name: "CiA 402 servo", protocol: "cia402", range: [-180 deg, 180 deg],
+                                           rate: 200 Hz, counts_per_rev: 131072);
+        export const system = device.system(robot: m.arm, faults: device.fault_policy(disconnected: "stop",
+            stale: "hold", rejected: "hold", driver_error: "stop"), bindings: [
+            device.bind(joint: "base", actuator: odrive, channel: 1, ratio: 9, zero: 0 deg),
+            device.bind(joint: "shoulder", actuator: ak80, channel: 2, zero: 0 deg),
+            device.bind(joint: "elbow", actuator: servo, channel: 5, zero: 0 deg)]);
+        export const body = fw.body(name: "can_arm", board: "esp32-s3-devkitc-1", controller: drive.artifact,
+                                    system: system, can: fw.can(tx: 5, rx: 6, bitrate: 1000000));
+    }
+}

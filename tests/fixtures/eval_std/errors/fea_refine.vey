@@ -1,0 +1,11 @@
+module bar {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        export const bar = mat.assign(cad.box(size: [60 mm, 10 mm, 10 mm]), mat.named("1018"));
+    }
+    export @test module check {
+        import std.fea as fea;
+        export const s = fea.static(part: parts.bar, supports: ["-x"], loads: [fea.force(on: "+x", force: [0 N, 0 N, -50 N])], mesh: 6 mm, refine: 1);
+    }
+}

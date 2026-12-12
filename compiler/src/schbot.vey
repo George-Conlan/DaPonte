@@ -1,0 +1,441 @@
+/// A robot's schematic from its firmware (sch.robot), as src/veyra/schematic_robot.py draws it: the controller board,
+/// every actuator's connector on the pin its firmware drives, the actuators off the board, each serial servo bus
+/// through a half-duplex adapter, PWM servos on a PCA9685's channels, steppers through Pololu-style carriers, DC
+/// motors through a DRV8838 with their encoders, the supplies with their bulk capacitors, and the emergency stop.
+module schbot {
+    import self.values as val;
+    import self.kicad as kc;
+    import self.schematic as sch;
+    import self.mechanics as mech;
+    import self.diagram as diagram;
+
+    const covers_help = mech.help_mark + "the schematic covers PWM servos, steppers through Pololu-style carriers, DC motors through a DRV8838 and serial servo buses in this version";
+
+    const header3 = ["Connector_Generic:Conn_01x03", "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical"];
+    const header2 = ["Connector_Generic:Conn_01x02", "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical"];
+    const header4 = ["Connector_Generic:Conn_01x04", "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical"];
+    const terminal = ["Connector:Screw_Terminal_01x02", "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal"];
+    const bulk = ["Device:C_Polarized", "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm"];
+    const bus_tx = ["74xGxx:74LVC1G07", "Package_TO_SOT_SMD:SOT-23-5"];
+    const bus_rx = ["74xGxx:74LVC1G34", "Package_TO_SOT_SMD:SOT-23-5"];
+    const pullup = ["Device:R", "Resistor_SMD:R_0805_2012Metric"];
+    const stepper_fp = "Module:Pololu_Breakout-16_15.2x20.3mm";
+    const dc_driver = ["Driver_Motor:DRV8838", "Package_SON:Texas_DSG0008A_WSON-8-1EP_2x2mm_P0.5mm_EP0.9x1.6mm"];
+    const decouple = ["Device:C", "Capacitor_SMD:C_0603_1608Metric"];
+    const pca9685 = "Driver_LED:PCA9685PW";
+    const board_keys = ["pico", "uno", "nano", "esp32-s3-devkitc-1"];
+
+    fn board_symbol(key: Text) -> Array<Text> =
+        if key == "pico" { ["MCU_Module:RaspberryPi_Pico", "Module:RaspberryPi_Pico_Common_THT"] }
+        else if key == "uno" { ["MCU_Module:Arduino_UNO_R3", "Module:Arduino_UNO_R3"] }
+        else if key == "nano" { ["MCU_Module:Arduino_Nano_v3.x", "Module:Arduino_Nano"] }
+        else { ["Espressif:ESP32-S3-DevKitC", "PCM_Espressif:ESP32-S3-DevKitC"] };
+
+    /// Each board's logic supply and 5 V pins, by name on its symbol (the bus adapter's).
+    /// The supply pins a board takes from outside, each with the voltages it takes (BOARD_FEED in schematic_robot.py).
+    record Feed { lo: Scalar; hi: Scalar; pin: Text; }
+
+    fn board_feed(key: Text) -> Array<Feed> =
+        if key == "esp32-s3-devkitc-1" { [Feed(lo: 4.5, hi: 5.5, pin: "5V")] } else if key == "pico" { [Feed(lo: 1.8, hi: 5.5, pin: "VSYS")] }
+        else if key == "uno" || key == "nano" { [Feed(lo: 4.75, hi: 5.25, pin: "+5V"), Feed(lo: 7.0, hi: 12.0, pin: "VIN")] } else { [] };
+
+    fn logic_pins(key: Text) -> Array<Text> =
+        if key == "pico" { ["3V3", "VBUS"] } else if key == "uno" || key == "nano" { ["+5V", "+5V"] } else if key == "esp32-s3-devkitc-1" { ["3V3", "5V"] } else { ["3V3", "5V"] };
+
+    const microsteps = [1, 2, 4, 8, 16, 32];
+
+    fn carrier_of(micro: Int) -> Text = if micro == 32 { "DRV8825" } else { "A4988" };
+
+    fn levels_of(micro: Int) -> Array<Int> =
+        if micro == 1 { [0, 0, 0] } else if micro == 2 { [1, 0, 0] } else if micro == 4 { [0, 1, 0] } else if micro == 8 { [1, 1, 0] }
+        else if micro == 16 { [1, 1, 1] } else { [1, 0, 1] };
+
+    fn ms_pins(carrier: Text) -> Array<Text> = if carrier == "A4988" { ["MS1", "MS2", "MS3"] } else { ["M0", "M1", "M2"] };
+
+    fn coils(carrier: Text) -> Array<Text> = if carrier == "A4988" { ["1A", "1B", "2A", "2B"] } else { ["A1", "A2", "B1", "B2"] };
+
+    fn carrier_symbol(carrier: Text) -> Text = if carrier == "A4988" { "Driver_Motor:Pololu_Breakout_A4988" } else { "Driver_Motor:Pololu_Breakout_DRV8825" };
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    fn holds(xs: Array<Int>, x: Int) -> Bool = any([y == x for y in xs]);
+
+    fn hid(v: val.Value, name: Text) -> val.Value = val.member_of(v, "@" + name);
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(hid(v, name));
+
+    fn i_of(v: val.Value, name: Text) -> Int = val.q_of(hid(v, name)).i;
+
+    record Out { field: Text; driver: Text; gpio: Int; roles: Array<Text>; pins: Array<Int>; protocol: Text; micro: Int; }
+
+    fn out_of(v: val.Value) -> Out = Out(field: t_of(v, "field"), driver: t_of(v, "driver"), gpio: i_of(v, "gpio"),
+        roles: [val.text_value(x) for x in val.items_of(hid(v, "roles"))], pins: [val.q_of(x).i for x in val.items_of(hid(v, "pins"))],
+        protocol: t_of(v, "protocol"), micro: i_of(v, "microsteps"));
+
+    fn role(o: Out, r: Text) -> Int {
+        const ks = [k for k in 0..len(o.roles) if o.roles[k] == r];
+        return if len(ks) > 0 { o.pins[ks[0]] } else { -1 };
+    }
+
+    fn has_role(o: Out, r: Text) -> Bool = among(o.roles, r);
+
+    fn upper(t: Text) -> Text = join([if code(t[k]) >= 97 && code(t[k]) <= 122 { char(code(t[k]) - 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn alnum(ch: Text) -> Bool = (code(ch) >= 48 && code(ch) <= 57) || (code(ch) >= 65 && code(ch) <= 90) || (code(ch) >= 97 && code(ch) <= 122);
+
+    fn net_name(field: Text) -> Text = upper(join([if alnum(field[k]) { field[k] } else { "_" } for k in 0..len(field)], ""));
+
+    fn hex2(n: Int) -> Text {
+        const digits = "0123456789ABCDEF";
+        return digits[bit_and(shift_right(n, 4), 15)] + digits[bit_and(n, 15)];
+    }
+
+    /// The symbol pin text for a GPIO number: "U1.GPIO7" on a Pico, "U1.D7" or "U1.A0" on an Arduino ("" when none).
+    fn gpio_pin(board: Text, sym: kc.Symbol, gpio: Int) -> Text {
+        const names = [p.name for p in sym.pins];
+        const g = text(gpio);
+        var cands: Array<Text> = [];
+        if board == "pico" { cands = [n for n in names if n == "GPIO" + g || starts_with(n, "GPIO" + g + "_")]; }
+        else if starts_with(board, "esp32") { cands = [n for n in names if n == "GPIO" + g || starts_with(n, "GPIO" + g + "/")]; }
+        else {
+            cands = [n for n in names if n == "D" + g || starts_with(n, "D" + g + "/")];
+            if gpio >= 14 { cands = cands + [n for n in names if n == "A" + text(gpio - 14) || ends_with(n, "/A" + text(gpio - 14))]; }
+        }
+        const sorted = kc.sorted_texts(cands);
+        const name = if len(sorted) > 0 { sorted[0] } else { "" };
+        return if name == "" { "" } else if len([p for p in sym.pins if p.name == name]) > 1 { "U1." + name + "*" } else { "U1." + name };
+    }
+
+    fn gpio_power(sym: kc.Symbol, name: Text) -> Text {
+        const many = len([p for p in sym.pins if p.name == name]);
+        return if many == 0 { "" } else if many > 1 { "U1." + name + "*" } else { "U1." + name };
+    }
+
+    /// What is being drawn: the parts, the nets in the order they were first named, and why it stopped.
+    record Draw { parts: Array<sch.Part>; names: Array<Text>; nets: Map<Text, Array<Text>>; unused: Array<Text>; unsupported: Array<Text>; message: Text;
+                  counts: Map<Text, Int>; section: Text; motors: Bool; }
+
+    fn joined(d: Draw, net: Text, pins: Array<Text>) -> Draw =
+        Draw(d, names: if among(d.names, net) { d.names } else { d.names + [net] },
+             nets: put(d.nets, net, match get(d.nets, net) { some(xs) => xs, none => [] } + pins));
+
+    fn added(d: Draw, ref: Text, sym: kc.Symbol, footprint: Text, value: Text, on_board: Bool) -> Draw =
+        Draw(d, parts: d.parts + [sch.Part(ref: ref, sym: sym, footprint: footprint, value: value, on_board: on_board, sheet: d.section)]);
+
+    fn next_ref(d: Draw, letter: Text) -> Text = letter + text(match get(d.counts, letter) { some(n) => n, none => 0 } + 1);
+
+    fn counted(d: Draw, letter: Text) -> Draw = Draw(d, counts: put(d.counts, letter, match get(d.counts, letter) { some(n) => n, none => 0 } + 1));
+
+    fn failed(d: Draw, message: Text) -> Draw = if d.message == "" { Draw(d, message: message) } else { d };
+
+    fn pin_numbers(sym: kc.Symbol) -> Map<Text, Text> {
+        var m: Map<Text, Text> = [:];
+        for p in sym.pins { m = put(m, p.name, p.number); }
+        return m;
+    }
+
+    fn pin_names(sym: kc.Symbol) -> Array<Text> {
+        var out: Array<Text> = [];
+        for p in sym.pins { if !among(out, p.name) { out = out + [p.name]; } }
+        return out;
+    }
+
+    fn num(m: Map<Text, Text>, name: Text) -> Text = match get(m, name) { some(n) => n, none => "?" };
+
+    /// A symbol by its library id, or the reason it cannot be read (in `message`).
+    fn symbol(l: kc.Libs, id: Text) -> kc.Got = kc.symbol(l, id);
+
+    fn sym_or_empty(g: kc.Got) -> kc.Symbol = if len(g.sym) > 0 { g.sym[0] }
+        else { kc.Symbol(lib_id: "", tree: kc.Sx.list(items: []), pins: [], units: 1, prop_names: [], props: [:], power: false) };
+
+    export record Built { c: sch.Circuit; message: Text; }
+
+    /// The circuit of a robot's wiring from its firmware value (fw.body or fw.arm); `message` names what it cannot draw.
+    export fn robot_circuit(body: val.Value, name: Text, title: Text, l: kc.Libs, power: Array<val.Value>) -> Built {
+        const board = t_of(body, "board");
+        const keys = [k for k in board_keys if k == board || starts_with(board, k)];
+        const key = if len(keys) > 0 { keys[0] } else { "" };
+        const ids = board_symbol(key);
+        const mcu_got = if key != "" { symbol(l, ids[0]) } else { kc.Got(sym: [], message: "") };
+        const empty = sch.Circuit(name: name, title: title, parts: [], nets: [], unused: [], ratings: [], logic: []);
+        return if key != "" && mcu_got.message != "" { Built(c: empty, message: "the " + key + " board's symbol is in a vendor library that is not installed (" + ids[0] + ")") }
+            else if key == "" { Built(c: empty, message: "KiCad's libraries have no symbol for the " + t_of(body, "label") + " board, so its schematic is not drawn (boards with one: "
+                                                         + join(board_keys, ", ") + ")") }
+            else { drawn(body, name, title, l, key, ids, sym_or_empty(mcu_got), power) };
+    }
+
+    fn no_gpio_of(key: Text, n: Int) -> Text = "the " + key + "'s symbol has no pin for GPIO " + text(n);
+
+    fn drawn(body: val.Value, name: Text, title: Text, l: kc.Libs, key: Text, ids: Array<Text>, mcu_sym: kc.Symbol, power: Array<val.Value>) -> Built {
+        const mcu_value = join(split(slice(ids[0], match find(ids[0], ":") { some(k) => k + 1, none => 0 }, len(ids[0])), "_"), " ");
+        var d = Draw(parts: [sch.Part(ref: "U1", sym: mcu_sym, footprint: ids[1], value: mcu_value, on_board: true, sheet: "board")], names: [], nets: [:], unused: [],
+                     unsupported: [], message: "", counts: ["J": 0, "M": 0, "U": 1, "R": 0, "C": 1], section: "board", motors: false);
+        const servos = [out_of(v) for v in val.items_of(hid(body, "servos")) if t_of(v, "driver") != "bus"];
+        const drv_v = val.items_of(hid(body, "servo_driver"));
+        var pca_ref = "";
+        var pca_pins: Map<Text, Text> = [:];
+        d = Draw(d, section: "servos");
+        if len(drv_v) == 3 && any([s.driver == "pwm" for s in servos]) {
+            const sda = val.q_of(drv_v[0]).i;
+            const scl = val.q_of(drv_v[1]).i;
+            const address = val.q_of(drv_v[2]).i;
+            if !(64 <= address && address <= 127) { d = Draw(d, unsupported: d.unsupported + ["a PCA9685 at 0x" + hex2(address) + " (its addresses run 0x40 to 0x7F)"]); }
+            else {
+                pca_ref = next_ref(d, "U");
+                d = counted(d, "U");
+                const ji = next_ref(d, "J");
+                d = counted(d, "J");
+                const pca = symbol(l, pca9685);
+                if pca.message != "" { d = failed(d, pca.message); }
+                d = added(d, pca_ref, sym_or_empty(pca), "", "PCA9685 servo driver (0x" + hex2(address) + ")", false);
+                d = Draw(d, section: "board");
+                const h4 = symbol(l, header4[0]);
+                d = added(d, ji, sym_or_empty(h4), header4[1], "I2C to the servo driver", true);
+                d = Draw(d, section: "servos");
+                pca_pins = pin_numbers(sym_or_empty(pca));
+                if gpio_pin(key, mcu_sym, sda) == "" { d = failed(d, no_gpio_of(key, sda)); }
+                d = joined(d, "SDA", [gpio_pin(key, mcu_sym, sda), ji + ".1", pca_ref + "." + num(pca_pins, "SDA")]);
+                if gpio_pin(key, mcu_sym, scl) == "" { d = failed(d, no_gpio_of(key, scl)); }
+                d = joined(d, "SCL", [gpio_pin(key, mcu_sym, scl), ji + ".2", pca_ref + "." + num(pca_pins, "SCL")]);
+                d = joined(d, "+LOGIC", [ji + ".3", pca_ref + "." + num(pca_pins, "VDD")]);
+                d = joined(d, "GND", [ji + ".4", pca_ref + "." + num(pca_pins, "VSS"), pca_ref + "." + num(pca_pins, "~{OE}"), pca_ref + "." + num(pca_pins, "EXTCLK")]);
+                for bit in 0..6 {
+                    const high = bit_and(shift_right(address - 64, bit), 1);
+                    d = joined(d, if high == 1 { "+LOGIC" } else { "GND" }, [pca_ref + "." + num(pca_pins, "A" + text(bit))]);
+                }
+                const channels = [s.gpio for s in servos if s.driver == "pwm"];
+                d = Draw(d, unused: d.unused + [pca_ref + "." + num(pca_pins, "LED" + text(c)) for c in 0..16 if !holds(channels, c)]);
+            }
+        }
+        for s in servos {
+            d = Draw(d, section: if s.driver == "pwm" { "servos" } else { "motors" });
+            const sig = net_name(s.field);
+            if s.driver == "pwm" && pca_ref != "" {
+                const m = next_ref(d, "M");
+                d = counted(d, "M");
+                const ms = symbol(l, "Motor:Motor_Servo");
+                d = added(d, m, sym_or_empty(ms), "", s.field + " (channel " + text(s.gpio) + ")", false);
+                d = joined(joined(joined(d, sig, [pca_ref + "." + num(pca_pins, "LED" + text(s.gpio)), m + ".PWM"]), "VSERVO", [m + ".+"]), "GND", [m + ".-"]);
+            } else if s.driver == "pwm" {
+                const j = next_ref(d, "J");
+                d = counted(d, "J");
+                const m = next_ref(d, "M");
+                d = counted(d, "M");
+                d = added(d, j, sym_or_empty(symbol(l, header3[0])), header3[1], s.field, true);
+                d = added(d, m, sym_or_empty(symbol(l, "Motor:Motor_Servo")), "", s.field, false);
+                if gpio_pin(key, mcu_sym, s.gpio) == "" { d = failed(d, no_gpio_of(key, s.gpio)); }
+                d = joined(joined(joined(d, sig, [gpio_pin(key, mcu_sym, s.gpio), j + ".1", m + ".PWM"]), "VSERVO", [j + ".2", m + ".+"]), "GND", [j + ".3", m + ".-"]);
+            } else if s.driver == "stepper" && !holds(microsteps, s.micro) {
+                d = Draw(d, unsupported: d.unsupported + [s.field + " (a stepper at " + text(s.micro) + " microsteps: the carriers here do " + join([text(k) for k in microsteps], ", ") + ")"]);
+            } else if s.driver == "stepper" {
+                d = Draw(d, motors: true);
+                const carrier = carrier_of(s.micro);
+                const levels = levels_of(s.micro);
+                const u = next_ref(d, "U");
+                d = counted(d, "U");
+                const j = next_ref(d, "J");
+                d = counted(d, "J");
+                const m = next_ref(d, "M");
+                d = counted(d, "M");
+                const drv = sym_or_empty(symbol(l, carrier_symbol(carrier)));
+                d = added(d, u, drv, stepper_fp, carrier + " (" + s.field + ", 1/" + text(s.micro) + " step)", true);
+                const pin_of = pin_numbers(drv);
+                const names = pin_names(drv);
+                for r in ["step", "dir"] + (if has_role(s, "enable") { ["enable"] } else { [] }) {
+                    if gpio_pin(key, mcu_sym, role(s, r)) == "" { d = failed(d, no_gpio_of(key, role(s, r))); }
+                }
+                d = joined(d, sig + "_STEP", [gpio_pin(key, mcu_sym, role(s, "step")), u + "." + num(pin_of, "STEP")]);
+                d = joined(d, sig + "_DIR", [gpio_pin(key, mcu_sym, role(s, "dir")), u + "." + num(pin_of, "DIR")]);
+                const ens = [n for n in names if match find(n, "EN") { some(_) => true, none => false }];
+                const enable = if len(ens) > 0 { ens[0] } else { "" };
+                d = if has_role(s, "enable") { joined(d, sig + "_EN", [gpio_pin(key, mcu_sym, role(s, "enable")), u + "." + num(pin_of, enable)]) }
+                    else { joined(d, "GND", [u + "." + num(pin_of, enable)]) };
+                const ms = ms_pins(carrier);
+                for k in 0..3 { d = joined(d, if levels[k] == 1 { "+LOGIC" } else { "GND" }, [u + "." + num(pin_of, ms[k])]); }
+                for held in [n for n in names if any([match find(n, w) { some(_) => true, none => false } for w in ["RESET", "RST", "SLEEP", "SLP"]])] {
+                    d = joined(d, "+LOGIC", [u + "." + num(pin_of, held)]);
+                }
+                if among(names, "VDD") { d = joined(d, "+LOGIC", [u + "." + num(pin_of, "VDD")]); }
+                d = joined(d, "VMOTOR", [u + "." + num(pin_of, "VMOT")]);
+                d = joined(d, "GND", [u + "." + p.number for p in drv.pins if p.name == "GND"]);
+                d = Draw(d, unused: d.unused + [u + "." + p.number for p in drv.pins if p.name == "~{FLT}"]);
+                d = added(d, j, sym_or_empty(symbol(l, header4[0])), header4[1], s.field + " motor", true);
+                d = added(d, m, sym_or_empty(symbol(l, "Motor:Stepper_Motor_bipolar")), "", s.field, false);
+                const cs = coils(carrier);
+                for k in 0..4 { d = joined(d, sig + "_" + cs[k], [u + "." + num(pin_of, cs[k]), j + "." + text(k + 1), m + "." + text(k + 1)]); }
+            } else if s.driver == "dc" {
+                d = Draw(d, motors: true);
+                const u = next_ref(d, "U");
+                d = counted(d, "U");
+                const cm = next_ref(d, "C");
+                d = counted(d, "C");
+                const cv = next_ref(d, "C");
+                d = counted(d, "C");
+                const j = next_ref(d, "J");
+                d = counted(d, "J");
+                const je = next_ref(d, "J");
+                d = counted(d, "J");
+                const m = next_ref(d, "M");
+                d = counted(d, "M");
+                const drv = sym_or_empty(symbol(l, dc_driver[0]));
+                const cap = sym_or_empty(symbol(l, decouple[0]));
+                d = added(added(added(d, u, drv, dc_driver[1], "DRV8838 (" + s.field + ")", true), cm, cap, decouple[1], "100n", true), cv, cap, decouple[1], "100n", true);
+                const pin_of = pin_numbers(drv);
+                for r in ["pwm", "dir"] { if gpio_pin(key, mcu_sym, role(s, r)) == "" { d = failed(d, no_gpio_of(key, role(s, r))); } }
+                d = joined(d, sig + "_PWM", [gpio_pin(key, mcu_sym, role(s, "pwm")), u + "." + num(pin_of, "EN")]);
+                d = joined(d, sig + "_DIR", [gpio_pin(key, mcu_sym, role(s, "dir")), u + "." + num(pin_of, "PH")]);
+                d = joined(d, "+LOGIC", [u + "." + num(pin_of, "VCC"), u + "." + num(pin_of, "~{SLEEP}"), cv + ".1"]);
+                d = joined(d, "VMOTOR", [u + "." + num(pin_of, "VM"), cm + ".1"]);
+                d = joined(d, "GND", [u + "." + p.number for p in drv.pins if p.name == "GND"] + [cm + ".2", cv + ".2"]);
+                d = added(d, j, sym_or_empty(symbol(l, header2[0])), header2[1], s.field + " motor", true);
+                d = added(d, m, sym_or_empty(symbol(l, "Motor:Motor_DC")), "", s.field, false);
+                d = joined(d, sig + "_OUT1", [u + "." + num(pin_of, "OUT1"), j + ".1", m + ".1"]);
+                d = joined(d, sig + "_OUT2", [u + "." + num(pin_of, "OUT2"), j + ".2", m + ".2"]);
+                d = added(d, je, sym_or_empty(symbol(l, header4[0])), header4[1], s.field + " encoder", true);
+                for r in ["a", "b"] { if gpio_pin(key, mcu_sym, role(s, r)) == "" { d = failed(d, no_gpio_of(key, role(s, r))); } }
+                d = joined(joined(joined(joined(d, sig + "_ENC_A", [gpio_pin(key, mcu_sym, role(s, "a")), je + ".1"]), sig + "_ENC_B", [gpio_pin(key, mcu_sym, role(s, "b")), je + ".2"]), "+LOGIC", [je + ".3"]),
+                           "GND", [je + ".4"]);
+            } else {
+                d = Draw(d, unsupported: d.unsupported + [s.field + " (" + s.driver + ")"]);
+            }
+        }
+        const buses = val.items_of(hid(body, "buses"));
+        const lp = logic_pins(key);
+        if len(buses) > 0 || d.motors || pca_ref != "" {
+            if gpio_power(mcu_sym, lp[0]) == "" { d = failed(d, "the board's symbol has no " + lp[0] + " pin for the bus adapter's supply"); }
+            d = joined(d, "+LOGIC", [gpio_power(mcu_sym, lp[0])]);
+        }
+        if len(buses) > 0 {
+            if gpio_power(mcu_sym, lp[1]) == "" { d = failed(d, "the board's symbol has no " + lp[1] + " pin for the bus adapter's supply"); }
+            d = joined(d, "+5V", [gpio_power(mcu_sym, lp[1])]);
+        }
+        for i in 1..len(buses) + 1 {
+            const bv = buses[i - 1];
+            const tx = i_of(bv, "tx");
+            const rx = i_of(bv, "rx");
+            d = Draw(d, section: "bus " + text(i));
+            const line = "BUS" + text(i);
+            const drv = next_ref(d, "U");
+            d = counted(d, "U");
+            const rcv = next_ref(d, "U");
+            d = counted(d, "U");
+            const r = next_ref(d, "R");
+            d = counted(d, "R");
+            d = added(d, drv, sym_or_empty(symbol(l, bus_tx[0])), bus_tx[1], "bus " + text(i) + " TX (open drain)", true);
+            d = added(d, rcv, sym_or_empty(symbol(l, bus_rx[0])), bus_rx[1], "bus " + text(i) + " RX", true);
+            d = added(d, r, sym_or_empty(symbol(l, pullup[0])), pullup[1], "680", true);
+            if gpio_pin(key, mcu_sym, tx) == "" { d = failed(d, no_gpio_of(key, tx)); }
+            d = joined(d, line + "_TX", [gpio_pin(key, mcu_sym, tx), drv + ".2"]);
+            d = joined(d, line, [drv + ".4", rcv + ".2", r + ".1"]);
+            if gpio_pin(key, mcu_sym, rx) == "" { d = failed(d, no_gpio_of(key, rx)); }
+            d = joined(d, line + "_RX", [rcv + ".4", gpio_pin(key, mcu_sym, rx)]);
+            d = joined(joined(joined(d, "+5V", [r + ".2"]), "+LOGIC", [drv + ".5", rcv + ".5"]), "GND", [drv + ".3", rcv + ".3"]);
+            d = Draw(d, unused: d.unused + [drv + ".1", rcv + ".1"]);
+            const jb = next_ref(d, "J");
+            d = counted(d, "J");
+            d = added(d, jb, sym_or_empty(symbol(l, header3[0])), header3[1], "servo bus " + text(i), true);
+            d = joined(joined(joined(d, line, [jb + ".1"]), "VSERVO", [jb + ".2"]), "GND", [jb + ".3"]);
+            for sv in val.items_of(hid(bv, "servos")) {
+                const s = out_of(sv);
+                const m = next_ref(d, "M");
+                d = counted(d, "M");
+                d = added(d, m, sym_or_empty(symbol(l, "Motor:Motor_Servo")), "", s.field + " (id " + text(s.gpio) + ", " + s.protocol + ")", false);
+                d = joined(joined(joined(d, line, [m + ".PWM"]), "VSERVO", [m + ".+"]), "GND", [m + ".-"]);
+            }
+        }
+        if len(d.unsupported) > 0 { d = failed(d, "not drawn yet, so the robot's schematic would be incomplete: " + join(d.unsupported, ", ") + covers_help); }
+        // the power tree (power: a circuit): which rail feeds the servos, the motors and the board, as sch.system finds it
+        const tree = if len(power) > 0 && d.message == "" { [diagram.build(body, [], power)] } else { [] };
+        if len(tree) > 0 && tree[0].message != "" { d = failed(d, tree[0].message); }
+        const labels = if len(tree) > 0 && tree[0].message == "" { supplies(tree[0], key) } else { Supplies(servo: "servo supply", motor: "motor supply", pin: "", board: "", unsupported: []) };
+        if len(labels.unsupported) > 0 { d = failed(d, "not drawn yet, so the robot's schematic would be incomplete: " + join(labels.unsupported, ", ") + covers_help); }
+        d = Draw(d, section: "power");
+        d = added(d, "J0", sym_or_empty(symbol(l, terminal[0])), terminal[1], labels.servo, true);
+        d = added(d, "C1", sym_or_empty(symbol(l, bulk[0])), bulk[1], "470u", true);
+        d = joined(joined(d, "VSERVO", ["J0.1", "C1.1"]), "GND", ["J0.2", "C1.2", "U1.GND*"]);
+        if d.motors {
+            const jm = next_ref(d, "J");
+            d = counted(d, "J");
+            const cb = next_ref(d, "C");
+            d = counted(d, "C");
+            d = added(d, jm, sym_or_empty(symbol(l, terminal[0])), terminal[1], labels.motor, true);
+            d = added(d, cb, sym_or_empty(symbol(l, bulk[0])), bulk[1], "100u", true);
+            d = joined(joined(d, "VMOTOR", [jm + ".1", cb + ".1"]), "GND", [jm + ".2", cb + ".2"]);
+        }
+        d = Draw(d, section: "board");
+        if labels.pin != "" {
+            // the board from its rail, through a terminal to the supply pin that takes it
+            const jb = next_ref(d, "J");
+            d = counted(d, "J");
+            d = added(d, jb, sym_or_empty(symbol(l, terminal[0])), terminal[1], labels.board, true);
+            const rail = if labels.pin == logic_pins(key)[1] { "+5V" } else { "VBOARD" };
+            const feed = gpio_power(mcu_sym, labels.pin);
+            const have = match get(d.nets, rail) { some(xs) => xs, none => [] };
+            d = joined(joined(joined(d, rail, if among(have, feed) { [] } else { [feed] }), rail, [jb + ".1"]), "GND", [jb + ".2"]);
+        }
+        const estop = i_of(body, "estop");
+        if estop >= 0 {
+            if gpio_pin(key, mcu_sym, estop) == "" { d = failed(d, no_gpio_of(key, estop)); }
+            d = added(d, "SW1", sym_or_empty(symbol(l, header2[0])), header2[1], "e-stop (normally closed)", true);
+            d = joined(joined(d, "ESTOP", [gpio_pin(key, mcu_sym, estop), "SW1.1"]), "GND", ["SW1.2"]);
+        }
+        const driven = ["VSERVO", "GND", "+LOGIC", "+5V", "VMOTOR", "VBOARD"];
+        const nets = [sch.Net(name: n, pins: match get(d.nets, n) { some(xs) => xs, none => [] }, driven: among(driven, n), volts: []) for n in d.names];
+        var taken: Array<Text> = [];
+        for n in nets {
+            for t in n.pins {
+                if starts_with(t, "U1.") { taken = taken + [p.number for p in pins_of(mcu_sym, t)]; }
+            }
+        }
+        const unused = ["U1." + p.number for p in mcu_sym.pins if !among(taken, p.number) && p.kind != "no_connect"];
+        return Built(c: sch.Circuit(name: name, title: title, parts: d.parts, nets: nets, unused: unused + d.unused, ratings: [], logic: []), message: d.message);
+    }
+
+    record Supplies { servo: Text; motor: Text; pin: Text; board: Text; unsupported: Array<Text>; }
+
+    fn unique(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !among(out, x) { out = out + [x]; } }
+        return out;
+    }
+
+    /// The supply terminals' labels from the power tree, the board's supply pin, and what is not drawn yet.
+    fn supplies(t: diagram.Diagram, key: Text) -> Supplies {
+        var s = Supplies(servo: "servo supply", motor: "motor supply", pin: "", board: "", unsupported: []);
+        const servo_rails = kc.sorted_texts(unique([a.rail for a in t.acts if (a.driver == "pwm" || a.driver == "bus") && a.rail != ""]));
+        const motor_rails = kc.sorted_texts(unique([a.rail for a in t.acts if (a.driver == "stepper" || a.driver == "dc") && a.rail != ""]));
+        if len(servo_rails) > 1 { s = Supplies(s, unsupported: s.unsupported + ["servos fed from " + text(len(servo_rails)) + " rails (" + join(servo_rails, ", ") + "): one supply terminal each is not drawn yet"]); }
+        else if len(servo_rails) == 1 { s = Supplies(s, servo: "servo supply: " + diagram.rail_text(t, servo_rails[0])); }
+        if len(motor_rails) > 1 { s = Supplies(s, unsupported: s.unsupported + ["motors fed from " + text(len(motor_rails)) + " rails (" + join(motor_rails, ", ") + "): one supply terminal each is not drawn yet"]); }
+        else if len(motor_rails) == 1 { s = Supplies(s, motor: "motor supply: " + diagram.rail_text(t, motor_rails[0])); }
+        if t.board_rail != "" {
+            const node = [n for n in t.power if n.name == t.board_rail && n.known];
+            const v = if len(node) > 0 { node[0].vout } else { 0.0 };
+            const takes = [f for f in board_feed(key) if len(node) > 0 && f.lo <= v && v <= f.hi];
+            s = if len(takes) == 0 { Supplies(s, unsupported: s.unsupported + ["the board fed at " + val.g_text(v) + " V from " + t.board_rail + ": none of its supply pins takes that"]) }
+                else { Supplies(s, pin: takes[0].pin, board: "board supply: " + diagram.rail_text(t, t.board_rail)) };
+        }
+        return s;
+    }
+
+    fn pins_of(sym: kc.Symbol, t: Text) -> Array<kc.Pin> {
+        const pin = match find(t, ".") { some(k) => slice(t, k + 1, len(t)), none => "" };
+        const every = ends_with(pin, "*");
+        const k = if every { slice(pin, 0, len(pin) - 1) } else { pin };
+        const by_num = [p for p in sym.pins if p.number == k];
+        return if len(by_num) > 0 && !every { by_num } else { [p for p in sym.pins if p.name == k] };
+    }
+
+    /// sch.robot(body, name:, title:): the robot's wiring as a schematic.
+    export fn call(a: Map<Text, val.Value>, kd: sch.Kicad) -> mech.Out {
+        const name = mech.text_arg(a, "name", "");
+        const title = mech.text_arg(a, "title", name + ": wiring");
+        const built = if sch.bad_file(name) { Built(c: sch.Circuit(name: name, title: title, parts: [], nets: [], unused: [], ratings: [], logic: []), message: "") }
+            else { robot_circuit(mech.arg(a, "body"), name, title, kd.libs, if mech.given(a, "power") { [mech.arg(a, "power")] } else { [] }) };
+        const cn = if sch.bad_file(name) || built.message != "" { "" } else { sch.connectivity(built.c).message };
+        return if sch.bad_file(name) { sch.bad("'" + name + "' cannot be a file name: use letters, digits, - and _") }
+            else if built.message != "" { sch.bad(built.message) }
+            else if cn != "" { sch.bad(cn) }
+            else { mech.gave(sch.circuit_value(built.c)) };
+    }
+}

@@ -1,0 +1,22 @@
+module cfx {
+export @test module checks {
+    import std.composite as comp;
+    export const ply = comp.carbon();
+    export const glass = comp.ply(name: "glass/epoxy", e1: 39 GPa, e2: 8.6 GPa, g12: 3.8 GPa, nu12: 0.28, xt: 1080 MPa, xc: 620 MPa, yt: 39 MPa, yc: 128 MPa, s: 89 MPa, thickness: 0.2 mm);
+    export const skin = comp.laminate(ply, angles: [0 deg, 45 deg, -45 deg, 90 deg], symmetric: true);
+    export const uni = comp.laminate(glass, angles: [0 deg, 0 deg, 30 deg]);
+    export const t = skin.thickness;
+    export const ex = skin.ex;
+    export const ey = skin.ey;
+    export const gxy = skin.gxy;
+    export const nu = skin.nu_xy;
+    export const rep = skin.report;
+    export const uex = uni.ex;
+    export const unu = uni.nu_xy;
+    export const holds = comp.check(skin, nx: 300 [N/mm], nxy: 50 [N/mm], min_factor: 1.5);
+    export const bends = comp.check(uni, mx: 20 [N*mm/mm], ny: -40 [N/mm]);
+    export const big = comp.check(skin, nx: 3000 [N/mm], ny: 900 [N/mm], mxy: 5 [N*mm/mm], min_factor: 2);
+    export const buckles_at = comp.buckling(stiffness: skin.ex, poisson: 0.3, thickness: skin.thickness, width: 120 mm);
+    export const b2 = comp.buckling(stiffness: 70 GPa, poisson: 0.33, thickness: 2 mm, width: 80 mm, k: 6.97);
+}
+}

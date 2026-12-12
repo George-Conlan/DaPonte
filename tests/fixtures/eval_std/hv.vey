@@ -1,0 +1,28 @@
+module hvfx {
+export @test module checks {
+    import std.hv as hv;
+    export const inv = hv.inverter(name: "SiC 1200 V", device: "mosfet", on_resistance: 2 mohm, switching_energy: 1 mJ, ref_voltage: 600 V, ref_current: 200 A, frequency: 10 kHz, max_current: 500 A, device_voltage: 1200 V);
+    export const igbt = hv.inverter(name: "Si IGBT", device: "igbt", on_resistance: 3 mohm, threshold: 0.9 V, switching_energy: 25 mJ, ref_voltage: 300 V, ref_current: 300 A, frequency: 8 kHz, max_current: 400 A, device_voltage: 650 V);
+    export const at_cruise = hv.inverter_loss(inv, power: 30 kW, dc_voltage: 400 V);
+    export const eta = at_cruise.efficiency;
+    export const cond = at_cruise.conduction;
+    export const sw = at_cruise.switching;
+    export const cur = at_cruise.current;
+    export const ig = hv.inverter_loss(igbt, power: 80 kW, dc_voltage: 350 V, power_factor: 0.85);
+    export const main = hv.size_cable(current: 250 A, length: 4 m, voltage: 400 V, ambient: 40 degC);
+    export const area = main.area;
+    export const alu = hv.size_cable(current: 120 A, length: 6 m, voltage: 48 V, ambient: 25 degC, material: "aluminium", rating: 105 degC, max_drop: 0.03);
+    export const thin = hv.cable(area: 2.5 [mm^2], length: 1 m);
+    export const hot = hv.cable_at(main, current: 250 A, ambient: 40 degC);
+    export const t = hot.temperature;
+    export const dv = hot.drop;
+    export const amp = hot.ampacity;
+    export const ok = hot.ok;
+    export const cooked = hv.cable_at(thin, current: 90 A, ambient: 60 degC);
+    export const melted = hv.cable_at(thin, current: 400 A, ambient: 60 degC);
+    export const d1 = hv.dcdc_efficiency(rated: 2.5 kW, efficiency: 0.94, power: 500 W);
+    export const d0 = hv.dcdc_efficiency(rated: 2.5 kW, efficiency: 0.94, power: 0 W);
+    export const safe = hv.protection_check(main, current: 250 A, ambient: 40 degC, fuse: 300 A, contactor_current: 400 A, contactor_voltage: 500 V, pack_voltage: 403 V, capacitance: 1 mF, precharge: 50 ohm, precharge_time: 0.5 s, precharge_energy: 200 J);
+    export const unsafe = hv.protection_check(thin, current: 90 A, ambient: 60 degC, fuse: 100 A, contactor_current: 80 A, contactor_voltage: 300 V, pack_voltage: 403 V, capacitance: 2 mF, precharge: 100 ohm, precharge_time: 0.5 s, precharge_energy: 50 J);
+}
+}

@@ -1,0 +1,87 @@
+// A five-inch quadcopter, end to end (roadmap item 156): the motors matched to the propellers and battery, a flight
+// controller written in Veyra and flown in simulation, then built into the flight board's firmware beside the
+// radio's.
+//
+//   python -m veyra eval  examples/quadcopter.vey     the power system, and the controller flying in simulation
+//   python -m veyra build examples/quadcopter.vey     PlatformIO projects for the flight board and the radio
+//
+// Fly it only with the propellers off until the motors spin the right way and the arm switch behaves. Motor and
+// propeller values are synthetic placeholders: take kv, resistance and no-load current from the motor's datasheet,
+// and the propeller's Ct and Cp from its test data.
+
+module quadcopter {
+    export @mechanics module craft {
+        import std.aerial as air;
+
+        const prop = air.rotor(diameter: 127 mm, ct: synthetic(0.11), cp: synthetic(0.045), max_speed: 30000 rpm);
+        export const quad = air.multirotor(name: "5-inch quad", mass: synthetic(650 g), layout: "quad_x", arm: 110 mm,
+                                           rotor: prop);
+        const motor = air.motor(kv: synthetic(2400 [rpm/V]), resistance: synthetic(0.06 ohm), no_load: synthetic(1.2 A),
+                                max_current: synthetic(40 A));
+        const esc = air.esc(max_current: synthetic(45 A));
+        /// On a 3S battery the motors, ESCs and propellers match; on 4S these motors spin the propellers past their
+        /// rating (a lower-kv motor is the fix).
+        export const on_3s = air.power_check(quad, motor: motor, esc: esc, voltage: 11.1 V);
+        export const on_4s = air.power_check(quad, motor: motor, esc: esc, voltage: 14.8 V);
+        /// The flight controller below, flown in the 6-DOF simulation: a climb to 1 m from a small roll upset, the
+        /// throttle stick held by a simulated pilot.
+        export const first_flight = air.fly_with(quad, controller: flight.artifact, climb: 1 m, duration: 6 s);
+    }
+
+    /// The radio: four sticks and switches on a Seeed XIAO's analog pins.
+    export @teleop module radio {
+        import std.teleop as tp;
+        export const sticks = tp.glove(name: "transmitter", calibration: "bench", channels: [
+            tp.channel("thr", raw: [0, 4095], value: [0, 1]),
+            tp.channel("ail", raw: [0, 4095], value: [-20 deg, 20 deg]),
+            tp.channel("ele", raw: [0, 4095], value: [-20 deg, 20 deg]),
+            tp.channel("arm", raw: [0, 4095], value: [0, 1])]);
+    }
+
+    /// Angle mode: the sticks set the tilt; the controller holds it. Each motor's command is its share of full
+    /// thrust. Rotors in quad-X order: front-left, back-left, back-right, front-right.
+    export @control(rate: 400 Hz, max_input_age: 100 ms) module flight {
+        import std.control as control;
+
+        export record Motors { m1: Scalar; m2: Scalar; m3: Scalar; m4: Scalar; }
+        export record State { ticks: Int; }
+        export record Input { roll: Angle; pitch: Angle; roll_rate: AngularVelocity; pitch_rate: AngularVelocity;
+                              yaw_rate: AngularVelocity; throttle: Scalar; target_roll: Angle; target_pitch: Angle;
+                              age: Time; }
+        export record Step { state: State; command: Motors; stale: Bool; }
+
+        const kp = 0.6;    // thrust share per radian of tilt error
+        const kd = 0.1;    // per radian per second
+        const kyaw = 0.05; // yaw-rate damping
+        fn clip(x: Scalar) -> Scalar = if x < 0.0 { 0.0 } else { if x > 1.0 { 1.0 } else { x } };
+
+        export const initial = State(ticks: 0);
+        export fn tick(state: State, input: Input) -> Step {
+            const r = -(kp * ((input.roll - input.target_roll) / 1 rad) + kd * (input.roll_rate / 1 [rad/s]));
+            const p = -(kp * ((input.pitch - input.target_pitch) / 1 rad) + kd * (input.pitch_rate / 1 [rad/s]));
+            const y = -kyaw * (input.yaw_rate / 1 [rad/s]);
+            const t = input.throttle;
+            return Step(state: State(ticks: state.ticks + 1), stale: false,
+                        command: Motors(m1: clip(t + r - p + y), m2: clip(t + r + p - y),
+                                        m3: clip(t - r + p + y), m4: clip(t - r - p - y)));
+        }
+        /// The sticks have gone quiet: level, a little under hover, a slow sink (the board disarms after 0.5 s).
+        export fn on_stale(state: State) -> Step = Step(state: state, stale: true,
+            command: Motors(m1: 0.3, m2: 0.3, m3: 0.3, m4: 0.3));
+        export const artifact = control.controller();
+    }
+
+    export @device module boards {
+        import std.firmware as fw;
+
+        /// The flight board: an ESP32-S3, an MPU-6050 on GPIO 8 and 9, ESC signals on GPIO 4 to 7.
+        export const fc = fw.flight(name: "quad_fc", board: "esp32-s3-devkitc-1", controller: flight.artifact,
+            radio: radio.sticks, sticks: [fw.stick("throttle", channel: "thr"),
+                                          fw.stick("target_roll", channel: "ail"),
+                                          fw.stick("target_pitch", channel: "ele")],
+            arm: "arm", escs: [4, 5, 6, 7], imu: fw.mpu6050(sda: 8, scl: 9));
+        /// The radio's own firmware: reads the sticks and sends them at 100 Hz.
+        export const tx = fw.glove(name: "quad_tx", board: "seeed_xiao_esp32s3", glove: radio.sticks, rate: 100 Hz,
+            sources: [fw.analog(1), fw.analog(2), fw.analog(3), fw.analog(4)]);
+    }
+}

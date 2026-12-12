@@ -1,0 +1,56 @@
+module dep {
+frame base;
+export @mechanics module m {
+    import std.mechanics as mech;
+    export const robot = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg)
+    ], tool: [150 mm, 0 mm, 0 mm]);
+}
+export @control(rate: 500 Hz) module behavior {
+    import std.control as control;
+    export record State { command: Angle; }
+    export record Input { target: Angle; }
+    export record Step { state: State; command: Angle; }
+    const max_speed = 120 [deg/s];
+    export const initial = State(command: 0 deg);
+    export fn tick(state: State, input: Input) -> Step {
+        const lim = max_speed * 2 ms;
+        var next = input.target;
+        if input.target - state.command > lim { next = state.command + lim; }
+        if state.command - input.target > lim { next = state.command - lim; }
+        return Step(state: State(command: next), command: next);
+    }
+    export const artifact = control.controller();
+}
+export @device module bus {
+    import std.driver as drv;
+    import std.device as device;
+    export const servo = drv.pwm_servo(name: "MG996R", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg], rate: 50 Hz);
+    export const system = device.system(robot: m.robot,
+        bindings: [device.bind(joint: "shoulder", actuator: servo, channel: 0, zero: 0 deg)],
+        faults: device.fault_policy(disconnected: "stop", stale: "hold", rejected: "hold", driver_error: "stop"));
+}
+export @device module deployment {
+    import std.deploy as deploy;
+    export const bench = deploy.bundle(name: "arm-bench", controller: behavior.artifact, system: bus.system,
+        calibration: "bench-1", drivers: [deploy.driver("pwm", version: "^1.2")]);
+    export const desk = deploy.target(name: "desk-arm", board: "esp32-devkitc", robot_revision: "0000aaaa1111",
+        calibration: "bench-1", drivers: [deploy.driver("pwm", version: "1.3.0")]);
+    export const fit = deploy.compatible(bench, desk);
+    export const good = deploy.target(name: "lab-arm", board: "esp32-s3", robot_revision: "aacaddff71be",
+        calibration: "bench-1", drivers: [deploy.driver("pwm", version: "1.9.2+build.7"), deploy.driver("bus", version: "2.0.0")]);
+    export const fits = deploy.compatible(bench, good);
+    export const id = bench.id;
+    export const strict = deploy.bundle(name: "strict été", controller: behavior.artifact, system: bus.system,
+        calibration: "bench-2", drivers: [deploy.driver("pwm", version: ">=1.0, <1.5"), deploy.driver("bus", version: "~2.1")]);
+    export const old = deploy.target(name: "old", board: "uno", robot_revision: "aacaddff71be",
+        calibration: "bench-2", drivers: [deploy.driver("pwm", version: "1.5.0"), deploy.driver("bus", version: "2.2.0")]);
+    export const nope = deploy.compatible(strict, old);
+    export const zero = deploy.bundle(name: "z", controller: behavior.artifact, system: bus.system,
+        calibration: "bench-2", drivers: [deploy.driver("pwm", version: "^0.2.3")]);
+    export const zt = deploy.target(name: "zt", board: "uno", robot_revision: "aacaddff71be",
+        calibration: "bench-2", drivers: [deploy.driver("bus", version: "0.2.9")]);
+    export const zfit = deploy.compatible(zero, zt);
+    export const report = strict.report;
+}
+}

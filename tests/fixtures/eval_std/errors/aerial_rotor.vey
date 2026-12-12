@@ -1,0 +1,4 @@
+@mechanics module q {
+    import std.aerial as air;
+    export const rotor = air.rotor(diameter: 127 mm, ct: 0, cp: 0.045, max_speed: 18000 rpm);
+}

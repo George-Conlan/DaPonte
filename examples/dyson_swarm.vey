@@ -1,0 +1,31 @@
+// A Dyson swarm feasibility study (roadmap item 126), theoretical: why a rigid shell cannot work, how hot
+// collectors run at different distances, whether thin sails can hover, and what a swarm catching 1% of the
+// Sun's output would cost in mass and time. Getting there is part of it too: the transfer to Mercury, the
+// likeliest quarry. Every model states its assumptions in its report; see the spec, roadmap item 126.
+
+module dyson_swarm {
+    import std.space as space;
+
+    const sun = space.body("sun");
+
+    // a rigid shell at 1 AU, even of a 5 GPa material, is crushed by its own weight toward the Sun
+    export const shell = space.shell_check(radius: 1 AU, density: 2000 [kg/m^3], strength: 5 GPa);
+
+    // collectors radiating from both faces: hot close in, cool at 1 AU
+    export const close_in = space.sunlight(distance: 0.4 AU, absorptivity: 0.9, emissivity: 0.85,
+                                           geometry: "plate_two_sided");
+    export const at_earth = space.sunlight(distance: 1 AU, absorptivity: 0.9, emissivity: 0.85,
+                                           geometry: "plate_two_sided");
+
+    // statites: at 90% reflectivity the limit is about 1.45 g/m^2; a 2 g/m^2 mirror falls, a 1 g/m^2 one hovers
+    // at any distance from the Sun
+    export const heavy_sail = space.sail(areal_density: 2 [g/m^2], reflectivity: 0.9);
+    export const light_sail = space.sail(areal_density: 1 [g/m^2], reflectivity: 0.9);
+
+    // the swarm: 1% of the Sun's output at 1 AU, 1 km^2 collectors at 1 g/m^2, doubling yearly from 1000 seeds
+    export const swarm = space.swarm(radius: 1 AU, fraction: 0.01, collector_area: 1 [km^2],
+                                     areal_density: 1 [g/m^2], efficiency: 0.2, doubling: 1 yr, seed: 1000);
+
+    // getting to the quarry: Earth's orbit to Mercury's (0.387 AU), around the Sun
+    export const to_mercury = space.hohmann(sun, inner: 0.387 AU, outer: 1 AU);
+}

@@ -1,0 +1,22 @@
+module mfx {
+export @test module checks {
+    import std.motor as mot;
+    export const m = mot.pmsm(name: "ipm", pole_pairs: 4, flux: 0.05 Wb, ld: 0.2 mH, lq: 0.5 mH, resistance: 20 mohm, max_current: 400 A, iron: 0.0001, drag: 0.01 [N*m*s]);
+    export const spm = mot.pmsm(name: "spm", pole_pairs: 4, flux: 0.05 Wb, ld: 0.2 mH, resistance: 0 mohm, max_current: 400 A);
+    export const env = mot.envelope(m, dc_voltage: 400 V, max_speed: 15000 rpm);
+    export const pk = env.peak_torque;
+    export const bs = env.base_speed;
+    export const mp = env.max_power;
+    export const env2 = mot.envelope(spm, dc_voltage: 48 V, max_speed: 3000 rpm);
+    export const t1 = mot.torque_at(m, speed: 3000 rpm, dc_voltage: 400 V);
+    export const t2 = mot.torque_at(m, speed: 12000 rpm, dc_voltage: 400 V);
+    export const t0 = mot.torque_at(spm, speed: 0 rpm, dc_voltage: 400 V);
+    export const eta = mot.efficiency(m, torque: 60 [N*m], speed: 3000 rpm, dc_voltage: 400 V);
+    export const eta_hi = mot.efficiency(m, torque: 20 [N*m], speed: 11000 rpm, dc_voltage: 400 V);
+    export const eta_spm = mot.efficiency(spm, torque: 50 [N*m], speed: 1000 rpm, dc_voltage: 400 V);
+    export const idle = mot.efficiency(m, torque: 0 [N*m], speed: 1000 rpm, dc_voltage: 400 V);
+    export const fine = mot.inverter_check(m, dc_voltage: 400 V, max_speed: 9000 rpm, inverter_current: 450 A, device_voltage: 650 V);
+    export const hot = mot.inverter_check(m, dc_voltage: 400 V, max_speed: 15000 rpm, inverter_current: 300 A, device_voltage: 450 V);
+    export const sec = mot.section(pole_pairs: 4, slots: 24, outer: 60 mm, bore: 35 mm, slot_depth: 12 mm, slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20, length: 50 mm);
+}
+}

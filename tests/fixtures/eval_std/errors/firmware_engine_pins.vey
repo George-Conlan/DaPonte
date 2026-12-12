@@ -1,0 +1,29 @@
+module t {
+export @control(rate: 200 Hz, max_input_age: 20 ms) module ecu {
+    import std.control as control;
+    export record Input { speed: AngularVelocity; map: Pressure; clt: Temperature; tps: Scalar; lambda: Scalar;
+                          age: Time; }
+    export record Command { pulse: Time; advance: Angle;  }
+    export record State { trim: Scalar; }
+    export record Step { state: State; command: Command; stale: Bool; }
+    export const initial = State(trim: 0.0);
+    export fn tick(state: State, input: Input) -> Step {
+        const load = input.map / 100 kPa;
+        const warm = if input.clt < 333.15 K { 1.2 } else { 1.0 };
+        const trim = state.trim + 0.01 * (input.lambda - 1.0);
+        return Step(state: State(trim: trim), stale: false,
+                    command: Command(pulse: 2 ms + 6 ms * load * warm * (1.0 + trim), advance: 10 deg + 20 deg * (1.0 - load)
+                                     ));
+    }
+    export fn on_stale(state: State) -> Step =
+        Step(state: state, stale: true, command: Command(pulse: 0 ms, advance: 10 deg ));
+    export const artifact = control.controller();
+}
+export @device module board {
+    import std.firmware as fw;
+    export const ecu_fw = fw.engine(name: "v8_ecu", board: "esp32-s3-devkitc-1", controller: ecu.artifact,
+        crank: fw.crank(pin: 40, teeth: 36, missing: 1, tdc: 90 deg) , cam: 39,
+        firing: [1, 3, 7, 8, 6, 2, 4, 5, 9], injectors: [4, 5, 6, 7, 15, 16, 17, 18], coils: [11, 12, 13, 14, 42, 48, 47, 21],
+        pump: 41, sensors: [fw.linear(field: "map", pin: 8, v_lo: 0.5 V, v_hi: 4.5 V, lo: 20 kPa, hi: 250 kPa, divider: 0.6), fw.thermistor(field: "clt", pin: 3, pullup: 2.49 kohm, r25: 2.8 kohm, beta: 3450), fw.linear(field: "tps", pin: 10, v_lo: 0.5 V, v_hi: 4.5 V, lo: 0, hi: 1, divider: 0.6), fw.linear(field: "lambda", pin: 1, v_lo: 0 V, v_hi: 5 V, lo: 0.68, hi: 1.36, divider: 0.6), fw.linear(field: "lambda", pin: 2, v_lo: 0 V, v_hi: 5 V, lo: 0.68, hi: 1.36, divider: 0.6)]);
+}
+}

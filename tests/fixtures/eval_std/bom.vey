@@ -1,0 +1,13 @@
+module bom_demo {
+    import std.bom as bom;
+    export const parts = bom.list(name: "arm", items: [
+        bom.item("DSServo DS3218MG (270 deg)", count: 3, each: 15, source: "selection.shoulder", driver: "pwm_servo"),
+        bom.item("608 bearing", count: 8, each: 0.4, driver: "none"),
+        bom.item("Pico", count: 1, each: 4.2, driver: "pico"),
+        bom.item("M3 screw", count: 40, each: 0.05, note: "DIN 912")]);
+    export const total = parts.total;
+    export const lines = parts.lines;
+    export const runs = bom.drivable(parts);
+    export const all_said = bom.drivable(bom.list(name: "said", items: [bom.item("servo", count: 2, each: 9.5, driver: "feetech_sts"), bom.item("nut", count: 10, each: 0.01, driver: "none")]));
+    export const strange = bom.drivable(bom.list(name: "odd", items: [bom.item("lidar", count: 1, each: 99, driver: "rplidar")]));
+}

@@ -1,0 +1,7 @@
+module me {
+export @test module checks {
+    import std.motor as mot;
+    export const m = mot.pmsm(name: "ipm", pole_pairs: 4, flux: 0.05 Wb, ld: 0.2 mH, lq: 0.5 mH, resistance: 20 mohm, max_current: 400 A);
+    export const x = mot.efficiency(m, torque: 500 [N*m], speed: 3000 rpm, dc_voltage: 400 V);
+}
+}

@@ -1,0 +1,43 @@
+// A water bottle (roadmap item 123): a blow-molded HDPE body sized to hold 750 mL, an injection-molded cap
+// checked for draft, walls and undercuts, and a drop from 1.5 m onto its base, estimated from a static study.
+// Every model states its assumptions in its report; see the spec, roadmap item 123.
+
+module water_bottle {
+    export module design {
+        import std.product as prod;
+
+        // outer profile, base to rim: a straight body, a shoulder and a neck
+        export const body = prod.vessel(name: "bottle", radii: [36 mm, 36 mm, 33 mm, 15 mm, 15 mm],
+                                        heights: [0 mm, 180 mm, 195 mm, 222 mm, 240 mm], wall: 1.5 mm, base: 2.5 mm);
+        export const holds = body.capacity;
+        export const body_shape = prod.part(body);
+        // the cap, molded opening upward: its walls widen 2 deg toward the opening so the core lifts out
+        export const cap = prod.vessel(name: "cap", radii: [16.9 mm, 17.5 mm], heights: [0 mm, 16 mm], wall: 1.4 mm,
+                                       base: 1.6 mm);
+        export const cap_shape = prod.part(cap);
+    }
+
+    export @cad module parts {
+        import std.material as mat;
+
+        export const bottle = mat.assign(design.body_shape, mat.named("hdpe"));
+        export const cap = mat.assign(design.cap_shape, mat.named("pom"));
+        export const empty_mass = mat.mass(bottle) + mat.mass(cap);
+    }
+
+    export @test module checks {
+        import std.product as prod;
+        import std.fea as fea;
+
+        export const body_moldable = prod.mold_check(parts.bottle, process: "blow", min_wall: 1 mm, samples: 3);
+        export const cap_moldable = prod.mold_check(parts.cap, pull: [0, 0, 1], min_draft: 1 deg, min_wall: 1 mm);
+
+        // landing on its base: the rim held, the base pushed in
+        export const squash = fea.static(part: parts.bottle, supports: ["top"],
+                                         loads: [fea.force(on: "bottom", force: [0 N, 0 N, 200 N])],
+                                         mesh: 4 mm, levels: 1);
+        // the elastic, undamped screen says a full bottle landing flat from 1.5 m exceeds yield: real HDPE bottles
+        // survive by deforming plastically, which this screen does not credit; an impact simulation would be next
+        export const full_drop = prod.drop(squash, load: 200 N, mass: 0.75 kg + parts.empty_mass, height: 1.5 m);
+    }
+}

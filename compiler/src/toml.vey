@@ -1,0 +1,533 @@
+/// TOML (1.0) read into a JSON value, as Python's tomllib reads it: what the compiler reads from veyra.toml. A
+/// mistake is reported with tomllib's message and place ("Expected '=' after a key in a key/value pair (at line 3,
+/// column 7)"), so a broken manifest is reported the same from either compiler.
+///
+/// The document is read statement by statement: a key = value pair, a [table] or an [[array of tables]] header,
+/// each followed by a comment or the end of its line. Tables are JSON objects (their keys in the order written),
+/// arrays of tables JSON arrays of objects; a date or a time is kept as the text written.
+module toml {
+    import self.json as json;
+
+    /// The document as a value, or tomllib's message for the first mistake.
+    export fn parse(text: Text) -> Result<json.Value, Text> {
+        const src = join(split(text, char(13) + "\n"), "\n");
+        var st = St(v: empty, flags: [], pending: [], header: [], pos: 0, err: "");
+        for _ in 0..len(src) + 2 {
+            if st.err == "" && st.pos >= 0 { st = statement(src, st); }
+        }
+        return if st.err != "" { err(st.err) } else { ok(st.v) };
+    }
+
+    // ---------------------------------------------------------------- the document
+
+    /// Where reading is: the document so far, which keys are tables declared or frozen, the dotted keys waiting to
+    /// become declared tables, the table being filled (`header`), the position (-1 once the end is reached) and the
+    /// first mistake ("" for none).
+    record St { v: json.Value; flags: Array<Flag>; pending: Array<Text>; header: Array<Text>; pos: Int; err: Text; }
+
+    /// A table's key path, and what it is: "explicit" (declared by a header or a dotted key) or "frozen" (an inline
+    /// table or an array of values, which nothing may add to). A recursive flag holds for everything inside too.
+    record Flag { path: Text; flag: Text; recursive: Bool; }
+
+    const empty = json.Value.object(keys: [], fields: [:]);
+    const ws = " \t";
+    const bare = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    fn has_char(set: Text, t: Text, i: Int) -> Bool = i < len(t) && i >= 0 && match find(set, t[i]) { some(_) => true, none => false };
+
+    fn skip(t: Text, i: Int, set: Text) -> Int {
+        var k = i;
+        var going = true;
+        for _ in i..len(t) + 1 { if going && has_char(set, t, k) { k = k + 1; } else { going = false; } }
+        return k;
+    }
+
+    fn at_text(t: Text, i: Int, part: Text) -> Bool = i >= 0 && i + len(part) <= len(t) && slice(t, i, i + len(part)) == part;
+
+    fn char_at(t: Text, i: Int) -> Text = if i >= 0 && i < len(t) { t[i] } else { "" };
+
+    /// tomllib's place of a position: "line L, column C", or "end of document" past the last character.
+    fn place(src: Text, pos: Int) -> Text {
+        var line = 1;
+        var last = -1;
+        for i in 0..min(pos, len(src)) { if src[i] == "\n" { line = line + 1; last = i; } }
+        return if pos >= len(src) { "end of document" } else { "line " + text(line) + ", column " + text(if line == 1 { pos + 1 } else { pos - last }) };
+    }
+
+    fn fault(src: Text, pos: Int, message: Text) -> Text = message + " (at " + place(src, pos) + ")";
+
+    fn failed(st: St, src: Text, pos: Int, message: Text) -> St = St(st, err: fault(src, pos, message));
+
+    /// One statement: blank space, a key = value pair or a header, then a comment, then the end of the line.
+    fn statement(src: Text, st0: St) -> St {
+        const pos = skip(src, st0.pos, ws);
+        const c = char_at(src, pos);
+        return if pos >= len(src) { St(st0, pos: -1) }
+            else if c == "\n" { St(st0, pos: pos + 1) }
+            else { line_end(src, if has_char(bare + "\"'", src, pos) { key_value_rule(src, St(st0, pos: pos)) }
+                                 else if c == "[" { header_rule(src, St(finalized(st0), pos: pos)) }
+                                 else if c != "#" { failed(st0, src, pos, "Invalid statement") }
+                                 else { St(st0, pos: pos) }) };
+    }
+
+    fn line_end(src: Text, st: St) -> St {
+        const after = skip_comment(src, skip(src, st.pos, ws));
+        return if st.err != "" { st }
+            else if after >= len(src) { St(st, pos: -1) }
+            else if src[after] != "\n" { failed(st, src, after, "Expected newline or end of document after a statement") }
+            else { St(st, pos: after + 1) };
+    }
+
+    fn skip_comment(src: Text, pos: Int) -> Int =
+        if char_at(src, pos) == "#" { match find(src, "\n", pos) { some(k) => k, none => len(src) } } else { pos };
+
+    fn header_rule(src: Text, st: St) -> St =
+        if at_text(src, st.pos, "[[") { list_rule(src, st, key(src, skip(src, st.pos + 2, ws))) }
+        else { table_rule(src, st, key(src, skip(src, st.pos + 1, ws))) };
+
+    /// [a.b]: a table, declared once.
+    fn table_rule(src: Text, st: St, k: K) -> St {
+        const made = if k.err == "" { walk(st.v, k.parts, 0, true, Act(kind: "make", stem: "", value: empty)) } else { NR(v: st.v, ok: false, dup: false) };
+        return if k.err != "" { St(st, err: k.err) }
+            else if is_flag(st.flags, k.parts, "explicit") || is_flag(st.flags, k.parts, "frozen") { failed(st, src, k.pos, "Cannot declare " + tuple_repr(k.parts) + " twice") }
+            else if !made.ok { failed(st, src, k.pos, "Cannot overwrite a value") }
+            else if !at_text(src, k.pos, "]") { failed(st, src, k.pos, "Expected ']' at the end of a table declaration") }
+            else { St(st, v: made.v, flags: set_flag(st.flags, k.parts, "explicit", false), header: k.parts, pos: k.pos + 1) };
+    }
+
+    /// [[a.b]]: one more table in an array of tables.
+    fn list_rule(src: Text, st: St, k: K) -> St {
+        const n = len(k.parts);
+        const made = if k.err == "" && n > 0 { walk(st.v, [k.parts[i] for i in 0..n - 1], 0, true, Act(kind: "append", stem: k.parts[n - 1], value: empty)) }
+            else { NR(v: st.v, ok: false, dup: false) };
+        return if k.err != "" { St(st, err: k.err) }
+            else if is_flag(st.flags, k.parts, "frozen") { failed(st, src, k.pos, "Cannot mutate immutable namespace " + tuple_repr(k.parts)) }
+            else if !made.ok { failed(st, src, k.pos, "Cannot overwrite a value") }
+            else if !at_text(src, k.pos, "]]") { failed(st, src, k.pos, "Expected ']]' at the end of an array declaration") }
+            else { St(st, v: made.v, flags: set_flag(unset_all(st.flags, k.parts), k.parts, "explicit", false), header: k.parts, pos: k.pos + 2) };
+    }
+
+    /// key = value, in the table the last header named.
+    fn key_value_rule(src: Text, st: St) -> St {
+        const kv = key_value(src, st.pos);
+        const n = len(kv.parts);
+        const conts = [st.header + [kv.parts[j] for j in 0..i] for i in 1..n];
+        const redefined = [c for c in conts if is_flag(st.flags, c, "explicit")];
+        const parent = st.header + [kv.parts[i] for i in 0..max(n - 1, 0)];
+        const put = if kv.err == "" && n > 0 { walk(st.v, parent, 0, true, Act(kind: "put", stem: kv.parts[n - 1], value: kv.value)) }
+            else { NR(v: st.v, ok: false, dup: false) };
+        const frozen = match kv.value { json.Value.object => true, json.Value.array => true, _ => false };
+        return if kv.err != "" { St(st, err: kv.err) }
+            else if len(redefined) > 0 { failed(st, src, kv.pos, "Cannot redefine namespace " + tuple_repr(redefined[0])) }
+            else if is_flag(st.flags, parent, "frozen") { failed(st, src, kv.pos, "Cannot mutate immutable namespace " + tuple_repr(parent)) }
+            else if !put.ok || put.dup { failed(st, src, kv.pos, "Cannot overwrite a value") }
+            else { St(st, v: put.v, pending: st.pending + [path_key(c) for c in conts], pos: kv.pos,
+                      flags: if frozen { set_flag(st.flags, st.header + kv.parts, "frozen", true) } else { st.flags }) };
+    }
+
+    /// The keys dotted keys declared become declared tables once the next header starts.
+    fn finalized(st: St) -> St {
+        var flags = st.flags;
+        for p in st.pending { flags = set_flag(flags, split(p, sep), "explicit", false); }
+        return St(st, flags: flags, pending: []);
+    }
+
+    // ---------------------------------------------------------------- tables as values
+
+    /// What to do at the end of a key path: make sure a table is there, put a value under `stem`, or add a table to
+    /// the array of tables under `stem`.
+    record Act { kind: Text; stem: Text; value: json.Value; }
+
+    /// A table after a change, whether the change could be made, and whether `stem` was already there.
+    record NR { v: json.Value; ok: Bool; dup: Bool; }
+
+    fn obj_put(v: json.Value, k: Text, x: json.Value) -> json.Value = match v {
+        json.Value.object(keys, fields) => json.Value.object(keys: if has(fields, k) { keys } else { keys + [k] }, fields: put(fields, k, x)),
+        _ => v,
+    };
+
+    fn is_table(v: json.Value) -> Bool = match v { json.Value.object => true, _ => false };
+
+    /// Down a key path from a table, making the tables that are not there; through an array of tables to its last
+    /// table when `lists`; then the action.
+    fn walk(v: json.Value, path: Array<Text>, i: Int, lists: Bool, act: Act) -> NR =
+        if i == len(path) { act_on(v, act) } else { walked(v, path[i], down(match json.field(v, path[i]) { some(c) => c, none => empty }, path, i, lists, act)) };
+
+    fn down(child: json.Value, path: Array<Text>, i: Int, lists: Bool, act: Act) -> NR = match child {
+        json.Value.object => walk(child, path, i + 1, lists, act),
+        json.Value.array(items) => if lists && len(items) > 0 && is_table(items[len(items) - 1]) {
+                into_last(items, walk(items[len(items) - 1], path, i + 1, lists, act)) }
+            else { NR(v: child, ok: false, dup: false) },
+        _ => NR(v: child, ok: false, dup: false),
+    };
+
+    fn walked(v: json.Value, k: Text, r: NR) -> NR = if r.ok { NR(v: obj_put(v, k, r.v), ok: true, dup: r.dup) } else { NR(v: v, ok: false, dup: r.dup) };
+
+    fn into_last(items: Array<json.Value>, r: NR) -> NR =
+        NR(v: json.Value.array(items: [items[j] for j in 0..len(items) - 1] + [r.v]), ok: r.ok, dup: r.dup);
+
+    fn act_on(v: json.Value, act: Act) -> NR =
+        if act.kind == "make" { NR(v: v, ok: is_table(v), dup: false) }
+        else if act.kind == "put" { match json.field(v, act.stem) {
+            some(_) => NR(v: v, ok: true, dup: true),
+            none => NR(v: obj_put(v, act.stem, act.value), ok: true, dup: false),
+        } }
+        else { match json.field(v, act.stem) {
+            some(x) => match x {
+                json.Value.array(items) => NR(v: obj_put(v, act.stem, json.Value.array(items: items + [empty])), ok: true, dup: false),
+                _ => NR(v: v, ok: false, dup: false),
+            },
+            none => NR(v: obj_put(v, act.stem, json.Value.array(items: [empty])), ok: true, dup: false),
+        } };
+
+    // ---------------------------------------------------------------- flags
+
+    const sep = char(1);
+
+    fn path_key(parts: Array<Text>) -> Text = join(parts, sep);
+
+    /// Whether a key path has a flag: its own, or a recursive one of a table it is inside.
+    fn is_flag(flags: Array<Flag>, parts: Array<Text>, flag: Text) -> Bool =
+        len(parts) > 0 && any([f.flag == flag && (f.path == path_key(parts) || (f.recursive && starts_with(path_key(parts), f.path + sep))) for f in flags]);
+
+    fn set_flag(flags: Array<Flag>, parts: Array<Text>, flag: Text, recursive: Bool) -> Array<Flag> =
+        if any([f.path == path_key(parts) && f.flag == flag && f.recursive == recursive for f in flags]) { flags }
+        else { flags + [Flag(path: path_key(parts), flag: flag, recursive: recursive)] };
+
+    fn unset_all(flags: Array<Flag>, parts: Array<Text>) -> Array<Flag> =
+        [f for f in flags if f.path != path_key(parts) && !starts_with(f.path, path_key(parts) + sep)];
+
+    // ---------------------------------------------------------------- keys
+
+    /// A key read: its parts, the position after it, and the mistake ("" for none).
+    record K { parts: Array<Text>; pos: Int; err: Text; }
+
+    fn key(src: Text, pos: Int) -> K {
+        var k = key_part(src, pos);
+        var parts: Array<Text> = [];
+        var going = true;
+        for _ in pos..len(src) + 1 {
+            if going && k.err == "" {
+                parts = parts + k.parts;
+                const after = skip(src, k.pos, ws);
+                if char_at(src, after) == "." { k = key_part(src, skip(src, after + 1, ws)); }
+                else { k = K(parts: [], pos: after, err: ""); going = false; }
+            }
+        }
+        return if k.err != "" { k } else { K(parts: parts, pos: k.pos, err: "") };
+    }
+
+    fn key_part(src: Text, pos: Int) -> K =
+        if has_char(bare, src, pos) { K(parts: [slice(src, pos, skip(src, pos, bare))], pos: skip(src, pos, bare), err: "") }
+        else if char_at(src, pos) == "'" { as_key(literal(src, pos + 1)) }
+        else if char_at(src, pos) == "\"" { as_key(basic(src, pos + 1, false)) }
+        else { K(parts: [], pos: pos, err: fault(src, pos, "Invalid initial character for a key part")) };
+
+    fn as_key(s: S) -> K = K(parts: [s.t], pos: s.pos, err: s.err);
+
+    /// key = value: its key's parts, its value, the position after it, and the mistake.
+    record KV { parts: Array<Text>; value: json.Value; pos: Int; err: Text; }
+
+    fn key_value(src: Text, pos: Int) -> KV = equals(src, key(src, pos));
+
+    fn equals(src: Text, k: K) -> KV =
+        if k.err != "" { KV(parts: [], value: empty, pos: k.pos, err: k.err) }
+        else if char_at(src, k.pos) != "=" { KV(parts: [], value: empty, pos: k.pos, err: fault(src, k.pos, "Expected '=' after a key in a key/value pair")) }
+        else { with_value(k, value(src, skip(src, k.pos + 1, ws))) };
+
+    fn with_value(k: K, v: V) -> KV = KV(parts: k.parts, value: v.v, pos: v.pos, err: v.err);
+
+    // ---------------------------------------------------------------- values
+
+    /// A value read, the position after it, and the mistake.
+    record V { v: json.Value; pos: Int; err: Text; }
+
+    fn bad(src: Text, pos: Int, message: Text) -> V = V(v: empty, pos: pos, err: fault(src, pos, message));
+
+    fn as_value(s: S) -> V = V(v: json.Value.string(t: s.t), pos: s.pos, err: s.err);
+
+    fn value(src: Text, pos: Int) -> V {
+        const c = char_at(src, pos);
+        return if c == "\"" { as_value(if at_text(src, pos, "\"\"\"") { multiline_basic(src, pos + 3) } else { basic(src, pos + 1, false) }) }
+            else if c == "'" { as_value(if at_text(src, pos, "'''") { multiline_literal(src, pos + 3) } else { literal(src, pos + 1) }) }
+            else if at_text(src, pos, "true") { V(v: json.Value.boolean(b: true), pos: pos + 4, err: "") }
+            else if at_text(src, pos, "false") { V(v: json.Value.boolean(b: false), pos: pos + 5, err: "") }
+            else if c == "[" { array(src, pos + 1) }
+            else if c == "{" { inline_table(src, pos + 1) }
+            else if datetime_end(src, pos) > pos { V(v: json.Value.string(t: slice(src, pos, datetime_end(src, pos))), pos: datetime_end(src, pos), err: "") }
+            else { other_value(src, pos, number(src, pos)) };
+    }
+
+    fn other_value(src: Text, pos: Int, n: V) -> V =
+        if n.err == "" { n }
+        else if at_text(src, pos, "inf") || at_text(src, pos, "nan") { special(src, pos, 3) }
+        else if at_text(src, pos, "-inf") || at_text(src, pos, "+inf") || at_text(src, pos, "-nan") || at_text(src, pos, "+nan") { special(src, pos, 4) }
+        else { bad(src, pos, "Invalid value") };
+
+    /// inf and nan, which a manifest has no use for: kept as the largest number, so a range check refuses them.
+    fn special(src: Text, pos: Int, n: Int) -> V =
+        V(v: json.Value.number(n: if src[pos] == "-" { -1.0e308 } else { 1.0e308 }, whole: false), pos: pos + n, err: "");
+
+    fn skip_array_space(src: Text, pos: Int) -> Int {
+        var k = pos;
+        var going = true;
+        for _ in pos..len(src) + 1 {
+            if going {
+                const next = skip_comment(src, skip(src, k, ws + "\n"));
+                if next == k { going = false; } else { k = next; }
+            }
+        }
+        return k;
+    }
+
+    fn array(src: Text, pos0: Int) -> V {
+        var pos = skip_array_space(src, pos0);
+        var items: Array<json.Value> = [];
+        var out = V(v: empty, pos: pos, err: "");
+        var done = false;
+        if at_text(src, pos, "]") { out = V(v: json.Value.array(items: []), pos: pos + 1, err: ""); done = true; }
+        for _ in pos0..len(src) + 1 {
+            if !done {
+                const x = value(src, pos);
+                if x.err != "" { out = x; done = true; }
+                else {
+                    items = items + [x.v];
+                    pos = skip_array_space(src, x.pos);
+                    if at_text(src, pos, "]") { out = V(v: json.Value.array(items: items), pos: pos + 1, err: ""); done = true; }
+                    else if !at_text(src, pos, ",") { out = bad(src, pos, "Unclosed array"); done = true; }
+                    else {
+                        pos = skip_array_space(src, pos + 1);
+                        if at_text(src, pos, "]") { out = V(v: json.Value.array(items: items), pos: pos + 1, err: ""); done = true; }
+                    }
+                }
+            }
+        }
+        return if done { out } else { bad(src, len(src), "Unclosed array") };
+    }
+
+    fn inline_table(src: Text, pos0: Int) -> V {
+        var pos = skip(src, pos0, ws);
+        var table = empty;
+        var flags: Array<Flag> = [];
+        var out = V(v: empty, pos: pos, err: "");
+        var done = false;
+        if at_text(src, pos, "}") { out = V(v: empty, pos: pos + 1, err: ""); done = true; }
+        for _ in pos0..len(src) + 1 {
+            if !done {
+                const kv = key_value(src, pos);
+                const n = len(kv.parts);
+                if kv.err != "" { out = V(v: empty, pos: kv.pos, err: kv.err); done = true; }
+                else if is_flag(flags, kv.parts, "frozen") { out = bad(src, kv.pos, "Cannot mutate immutable namespace " + tuple_repr(kv.parts)); done = true; }
+                else {
+                    const r = walk(table, [kv.parts[i] for i in 0..n - 1], 0, false, Act(kind: "put", stem: kv.parts[n - 1], value: kv.value));
+                    if !r.ok { out = bad(src, kv.pos, "Cannot overwrite a value"); done = true; }
+                    else if r.dup { out = bad(src, kv.pos, "Duplicate inline table key " + py_repr(kv.parts[n - 1])); done = true; }
+                    else {
+                        table = r.v;
+                        pos = skip(src, kv.pos, ws);
+                        if at_text(src, pos, "}") { out = V(v: table, pos: pos + 1, err: ""); done = true; }
+                        else if !at_text(src, pos, ",") { out = bad(src, pos, "Unclosed inline table"); done = true; }
+                        else {
+                            if match kv.value { json.Value.object => true, json.Value.array => true, _ => false } { flags = set_flag(flags, kv.parts, "frozen", true); }
+                            pos = skip(src, pos + 1, ws);
+                        }
+                    }
+                }
+            }
+        }
+        return if done { out } else { bad(src, len(src), "Unclosed inline table") };
+    }
+
+    // ---- strings
+
+    /// A string read, the position after it, and the mistake.
+    record S { t: Text; pos: Int; err: Text; }
+
+    fn control(c: Text) -> Bool = code(c) < 32 || code(c) == 127;
+
+    fn invalid_at(src: Text, from: Int, to: Int, newline_ok: Bool) -> Option<Int> =
+        first([i for i in from..to if control(src[i]) && src[i] != "\t" && !(newline_ok && src[i] == "\n")]);
+
+    /// '...': up to the next quote, on one line.
+    fn literal(src: Text, pos: Int) -> S {
+        const end = match find(src, "'", pos) { some(k) => k, none => len(src) };
+        return match invalid_at(src, pos, end, false) {
+            some(i) => S(t: "", pos: i, err: fault(src, i, "Found invalid character " + py_repr(src[i]))),
+            none => if end >= len(src) { S(t: "", pos: end, err: fault(src, end, "Expected \"'\"")) }
+                else { S(t: slice(src, pos, end), pos: end + 1, err: "") },
+        };
+    }
+
+    /// '''...''': up to the closing quotes, a first newline left out; one or two more quotes before them are text.
+    fn multiline_literal(src: Text, pos0: Int) -> S {
+        const pos = if at_text(src, pos0, "\n") { pos0 + 1 } else { pos0 };
+        const end = match find(src, "'''", pos) { some(k) => k, none => len(src) };
+        return match invalid_at(src, pos, end, true) {
+            some(i) => S(t: "", pos: i, err: fault(src, i, "Found invalid character " + py_repr(src[i]))),
+            none => if end >= len(src) { S(t: "", pos: end, err: fault(src, end, "Expected \"'''\"")) }
+                else { closing(src, end + 3, slice(src, pos, end), "'") },
+        };
+    }
+
+    fn closing(src: Text, pos: Int, t: Text, q: Text) -> S =
+        if at_text(src, pos, q + q) { S(t: t + q + q, pos: pos + 2, err: "") }
+        else if at_text(src, pos, q) { S(t: t + q, pos: pos + 1, err: "") }
+        else { S(t: t, pos: pos, err: "") };
+
+    fn multiline_basic(src: Text, pos0: Int) -> S {
+        const s = basic(src, if at_text(src, pos0, "\n") { pos0 + 1 } else { pos0 }, true);
+        return if s.err != "" { s } else { closing(src, s.pos, s.t, "\"") };
+    }
+
+    /// "...": up to the closing quote (three of them when `multi`), with escapes.
+    fn basic(src: Text, pos0: Int, multi: Bool) -> S {
+        var pos = pos0;
+        var start = pos0;
+        var out = "";
+        var result = S(t: "", pos: pos0, err: "");
+        var done = false;
+        for _ in pos0..len(src) + 2 {
+            if !done {
+                if pos >= len(src) { result = S(t: "", pos: pos, err: fault(src, pos, "Unterminated string")); done = true; }
+                else if src[pos] == "\"" {
+                    if !multi { result = S(t: out + slice(src, start, pos), pos: pos + 1, err: ""); done = true; }
+                    else if at_text(src, pos, "\"\"\"") { result = S(t: out + slice(src, start, pos), pos: pos + 3, err: ""); done = true; }
+                    else { pos = pos + 1; }
+                }
+                else if src[pos] == "\\" {
+                    out = out + slice(src, start, pos);
+                    const e = escaped(src, pos, multi);
+                    if e.err != "" { result = e; done = true; }
+                    else { out = out + e.t; pos = e.pos; start = pos; }
+                }
+                else if control(src[pos]) && src[pos] != "\t" && !(multi && src[pos] == "\n") {
+                    result = S(t: "", pos: pos, err: fault(src, pos, "Illegal character " + py_repr(src[pos]))); done = true;
+                }
+                else { pos = pos + 1; }
+            }
+        }
+        return result;
+    }
+
+    fn escaped(src: Text, pos: Int, multi: Bool) -> S {
+        const id = slice(src, pos, min(pos + 2, len(src)));
+        const after = pos + 2;
+        const c = if len(id) == 2 { id[1] } else { "" };
+        const plain = if c == "b" { char(8) } else if c == "t" { "\t" } else if c == "n" { "\n" } else if c == "f" { char(12) }
+            else if c == "r" { char(13) } else if c == "\"" { "\"" } else if c == "\\" { "\\" } else { "" };
+        return if multi && (id == "\\ " || id == "\\\t" || id == "\\\n") { line_ending_backslash(src, skip(src, pos + 1, ws)) }
+            else if id == "\\u" { hex_char(src, after, 4) }
+            else if id == "\\U" { hex_char(src, after, 8) }
+            else if plain != "" { S(t: plain, pos: after, err: "") }
+            else { S(t: "", pos: after, err: fault(src, after, "Unescaped '\\' in a string")) };
+    }
+
+    fn line_ending_backslash(src: Text, k: Int) -> S =
+        if k >= len(src) { S(t: "", pos: k, err: "") }
+        else if src[k] != "\n" { S(t: "", pos: k, err: fault(src, k, "Unescaped '\\' in a string")) }
+        else { S(t: "", pos: skip(src, k + 1, ws + "\n"), err: "") };
+
+    fn hex_value(c: Text) -> Int =
+        if code(c) >= 48 && code(c) <= 57 { code(c) - 48 }
+        else if code(c) >= 97 && code(c) <= 102 { code(c) - 87 }
+        else if code(c) >= 65 && code(c) <= 70 { code(c) - 55 }
+        else { -1 };
+
+    fn hex_char(src: Text, pos: Int, n: Int) -> S {
+        const digits = slice(src, pos, min(pos + n, len(src)));
+        var x = 0;
+        for i in 0..len(digits) { x = x * 16 + max(hex_value(digits[i]), 0); }
+        return if len(digits) != n || any([hex_value(digits[i]) < 0 for i in 0..len(digits)]) { S(t: "", pos: pos, err: fault(src, pos, "Invalid hex value")) }
+            else if !(x <= 1114111 && (x < 55296 || x > 57343)) { S(t: "", pos: pos + n, err: fault(src, pos + n, "Escaped character is not a Unicode scalar value")) }
+            else { S(t: char(x), pos: pos + n, err: "") };
+    }
+
+    // ---- numbers, dates and times
+
+    fn is_digit(src: Text, i: Int) -> Bool = i >= 0 && i < len(src) && code(src[i]) >= 48 && code(src[i]) <= 57;
+
+    /// The end of digits of a base, single underscores allowed between them: -1 when there is no first digit.
+    fn digits_end(src: Text, i: Int, set: Text) -> Int {
+        var k = i + 1;
+        var going = true;
+        for _ in i..len(src) + 1 {
+            if going {
+                if has_char(set, src, k) { k = k + 1; }
+                else if char_at(src, k) == "_" && has_char(set, src, k + 1) { k = k + 2; }
+                else { going = false; }
+            }
+        }
+        return if has_char(set, src, i) { k } else { -1 };
+    }
+
+    fn base_digits(c: Text) -> Text = if c == "x" { "0123456789abcdefABCDEF" } else if c == "o" { "01234567" } else if c == "b" { "01" } else { "" };
+
+    fn base_of(c: Text) -> Int = if c == "x" { 16 } else if c == "o" { 8 } else { 2 };
+
+    fn number(src: Text, pos: Int) -> V {
+        const prefixed = char_at(src, pos) == "0" && base_digits(char_at(src, pos + 1)) != "";
+        const pend = if prefixed { digits_end(src, pos + 2, base_digits(char_at(src, pos + 1))) } else { -1 };
+        return if pend > 0 { based(src, pos, pend, base_of(char_at(src, pos + 1))) } else { decimal(src, pos) };
+    }
+
+    fn based(src: Text, pos: Int, end: Int, base: Int) -> V {
+        var x = 0;
+        for i in pos + 2..end { if src[i] != "_" { x = x * base + hex_value(src[i]); } }
+        return V(v: json.Value.number(n: x, whole: true), pos: end, err: "");
+    }
+
+    fn decimal(src: Text, pos: Int) -> V {
+        const signed = if char_at(src, pos) == "+" || char_at(src, pos) == "-" { pos + 1 } else { pos };
+        const whole_end = if char_at(src, signed) == "0" { signed + 1 } else if is_digit(src, signed) { digits_end(src, signed, "0123456789") } else { -1 };
+        const frac_end = if whole_end > 0 && at_text(src, whole_end, ".") && is_digit(src, whole_end + 1) { digits_end(src, whole_end + 1, "0123456789") } else { whole_end };
+        const e_at = if frac_end > 0 && (char_at(src, frac_end) == "e" || char_at(src, frac_end) == "E") { frac_end + 1 } else { -1 };
+        const e_digits = if e_at > 0 && (char_at(src, e_at) == "+" || char_at(src, e_at) == "-") { e_at + 1 } else { e_at };
+        const end = if e_at > 0 && is_digit(src, e_digits) { digits_end(src, e_digits, "0123456789") } else { frac_end };
+        return if whole_end < 0 { bad(src, pos, "Invalid value") }
+            else { match parse_number(join(split(slice(src, pos, end), "_"), "")) {
+                some(x) => V(v: json.Value.number(n: x, whole: end == whole_end), pos: end, err: ""),
+                none => bad(src, pos, "Invalid value"),
+            } };
+    }
+
+    fn two(src: Text, i: Int) -> Bool = is_digit(src, i) && is_digit(src, i + 1);
+
+    /// The end of a date, a date and time, or a time written at `pos` (`pos` itself when there is none).
+    fn datetime_end(src: Text, pos: Int) -> Int {
+        const date = two(src, pos) && two(src, pos + 2) && at_text(src, pos + 4, "-") && two(src, pos + 5) && at_text(src, pos + 7, "-") && two(src, pos + 8);
+        const t = pos + 10;
+        const sep_ok = char_at(src, t) == "T" || char_at(src, t) == "t" || char_at(src, t) == " ";
+        const after = if date && sep_ok { time_end(src, t + 1) } else { t + 1 };
+        return if !date { time_end(src, pos) }
+            else if after <= t + 1 { t }
+            else if at_text(src, after, "Z") || at_text(src, after, "z") { after + 1 }
+            else if (at_text(src, after, "+") || at_text(src, after, "-")) && two(src, after + 1) && at_text(src, after + 3, ":") && two(src, after + 4) { after + 6 }
+            else { after };
+    }
+
+    fn time_end(src: Text, pos: Int) -> Int {
+        const timed = two(src, pos) && at_text(src, pos + 2, ":") && two(src, pos + 3) && at_text(src, pos + 5, ":") && two(src, pos + 6);
+        const s = pos + 8;
+        return if !timed { pos } else if at_text(src, s, ".") && is_digit(src, s + 1) { skip(src, s + 1, "0123456789") } else { s };
+    }
+
+    // ---- Python's spelling of keys in messages
+
+    fn py_repr(t: Text) -> Text {
+        const q = if is_some(find(t, "'")) && !is_some(find(t, "\"")) { "\"" } else { "'" };
+        var out = q;
+        for i in 0..len(t) {
+            const c = t[i];
+            out = out + if c == "\\" { "\\\\" } else if c == q { "\\" + q } else if c == "\n" { "\\n" } else if c == "\t" { "\\t" }
+                else if code(c) == 13 { "\\r" } else if control(c) { "\\x" + hex2(code(c)) } else { c };
+        }
+        return out + q;
+    }
+
+    fn hex2(n: Int) -> Text = "0123456789abcdef"[floor(n / 16)] + "0123456789abcdef"[n % 16];
+
+    fn is_some(o: Option<Int>) -> Bool = match o { some(_) => true, none => false };
+
+    fn tuple_repr(parts: Array<Text>) -> Text =
+        "(" + join([py_repr(p) for p in parts], ", ") + (if len(parts) == 1 { "," } else { "" }) + ")";
+}

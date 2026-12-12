@@ -1,0 +1,31 @@
+module efx {
+export @test module checks {
+    import std.electronics as el;
+    export const ms = el.microstrip(width: 0.3 mm, height: 0.17 mm, permittivity: 4.3);
+    export const ms0 = el.microstrip(width: 1.2 mm, height: 0.8 mm, thickness: 0 mm, permittivity: 3.66, rise: 50 ps);
+    export const sl = el.stripline(width: 0.15 mm, spacing: 0.5 mm, permittivity: 4.2);
+    export const z = ms.impedance;
+    export const ee = ms.effective_permittivity;
+    export const dl = ms.delay;
+    export const cl = ms.critical_length;
+    export const ok50 = el.impedance_check(ms, target: 50 ohm);
+    export const tight = el.impedance_check(sl, target: 50 ohm, tolerance: 0.05);
+    export const lm = el.length_match(ms, lengths: [42 mm, 43.5 mm, 41.2 mm], skew: 20 ps);
+    export const lm2 = el.length_match(sl, lengths: [42 mm, 42.1 mm], skew: 5 ps);
+    export const ic = el.trace_current(width: 0.5 mm, thickness: 35 um, temp_rise: 10 delta_K);
+    export const ii = el.trace_current(width: 0.5 mm, thickness: 35 um, temp_rise: 10 delta_K, internal: true);
+    export const tw = el.trace_width(current: 3 A, thickness: 35 um, temp_rise: 20 delta_K);
+    export const bulk = el.capacitor(c: 100 uF, esr: 20 mohm, esl: 2 nH);
+    export const mlcc = el.capacitor(c: 10 uF, esr: 5 mohm, esl: 0.5 nH, count: 4);
+    export const net = el.pdn(voltage: 1.0 V, ripple: 0.05, transient: 5 A, bandwidth: 100 MHz, regulator_resistance: 2 mohm, regulator_inductance: 50 nH, capacitors: [bulk, mlcc]);
+    export const good = el.pdn(voltage: 3.3 V, ripple: 0.05, transient: 1 A, bandwidth: 10 MHz, regulator_resistance: 2 mohm, regulator_inductance: 5 nH, capacitors: [bulk, mlcc]);
+    export const cpu = el.component(name: "cpu", power: 8 W, theta_ja: 6 [K/W], max_junction: 100 degC);
+    export const reg = el.component(name: "reg", power: 2 W, theta_ja: 20 [K/W], max_junction: 125 degC);
+    export const box = el.thermal(components: [cpu, reg], fan_flows: [0 [m^3/s], 0.005 [m^3/s], 0.01 [m^3/s]], fan_pressures: [60 Pa, 40 Pa, 0 Pa], resistance: 1.0e6 [Pa*s^2/m^6], inlet: 30 degC);
+    export const easy = el.thermal(components: [reg], fan_flows: [0 [m^3/s], 0.01 [m^3/s]], fan_pressures: [60 Pa, 0 Pa], resistance: 1 [Pa*s^2/m^6], inlet: 25 degC);
+    export const air = box.airflow;
+    export const rise = box.air_rise;
+    export const hm = box.hottest_margin;
+    export const bok = box.ok;
+}
+}

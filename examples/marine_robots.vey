@@ -1,0 +1,35 @@
+// What water does to robots (roadmap item 162): an ROV's electronics housing for 100 m, its tether in a tidal current,
+// and a small survey boat (USV) that must stay upright with a winch over the side.
+//
+//   python -m veyra eval examples/marine_robots.vey
+//
+// Material values are typical, not certified: test a housing in a pressure pot before trusting it at depth.
+
+module marine_robots {
+    export @mechanics module rov {
+        import std.naval as nav;
+
+        /// A 6061 aluminium tube, 100 mm across, 5 mm wall, 300 mm long, with 10 mm flat end caps.
+        export const housing = nav.housing(radius: 50 mm, wall: 5 mm, length: 300 mm, material: "aluminium", cap: 10 mm);
+        export const rated_to = housing.rated_depth;
+        export const at_100m = nav.depth_check(housing, depth: 100 m, water: "salt");
+        /// The same tube in 3 mm acrylic, to see the electronics: it would buckle long before 100 m.
+        const window = nav.housing(radius: 50 mm, wall: 3 mm, length: 300 mm, material: "acrylic", cap: 12 mm);
+        export const acrylic_rated_to = window.rated_depth;
+
+        /// 60 m of 8 mm neutrally buoyant tether against the ROV's 60 N of thrust: it holds station in a 0.4 m/s
+        /// current. (At 0.5 m/s the drag bound, 74 N, is more than the thrusters have: dive at slack water.)
+        export const tether = nav.tether(diameter: 8 mm, length: 60 m);
+        export const holds_station = nav.tether_check(tether, current: 0.4 [m/s], thrust: 60 N);
+    }
+
+    export @mechanics module usv {
+        import std.naval as nav;
+
+        /// A 1.2 m x 0.5 m survey boat, 25 kg, its weight 150 mm above the keel.
+        export const boat = nav.boat(length: 1.2 m, beam: 0.5 m, mass: 25 kg, cg_height: 0.15 m);
+        export const draws = boat.draft;
+        /// Lowering a 2 kg sensor on a winch 0.3 m over the side heels it by 2 kg x 9.81 x 0.3 m.
+        export const winching = nav.stability_check(boat, heel_moment: 5.9 [N*m], max_heel: 10 deg);
+    }
+}

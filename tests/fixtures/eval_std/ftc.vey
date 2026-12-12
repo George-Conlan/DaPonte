@@ -1,0 +1,19 @@
+@mechanics module f {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    import std.ftc as ftc;
+    export const drive_motor = ftc.motor("gobilda_5203_312");
+    export const hex = ftc.motor("rev_hd_hex_20");
+    export const counts = ftc.encoder("gobilda_5203_312");
+    export const counts2 = ftc.encoder("gobilda_5203_6000");
+    export const claw = ftc.servo("gobilda_2000_torque");
+    export const smart = ftc.servo("rev_smart_servo");
+    export const r = ftc.wheel("gobilda_mecanum_104");
+    export const chassis = kin.drive(kind: "mecanum", wheel_radius: ftc.wheel("gobilda_mecanum_104"), track: 380 mm, wheelbase: 330 mm,
+                                     mass: 12 kg, motor: drive_motor);
+    export const teleop = ftc.opmode(name: "Veyra Drive", drive: chassis, motors: ["frontLeft", "frontRight", "backLeft", "backRight"],
+                                     reversed: ["frontLeft", "backLeft"]);
+    export const other = ftc.opmode(name: "2024 -- red side!", drive: chassis, motors: ["a", "b", "c", "d"]);
+    export const check = kin.drive_check(chassis, accel: 2 [m/s^2], speed: 1.5 [m/s]);
+    export const ws = kin.wheel_speeds(chassis, vx: 0.5 [m/s], vy: 0.2 [m/s], wz: 0.3 [rad/s]);
+}

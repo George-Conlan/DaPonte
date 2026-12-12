@@ -1,0 +1,32 @@
+// A wiring map: the assembly with its cable runs drawn as tubes along their routes, and the cut list
+@cad module wm {
+import std.cad as cad;
+import std.assembly as asm;
+import std.wiring as wiring;
+import std.bom as bom;
+import std.drawing as drw;
+const plate = cad.box(size: [260 mm, 160 mm, 4 mm]);
+const block = cad.box(size: [30 mm, 20 mm, 20 mm]);
+const pcb = cad.box(size: [40 mm, 30 mm, 2 mm]);
+export const robot = asm.assembly([asm.place(plate, id: "plate", at: [0 mm, 0 mm, -2 mm]),
+    asm.place(block, id: "servo_1", at: [-60 mm, 60 mm, 10 mm]), asm.place(block, id: "servo_2", at: [0 mm, 60 mm, 10 mm]),
+    asm.place(block, id: "servo_3", at: [60 mm, 60 mm, 10 mm]), asm.place(pcb, id: "board", at: [-100 mm, -50 mm, 6 mm])]);
+const spine = wiring.channel("spine", points: [[-100 mm, 0 mm, 0 mm], [100 mm, 0 mm, 0 mm]], face: [0, 0, 1]);
+export const cable = wiring.servo_cable();
+fn lead(robot: Assembly, part: Text) -> wiring.Port = wiring.port(robot, part: part, name: part, at: [0 mm, -10 mm, -6 mm], out: [0, -1, 0]);
+fn header(robot: Assembly, k: Int) -> wiring.Port =
+    wiring.port(robot, part: "board", name: "channel " + text(k), at: [10 mm - k * 2.54 mm, 9 mm, 1 mm], out: [0, 0, 1], fitting: "housing");
+export const runs = [
+    wiring.run("servo 1", cable, from: header(robot, 2), to: lead(robot, "servo_1"), follows: [spine], lead: 150 mm, order: "zyx"),
+    wiring.run("servo 2", cable, from: header(robot, 1), to: lead(robot, "servo_2"), follows: [spine], lead: 150 mm, order: "zyx"),
+    wiring.run("servo 3", cable, from: header(robot, 0), to: lead(robot, "servo_3"), follows: [spine], lead: 150 mm, order: "zyx")];
+export const wires = wiring.comb(runs);
+export const ties = wiring.ties(runs);
+export const harness = wiring.harness(wires, ties: ties);
+export const clear = wiring.clear_of(robot, wires, ties: ties);
+export const bill = bom.list(name: "harness", items: wiring.bill(wires, ties: ties));
+export const cut = wiring.cut_list(wires);
+export const drawn = wiring.drawn(wires);
+export const map = drw.wiring_map(robot, drawn, name: "rig_wiring", title: "Test rig wiring");
+export const r = map.report;
+}

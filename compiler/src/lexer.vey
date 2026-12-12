@@ -1,0 +1,323 @@
+/// The Veyra lexer, written in Veyra (roadmap item 178e): source text into tokens, exactly as the Python lexer
+/// (src/veyra/lexer.py) makes them, so the two can be compared token by token on every file.
+///
+/// A token is an identifier, a keyword, a number, a text literal or a piece of punctuation, with where it is
+/// (character positions from 0, the end not included) and the `///` lines written just before it. Spaces, line
+/// breaks, `//` and `#` comments and nesting `/* */` comments separate tokens and are dropped.
+///
+/// Veyra's loops always end and have no `break`, so the lexer walks the text once with a `for` loop and skips the
+/// positions a token has already taken; finding where one token ends is a small recursive function, never deeper
+/// than the token is long.
+module lexer {
+    import std.io as io;
+
+    /// A token. `kind` is IDENT, KEYWORD, NUMBER, STRING, PUNCT or EOF. `value` is a text literal's contents (its
+    /// escapes undone) or a number's digits without `_`; `doc` holds the `///` lines just before the token.
+    export record Token {
+        kind: Text;
+        text: Text;
+        start: Int;
+        end: Int;
+        value: Text;
+        doc: Option<Text>;
+    }
+
+    /// Text that is not Veyra: where it is and why, reported as SYNTAX_ERROR.
+    export record LexError { start: Int; end: Int; message: Text; }
+
+    export const keywords: Map<Text, Bool> = [
+        "module": true, "import": true, "export": true, "const": true, "fn": true, "record": true, "enum": true,
+        "as": true, "return": true, "true": true, "false": true, "choose": true, "var": true, "if": true,
+        "else": true, "for": true, "match": true, "none": true,
+    ];
+
+    /// Punctuation, longest first, so `==` is never read as two `=`.
+    const punctuation = [
+        "+/-", "..", "->", "=>", "==", "!=", "<=", ">=", "&&", "||",
+        "{", "}", "(", ")", "[", "]", ",", ";", ":", ".", "=", "<", ">",
+        "+", "-", "*", "/", "%", "^", "@", "!", "±",
+    ];
+
+    // ---------------------------------------------------------------- characters
+
+    /// A carriage return (a text writes it \r).
+    const cr = char(13);
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn is_ident_start(c: Text) -> Bool {
+        const n = code(c);
+        return c == "_" || (n >= 97 && n <= 122) || (n >= 65 && n <= 90) || c == "µ" || c == "°";
+    }
+
+    fn is_ident_char(c: Text) -> Bool = is_ident_start(c) || is_digit(c);
+
+    fn is_space(c: Text) -> Bool = c == " " || c == "\t" || c == cr || c == "\n" || code(c) == 65279;
+
+    /// Does the text have `part` at position i?
+    fn at(t: Text, i: Int, part: Text) -> Bool = i + len(part) <= len(t) && slice(t, i, i + len(part)) == part;
+
+    // ---------------------------------------------------------------- where a token ends
+
+    fn ident_end(t: Text, i: Int) -> Int = if i < len(t) && is_ident_char(t[i]) { ident_end(t, i + 1) } else { i };
+
+    /// Digits and `_` separators from i (1_000).
+    fn digits_end(t: Text, i: Int) -> Int =
+        if i < len(t) && (is_digit(t[i]) || t[i] == "_") { digits_end(t, i + 1) } else { i };
+
+    /// Digits only from i (an exponent's).
+    fn plain_digits_end(t: Text, i: Int) -> Int =
+        if i < len(t) && is_digit(t[i]) { plain_digits_end(t, i + 1) } else { i };
+
+    /// Where a number starting at i ends: digits, then a point and digits, then an exponent, each only if whole.
+    fn number_end(t: Text, i: Int) -> Int {
+        const whole = digits_end(t, i);
+        const point = if whole + 1 < len(t) && t[whole] == "." && is_digit(t[whole + 1]) {
+            digits_end(t, whole + 1)
+        } else { whole };
+        const sign = if point < len(t) && (t[point] == "e" || t[point] == "E") {
+            if point + 1 < len(t) && (t[point + 1] == "+" || t[point + 1] == "-") { point + 2 } else { point + 1 }
+        } else { point };
+        return if sign > point && sign < len(t) && is_digit(t[sign]) { plain_digits_end(t, sign) } else { point };
+    }
+
+    /// The end of the line that i is on (the line break itself not included).
+    fn line_end(t: Text, i: Int) -> Int = match find(t, "\n", i) { some(j) => j, none => len(t) };
+
+    /// The position just past the block comment opening at i, counting nested /* */ pairs; none if never closed.
+    fn block_end(t: Text, i: Int, depth: Int) -> Option<Int> {
+        const open = find(t, "/*", i);
+        const close = find(t, "*/", i);
+        return match close {
+            none => none,
+            some(c) => match open {
+                some(o) => if o < c { block_end(t, o + 2, depth + 1) } else {
+                    if depth == 1 { some(c + 2) } else { block_end(t, c + 2, depth - 1) } },
+                none => if depth == 1 { some(c + 2) } else { block_end(t, c + 2, depth - 1) },
+            },
+        };
+    }
+
+    /// A text literal's contents from i (just inside its opening quote) and where it closes; err if a line ends or
+    /// the file ends first.
+    export record Scanned { end: Int; value: Text; }
+
+    fn string_from(t: Text, open: Int, i: Int, sofar: Text) -> Result<Scanned, LexError> {
+        const quote = match find(t, "\"", i) { some(j) => j, none => len(t) };
+        const slash = match find(t, "\\", i) { some(j) => j, none => len(t) };
+        const brk = match find(t, "\n", i) { some(j) => j, none => len(t) };
+        const stop = min(quote, slash, brk);
+        return if stop == len(t) || stop == brk { err(LexError(start: open, end: stop, message: "unterminated text literal")) }
+            else if stop == quote { ok(Scanned(end: quote + 1, value: sofar + slice(t, i, quote))) }
+            else if stop + 1 >= len(t) { string_from(t, open, stop + 1, sofar + slice(t, i, stop + 1)) }
+            else if t[stop + 1] == "\n" { err(LexError(start: open, end: stop + 1, message: "unterminated text literal")) }
+            else { match escaped(t, stop) {
+                ok(e) => string_from(t, open, e.end, sofar + slice(t, i, stop) + e.value),
+                err(x) => err(x),
+            } };
+    }
+
+    /// The escape whose backslash is at s: \n, \t, \r, \", \\ or \u{HEX} (item 179d: any other is a mistake).
+    fn escaped(t: Text, s: Int) -> Result<Scanned, LexError> {
+        const c = t[s + 1];
+        const plain = if c == "n" { "\n" } else if c == "t" { "\t" } else if c == "r" { cr }
+            else if c == "\"" || c == "\\" { c } else { "" };
+        return if plain != "" { ok(Scanned(end: s + 2, value: plain)) }
+            else if c == "u" { unicode_escape(t, s) }
+            else { err(LexError(start: s, end: s + 2, message: "unknown escape \\" + c + " in a text: the escapes are \\n, \\t, \\r, \\\", \\\\ and \\u{...}")) };
+    }
+
+    fn is_hex(c: Text) -> Bool = match find("0123456789abcdefABCDEF", c) { some(_) => true, none => false };
+
+    fn hex_of(c: Text) -> Int = match find("0123456789abcdef0123456789ABCDEF", c) { some(k) => k % 16, none => 0 };
+
+    /// \u{HEX}: 1 to 6 hex digits naming a character (not a surrogate).
+    fn unicode_escape(t: Text, s: Int) -> Result<Scanned, LexError> {
+        const close = if s + 2 < len(t) && t[s + 2] == "{" { match find(t, "}", s + 3) { some(j) => j, none => -1 } } else { -1 };
+        const count = close - (s + 3);
+        const written = close > 0 && count >= 1 && count <= 6 && all([is_hex(t[k]) for k in (s + 3)..close]);
+        var v = 0;
+        if written { for k in (s + 3)..close { v = v * 16 + hex_of(t[k]); } }
+        const fits = written && v <= 1114111 && !(v >= 55296 && v <= 57343);
+        return if fits { ok(Scanned(end: close + 1, value: char(v))) }
+            else { err(LexError(start: s, end: if written { close + 1 } else { s + 2 }, message: "a \\u{...} escape names a character by 1 to 6 hex digits, as \\u{e9}")) };
+    }
+
+    fn punctuation_at(t: Text, i: Int) -> Option<Text> {
+        var found: Option<Text> = none;
+        for p in punctuation {
+            const fits = at(t, i, p);
+            found = match found { some(f) => some(f), none => if fits { some(p) } else { none } };
+        }
+        return found;
+    }
+
+    // ---------------------------------------------------------------- one step
+
+    /// What starts at position i: a stretch to skip, a `///` line, a token, or a mistake; and where it ends.
+    export enum Step {
+        skip(end: Int),
+        doc(end: Int, line: Text),
+        token(end: Int, kind: Text, text: Text, value: Text),
+        mistake(start: Int, end: Int, message: Text),
+    }
+
+    fn step(t: Text, i: Int) -> Step {
+        const c = t[i];
+        return if is_space(c) { Step.skip(end: i + 1) }
+            else if at(t, i, "///") && !at(t, i, "////") { doc_step(t, i) }
+            else if c == "#" || at(t, i, "//") { Step.skip(end: line_end(t, i)) }
+            else if at(t, i, "/*") {
+                match block_end(t, i, 0) {
+                    some(e) => Step.skip(end: e),
+                    none => Step.mistake(start: i, end: i + 2, message: "this block comment is never closed: every /* "
+                        + "needs its */ (block comments nest, so an inner /* needs one too)"),
+                }
+            }
+            else if is_digit(c) { number_step(t, i) }
+            else if is_ident_start(c) { word_step(t, i) }
+            else if c == "\"" {
+                match string_from(t, i, i + 1, "") {
+                    ok(s) => Step.token(end: s.end, kind: "STRING", text: slice(t, i, s.end), value: s.value),
+                    err(e) => Step.mistake(start: e.start, end: e.end, message: e.message),
+                }
+            }
+            else {
+                match punctuation_at(t, i) {
+                    some(p) => Step.token(end: i + len(p), kind: "PUNCT", text: if p == "+/-" { "±" } else { p },
+                                          value: ""),
+                    none => Step.mistake(start: i, end: i + 1, message: "unexpected character " + quoted(c)),
+                }
+            };
+    }
+
+    fn doc_step(t: Text, i: Int) -> Step {
+        const e = line_end(t, i);
+        const raw = strip_cr(slice(t, i + 3, e));
+        return Step.doc(end: e, line: if starts_with(raw, " ") { slice(raw, 1, len(raw)) } else { raw });
+    }
+
+    fn strip_cr(s: Text) -> Text = if ends_with(s, cr) { strip_cr(slice(s, 0, len(s) - 1)) } else { s };
+
+    fn number_step(t: Text, i: Int) -> Step {
+        const e = number_end(t, i);
+        const raw = slice(t, i, e);
+        const after = if e < len(t) { t[e] } else { "" };
+        // a malformed number is named as one, not read as a number and a unit (item 179h)
+        const signed = e + 1 < len(t) && (t[e + 1] == "+" || t[e + 1] == "-");
+        const past = if signed { e + 2 } else { e + 1 };
+        return if raw == "0" && (after == "x" || after == "X") && e + 1 < len(t) && is_ident_char(t[e + 1]) {
+            Step.mistake(start: i, end: ident_end(t, e + 1), message: "numbers are written in decimal: Veyra has no 0x numbers") }
+            else if (after == "e" || after == "E") && (signed || past >= len(t) || !is_ident_char(t[past])) {
+                Step.mistake(start: i, end: past, message: "an exponent needs digits after the e: write 1e3, not 1e") }
+            else if after == "." && (e + 1 >= len(t) || (t[e + 1] != "." && !is_ident_char(t[e + 1]))) {
+                Step.mistake(start: i, end: e + 1, message: "a number cannot end with a point: write 1.0 (or 1)") }
+            else { well_formed(t, i, e, raw) };
+    }
+
+    fn well_formed(t: Text, i: Int, e: Int, raw: Text) -> Step {
+        const digits = join(split(raw, "_"), "");
+        const whole = all([is_digit(digits[k]) for k in 0..len(digits)]);
+        const mantissa = split(join(split(digits, "E"), "e"), "e")[0];
+        const nonzero = any([mantissa[k] != "0" && mantissa[k] != "." for k in 0..len(mantissa)]);
+        const token = Step.token(end: e, kind: "NUMBER", text: raw, value: digits);
+        // a number that does not fit a double is refused where it is written (item 179d)
+        return if whole { token } else { match parse_number(digits) {
+            none => Step.mistake(start: i, end: e, message: "the number " + raw + " is too large: a number is at most about 1.8e308"),
+            some(x) => if x == 0.0 && nonzero { Step.mistake(start: i, end: e, message: "the number " + raw + " is too small: it would be 0 (a number other than 0 is at least about 5e-324)") } else { token },
+        } };
+    }
+
+    fn word_step(t: Text, i: Int) -> Step {
+        const e = ident_end(t, i);
+        const word = slice(t, i, e);
+        return Step.token(end: e, kind: if has(keywords, word) { "KEYWORD" } else { "IDENT" }, text: word, value: "");
+    }
+
+    /// A character as Python's repr writes it in a message: 'x'.
+    fn quoted(c: Text) -> Text = if c == "'" { "\"'\"" } else if c == "\\" { "'\\\\'" } else { "'" + c + "'" };
+
+    // ---------------------------------------------------------------- the whole text
+
+    fn is_doc(s: Step) -> Bool = match s { Step.doc => true, _ => false };
+
+    fn is_token(s: Step) -> Bool = match s { Step.token => true, _ => false };
+
+    fn doc_line(s: Step) -> Text = match s { Step.doc(line) => line, _ => "" };
+
+    fn token_of(s: Step, i: Int, doc: Option<Text>) -> Token = match s {
+        Step.token(end, kind, text, value) => Token(kind: kind, text: text, start: i, end: end, value: value, doc: doc),
+        _ => Token(kind: "EOF", text: "", start: i, end: i, value: "", doc: doc),
+    };
+
+    /// The tokens of a text, ending with EOF; or the first mistake in it.
+    export fn tokenize(t: Text) -> Result<Array<Token>, LexError> {
+        const no_docs: Array<Text> = [];
+        var tokens: Array<Token> = [];
+        var docs: Array<Text> = [];
+        var pos = 0;
+        var mistake: Option<LexError> = none;
+        for i in 0..len(t) {
+            if i == pos {
+                const s = step(t, i);
+                pos = match s {
+                    Step.skip(end) => end, Step.doc(end) => end, Step.token(end) => end,
+                    Step.mistake => len(t),
+                };
+                mistake = match s {
+                    Step.mistake(start, end, message) => some(LexError(start: start, end: end, message: message)),
+                    _ => mistake,
+                };
+                // lists grow with `xs = xs + [x];` as a statement: that adds to the list where it is, where
+                // `xs = match ... { ... => xs + [x] }` would build a new list for every token
+                if is_doc(s) { docs = docs + [doc_line(s)]; }
+                if is_token(s) {
+                    const doc: Option<Text> = if len(docs) > 0 { some(join(docs, "\n")) } else { none };
+                    tokens = tokens + [token_of(s, i, doc)];
+                    docs = no_docs;
+                }
+            }
+        }
+        const last: Option<Text> = if len(docs) > 0 { some(join(docs, "\n")) } else { none };
+        return match mistake {
+            some(m) => err(m),
+            none => ok(tokens + [Token(kind: "EOF", text: "", start: len(t), end: len(t), value: "", doc: last)]),
+        };
+    }
+
+    /// Text read as the Python compiler reads a file: every line break as "\n".
+    export fn universal_newlines(t: Text) -> Text = join(split(join(split(t, cr + "\n"), "\n"), cr), "\n");
+
+    // ---------------------------------------------------------------- the program: tokens of files, one per line
+
+    fn shown(t: Text) -> Text =
+        join(split(join(split(join(split(join(split(t, "\\"), "\\\\"), "\n"), "\\n"), "\t"), "\\t"), cr), "\\r");
+
+    fn number_value(digits: Text) -> Text = match parse_int(digits) {
+        some(n) => "int:" + text(n),
+        none => if all([is_digit(digits[k]) for k in 0..len(digits)]) { "int:" + digits } else {
+            match parse_number(digits) { some(x) => "float:" + text(x, exact: true), none => "float:?" } },
+    };
+
+    fn line(k: Token) -> Text {
+        const value = if k.kind == "NUMBER" { number_value(k.value) } else if k.kind == "STRING" { shown(k.value) } else { "-" };
+        const doc = match k.doc { some(d) => shown(d), none => "-" };
+        return k.kind + "\t" + text(k.start) + "\t" + text(k.end) + "\t" + shown(k.text) + "\t" + value + "\t" + doc;
+    }
+
+    /// veyra run lexer.vey OUT FILE...: every file's tokens, one per line, into OUT.
+    export fn main(args: Array<Text>) -> Int {
+        var out: Array<Text> = [];
+        for k in 1..len(args) {
+            const path = args[k];
+            const source = match io.read_text(path) { ok(t) => universal_newlines(t), err(why) => "" };
+            const lines = match tokenize(source) {
+                ok(tokens) => [line(tok) for tok in tokens],
+                err(e) => ["ERROR\t" + text(e.start) + "\t" + text(e.end) + "\t" + shown(e.message)],
+            };
+            out = out + ["FILE\t" + path] + lines;
+        }
+        const written = io.write_text(args[0], join(out, "\n") + "\n");
+        return match written { ok(_) => 0, err(why) => 1 };
+    }
+}

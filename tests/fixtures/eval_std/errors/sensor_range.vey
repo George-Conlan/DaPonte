@@ -1,0 +1,8 @@
+module robot {
+clock board;
+@sensor module imu {
+    import std.sensor as sensor;
+    export const s = sensor.define(name: "x", range: [50 mm, 0 mm], clock: board, rate: 10 Hz, calibration: "c");
+    
+}
+}

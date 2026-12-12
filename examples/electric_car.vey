@@ -1,0 +1,91 @@
+// An electric car (roadmap item 112), from cells to range, in one file:
+// a 96s46p pack of 21700 cells feeds a 400 V permanent-magnet motor through a SiC inverter; the motor's
+// envelope and a single-speed reduction set the car's launch and top speed; a mixed town-and-highway trace
+// (written here, not an official cycle) gives energy per km, range, and the pack's charge and heat; the HV
+// cable is sized and protected; and a steel tube stands in for the chassis in a torsional-stiffness check.
+// Every model states its assumptions in its report; see the spec, roadmap items 101-106.
+
+module electric_car {
+    export module power {
+        import std.battery as bat;
+        import std.motor as mot;
+        import std.hv as hv;
+
+        export const cell = bat.cell(name: "21700 NMC", chemistry: "nmc", capacity: 4.8 Ah, nominal: 3.65 V,
+                                     resistance: 20 mohm, mass: 69 g, max_current: 20 A);
+        export const pack = bat.pack(cell, series: 96, parallel: 46, overhead: 1.45);
+        export const sprint = bat.load(pack, power: 130 kW, soc: 0.3);
+        // the same demand on a cold day: the cells' resistance rises and the pack cannot deliver it
+        export const cold_sprint = bat.load(pack, power: 130 kW, soc: 0.15, temperature: 253.15 K);
+
+        export const motor = mot.pmsm(name: "rear motor", pole_pairs: 4, flux: 0.024 Wb, ld: 0.09 mH, lq: 0.30 mH,
+                                      resistance: 12 mohm, max_current: 650 A, iron: 0.00005, drag: 0.005 [N*m*s]);
+        export const envelope = mot.envelope(motor, dc_voltage: 350 V, max_speed: 16000 rpm);
+        export const inverter = hv.inverter(name: "SiC 1200 V", device: "mosfet", on_resistance: 1.7 mohm,
+                                            switching_energy: 1.2 mJ, ref_voltage: 600 V, ref_current: 300 A,
+                                            frequency: 12 kHz, max_current: 650 A, device_voltage: 1200 V);
+        export const inverter_ok = mot.inverter_check(motor, dc_voltage: 350 V, max_speed: 16000 rpm,
+                                                      inverter_current: 650 A, device_voltage: 1200 V);
+        export const cruise_loss = hv.inverter_loss(inverter, power: 25 kW, dc_voltage: 380 V);
+
+        export const main_cable = hv.size_cable(current: 300 A, length: 3 m, voltage: 350 V, ambient: 40 degC);
+        export const protected = hv.protection_check(hv.cable(area: 95 [mm^2], length: 3 m), current: 300 A,
+            ambient: 40 degC, fuse: 400 A, contactor_current: 500 A, contactor_voltage: 500 V, pack_voltage: 403 V,
+            capacitance: 1 mF, precharge: 40 ohm, precharge_time: 0.5 s, precharge_energy: 200 J);
+    }
+
+    export module car {
+        import std.vehicle as veh;
+        import std.battery as bat;
+
+        const reduction = 10.0;
+        const wheel = 0.335 m;
+
+        export const ev = veh.vehicle(name: "mid-size EV", mass: 1850 kg + power.pack.mass, wheelbase: 2.88 m,
+                                      cg_height: 0.48 m, front_share: 0.47, track: 1.6 m, drag_area: 0.58 [m^2],
+                                      rolling: 0.009, tyre: veh.tyre(), drive: "rear",
+                                      power: power.envelope.max_power * 0.92,
+                                      max_force: power.envelope.peak_torque * reduction * 0.97 / wheel);
+        export const launch = veh.accelerate(ev, to: 100 [km/h]);
+        export const v_max = veh.top_speed(ev);
+        // the motor's speed limit through the reduction also caps the car
+        export const motor_limit = 16000 rpm / reduction * wheel;
+        export const stop = veh.braking(ev, from: 100 [km/h]);
+        export const feel = veh.handling(ev, speed: 100 [km/h]);
+
+        // a mixed trace: two town stops, then a highway stretch (illustrative, not WLTP or EPA)
+        export const mixed = veh.cycle(name: "mixed (illustrative)",
+            times: [0 s, 15 s, 60 s, 75 s, 90 s, 105 s, 150 s, 165 s, 180 s, 220 s, 820 s, 860 s, 880 s],
+            speeds: [0 [km/h], 50 [km/h], 50 [km/h], 0 [km/h], 0 [km/h], 50 [km/h], 50 [km/h], 0 [km/h],
+                     0 [km/h], 120 [km/h], 120 [km/h], 0 [km/h], 0 [km/h]]);
+        export const drive = veh.drive(ev, mixed, kind: "electric", efficiency: 0.88, regen: 0.65, auxiliary: 400 W);
+        export const per_km = drive.energy_per_km;
+        export const range = veh.range(drive, battery: power.pack.energy * 0.92);
+        export const trip = bat.run(power.pack, drive, soc: 0.9, coolant: 30 degC, conductance: 0.4 [W/K]);
+    }
+
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+
+        // a steel ladder frame stands in for the chassis: two 1.4 m rails, 1 m apart, joined by three cross members;
+        // the twist goes in through bolt holes at the front ends of the rails
+        const rail = cad.box(size: [1400 mm, 80 mm, 120 mm]);
+        const cross = cad.box(size: [80 mm, 920 mm, 120 mm]);
+        const rails = cad.union(cad.translate(rail, x: 700 mm, y: 500 mm), cad.translate(rail, x: 700 mm, y: -500 mm));
+        const ladder = cad.union(cad.union(cad.union(rails, cad.translate(cross, x: 40 mm)), cad.translate(cross, x: 700 mm)),
+                                 cad.translate(cross, x: 1360 mm));
+        const left = cad.hole(ladder, x: 1300 mm, y: 500 mm, diameter: 20 mm, name: "left");
+        export const frame = mat.assign(cad.hole(left, x: 1300 mm, y: -500 mm, diameter: 20 mm, name: "right"),
+                                        mat.named("1018"));
+    }
+
+    export @test module chassis {
+        import std.fea as fea;
+
+        export const twist = fea.static(part: parts.frame, supports: ["-x"],
+            loads: [fea.force(on: "left", force: [0 N, 0 N, 2000 N]), fea.force(on: "right", force: [0 N, 0 N, -2000 N])],
+            mesh: 30 mm, levels: 1);
+        export const stiffness = fea.torsion(twist, left: "left", right: "right", force: 2000 N);
+    }
+}

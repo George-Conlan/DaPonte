@@ -1,0 +1,211 @@
+/// std.vision worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_vision.py works it out:
+/// pinhole cameras with Brown's radial distortion (k1, k2), rays through pixels, points at a depth, projections,
+/// and the pose of a square marker from its four corners (the planar homography, then the rotation's columns).
+/// Camera frame as OpenCV's: +X right in the image, +Y down, +Z along the optical axis.
+module vision {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.nav as nav;
+
+    const length_dim = val.dm(1, 0, 0, 0, 0);
+
+    record Cam { name: Text; width: Int; height: Int; fx: Scalar; fy: Scalar; cx: Scalar; cy: Scalar; k1: Scalar; k2: Scalar; frame: val.Value; }
+
+    record Px { x: Scalar; y: Scalar; ok: Bool; why: Text; }
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn cam_value(c: Cam) -> val.Value =
+        val.Value.thing(cls: "Camera", shown: "Camera(" + c.name + ": " + text(c.width) + " × " + text(c.height) + " px, f " + val.g_text(c.fx) + "/" + val.g_text(c.fy)
+                        + ", centre (" + val.g_text(c.cx) + ", " + val.g_text(c.cy) + "))",
+                        names: ["@name", "@width", "@height", "@fx", "@fy", "@cx", "@cy", "@k1", "@k2", "@frame"],
+                        fields: [words(c.name), val.number(val.int_q(c.width)), val.number(val.int_q(c.height)), num(c.fx), num(c.fy), num(c.cx), num(c.cy), num(c.k1), num(c.k2), c.frame]);
+
+    fn cam_of(v: val.Value) -> Cam =
+        Cam(name: val.text_value(val.member_of(v, "@name")), width: val.q_of(val.member_of(v, "@width")).i, height: val.q_of(val.member_of(v, "@height")).i,
+            fx: n_of(v, "@fx"), fy: n_of(v, "@fy"), cx: n_of(v, "@cx"), cy: n_of(v, "@cy"), k1: n_of(v, "@k1"), k2: n_of(v, "@k2"), frame: val.member_of(v, "@frame"));
+
+    fn frame_q(c: Cam) -> Text = match c.frame { val.Value.frame(q) => q, _ => "" };
+
+    fn frame_name(c: Cam) -> Text = match c.frame { val.Value.frame(name) => name, _ => "" };
+
+    fn factor(c: Cam, x: Scalar, y: Scalar) -> Scalar {
+        const r2 = x * x + y * y;
+        return 1.0 + c.k1 * r2 + c.k2 * r2 * r2;
+    }
+
+    /// Undo the distortion by fixed-point iteration (at most 50 rounds, as Python).
+    fn undistort(c: Cam, xd: Scalar, yd: Scalar) -> Px {
+        var x = xd;
+        var y = yd;
+        var settled = false;
+        for k in 0..50 {
+            if !settled {
+                const f = factor(c, x, y);
+                const nx = xd / f;
+                const ny = yd / f;
+                if abs(nx - x) < 1e-14 && abs(ny - y) < 1e-14 { settled = true; }
+                x = nx;
+                y = ny;
+            }
+        }
+        return Px(x: x, y: y, ok: true, why: "");
+    }
+
+    fn normalized(c: Cam, u: Scalar, v: Scalar) -> Px =
+        if !(0.0 <= u && u <= 0.0 + c.width && 0.0 <= v && v <= 0.0 + c.height) {
+            Px(x: 0.0, y: 0.0, ok: false, why: "pixel (" + val.g_text(u) + ", " + val.g_text(v) + ") is outside " + c.name + "'s " + text(c.width) + " × " + text(c.height) + " image")
+        } else { undistort(c, (u - c.cx) / c.fx, (v - c.cy) / c.fy) };
+
+    fn project(c: Cam, p: Array<Scalar>) -> Px {
+        const xd = p[0] / p[2];
+        const yd = p[1] / p[2];
+        const f = factor(c, xd, yd);
+        return if p[2] <= 1e-12 { Px(x: 0.0, y: 0.0, ok: false, why: "the point is not in front of " + c.name + " (z = " + val.g_text(p[2]) + " m)") }
+            else { Px(x: c.fx * (xd * f) + c.cx, y: c.fy * (yd * f) + c.cy, ok: true, why: "") };
+    }
+
+    // ---------------------------------------------------------------- markers
+
+    record Solution { x: Array<Scalar>; singular: Bool; }
+
+    fn minus_row(row: Array<Scalar>, pivot: Array<Scalar>, k: Scalar) -> Array<Scalar> = [row[i] - k * pivot[i] for i in 0..len(row)];
+
+    /// Gauss-Jordan with partial pivoting, as std_dynamics._solve.
+    fn solve(m: Array<Array<Scalar>>, b: Array<Scalar>) -> Solution {
+        const n = len(b);
+        var a = [m[i] + [b[i]] for i in 0..n];
+        var singular = false;
+        for c in 0..n {
+            if !singular {
+                var piv = c;
+                for r in c + 1..n { if abs(a[r][c]) > abs(a[piv][c]) { piv = r; } }
+                if abs(a[piv][c]) < 0.000000000000001 { singular = true; }
+                else {
+                    const top = a[piv];
+                    a = [if r == c { top } else if r == piv { a[c] } else { a[r] } for r in 0..n];
+                    const pr = a[c];
+                    a = [if r == c { a[r] } else { minus_row(a[r], pr, a[r][c] / pr[c]) } for r in 0..n];
+                }
+            }
+        }
+        return Solution(x: if singular { [] } else { [a[i][n] / a[i][i] for i in 0..n] }, singular: singular);
+    }
+
+    fn norm(xs: Array<Scalar>) -> Scalar = sqrt(nav.py_sum([x * x for x in xs]));
+
+    record Pose { t: Array<Scalar>; normal: Array<Scalar>; err: Scalar; ok: Bool; code: Text; why: Text; }
+
+    fn no_pose(code: Text, why: Text) -> Pose = Pose(t: [], normal: [], err: 0.0, ok: false, code: code, why: why);
+
+    fn marker_pose(c: Cam, corners: Array<Array<Scalar>>, size: Scalar) -> Pose {
+        const h = size / 2.0;
+        const obj = [[0.0 - h, h], [h, h], [h, 0.0 - h], [0.0 - h, 0.0 - h]];
+        const img = [normalized(c, p[0], p[1]) for p in corners];
+        const outside = [p for p in img if !p.ok];
+        var a: Array<Array<Scalar>> = [];
+        var b: Array<Scalar> = [];
+        for k in 0..4 {
+            const big_x = obj[k][0];
+            const big_y = obj[k][1];
+            const x = img[k].x;
+            const y = img[k].y;
+            a = a + [[big_x, big_y, 1.0, 0.0, 0.0, 0.0, (0.0 - x) * big_x, (0.0 - x) * big_y], [0.0, 0.0, 0.0, big_x, big_y, 1.0, (0.0 - y) * big_x, (0.0 - y) * big_y]];
+            b = b + [x, y];
+        }
+        const s = solve(a, b);
+        return if len(outside) > 0 { no_pose("VISION_PIXEL_OUTSIDE", outside[0].why) }
+            else if s.singular { no_pose("DYNAMICS_SINGULAR", "the mass matrix is singular here: a joint drives no mass or inertia, so its acceleration is undefined") }
+            else { posed(c, corners, obj, s.x + [1.0]) };
+    }
+
+    fn posed(c: Cam, corners: Array<Array<Scalar>>, obj: Array<Array<Scalar>>, hv: Array<Scalar>) -> Pose {
+        const c1 = [hv[0], hv[3], hv[6]];
+        const c2 = [hv[1], hv[4], hv[7]];
+        const c3 = [hv[2], hv[5], hv[8]];
+        const lam0 = 2.0 / (norm(c1) + norm(c2));
+        const lam = if c3[2] * lam0 < 0.0 { 0.0 - lam0 } else { lam0 };
+        const r1 = [x * lam for x in c1];
+        const r2 = [x * lam for x in c2];
+        const t = [x * lam for x in c3];
+        const r3 = [r1[1] * r2[2] - r1[2] * r2[1], r1[2] * r2[0] - r1[0] * r2[2], r1[0] * r2[1] - r1[1] * r2[0]];
+        const n3 = norm(r3);
+        var err = 0.0;
+        var why = "";
+        for k in 0..4 {
+            const p = [r1[i] * obj[k][0] + r2[i] * obj[k][1] + t[i] for i in 0..3];
+            const q = project(c, p);
+            if !q.ok && why == "" { why = q.why; }
+            err = err + ((q.x - corners[k][0]) * (q.x - corners[k][0]) + (q.y - corners[k][1]) * (q.y - corners[k][1]));
+        }
+        return if why != "" { no_pose("VISION_BEHIND_CAMERA", why) }
+            else { Pose(t: t, normal: [x / n3 for x in r3], err: sqrt(err / 4.0), ok: true, code: "", why: "") };
+    }
+
+    fn marker_value(c: Cam, p: Pose, has_score: Bool, score: Scalar, meaning: Text) -> val.Value {
+        const shown = "MarkerPose(at (" + join([val.g_sig(x * 1000.0, 4) for x in p.t], ", ") + ") mm, reprojection " + val.g_sig(p.err, 3) + " px"
+            + (if has_score { ", " + meaning + " " + val.g_text(score) } else { "" }) + ")";
+        const s = if has_score { score } else { exp(1000.0) - exp(1000.0) };
+        return val.Value.thing(cls: "MarkerPose", shown: shown, names: ["position", "normal", "distance", "reprojection_error", "score", "probability"],
+            fields: [val.Value.vec(geo: "Point", frame: frame_q(c), fname: frame_name(c), xyz: [val.Q(val.scalar(x), dim: length_dim, unit: units.lookup("mm")) for x in p.t]),
+                     val.Value.vec(geo: "Direction", frame: frame_q(c), fname: frame_name(c), xyz: [val.scalar(x) for x in p.normal]),
+                     val.number(val.Q(val.scalar(norm(p.t)), dim: length_dim, unit: units.lookup("mm"))), num(p.err), num(s), num(s)]);
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    fn pixel(a: Map<Text, val.Value>) -> Array<Scalar> = [q.n for q in mech.qs_arg(a, "pixel")];
+
+    fn camera(a: Map<Text, val.Value>) -> mech.Out {
+        const w = nav.trunc(val.q_of(mech.arg(a, "width")).n);
+        const h = nav.trunc(val.q_of(mech.arg(a, "height")).n);
+        const c = Cam(name: mech.text_arg(a, "name", ""), width: w, height: h, fx: val.q_of(mech.arg(a, "fx")).n, fy: val.q_of(mech.arg(a, "fy")).n,
+                      cx: val.q_of(mech.arg(a, "cx")).n, cy: val.q_of(mech.arg(a, "cy")).n,
+                      k1: if mech.given(a, "k1") { val.q_of(mech.arg(a, "k1")).n } else { 0.0 }, k2: if mech.given(a, "k2") { val.q_of(mech.arg(a, "k2")).n } else { 0.0 },
+                      frame: mech.arg(a, "frame"));
+        return if w <= 0 || h <= 0 || c.fx <= 0.0 || c.fy <= 0.0 { mech.fail("VISION_CAMERA_INVALID", "image size and focal lengths must be positive") }
+            else { mech.gave(cam_value(c)) };
+    }
+
+    fn ray(c: Cam, p: Array<Scalar>) -> mech.Out {
+        const q = normalized(c, p[0], p[1]);
+        const n = sqrt(q.x * q.x + q.y * q.y + 1.0);
+        return if !q.ok { mech.fail("VISION_PIXEL_OUTSIDE", q.why) }
+            else { mech.gave(val.Value.vec(geo: "Direction", frame: frame_q(c), fname: frame_name(c), xyz: [val.scalar(x / n) for x in [q.x, q.y, 1.0]])) };
+    }
+
+    fn point_at(c: Cam, p: Array<Scalar>, d: Scalar) -> mech.Out {
+        const q = normalized(c, p[0], p[1]);
+        return if !q.ok { mech.fail("VISION_PIXEL_OUTSIDE", q.why) }
+            else if d <= 0.0 { mech.fail("VISION_BEHIND_CAMERA", "depth must be positive (in front of the camera)") }
+            else { mech.gave(val.Value.vec(geo: "Point", frame: frame_q(c), fname: frame_name(c),
+                                           xyz: [val.Q(val.scalar(x * d), dim: length_dim, unit: units.lookup("mm")) for x in [q.x, q.y, 1.0]])) };
+    }
+
+    fn projected(c: Cam, p: val.Value) -> mech.Out {
+        const q = project(c, [x.n for x in val.vec_of(p)]);
+        return if !q.ok { mech.fail("VISION_BEHIND_CAMERA", q.why) } else { mech.gave(val.Value.seq(items: [num(q.x), num(q.y)])) };
+    }
+
+    fn marker(c: Cam, a: Map<Text, val.Value>) -> mech.Out {
+        const corners = [[val.q_of(x).n for x in val.items_of(p)] for p in val.items_of(mech.arg(a, "corners"))];
+        const p = if len(corners) == 4 { marker_pose(c, corners, val.q_of(mech.arg(a, "size")).n) } else { no_pose("", "") };
+        return if len(corners) != 4 { mech.fail("VISION_CAMERA_INVALID", "a marker needs exactly four corners") }
+            else if !p.ok { mech.fail(p.code, p.why) }
+            else { mech.gave(marker_value(c, p, mech.given(a, "score"), if mech.given(a, "score") { val.q_of(mech.arg(a, "score")).n } else { 0.0 },
+                                          mech.text_arg(a, "score_meaning", ""))) };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "camera" { camera(a) }
+        else if op == "ray" { ray(cam_of(mech.arg(a, "camera")), pixel(a)) }
+        else if op == "point_at" { point_at(cam_of(mech.arg(a, "camera")), pixel(a), val.q_of(mech.arg(a, "depth")).n) }
+        else if op == "project" { projected(cam_of(mech.arg(a, "camera")), mech.arg(a, "point")) }
+        else if op == "marker_pose" { marker(cam_of(mech.arg(a, "camera")), a) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.vision." + op + " is not worked out by the evaluator in Veyra yet") };
+}

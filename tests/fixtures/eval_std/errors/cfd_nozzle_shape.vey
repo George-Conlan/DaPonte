@@ -1,0 +1,8 @@
+// A nozzle narrows to its throat
+module t {
+export @test module jet {
+    import std.cfd as cfd;
+    export const run = cfd.nozzle(inlet: 20 mm, throat: 30 mm, exit: 40 mm, converging: 40 mm, diverging: 80 mm,
+                                  supply: 1 bar, supply_temp: 300 K, back: 0.75 bar);
+}
+}

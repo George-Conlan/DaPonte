@@ -1,0 +1,65 @@
+# Runs the commit gate (tests/run_all.py) on Linux and Windows.
+# "core" installs Veyra alone: @cad/@sim examples and tests are skipped and say so.
+# "full" adds CadQuery and MuJoCo so every example builds.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+        backends: [core, full]
+        exclude:
+          - python: "3.11"
+            backends: full
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Veyra
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.backends }}" = "full" ]; then pip install -e ".[all]"; else pip install -e .; fi
+      - name: Versions
+        shell: bash
+        run: |
+          veyra --version
+          g++ --version || echo "g++ not found: C++ checks are skipped"
+      - name: Commit gate
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/run_all.py
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the wheel and the VS Code extension
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          python editors/vscode/build_vsix.py
+      - name: Install the wheel and check an example
+        run: |
+          python -m venv /tmp/v
+          /tmp/v/bin/pip install dist/*.whl
+          cd /tmp && /tmp/v/bin/veyra eval "$GITHUB_WORKSPACE/examples/frames.vey"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: veyra-dist
+          path: |
+            dist/*
+            editors/vscode/*.vsix

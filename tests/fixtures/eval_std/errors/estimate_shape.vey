@@ -1,0 +1,6 @@
+module robot {
+@sensor module joint {
+    import std.estimate as est;
+    export const m = est.linear_model(states: ["angle", "rate"], F: [[1, 0.01], [0, 1]], H: [[1, 0, 0]]);
+}
+}

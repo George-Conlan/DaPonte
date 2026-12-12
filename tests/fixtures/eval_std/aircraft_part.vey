@@ -1,0 +1,22 @@
+// Aircraft parts in CAD: lifting surfaces lofted between NACA sections (mirrored unless a fin), fuselages revolved
+module t {
+export module air {
+    import std.aircraft as ac;
+    export const wing = ac.surface(name: "wing", airfoil: ac.naca("2412"), span: 3 m, root_chord: 0.45 m, tip_chord: 0.25 m,
+                                   sweep: 5 deg, dihedral: 4 deg, twist: -2 deg, incidence: 2 deg, at: [0.2 m, 0 m, 0.05 m]);
+    export const tail = ac.surface(name: "tail", airfoil: ac.naca("0009"), span: 1 m, root_chord: 0.25 m, tip_chord: 0.18 m,
+                                   sweep: 10 deg, at: [2.4 m, 0 m, 0.1 m]);
+    export const fin = ac.surface(name: "fin", airfoil: ac.naca("0010"), span: 0.5 m, root_chord: 0.3 m, tip_chord: 0.18 m,
+                                  sweep: 30 deg, at: [2.35 m, 0 m, 0.1 m], vertical: true);
+    export const body = ac.fuselage(name: "body", length: 2.8 m, diameter: 0.3 m, at: [-0.3 m, 0 m, 0 m], nose: 0.15, tail: 0.4);
+    export const wing_part = ac.part(wing);
+    export const tail_part = ac.part(tail);
+    export const fin_part = ac.part(fin);
+    export const body_part = ac.part(body);
+}
+export @cad module parts {
+    import std.material as mat;
+    export const wing = mat.assign(air.wing_part, mat.named("6061-t6"));
+    export const mass = mat.mass(wing);
+}
+}

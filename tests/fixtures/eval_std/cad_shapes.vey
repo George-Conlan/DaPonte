@@ -1,0 +1,23 @@
+@cad module q {
+    import std.cad as cad;
+    export const rr = cad.rounded_rect(width: 40 mm, height: 20 mm, radius: 4 mm, x: 5 mm);
+    export const plate = cad.extrude(rr, height: 3 mm);
+    export const seg = cad.line(to: [20 mm, 0 mm]);
+    export const shape = cad.outline(start: [0 mm, 0 mm], segments: [cad.line(to: [20 mm, 0 mm]), cad.tangent(to: [20 mm, 10 mm]),
+                                                                    cad.line(to: [0 mm, 10 mm]), cad.arc(to: [0 mm, 0 mm], through: [-3 mm, 5 mm])]);
+    export const lug = cad.extrude(shape, height: 4 mm);
+    export const wavy = cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [cad.line(to: [30 mm, 0 mm]),
+                                    cad.spline(to: [0 mm, 10 mm], through: [[25 mm, 8 mm], [10 mm, 12 mm]])]), height: 2 mm);
+    export const side = cad.extrude(cad.on(cad.rect(width: 10 mm, height: 6 mm, y: 3 mm), plane: "xz", at: 5 mm), height: 2 mm);
+    export const end = cad.extrude(cad.on(cad.circle(radius: 3 mm), plane: "yz"), height: 5 mm, symmetric: true);
+    export const bar = cad.box(size: [30 mm, 10 mm, 4 mm]);
+    export const turned = cad.rotate(bar, axis: "z", angle: 30 deg);
+    export const tilted = cad.rotate(cad.translate(bar, x: 20 mm), axis: "y", angle: 90 deg, about: [20 mm, 0 mm, 0 mm]);
+    export const twin = cad.mirror(cad.translate(bar, x: 20 mm), plane: "yz");
+    export const flipped = cad.mirror(cad.translate(bar, z: 5 mm), plane: "xy", keep: false);
+    export const ring = cad.circular(cad.translate(cad.box(size: [4 mm, 4 mm, 4 mm]), x: 20 mm), count: 6);
+    export const row = cad.linear(cad.cylinder(radius: 2 mm, height: 5 mm), count: 4, step: [10 mm, 0 mm, 0 mm]);
+    export const gear = cad.spur_gear(gear_module: 1 mm, teeth: 20, width: 5 mm, bore: 5 mm);
+    export const small = cad.spur_gear(gear_module: 2 mm, teeth: 8, width: 4 mm);
+    export const titled = cad.named(bar, "Bracket A");
+}

@@ -1,0 +1,23 @@
+// An error case: walk_cycles
+module t {
+frame body;
+export @mechanics module spider {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    export const robot = kin.tree(base: body, body_mass: 400 g, branches: [
+        kin.branch("lf", mount: [70 mm, 40 mm, 0 mm], joints: [mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -70 deg, upper: 70 deg, mass: 15 g), mech.revolute("femur", axis: "x", offset: [0 mm, 30 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 20 g, com: [0 mm, 25 mm, 0 mm]), mech.revolute("tibia", axis: "x", offset: [0 mm, 50 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 25 g, com: [0 mm, 0 mm, -30 mm])], tool: [0 mm, 0 mm, -60 mm]),
+        kin.branch("lm", mount: [0 mm, 40 mm, 0 mm], joints: [mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -70 deg, upper: 70 deg, mass: 15 g), mech.revolute("femur", axis: "x", offset: [0 mm, 30 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 20 g, com: [0 mm, 25 mm, 0 mm]), mech.revolute("tibia", axis: "x", offset: [0 mm, 50 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 25 g, com: [0 mm, 0 mm, -30 mm])], tool: [0 mm, 0 mm, -60 mm]),
+        kin.branch("lb", mount: [-70 mm, 40 mm, 0 mm], joints: [mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -70 deg, upper: 70 deg, mass: 15 g), mech.revolute("femur", axis: "x", offset: [0 mm, 30 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 20 g, com: [0 mm, 25 mm, 0 mm]), mech.revolute("tibia", axis: "x", offset: [0 mm, 50 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 25 g, com: [0 mm, 0 mm, -30 mm])], tool: [0 mm, 0 mm, -60 mm]),
+        kin.branch("rf", mount: [70 mm, -40 mm, 0 mm], joints: [mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -70 deg, upper: 70 deg, mass: 15 g), mech.revolute("femur", axis: "x", offset: [0 mm, -30 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 20 g, com: [0 mm, -25 mm, 0 mm]), mech.revolute("tibia", axis: "x", offset: [0 mm, -50 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 25 g, com: [0 mm, 0 mm, -30 mm])], tool: [0 mm, 0 mm, -60 mm]),
+        kin.branch("rm", mount: [0 mm, -40 mm, 0 mm], joints: [mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -70 deg, upper: 70 deg, mass: 15 g), mech.revolute("femur", axis: "x", offset: [0 mm, -30 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 20 g, com: [0 mm, -25 mm, 0 mm]), mech.revolute("tibia", axis: "x", offset: [0 mm, -50 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 25 g, com: [0 mm, 0 mm, -30 mm])], tool: [0 mm, 0 mm, -60 mm]),
+        kin.branch("rb", mount: [-70 mm, -40 mm, 0 mm], joints: [mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -70 deg, upper: 70 deg, mass: 15 g), mech.revolute("femur", axis: "x", offset: [0 mm, -30 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 20 g, com: [0 mm, -25 mm, 0 mm]), mech.revolute("tibia", axis: "x", offset: [0 mm, -50 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 25 g, com: [0 mm, 0 mm, -30 mm])], tool: [0 mm, 0 mm, -60 mm])
+    ]);
+    const stand = [0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg];
+    export const plan = kin.gait(robot, stand: stand, phases: [["lf", "rm", "lb"], ["rf", "lm", "rb"]], stride: 40 mm, lift: 20 mm, cycle: 1 s);
+    export const w = kin.walk(plan, cycles: 25);
+    const turned = kin.gait(robot, stand: stand, phases: [["lf", "rm", "lb"], ["rf", "lm", "rb"]], stride: 30 mm, lift: 15 mm, cycle: 0.8 s, heading: 30 deg);
+    export const w2 = kin.walk(turned, cycles: 2, kp: 20 [N*m/rad]);
+    export const how_far = w.distance;
+    export const down = w2.fell;
+}
+}

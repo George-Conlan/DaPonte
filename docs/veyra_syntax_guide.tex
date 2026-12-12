@@ -1,0 +1,1039 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage[hidelinks]{hyperref}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\definecolor{kw}{HTML}{1F4E9A}
+\definecolor{cm}{HTML}{5F7F5F}
+\definecolor{st}{HTML}{9A3A1F}
+\definecolor{bg}{HTML}{F6F7F9}
+\lstdefinelanguage{Veyra}{
+  morekeywords={module,import,export,const,var,fn,record,enum,as,return,if,else,for,match,true,false,none,choose,
+                in,tol,minimizing,maximizing,subject},
+  morecomment=[l]{//},
+  morestring=[b]",
+  sensitive=true}
+\lstdefinestyle{base}{basicstyle=\ttfamily\small,backgroundcolor=\color{bg},frame=single,rulecolor=\color{bg},
+  framesep=4pt,xleftmargin=4pt,xrightmargin=4pt,breaklines=true,columns=fullflexible,keepspaces=true,
+  showstringspaces=false,upquote=true,
+  literate={±}{{$\pm$}}1 {·}{{$\cdot$}}1 {…}{{\ldots}}1}
+\lstdefinestyle{veyra}{style=base,language=Veyra,keywordstyle=\color{kw}\bfseries,commentstyle=\color{cm}\itshape,
+  stringstyle=\color{st},moredelim=[s][\color{kw}]{@}{\ }}
+\lstdefinestyle{plain}{style=base}
+\title{Writing Veyra: a syntax guide with examples}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+{\setlength{\parskip}{0pt}\tableofcontents}
+\bigskip
+
+Veyra is a programming language for designing and building robots. You describe parts, mechanisms, motors, checks and controllers in one language. Every number carries its unit, and the compiler checks the units, the coordinate frames and the engineering rules before anything runs.
+
+This guide teaches the syntax from the ground up. Every example in it has been run through the compiler.
+
+
+\needspace{10\baselineskip}
+\section{Running Veyra}
+
+Veyra source files end in \texttt{.vey}. The command-line tool is \texttt{veyra}. If it is not on your path, run it as \texttt{python -{}m veyra}.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Command} & \textbf{What it does} \\
+\midrule
+\texttt{veyra check file.vey} & Type-check and unit-check the file; report errors with stable codes \\
+\texttt{veyra eval file.vey} & Check, then evaluate and print every exported constant (\texttt{-{}-{}python}: with the Python evaluator) \\
+\texttt{veyra test file.vey -{}v} & Run the file's \texttt{@test} modules: each check is pass, fail or unknown \\
+\texttt{veyra build file.vey} & Write the artifacts: CAD files, G-code, firmware projects, simulation models \\
+\texttt{veyra compile file.vey} & Compile functions and controllers to C++ \\
+\texttt{veyra resolve file.vey} & Search the candidates of every \texttt{choose} and record the answers \\
+\texttt{veyra explain CODE} & Explain a diagnostic code, such as \texttt{veyra explain TYPE\_UNIT\_MISMATCH} \\
+\texttt{veyra setup gmsh} & Set up a C library for \texttt{@native} modules (Gmsh, for \texttt{std.solid}) \\
+\texttt{veyra setup lapack} & Set up numpy's LAPACK for the evaluator written in Veyra (std.rotor's eigenproblems) \\
+\texttt{veyra setup mujoco} & Set up MuJoCo for the evaluator written in Veyra (std.sim and std.scenario) \\
+\texttt{veyra setup occt} & Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (\texttt{std.cad}'s boxes and meshes) \\
+\texttt{veyra fmt file.vey} & Format the file \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The VS Code extension shows errors as you type, with hover information (types, units, tolerances) and go-to-definition.
+
+\needspace{10\baselineskip}
+\section{Hello, world}
+
+Veyra has no print statement. A program's results are its exported constants, and \texttt{veyra eval} prints them.
+
+\begin{lstlisting}[style=veyra]
+module hello {
+    export const greeting = "Hello, world!";
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=plain]
+$ veyra eval hello.vey
+greeting = 'Hello, world!'
+\end{lstlisting}
+
+A slightly bigger program: a function that counts the odd numbers in a list.
+
+\begin{lstlisting}[style=veyra]
+module odds {
+    /// How many numbers in the list are odd.
+    export fn count_odds(xs: Array<Int>) -> Int {
+        var n = 0;
+        for x in xs {
+            if x % 2 != 0 { n = n + 1; }
+        }
+        return n;
+    }
+
+    export const sample = [3, 8, -5, 12, 7];
+    export const odd_count = count_odds(sample);   // 3
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=plain]
+$ veyra eval odds.vey
+sample    = [3, 8, -5, 12, 7]
+odd_count = 3
+\end{lstlisting}
+
+\texttt{\%} is the \emph{floored} remainder: its result takes the divisor's sign. So \texttt{-{}5 \% 2} is \texttt{1}, and \texttt{x \% 2 != 0} is a correct odd test even for negative numbers.
+
+\needspace{10\baselineskip}
+\section{Files, modules and comments}
+
+A file holds exactly \textbf{one root module}. Everything else goes inside it, including more modules.
+
+\begin{lstlisting}[style=veyra]
+module workshop {                  // the root module
+    const secret = 42;             // private: only this module sees it
+    export const shared = 7;       // visible to other modules
+
+    export module helpers {        // a nested module
+        export fn double(x: Int) -> Int = x * 2;
+    }
+
+    export const fourteen = helpers.double(shared);   // a nested module's export
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Visibility.} Declarations are private unless marked \texttt{export}. A nested module's exports are reached through its name (\texttt{helpers.double}). Code inside a nested module can use the enclosing module's names directly.
+\item \textbf{Statements} end with \texttt{;}. Blocks \texttt{\{ ... \}} do not need one after them.
+\item \textbf{Source files are UTF-8.} Brackets of any kind nest at most 1000 deep, and at most 1000 signs (\texttt{-}, \texttt{!}) stand in a row; deeper is a syntax error. A long chain such as \texttt{"a" + "b" + ...} has no limit.
+\item \textbf{Comments.} \texttt{//} and \texttt{\#} start line comments. \texttt{/* ... */} is a block comment, and block comments nest, so a block of code that already has one in it can be switched off with another: \texttt{/* off /* inner */ still off */}.
+\item \textbf{Doc comments.} \texttt{///} documents the declaration that follows. The editor shows it on hover, and \texttt{veyra docs} collects it into reference pages. A \texttt{///} that documents nothing is a warning, so a doc is never silently lost.
+\item \textbf{Imports.} \texttt{import std.cad as cad;} brings in a standard-library domain. \texttt{import self.parts as parts;} brings in another file of the same package (\texttt{parts.vey}). Dots in a path are folders.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Numbers and units}
+
+\subsection*{Plain numbers}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.3\linewidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.3\linewidth}}
+\toprule
+\textbf{Written} & \textbf{Type} & \textbf{Notes} \\
+\midrule
+\texttt{12}, \texttt{1\_000} & \texttt{Int} & 64-bit, overflow is an error (never wraps) \\
+\texttt{0.75}, \texttt{1e3} & \texttt{Scalar} & 64-bit floating point \\
+\texttt{7 / 2} & \texttt{Scalar} & \texttt{/} always gives a \texttt{Scalar}: \texttt{3.5}, never a silent truncation \\
+\texttt{round(2.5)} & \texttt{Int} & also \texttt{floor}, \texttt{ceil}; halves round away from zero \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+An \texttt{Int} is accepted wherever a \texttt{Scalar} is; the reverse needs \texttt{round}, \texttt{floor} or \texttt{ceil}.
+
+\subsection*{Quantities}
+
+A number followed by a unit is a \emph{quantity}. Write a space between them:
+
+\begin{lstlisting}[style=veyra]
+export const arm = 180 mm;
+export const reach = arm + 0.12 m;         // 300 mm: units convert automatically
+export const speed = 2 m / 4 s;            // 0.5 m/s
+export const turn = -30 deg % 360 deg;     // 330 deg: angles wrap into one turn
+\end{lstlisting}
+
+\textbf{Compound units go in square brackets:}
+
+\begin{lstlisting}[style=veyra]
+export const gravity = 9.81 [m/s^2];
+export const torque = 1.5 kg * gravity * 0.1 m;  // 1.4715 N·m, a Torque
+export const feed = 600 [mm/min];
+export const stiffness = 25 [N/mm];
+\end{lstlisting}
+
+\texttt{100 km/h} without brackets is an error. Write \texttt{100 [km/h]}. Parentheses are not allowed inside brackets: write \texttt{[kg/kW/h]}, not \texttt{[kg/(kW*h)]}. An exponent is a whole number from -12 to 12 (\texttt{[m\^{}2]}, \texttt{[s\^{}-1]}).
+
+\subsection*{What the checker enforces}
+
+\begin{itemize}
+\item \textbf{Dimensions.} \texttt{180 mm + 2 s} is \texttt{TYPE\_UNIT\_MISMATCH}.
+\item \textbf{Kinds.} Some quantities share dimensions but mean different things, and they do not mix silently:
+\begin{itemize}
+\item torque is not energy;
+\item an angle (\texttt{deg}, \texttt{rad}) is not a plain number;
+\item an angular velocity (\texttt{rpm}, \texttt{[deg/s]}) is not a frequency (\texttt{Hz}).
+\end{itemize}
+\item \textbf{Temperatures.} An absolute temperature (\texttt{K}, \texttt{degC}, \texttt{degF}) is not a temperature difference (\texttt{delta\_K}, \texttt{delta\_degC}). Subtracting two absolute temperatures gives a difference. A negative temperature written down is fine (\texttt{-{}20 degC} is 253.15 K), but negating a temperature value (\texttt{-{}t}) is an error: it has no physical meaning.
+\end{itemize}
+
+Named quantity types for declarations include \texttt{Length}, \texttt{Mass}, \texttt{Time}, \texttt{Angle}, \texttt{Force}, \texttt{Torque}, \texttt{Energy}, \texttt{Power}, \texttt{Voltage}, \texttt{Current}, \texttt{Resistance}, \texttt{Frequency}, \texttt{LinearSpeed}, \texttt{AngularVelocity}, \texttt{Acceleration}, \texttt{AngularAcceleration}, \texttt{Pressure}, \texttt{Area}, \texttt{Volume}, \texttt{Density}, \texttt{VolumeFlow}, \texttt{MassFlow}, \texttt{Momentum}, \texttt{AngularMomentum}, \texttt{MomentOfInertia}, \texttt{GravitationalParameter}, \texttt{Irradiance}, \texttt{ArealDensity} and \texttt{Scalar}.
+
+\begin{lstlisting}[style=veyra]
+export fn average_speed(distance: Length, duration: Time) -> LinearSpeed =
+    distance / duration;
+\end{lstlisting}
+
+\needspace{10\baselineskip}
+\section{Tolerances}
+
+Real parts are not exact. A tolerance is part of the value, and it follows the value through arithmetic.
+
+\begin{lstlisting}[style=veyra]
+export const rod = 120 mm ± 0.1 mm;              // or: 120 mm +/- 0.1 mm
+export const two_rods = rod * 2;                 // 240 mm ± 0.2 mm
+export const shim = 8 mm + 0.1 mm - 0 mm tol;    // asymmetric: +0.1 mm, -0 mm
+\end{lstlisting}
+
+The asymmetric form is a grammar rule of its own, not ordinary arithmetic: a sum and difference of three quantities followed by \texttt{tol}, \texttt{nominal + upper -{} lower tol}, is one toleranced value (8 mm, up to 0.1 mm over, nothing under). It must be written exactly that way; to compute with it, put it in a constant or in parentheses first.
+
+\texttt{veyra eval} reports a toleranced result three ways: worst case, root-sum-square, and a guaranteed interval. It also lists which inputs contribute most.
+
+A comparison involving a tolerance has no single answer, so the checker refuses it (\texttt{TOLERANCE\_DROPPED}). Say which end you mean:
+
+\begin{lstlisting}[style=veyra]
+export const fits = upper(two_rods) < 241 mm;    // also lower(x) and nominal(x)
+\end{lstlisting}
+
+Checks in \texttt{@test} modules ask for a method instead (section 12).
+
+\needspace{10\baselineskip}
+\section{Text, truth values and lists}
+
+\begin{lstlisting}[style=veyra]
+export const label = "rod: " + text(rod, unit: "mm", digits: 1);
+                                        // 'rod: 120.0 mm ± 0.1 mm'
+export const fits_box = nominal(reach) > 250 mm && arm < 200 mm;
+export const stops = [0 deg, 45 deg, 90 deg];
+export const middle = stops[1];                                     // 45 deg
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Text} is for labels and messages. \texttt{+} joins two texts, and \texttt{==} and \texttt{!=} compare them. To include a number, write it out with \texttt{text(value)}, \texttt{text(value, unit: "mm", digits: 1)} (decimals) or \texttt{text(value, unit: "N", significant: 4)} (significant figures). These write the number's exact value rounded to the digits asked for, a tie to the even digit as C and Python write numbers (\texttt{text(2.5, digits: 0)} is "2"); \texttt{round(2.5)} is 3, since \texttt{round} rounds halves away from zero. A temperature difference asked for in \texttt{degC} or \texttt{degF} is written as a difference: \texttt{text(5 delta\_K, unit: "degC")} is "5 K".
+\item \textbf{Reading text.} \texttt{t[i]} is the character at position \texttt{i} (from 0), and \texttt{len(t)} counts characters. \texttt{slice(t, start, end)}, \texttt{find(t, part)} (an \texttt{Option\textless{}Int\textgreater{}}), \texttt{starts\_with}, \texttt{ends\_with}, \texttt{split(t, ",")}, \texttt{join(pieces, ", ")} and \texttt{trim(t)} take text apart and put it together; \texttt{code("A")} is 65 and \texttt{char(65)} is \texttt{"A"}. \texttt{parse\_int("42")} and \texttt{parse\_number("2.5e-{}3")} read numbers (an \texttt{Option}: \texttt{none} if the text is not one), and \texttt{text(x, exact: true)} writes a number so that \texttt{parse\_number} gets exactly the same number back.
+\item \textbf{Escapes in text.} \verb|\n| (a new line), \verb|\t| (a tab), \verb|\r| (a carriage return), \verb|\"|, \verb|\\|, and \verb|\u{e9}| for any character by its hex code (here é). Any other backslash is an error.
+\item \textbf{Bits of an Int.} \texttt{bit\_and(a, b)}, \texttt{bit\_or(a, b)} and \texttt{bit\_xor(a, b)} work on the 64 bits of two's complement; \texttt{shift\_left(a, n)} is \texttt{a} times $2^n$ and \texttt{shift\_right(a, n)} divides by $2^n$ rounding down, \texttt{n} from 0 to 63. A bit shifted out of range is an overflow, as any Int arithmetic is.
+\item \textbf{Truth values} are \texttt{true} and \texttt{false}, combined with \texttt{\&\&}, \texttt{\textbar{}\textbar{}} and \texttt{!}.
+\item \textbf{Lists} (\texttt{Array\textless{}T\textgreater{}}) hold one type. Indexes are \texttt{Int} and start at 0. \texttt{[0 s, 10 s]} is fine; \texttt{[2 mm, 3 s]} is not. An empty \texttt{[]} takes its element type from where it goes: \texttt{var out: Array\textless{}Length\textgreater{} = [];}, an argument \texttt{count([])}, a field, a function's result, or the other branch \texttt{if ok \{ [] \} else \{ [x] \}}. On its own, \texttt{const a = [];} says nothing about what it holds, so it is an error. \texttt{xs + ys} joins two lists, so a loop builds one with \texttt{out = out + [x];}, and \texttt{len(xs)} is its length.
+\item \textbf{Working with lists.} \texttt{[2 * x for x in xs if x \textgreater{} 1 mm]} builds a new list (also \texttt{for i in 0..n}). \texttt{sum(xs)}, \texttt{min(xs)}, \texttt{max(xs)} (or \texttt{max(a, b)}), \texttt{any(flags)} and \texttt{all(flags)} reduce one; \texttt{first(xs)} and \texttt{get(xs, i)} are Options, so an empty list or an index past the end is a \texttt{none} to handle, not a fault.
+\item \textbf{Maps} (\texttt{Map\textless{}K, V\textgreater{}}) look values up by a Text, Int or enum key: \texttt{const density = ["pla": 1.24 [g/cm\textasciicircum{}3], "petg": 1.27 [g/cm\textasciicircum{}3]];}. \texttt{get(m, key)} is an Option, \texttt{has(m, key)} a Bool, \texttt{keys(m)} and \texttt{values(m)} lists in the order written, \texttt{len(m)} the count; \texttt{[:]} is an empty map, its types from a declaration: \texttt{const m: Map\textless{}Text, Length\textgreater{} = [:];}. \texttt{put(m, key, value)} gives a map with that entry and \texttt{remove(m, key)} one without it; \texttt{m} itself is unchanged.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Constants and functions}
+
+\subsection*{Constants}
+
+\begin{lstlisting}[style=veyra]
+const blade = 0.25 inch;                     // type inferred: Length
+export const spacing: Length = 2 * blade;    // or declared
+\end{lstlisting}
+
+Module constants never change, so there are no mutable globals. A constant may use constants declared later; a cycle between constants is an error.
+
+\subsection*{Functions}
+
+A function with a single expression body uses \texttt{=}:
+
+\begin{lstlisting}[style=veyra]
+export fn clamp(a: Angle, lo: Angle, hi: Angle) -> Angle =
+    if a < lo { lo } else if a > hi { hi } else { a };
+\end{lstlisting}
+
+A function with a block body ends with \texttt{return}:
+
+\begin{lstlisting}[style=veyra]
+export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
+    var next = goal;                              // var: may be reassigned
+    if goal - now > most { next = now + most; }
+    if now - goal > most { next = now - most; }
+    return next;
+}
+\end{lstlisting}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Statement} & \textbf{Form} \\
+\midrule
+Local constant & \texttt{const x = e;} \\
+Local variable & \texttt{var x = e;} then \texttt{x = e;} \\
+Local function & \texttt{fn name(a: T) -{}\textgreater{} R = e;} or with a block body \\
+Branch & \texttt{if cond \{ ... \} else if cond \{ ... \} else \{ ... \}} \\
+Loop over a range & \texttt{for i in 0..n \{ ... \}} (0 up to but not including \texttt{n}) \\
+Loop over a list & \texttt{for x in xs \{ ... \}} \\
+Precondition & \texttt{require(x \textgreater{} 0 mm, "x must be positive");} (stops with an error at the caller) \\
+Result & \texttt{return e;} (the last statement) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{itemize}
+\item \textbf{}\texttt{if} as an expression** needs an \texttt{else} and braces around each value: \texttt{if a \textgreater{} b \{ a \} else \{ b \}}.
+\item \textbf{Loops always end.} There is no \texttt{while}: a robot's controller must finish every tick.
+\item \textbf{}\texttt{var x = 0} is an \texttt{Int}.** Write \texttt{var x = 0.0} for a real number, or \texttt{var total = 0 mm} for a length.
+\item \textbf{Locals} cannot shadow other locals or be redeclared.
+\item \textbf{A local function} is declared inside a body and used in the rest of it (including by itself, so it may recurse). It reads the enclosing function's parameters and the constants declared before it, but not its \texttt{var}s, whose value would depend on when it is called (\texttt{LOCAL\_FN\_CAPTURES\_VAR}); pass those in as arguments. It cannot be generic (\texttt{LOCAL\_FN\_GENERIC}): declare a generic function at module level.
+\end{itemize}
+
+  ``\texttt{veyra   export fn bolt\_circle(count: Int, radius: Length) -{}\textgreater{} Array\textless{}Length\textgreater{} \{       const step = 360 deg / count;       fn x\_of(k: Int) -{}\textgreater{} Length = radius * cos(k * step);       return [x\_of(k) for k in 0..count];   \}   }\texttt{}
+
+\textbf{Calls.} Positional arguments come first, then named ones: \texttt{cnc.end\_mill(number: 1, diameter: 6 mm)}. Arguments are evaluated once, left to right. A parameter declared \texttt{Option\textless{}T\textgreater{}} takes a plain value as \texttt{some(value)}, so \texttt{f(cap: 10 mm)} and \texttt{f(cap: some(10 mm))} mean the same.
+
+\textbf{Numeric functions.} \texttt{sqrt}, \texttt{abs}, \texttt{round}, \texttt{floor}, \texttt{ceil}; \texttt{sin}, \texttt{cos} and \texttt{tan} of an angle; \texttt{asin}, \texttt{acos} and \texttt{atan} of a plain number, and \texttt{atan2(y, x)} of two quantities of one dimension, give angles; \texttt{exp} and \texttt{ln} take plain numbers (divide by a unit first: \texttt{ln(p / 1 bar)}). An exponent is written as a number (\texttt{x \textasciicircum{} 2}, \texttt{r \textasciicircum{} 0.5}), since it decides the result's units; only a plain number may be raised to a computed power (\texttt{(p / k) \textasciicircum{} (1 / n)}). \texttt{verdict(ok, "why")} makes a check's pass or fail result; given an \texttt{Option\textless{}Bool\textgreater{}}, \texttt{none} makes it unknown (a check that cannot be decided, such as a motor's top speed when none is given).
+
+\needspace{10\baselineskip}
+\section{Records and enums}
+
+\begin{lstlisting}[style=veyra]
+export enum Mode { idle, moving, fault }
+
+export record Joint {
+    name: Text;
+    lower: Angle;
+    upper: Angle;
+}
+
+export const elbow = Joint(name: "elbow", lower: -120 deg, upper: 120 deg);
+export const span = elbow.upper - elbow.lower;     // 240 deg
+export const resting = Mode.idle;
+\end{lstlisting}
+
+\begin{itemize}
+\item A record is built with \textbf{named fields only}. Every field is required, in any order, so adding a field never silently shifts the meaning of old code.
+\item \textbf{A copy with some fields changed:} give the record first, then the fields that differ: \texttt{const wider = Joint(elbow, upper: 150 deg);} is \texttt{elbow} with \texttt{upper} changed and the rest as they were.
+\item Read a field with a dot: \texttt{elbow.upper}. A field declared as a quantity keeps any tolerance it is given.
+\item A record can also have \textbf{computed members}, written \texttt{fn name(self) -{}\textgreater{} Type} inside it and read like fields: \texttt{joint.range} below is worked out from the record when it is read. A computed member may \texttt{require}, so it can refuse where it has no answer (a belt drive has no critical speed) without stopping the rest of the record.
+\end{itemize}
+
+  ``\texttt{veyra   export record Joint \{       name: Text; lower: Angle; upper: Angle;       /// The joint's full travel.       fn range(self) -{}\textgreater{} Angle = self.upper -{} self.lower;   \}   }\texttt{}
+\begin{itemize}
+\item Enum values are written \texttt{Enum.variant} and compared with \texttt{==} and \texttt{!=}. Records are not compared with \texttt{==}; compare their fields.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Option, Result and match}
+
+A value that may be missing is an \texttt{Option\textless{}T\textgreater{}}: \texttt{some(x)} or \texttt{none}. An operation that may fail returns a \texttt{Result\textless{}T, E\textgreater{}}: \texttt{ok(x)} or \texttt{err(e)}. You look inside with \texttt{match}, which must cover every case.
+
+\begin{lstlisting}[style=veyra]
+/// A target outside the joint's range is an error the caller must handle.
+export fn check(j: Joint, a: Angle) -> Result<Angle, Text> =
+    if a < j.lower || a > j.upper {
+        err(j.name + " cannot reach " + text(a, unit: "deg", digits: 0))
+    } else { ok(a) };
+
+export fn describe(r: Result<Angle, Text>) -> Text = match r {
+    ok(a) => "fine: " + text(a, unit: "deg", digits: 0),
+    err(why) => why,
+};
+
+export const good = describe(check(elbow, 30 deg));    // 'fine: 30 deg'
+export const bad = describe(check(elbow, 150 deg));   // 'elbow cannot reach 150 deg'
+\end{lstlisting}
+
+\texttt{match} works on enums too. \texttt{\_} matches anything left:
+
+\begin{lstlisting}[style=veyra]
+export fn next(m: Mode, ok_now: Bool) -> Mode = match m {
+    Mode.fault => Mode.fault,
+    _ => if ok_now { Mode.moving } else { Mode.fault },
+};
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Missing cases.} A missing case is \texttt{MATCH\_NOT\_EXHAUSTIVE}, and the message names what is missing. An arm that can never run is \texttt{MATCH\_ARM\_UNREACHABLE}.
+\item \textbf{Patterns nest.} \texttt{some(some(x))}, \texttt{ok(none)}, \texttt{err(Fault.jam)}: the match is still checked to cover every value, and an error names one it misses, such as \texttt{some(none)}.
+\item \textbf{Enums with data.} A variant can carry fields, written like a record's, and an enum can contain itself, so a tree is a value. Build one with every field by name; take it apart with \texttt{match}. In a pattern, a bare field name binds that field, \texttt{field: pattern} looks inside it, and fields you leave out match anything:
+\end{itemize}
+
+  ```veyra   export enum Expr \{       number(value: Scalar),       negate(inner: Expr),       binary(op: Text, left: Expr, right: Expr),   \}
+
+  export fn value(e: Expr) -\textgreater{} Scalar = match e \{       Expr.number(value) =\textgreater{} value,       Expr.negate(inner) =\textgreater{} -value(inner),       Expr.binary(op, left, right) =\textgreater{} if op == "+" \{ value(left) + value(right) \} else \{ value(left) * value(right) \},   \};
+
+  export const two = value(Expr.binary(op: "+", left: Expr.number(value: 3.0),                                        right: Expr.negate(inner: Expr.number(value: 1.0))));   // 2   ```
+
+  One variant must not contain the enum (\texttt{number} here), or no value could ever be built. Values with data are   not compared with \texttt{==} (use \texttt{match}) and live only on the host computer, not on a board.
+\begin{itemize}
+\item \textbf{Device code.} Text exists only on the host computer. Code that runs on a board uses an enum as its error type: \texttt{Result\textless{}Angle, Fault\textgreater{}}.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Generic functions}
+
+A function can work for many types. \texttt{Q: quantity} means "any quantity", so the function keeps its units.
+
+\begin{lstlisting}[style=veyra]
+/// The largest of a list of lengths, times, torques. The list must not be
+/// empty: xs[0] of [] is an error on the host, and a fault on a board.
+export fn largest<Q: quantity>(xs: Array<Q>) -> Q {
+    var best = xs[0];
+    for x in xs { if x > best { best = x; } }
+    return best;
+}
+export const longest = largest([30 mm, 120 mm, 45 mm]);    // 120 mm
+\end{lstlisting}
+
+A plain parameter \texttt{T} is any type, but supports no arithmetic. \texttt{F: frame} is a coordinate frame (next section). A robot is written \texttt{Robot\textless{}base\textgreater{}} (its base frame), so a function can take one: \texttt{fn reach\textless{}F: frame\textgreater{}(robot: Robot\textless{}F\textgreater{}, q: Array\textless{}Angle\textgreater{}) -{}\textgreater{} Length} works for a robot on any base. Records can be generic too: \texttt{record Pair\textless{}T\textgreater{} \{ a: T; b: T; \}}, used as \texttt{Pair\textless{}Length\textgreater{}}.
+
+\needspace{10\baselineskip}
+\section{Frames, points and transforms}
+
+Points and vectors belong to a coordinate frame, and mixing frames is an error caught before anything runs.
+
+\begin{lstlisting}[style=veyra]
+module desk_robot {
+    frame base;     // fixed to the desk
+    frame tool;     // fixed to the gripper
+
+    /// takes coordinates in `tool` and gives them in `base`
+    const T_tool_base = transform(from: tool, to: base,
+        rotation: rot_z(30 deg),
+        translation: vector(200 mm, 0 mm, 50 mm, frame: base));
+    export const tip = T_tool_base.apply(point(10 mm, 0 mm, 0 mm, frame: tool));
+    const wall = point(400 mm, 0 mm, 50 mm, frame: base);
+    export const tip_to_wall = distance(tip, wall);
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Naming.} A \texttt{Transform\textless{}a, b\textgreater{}} takes coordinates in frame \texttt{a} and gives them in \texttt{b}. Chain transforms with \texttt{.then}: \texttt{T\_a\_b.then(T\_b\_c)} is a \texttt{Transform\textless{}a, c\textgreater{}}.
+\item \textbf{Mixing frames.} Subtracting a \texttt{Point\textless{}tool\textgreater{}} from a \texttt{Point\textless{}base\textgreater{}} is an error.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Domain modules}
+
+An \emph{annotation} in front of a module selects an engineering domain. The domain decides what the module may import and what the checker verifies.
+
+The snippets in this section are modules that sit inside one root module: the \texttt{desk\_robot} module of section 11 (so \texttt{base}, \texttt{tip\_to\_wall} and the sibling \texttt{arm} are in scope). Put together they check and run as one file.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.3\linewidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.3\linewidth}}
+\toprule
+\textbf{Annotation} & \textbf{For} & \textbf{Typical imports} \\
+\midrule
+\texttt{@cad} & Parts and assemblies & \texttt{std.cad}, \texttt{std.material}, \texttt{std.assembly} \\
+\texttt{@mechanics} & Robots, kinematics, dynamics, mechanisms & \texttt{std.mechanics}, \texttt{std.kinematics}, \texttt{std.ik}, \texttt{std.linkage}, \texttt{std.parallel}, \texttt{std.balance} \\
+\texttt{@motion} & Planned motion and keep-out zones & \texttt{std.motion} \\
+\texttt{@sim} & Simulation & \texttt{std.sim}, \texttt{std.scenario} \\
+\texttt{@test} & Checks that pass, fail or are unknown & \texttt{std.test}, \texttt{std.fea}, \texttt{std.cfd} \\
+\texttt{@electrical} & Power, wiring, connectors & \texttt{std.electrical} \\
+\texttt{@fabricate(process: cnc \textbar{} print3d \textbar{} laser)} & Manufacturing jobs & \texttt{std.cnc}, \texttt{std.print3d}, \texttt{std.laser} \\
+\texttt{@control(rate: ...)} & Controllers that run on a board & \texttt{std.control} \\
+\texttt{@device} & Drivers, wiring of joints to motors, firmware & \texttt{std.driver}, \texttt{std.device}, \texttt{std.firmware} \\
+\texttt{@task}, \texttt{@sensor}, \texttt{@navigate}, \texttt{@measure}, \texttt{@optimize}, \texttt{@record}, \texttt{@teleop} & Behaviour, sensing, maps, calibration, search, logs, teleoperation & their \texttt{std.} namespaces \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection*{A part (\texttt{@cad})}
+
+\begin{lstlisting}[style=veyra]
+export @cad module parts {
+    import std.cad as cad;
+    const blank = cad.box(size: [60 mm, 40 mm, 6 mm]);   // centred on the origin
+    export const bracket = cad.hole(blank, x: 0 mm, y: 0 mm, diameter: 5 mm,
+                                    name: "mount");
+}
+\end{lstlisting}
+
+Solids to start from: \texttt{cad.box(size: [x, y, z])}, \texttt{cad.cylinder(radius:, height:)}, \texttt{cad.sphere(radius:)} and \texttt{cad.sphere\_cap(radius:, height:)} (a dome on a flat base at z = 0), besides sketches that are extruded, revolved, lofted or swept.
+
+Blades, ribs and fins standing on a base are joined with \texttt{cad.root\_fillet(base: hub, walls: blades, radius: 1.5 mm)}: a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends. It is exact on a flat base; on a curved hub each round is the rolling ball for the hub's tightest curvature along that root. Each wall needs two parallel flat sides.
+
+Named features (\texttt{name: "mount"}) can be referred to later as \texttt{parts.bracket.features.mount}, by a machining step for example. A reference to a feature that no longer exists is an error. Veyra never silently picks a different face.
+
+\subsection*{A robot (\texttt{@mechanics})}
+
+\begin{lstlisting}[style=veyra]
+export @mechanics module arm {
+    import std.mechanics as mech;
+
+    const servo = mech.motor(continuous: 0.8 [N*m], peak: 1.5 [N*m]);
+    export const robot = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 80 mm],
+                      lower: -90 deg, upper: 90 deg,
+                      mass: 60 g, com: [60 mm, 0 mm, 0 mm], motor: servo),
+        mech.revolute("elbow", axis: "y", offset: [120 mm, 0 mm, 0 mm],
+                      lower: -120 deg, upper: 120 deg,
+                      mass: 40 g, com: [50 mm, 0 mm, 0 mm], motor: servo)
+    ], tool: [100 mm, 0 mm, 0 mm]);
+
+    /// where the tool is, with both joints at zero
+    export const straight_out = mech.fk(robot, [0 deg, 0 deg]);
+    /// what each motor must hold there
+    export const holding = mech.gravity_torques(robot, [0 deg, 0 deg]);
+    /// the joint angles that put the tool on a point
+    export const reach_it = mech.ik(robot, point(150 mm, 0 mm, 120 mm, frame: base));
+}
+\end{lstlisting}
+
+Domain operations return values with members and a \texttt{.report} that states the model's assumptions. Read the members (\texttt{run.max\_tilt}, \texttt{study.max\_stress}) rather than parsing reports.
+
+\subsection*{Checks (\texttt{@test})}
+
+\begin{lstlisting}[style=veyra]
+@test module checks {
+    import std.test as t;
+
+    export const clears = t.at_least(tip_to_wall, 150 mm);
+    export const near_target = t.near(tip_to_wall, 190 mm, within: 5 mm);
+    export const strong_enough = t.at_most(abs(arm.holding[0]), 0.8 [N*m],
+                                           method: "worst_case_linear");
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=plain]
+$ veyra test desk_robot.vey -v
+PASS    checks.clears: 191.405 mm is at least 150 mm
+PASS    checks.near_target: 191.405 mm is within 190 mm ± 5 mm
+PASS    checks.strong_enough: 0.101989 N·m is at most 0.8 N·m
+3 tests: 3 passed, 0 failed, 0 unknown
+\end{lstlisting}
+
+Every check is \textbf{pass}, \textbf{fail} or \textbf{unknown}, and unknown is never counted as a pass. A finite-element study whose mesh has not converged, for example, gives unknown. A check on a toleranced value must name its \texttt{method}: \texttt{"worst\_case\_linear"}, \texttt{"rss"} or \texttt{"interval"}.
+
+\subsection*{A controller (\texttt{@control})}
+
+A controller runs on a board at a fixed rate. Its state is explicit: each tick takes the state and the input, and returns the next state and a command. This one moves both of the arm's joints toward their targets, at most 1.5 deg per tick each; \texttt{fw.body} below needs its command to be a record with one angle per joint.
+
+\begin{lstlisting}[style=veyra]
+export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
+    import std.control as control;
+
+    export record Joints { shoulder: Angle; elbow: Angle; }
+    export record State { at: Joints; }
+    export record Input { target: Joints; age: Time; }
+    export record Step { state: State; command: Joints; stale: Bool; }
+
+    const most = 1.5 deg;   // per joint per tick: 150 deg/s at 100 Hz
+
+    /// One joint's next angle: toward the target, at most `most` per tick.
+    fn toward(at: Angle, target: Angle) -> Angle {
+        var next = target;
+        if target - at > most { next = at + most; }
+        if at - target > most { next = at - most; }
+        return next;
+    }
+
+    export const initial = State(at: Joints(shoulder: 0 deg, elbow: 0 deg));
+    export fn tick(state: State, input: Input) -> Step {
+        const to = input.target;
+        const next = Joints(shoulder: toward(state.at.shoulder, to.shoulder),
+                            elbow: toward(state.at.elbow, to.elbow));
+        return Step(state: State(at: next), command: next, stale: false);
+    }
+    /// When input stops arriving: hold still.
+    export fn on_stale(state: State) -> Step =
+        Step(state: state, command: state.at, stale: true);
+    export const artifact = control.controller();
+    /// A trial on the host: the same steps the board would take.
+    const goal = Joints(shoulder: 10 deg, elbow: -5 deg);
+    export const trial = control.run(inputs: [Input(target: goal, age: 1 ms),
+                                              Input(target: goal, age: 1 ms)]);
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Real-time rules.} Code reachable from \texttt{tick} must have a bounded running time: loops need constant bounds, and recursion and host-only operations (CAD, files, text) are rejected.
+\item \textbf{Stale input.} You must say what happens when input goes stale (\texttt{on\_stale}). There is no silent default.
+\item \textbf{Compiling.} \texttt{veyra compile} turns the controller into C++. A number computed on the host, such as a gain from \texttt{bal.lqr(...)}, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by the compiler written in Veyra; \texttt{-{}-{}python} uses the Python back end instead (it is also used, by itself, for such a host-computed number, until the evaluator is written in Veyra).
+\end{itemize}
+
+\subsection*{Wiring and firmware (\texttt{@device})}
+
+A \texttt{@device} module binds each joint to a motor and generates the firmware. Here, a two-joint arm on an Arduino Uno with stepper motors:
+
+\begin{lstlisting}[style=veyra]
+export @device module board {
+    import std.driver as drv;
+    import std.device as device;
+    import std.firmware as fw;
+
+    export const nema17 = drv.stepper(name: "NEMA 17", steps_per_rev: 200,
+        microsteps: 16, range: [-450 deg, 450 deg], rate: 100 Hz);
+    const faults = device.fault_policy(disconnected: "stop", stale: "hold",
+                                       rejected: "hold", driver_error: "stop");
+    export const system = device.system(robot: arm.robot, faults: faults, bindings: [
+        device.bind(joint: "shoulder", actuator: nema17, channel: 0, ratio: 3,
+                    zero: 0 deg),
+        device.bind(joint: "elbow", actuator: nema17, channel: 1, ratio: 3,
+                    zero: 0 deg)]);
+    export const uno = fw.body(name: "arm", board: "uno", controller: drive.artifact,
+        system: system, outputs: [fw.stepper_out(channel: 0, step: 2, dir: 3),
+                                  fw.stepper_out(channel: 1, step: 5, dir: 6)]);
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Ratios.} A gearbox built into the actuator goes on the driver (\texttt{drv.stepper(..., ratio: 5)}), and the transmission between the actuator and the joint on its binding (\texttt{device.bind(..., ratio: 3)}). Both may be given: they multiply (15:1 here). The binding's ratio is the one \texttt{device.system} uses to check the joint's limits against the actuator's range, so with a 3:1 belt a joint's 120 deg needs 360 deg of the motor's 450.
+\item \textbf{Device checks.} \texttt{device.system} checks that every joint is bound once, that no channel is used twice, and that each joint's limits fit inside its motor's range.
+\item \textbf{Board checks.} \texttt{fw.body} checks the board's pins.
+\item \textbf{Build output.} \texttt{veyra build} writes a PlatformIO project for the board and a Python client for the computer that sends it commands.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Choosing a value with \texttt{choose}}
+
+\texttt{choose} lets the compiler pick a design value from candidates, subject to constraints:
+
+\begin{lstlisting}[style=veyra]
+module gear {
+    const servo_torque = 0.8 [N*m];
+    const load_torque = 1.9 [N*m];
+
+    /// The smallest reduction that holds the load with a safety factor of 1.5.
+    export const ratio = choose in [1, 2, 3, 4, 5] minimizing ratio subject to [
+        servo_torque * ratio >= 1.5 * load_torque
+    ];
+    export const output = servo_torque * ratio;
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=plain]
+$ veyra resolve gear.vey
+ratio = 4  (list, 5 candidates, 2 feasible; minimizing ratio = 4)
+$ veyra eval gear.vey
+ratio  = 4
+output = 3.2 N·m
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Recording.} \texttt{veyra resolve} searches the candidates and records the answer in \texttt{veyra.choices} next to the file. Until then, using the value is \texttt{CHOICE\_UNRESOLVED}.
+\item \textbf{Stale answers.} If you later change something the answer depends on, the recorded choice is reported as stale rather than silently reused.
+\item \textbf{Ranges.} A range of candidates is written \texttt{choose in 1..10}.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{Beyond serial arms}
+
+Arms are chains of joints, but Veyra describes other machines in the same way: a delta robot (three arms in parallel), a mecanum base (wheels that roll sideways), and a legged robot (a tree: one branch per leg).
+
+\begin{lstlisting}[style=veyra]
+export @mechanics module shapes {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    import std.parallel as par;
+
+    /// A delta robot: three arms in parallel, solved in closed form.
+    const servo = mech.motor(continuous: 1.5 [N*m], peak: 3 [N*m]);
+    export const picker = par.delta(base: 100 mm, effector: 30 mm,
+        upper: 120 mm, lower: 280 mm, limits: [-40 deg, 90 deg], motor: servo);
+    export const angles = par.delta_ik(picker, at: [40 mm, -20 mm, -260 mm]);
+    export const holds = par.delta_check(picker, at: [80 mm, 0 mm, -300 mm],
+                                         payload: 200 g);
+
+    /// A mecanum base: the wheel speeds for sliding sideways.
+    export const base = kin.drive(kind: "mecanum", wheel_radius: 48 mm,
+                                  track: 400 mm, wheelbase: 350 mm, mass: 12 kg);
+    export const sideways = kin.wheel_speeds(base, vx: 0 [m/s], vy: 0.5 [m/s]);
+
+    /// A quadruped: a kinematic tree with one branch per leg.
+    fn leg(name: Text, x: Length, y: Length) -> Branch = kin.branch(name,
+        mount: [x, y, 0 mm], tool: [0 mm, 0 mm, -110 mm], joints: [
+            mech.revolute("hip", axis: "x", offset: [0 mm, 0 mm, 0 mm],
+                          lower: -40 deg, upper: 40 deg),
+            mech.revolute("thigh", axis: "y", offset: [0 mm, 0 mm, 0 mm],
+                          lower: -90 deg, upper: 90 deg),
+            mech.revolute("knee", axis: "y", offset: [0 mm, 0 mm, -110 mm],
+                          lower: 0 deg, upper: 150 deg)]);
+    export const dog = kin.tree(base: body, body_mass: 2 kg, branches: [
+        leg("fl", 150 mm, 60 mm), leg("fr", 150 mm, -60 mm),
+        leg("bl", -150 mm, 60 mm), leg("br", -150 mm, -60 mm)]);
+    export const foot = kin.tip(dog, branch: "fl",
+        q: [0 deg, 30 deg, 60 deg, 0 deg, 30 deg, 60 deg,
+            0 deg, 30 deg, 60 deg, 0 deg, 30 deg, 60 deg]);
+}
+\end{lstlisting}
+
+Other robot libraries work the same way. Each is imported like \texttt{std.kinematics} above, in the module its annotation names:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.3\linewidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.3\linewidth}}
+\toprule
+\textbf{Library} & \textbf{Robots} & \textbf{Annotation} \\
+\midrule
+\texttt{std.linkage}, \texttt{std.parallel} & Four-bars and slider-cranks; delta robots and Stewart platforms & \texttt{@mechanics} \\
+\texttt{std.arm} & Seven-axis arms, precision gearboxes, two-arm cells & \texttt{@mechanics} \\
+\texttt{std.ground} & Car-like, skid-steer and tracked bases, on soil & \texttt{@mechanics} \\
+\texttt{std.gantry} & CNC machines, printers and plotters & \texttt{@mechanics} \\
+\texttt{std.grip}, \texttt{std.safety} & Grippers and tool changers; collaborative robots beside people & \texttt{@mechanics} \\
+\texttt{std.cable}, \texttt{std.continuum} & Cable robots; bending trunks and snakes & \texttt{@mechanics} \\
+\texttt{std.balance}, \texttt{std.humanoid} & Self-balancers; humanoids (whole bodies, balance against a push) & \texttt{@mechanics} \\
+\texttt{std.naval}, \texttt{std.medical} & Underwater housings, tethers and boats; surgical ports and exoskeletons & \texttt{@mechanics} \\
+\texttt{std.aerial} & Multirotors & any \\
+\texttt{std.fleet} & Fleets of mobile robots: charging and scheduling & \texttt{@navigate} \\
+\texttt{std.ftc}, \texttt{std.frc} & FIRST Tech Challenge and FIRST Robotics Competition robots & any \\
+\texttt{std.board}, \texttt{std.drawing} & Circuit boards; drawings with GD\&T & \texttt{@electrical}, \texttt{@cad} \\
+\texttt{std.wiring} & Wires and servo cables routed through the CAD: channels, ties, splices and plugs, WAGO connectors, joints crossed, cut lists, wiring maps & \texttt{@cad} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The \texttt{examples/} folder has a checked file for each.
+
+\needspace{10\baselineskip}
+\section{A controller that remembers: PID}
+
+A controller often needs history: an integral of the error, the last measurement. It keeps them in its \texttt{State} record, which each tick receives and returns, so nothing is hidden in globals.
+
+\begin{lstlisting}[style=veyra]
+/// A PID position controller with anti-windup. Its integral lives in the
+/// State record, carried from tick to tick.
+export @control(rate: 500 Hz, max_input_age: 20 ms) module pid {
+    import std.control as control;
+
+    export record State { integral: Scalar; last_measured: Angle; }
+    export record Input { target: Angle; measured: Angle; age: Time; }
+    export record Step { state: State; effort: Scalar; stale: Bool; }
+
+    const kp = 2.0;     // effort per radian of error
+    const ki = 5.0;     // per radian-second
+    const kd = 0.05;    // per radian per second
+    const dt = 2 ms;
+    const most = 1.0;   // the actuator's limit (duty from -1 to 1)
+
+    fn clip(x: Scalar, lim: Scalar) -> Scalar =
+        if x > lim { lim } else { if x < -lim { -lim } else { x } };
+
+    export const initial = State(integral: 0.0, last_measured: 0 deg);
+    export fn tick(state: State, input: Input) -> Step {
+        const e = (input.target - input.measured) / 1 rad;
+        // the measurement's derivative, not the error's: no kick
+        const d = -(input.measured - state.last_measured) / 1 rad / (dt / 1 s);
+        const raw = kp * e + ki * state.integral + kd * d;
+        // anti-windup: integrate only while the output is not pinned
+        // at its limit (or when the error would unwind it)
+        var integral = state.integral;
+        if raw < most && raw > -most || e * raw < 0.0 {
+            integral = state.integral + e * (dt / 1 s);
+        }
+        return Step(state: State(integral: integral,
+                                 last_measured: input.measured),
+                    effort: clip(raw, most), stale: false);
+    }
+    export fn on_stale(state: State) -> Step =
+        Step(state: state, effort: 0.0, stale: true);
+    export const artifact = control.controller();
+    export const trial = control.run(inputs: [
+        Input(target: 10 deg, measured: 0 deg, age: 1 ms),
+        Input(target: 10 deg, measured: 0.1 deg, age: 1 ms)]);
+}
+\end{lstlisting}
+
+The derivative is taken of the measurement, not the error, so a new target does not kick the output. Anti-windup stops the integral growing while the output is pinned at its limit.
+
+\needspace{10\baselineskip}
+\section{15b. Programs: files and the console}
+
+A design is worked out once; a \textbf{program} runs and acts on the world. \texttt{veyra run tool.vey a b} calls the file's \texttt{main} with \texttt{["a", "b"]}, and what \texttt{main} returns is the exit code. The program is built by the native compiler the first time and run (\texttt{-{}-{}python} runs it in the Python evaluator). \texttt{std.io} reads and writes files and prints, only inside a program:
+
+\begin{lstlisting}[style=veyra]
+module count_lines {
+    import std.io as io;
+
+    fn lines(path: Text) -> Int = match io.read_text(path) {
+        ok(t) => len(split(t, "\n")),
+        err(why) => -1,
+    };
+
+    export fn main(args: Array<Text>) -> Int {
+        for path in args {
+            io.print(path + ": " + text(lines(path)));
+        }
+        return 0;
+    }
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \texttt{io.read\_text}, \texttt{io.write\_text}, \texttt{io.write\_bytes} (a list of Ints, each 0 to 255), \texttt{io.read\_bytes} (a file's bytes, the same), \texttt{io.list}, \texttt{io.rename} (a file or folder moved to \texttt{to:}), \texttt{io.remove\_tree} (a folder and everything in it, read-only files too; one not there is fine), \texttt{io.copy} (a file copied to \texttt{to:}), \texttt{io.link} (a second name for a file at \texttt{to:}, a hard link; an \texttt{err} where the system cannot make one), \texttt{io.size} (a file's size in bytes), \texttt{io.make\_dir} (a folder and any missing parents) and \texttt{io.remove} (a file; one not there is fine) give a \texttt{Result}: a missing file is an \texttt{err} you handle. \texttt{io.exists(path)} is a Bool; \texttt{io.print(line)} and \texttt{io.print\_error(line)} write a line; \texttt{io.utc\_now()} is the time now in UTC as Text, ISO 8601 to the second (\texttt{2026-12-10T18:04:05+00:00}); \texttt{io.env(name)} is an environment variable as Text, \texttt{""} when it is not set.
+\item The standard input and output as a stream, for a program that talks to another (a language server): \texttt{io.read\_line()} is the next line of the input without its line end, and \texttt{io.read\_input(count)} that many bytes of it as UTF-8 text, each a \texttt{Result} that is an \texttt{err} at the end of the input; \texttt{io.write(text)} writes text as it is, with no line end added; \texttt{io.watch\_process(id)} ends the program (exit 0) when process \texttt{id} ends.
+\item \texttt{io.run(program, args: ["-v"], input: "...", limit: 30 s)} runs another program and gives a \texttt{Result\textless{}ProgramRun, Text\textgreater{}}: its \texttt{.status}, \texttt{.output} and \texttt{.errors}, or an \texttt{err} when it cannot be started or runs past its limit (60 s if none is given), when it is stopped with everything it started. \texttt{folder:} runs it in that folder (its working folder) instead of the program's own.
+\item \texttt{io.call\_library(library, function, input, folders)} calls a function of a shared library built for Veyra (one shaped \texttt{char* f(const char* in, size\_t* n)}, its result released by the library's \texttt{vy\_ffi\_release}) with a text, and gives a \texttt{Result\textless{}Text, Text\textgreater{}}: what the function wrote, or an \texttt{err} when the library cannot be loaded or has no such function. \texttt{folders} are searched for the libraries it loads. The evaluator written in Veyra calls an \texttt{@native} module's C functions through it; a program rarely needs it.
+\item A call can stand alone as a statement when you want what it does, not its value: \texttt{io.print(line);}. A \texttt{Result} cannot be dropped that way, because it may say something failed.
+\item \texttt{std.io} in a constant is an error, and so is reaching it while a design is built or tested.
+\item \texttt{veyra compile tool.vey -{}-{}program} builds the same program into a native executable, which runs much faster and behaves the same. It is built by the compiler written in Veyra, which compiled itself.
+\end{itemize}
+
+\section{15c. Outside tools from a design: \texttt{std.tool} and \texttt{File}}
+
+A library that drives an outside tool (a synthesizer, a mesher, a solver) is written in Veyra with \texttt{std.tool}. Unlike \texttt{std.io}, it may be used in a constant: a run depends only on what it is given, so the same inputs give the same run, and a run is not repeated.
+
+\begin{lstlisting}[style=veyra]
+module netlist {
+    import std.tool as tool;
+
+    /// Yosys's statistics for a design.
+    fn stats(top: Text, sources: Array<File>) -> Text {
+        const script = "read_verilog " + join([f.name for f in sources], " ") + "\nsynth -top " + top + "\nstat\n";
+        return match tool.run("yosys", args: ["-q", "-l", "out.log", "run.ys"], files: sources,
+                              write: ["run.ys": script], read: ["out.log"], linux: true) {
+            ok(run) => match get(run.files, "out.log") { some(log) => log, none => run.errors },
+            err(why) => why,
+        };
+    }
+
+    export const counter = stats("counter", ["rtl/counter.v"]);
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item A \textbf{\texttt{File}} is a file your source names. Write a text literal where a \texttt{File} is expected (a parameter, a list of them, or \texttt{const f: File = "data/x.csv";}) and it means the file at that path next to the source. It is checked when the source is checked (\texttt{ASSET\_NOT\_FOUND}, \texttt{ASSET\_OUTSIDE\_ROOTS}), and builds hash it. Only a literal becomes a \texttt{File}. \texttt{f.name} is its name; \texttt{tool.read(f)} is its text.
+\item \texttt{tool.run(program, args:, files:, write:, read:, limit:, linux:)} runs the program in a new, empty folder holding \texttt{files} (by name) and the \texttt{write:} texts as files. It gives a \texttt{Result\textless{}ToolRun, Text\textgreater{}}: \texttt{.status}, \texttt{.output}, \texttt{.errors}, and \texttt{.files}, a \texttt{Map\textless{}Text, Text\textgreater{}} of the files named in \texttt{read:} that the program wrote. It is an \texttt{err} when the program cannot be started, or runs past its limit (10 minutes if none is given). \texttt{linux: true} runs it on Linux (in WSL on Windows). Arguments reach the program as written (no shell).
+\item \texttt{tool.found(program, linux: true)} says whether the program is installed.
+\item \texttt{std.chip} is written this way (\texttt{src/veyra/stdlib/chip.vey}), and so is \texttt{std.elastic}: a \texttt{std.solid} part (section 15d) meshed and solved by CalculiX, fixed on one face and pushed on another: \texttt{elastic.static(part, mesh: 4 mm, modulus: 200 GPa, poisson: 0.3, fixed: "x\_min", loaded: "x\_max", force: [0 N, 0 N, -100 N])} gives \texttt{.max\_displacement}, \texttt{.max\_stress} (von Mises) and \texttt{.load\_displacement}. A face is the side of the part's bounding box it lies on (\texttt{"x\_min"} to \texttt{"z\_max"}).
+\end{itemize}
+
+\section{15d. Calling C: \texttt{@native}}
+
+Veyra calls C and C++ libraries through an \texttt{@native} module, which lists the functions it uses with their Veyra types.
+
+\begin{lstlisting}[style=veyra]
+module prog {
+    import std.io as io;
+
+    @native(header: "<cmath>")
+    module cm {
+        export fn hypot(x: Scalar, y: Scalar) -> Scalar;
+    }
+
+    @native(header: "c/shim.h", sources: ["c/shim.c"])
+    module shim {
+        export fn twice(x: Int) -> Int;
+        export fn greet(name: Text) -> Text;
+        export fn four(x: Int) -> Int = twice(twice(x));
+    }
+
+    export fn main(args: Array<Text>) -> Int {
+        io.print(text(cm.hypot(3, 4)) + " " + text(shim.four(5)));
+        io.print(shim.greet("Veyra"));
+        return 0;
+    }
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item A function with no body in an \texttt{@native} module is a C function with that name. Functions with bodies beside it are ordinary Veyra.
+\item What crosses: \texttt{Scalar} is a C \texttt{double}, \texttt{Int} an \texttt{int64\_t}, \texttt{Bool} a \texttt{bool}, and \texttt{Text} a UTF-8 \texttt{const char*} (a returned one is copied; the library keeps its own). Anything else is \texttt{NATIVE\_TYPE\_UNSUPPORTED}.
+\item \texttt{header:} is \texttt{"\textless{}cmath\textgreater{}"} for a header the compiler has, or a file next to the source: a \texttt{.h} file is a C header, a \texttt{.hpp} file a C++ one. With no header, each C function gets a prototype from its Veyra types.
+\item \texttt{sources:} are compiled with the program (\texttt{.c} files as C), \texttt{libraries: ["m"]} are linked, and \texttt{include:} and \texttt{library\_paths:} are folders for the compiler and linker.
+\item \texttt{veyra compile --program} builds it into a program. A constant and \texttt{veyra run} call the same functions: the module's C code is built once into a library (a few seconds, the first time) and called with the same values. C code that does not build is \texttt{NATIVE\_BUILD\_FAILED}. \texttt{veyra compile --python} cannot call C.
+\end{itemize}
+
+With a C header (a \texttt{.h} file, beside the source or \texttt{"\textless{}lib.h\textgreater{}"}), the C function's own types are read from it, so a C function can also take arrays and give more than one result:
+
+\begin{lstlisting}[style=veyra]
+// int gmshModelOccAddBox(double x, ..., int tag, int* ierr);
+// void gmshModelMeshGetNodes(size_t** nodeTags, size_t* nodeTags_n, double** coord, size_t* coord_n,
+//     double** parametricCoord, size_t* parametricCoord_n, int dim, int tag, int includeBoundary,
+//     int returnParametricCoord, int* ierr);
+@native(header: "<gmshc.h>", libraries: ["gmsh"], free: "gmshFree")
+module gmsh {
+    export record Tagged { tag: Int; ierr: Int; }
+    export record Nodes { tags: Array<Int>; coord: Array<Scalar>; parametric: Array<Scalar>; ierr: Int; }
+    export fn gmshModelOccAddBox(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, dz: Scalar,
+                                 tag: Int) -> Tagged;
+    export fn gmshModelMeshGetNodes(dim: Int, tag: Int, boundary: Int, parametric: Int) -> Nodes;
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \texttt{const double*} or \texttt{const int*} followed by a count takes an \texttt{Array\textless{}Scalar\textgreater{}} or \texttt{Array\textless{}Int\textgreater{}}.
+\item A pointer the function writes through (\texttt{int* ierr}, \texttt{double* x}) is an output. \texttt{T*{}*} followed by \texttt{size\_t*} is an array output, and \texttt{char*{}*} a Text output; the library allocates them, and \texttt{free:} names the function that releases them (\texttt{free()} if none is given).
+\item Any other pointer is a handle: an \texttt{Int} (0 is NULL), given back to the library later.
+\item The results are the function's value, if it gives one, then its outputs in order. One result is given as it is; several are the fields of a record, in order.
+\item A wrong count is found when the C code is built (\texttt{NATIVE\_BUILD\_FAILED} names it).
+\end{itemize}
+
+Standard modules are written this way too. \texttt{std.solid} makes solids on OpenCascade through Gmsh's C API: a solid is a value saying how it is made, worked out when it is measured.
+
+\begin{lstlisting}[style=veyra]
+import std.solid as solid;
+
+const plate = solid.fillet(solid.box(size: [60 mm, 40 mm, 6 mm]), edges: "vertical", radius: 5 mm);
+const drilled = solid.cut(plate, solid.translate(solid.cylinder(radius: 4 mm, height: 10 mm), x: 20 mm));
+export const v = solid.volume(drilled);                    // 13969.6 mm^3
+export const m = solid.mass(drilled, density: 2.7 [g/cm^3]);
+\end{lstlisting}
+
+\begin{itemize}
+\item Shapes: \texttt{box(size:)}, \texttt{cylinder(radius:, height:)}, \texttt{sphere(radius:)}; outlines \texttt{rect}, \texttt{circle} and \texttt{polygon}, made solid by \texttt{extrude(sketch, height:)} or \texttt{revolve(sketch, angle:)}; then \texttt{translate}, \texttt{union}, \texttt{cut}, \texttt{intersect}, and \texttt{fillet} or \texttt{chamfer} on \texttt{"all"}, \texttt{"vertical"}, \texttt{"top"} or \texttt{"bottom"} edges. They are made as \texttt{std.cad} makes them, and give the same volumes.
+\item Measures: \texttt{volume}, \texttt{mass(part, density:)}, \texttt{area}, \texttt{center} and \texttt{bounds}.
+\item \texttt{mesh(part, size: 5 mm)} meshes it with tetrahedra (quadratic, or \texttt{linear: true}): \texttt{.nodes}, \texttt{.positions}, \texttt{.elements} (each a list of node numbers in Gmsh's order; CalculiX's C3D10 swaps the last two), \texttt{.node\_count}, \texttt{.element\_count}.
+\item \texttt{write(part, "plate.step")} writes a \texttt{.step}, \texttt{.stp}, \texttt{.brep} or \texttt{.stl} file and gives \texttt{ok(path)} or \texttt{err(why)}. OpenCascade's STEP writer prints a summary as it writes.
+\item It needs Gmsh: \texttt{pip install gmsh}, then \texttt{veyra setup gmsh}, which puts Gmsh's C header and library in the Veyra home's \texttt{c} folder. Both compilers search that folder for every \texttt{@native} module.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{15e. Extension packages: a domain of your own}
+
+A package can add a domain that other packages import like a standard one. Its \texttt{veyra.toml} has an \texttt{[extension]} section, and its plugin is a Veyra file:
+
+\begin{lstlisting}[style=plain]
+[extension]
+plugin = "plugin/routing.vey"        # written in Veyra
+namespaces = ["routing"]             # imported as <dependency>.routing
+annotation = "mechanics"             # only @mechanics modules may import it ("*": any module)
+language = ">=0.5, <1.0"             # the Veyra versions it works with
+effects = ["geometry", "file-output"]
+\end{lstlisting}
+
+\begin{lstlisting}[style=veyra]
+module tendon_plugin {
+    export @mechanics module routing {             // one exported module per namespace, with that annotation
+        export record Route<F: frame> { points: Array<Point<F>>; length: Length; }
+        export fn route<F: frame>(through: Array<Point<F>>) -> Route<F> {
+            require(len(through) >= 2, "a tendon route needs at least its two ends");
+            return Route(points: through, length: sum([distance(through[i], through[i + 1]) for i in 0..len(through) - 1]));
+        }
+        /// The backend: each file's suffix and text, for `veyra build`.
+        export fn lower<F: frame>(route: Route<F>, profile: Text) -> Map<Text, Text> =
+            [".tendon.csv": join([text(p.x / 1 mm) + "," + text(p.y / 1 mm) + "," + text(p.z / 1 mm) for p in route.points], "\n") + "\n"];
+    }
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Using it.} A package that depends on it writes \texttt{import tendon.routing as tr;} inside an \texttt{@mechanics} module.
+\item \textbf{Activation.} Depending on a package never runs its plugin. \texttt{veyra extension activate tendon} allows this exact file (by its SHA-256); after any edit it must be activated again. \texttt{veyra extension list} shows each plugin's effects and whether it is active.
+\item \textbf{Building.} \texttt{veyra build} lowers every exported record of a type whose module exports \texttt{lower}; the files are written all together or not at all.
+\item A plugin can also be a Python file (\texttt{plugin = "plugin/x.py"}), the older form; only the Python compiler runs it.
+\end{itemize}
+
+\needspace{10\baselineskip}
+\section{What \texttt{veyra build} writes}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{From} & \textbf{Files} \\
+\midrule
+\texttt{@cad} parts & STEP, STL and 3MF (\texttt{-{}-{}format step,stl,3mf}) \\
+\texttt{@fabricate(process: cnc)} jobs & G-code (\texttt{.nc}) and a setup sheet (\texttt{.setup.md}) \\
+\texttt{@fabricate(process: laser)} jobs & SVG and DXF cut files \\
+\texttt{@fabricate(process: print3d)} jobs & Print files through a slicer \\
+Robots for simulation & MuJoCo MJCF (\texttt{.xml}), URDF, and SDF for Gazebo \\
+\texttt{std.firmware} & PlatformIO projects for arms, gloves, robot bodies, flight boards and engine ECUs (\texttt{pio run -{}t upload} to flash), and a Python client for the brain \\
+ROS 2 and FTC & A ROS 2 package; Java OpModes for the FTC SDK \\
+\texttt{std.bom} & A bill of materials (CSV and Markdown) \\
+\texttt{std.visualize}, simulation runs & SVG plots, CSV traces \\
+\texttt{std.drawing} drawings & An SVG drawing: three views, datums, feature control frames, a hole table \\
+\texttt{drw.blueprint} / \texttt{drw.drawing\_set} & A fully dimensioned sheet (views, section A-A, isometric, callouts) as SVG and PDF; a set as one PDF \\
+\texttt{drw.assembly\_drawing} & An assembly ballooned with its parts list, and exploded: two sheets \\
+\texttt{std.schematic} schematics & A KiCad schematic and project, read back by KiCad before it is written \\
+\texttt{std.board} boards & A KiCad board and project; with KiCad installed, Gerber and drill files and a zip for a fab house \\
+Extension records & The files its plugin's \texttt{lower} gives (section 15e) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A schematic is written with \texttt{std.schematic}: parts from KiCad's own libraries, nets by pin (\texttt{"U1.VI"}), every pin in a net or declared unused, and KiCad's netlist of the result checked against it. A circuit board can be laid out in Veyra with \texttt{std.board} (parts, tracks, vias and holes, checked for clearance and for track widths against each net's current), or designed in KiCad and read with \texttt{std.pcb} to check it against the mechanics. A board can take its parts and nets from the schematic (\texttt{brd.board(schematic: s, places: [...])}), with KiCad's real footprints and tracks routed pad to pad; KiCad's parity check confirms the board is the schematic.
+
+\needspace{10\baselineskip}
+\section{Common mistakes}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.3\linewidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.3\linewidth}}
+\toprule
+\textbf{You wrote} & \textbf{Problem} & \textbf{Write instead} \\
+\midrule
+\texttt{100 km/h} & Compound unit without brackets & \texttt{100 [km/h]} \\
+\texttt{[kg/(kW*h)]} & Parentheses inside brackets & \texttt{[kg/kW/h]} \\
+\texttt{220 mm +0.2 -{}0.1 mm} & Asymmetric tolerance without \texttt{tol} & \texttt{220 mm + 0.2 mm -{} 0.1 mm tol} (exactly that shape) \\
+\texttt{rod \textless{} 121 mm} with \texttt{rod} toleranced & No single answer & \texttt{upper(rod) \textless{} 121 mm} \\
+\texttt{var total = 0} for lengths & \texttt{0} is an \texttt{Int} & \texttt{var total = 0 mm} \\
+\texttt{const g = 9.81;} & Shadows the unit \texttt{g} (grams) & another name: \texttt{const gravity = ...} \\
+\texttt{100 in} for inches & \texttt{in} is not a unit & \texttt{100 inch} \\
+\texttt{const ok = ...;} & Hides the \texttt{ok(...)} of \texttt{Result} (likewise \texttt{some}, \texttt{err}) & another name: \texttt{const fits = ...} \\
+\texttt{[]} & No element type & give it a type from context, or avoid it \\
+\texttt{Point\textless{}tool\textgreater{} -{} Point\textless{}base\textgreater{}} & Frames differ & transform one into the other first \\
+\texttt{Link(180 mm, 84 g)} & Positional record fields & \texttt{Link(length: 180 mm, mass: 84 g)} \\
+\texttt{-{}t} with \texttt{t} a temperature & A temperature value cannot be negated & \texttt{t -{} 20 delta\_K}, or a literal \texttt{-{}20 degC} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+When the checker reports an error, its code (\texttt{TYPE\_UNIT\_MISMATCH}, \texttt{MATCH\_NOT\_EXHAUSTIVE}, \ldots{}) can be looked up with \texttt{veyra explain CODE}, and most messages include a \texttt{help:} line saying exactly what to write.
+
+\needspace{10\baselineskip}
+\section{Quick reference}
+
+\subsection*{Operators, loosest binding first}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Level} & \textbf{Operators} \\
+\midrule
+Or & \texttt{\textbar{}\textbar{}} \\
+And & \texttt{\&\&} \\
+Equality & \texttt{==}, \texttt{!=} \\
+Comparison (never chained) & \texttt{\textless{}}, \texttt{\textless{}=}, \texttt{\textgreater{}}, \texttt{\textgreater{}=} \\
+Tolerance & \texttt{$\pm$} (or \texttt{+/-{}}), \texttt{nominal + upper -{} lower tol} \\
+Addition & \texttt{+}, \texttt{-{}} \\
+Multiplication & \texttt{*}, \texttt{/}, \texttt{\%} (floored remainder) \\
+Unary & \texttt{-{}}, \texttt{!} \\
+Power (right-associative) & \texttt{\textasciicircum{}} \\
+Postfix & \texttt{.member}, \texttt{call(...)}, \texttt{list[index]} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection*{Keywords}
+
+\texttt{module} \texttt{import} \texttt{export} \texttt{const} \texttt{var} \texttt{fn} \texttt{record} \texttt{enum} \texttt{as} \texttt{return} \texttt{if} \texttt{else} \texttt{for} \texttt{match} \texttt{true} \texttt{false} \texttt{none} \texttt{choose}
+
+Words with a meaning only in place, usable as names elsewhere: \texttt{frame} \texttt{clock} \texttt{quantity} \texttt{in} \texttt{tol} \texttt{to} \texttt{minimizing} \texttt{maximizing} \texttt{subject} \texttt{with} \texttt{require}.
+
+\subsection*{Declarations at a glance}
+
+\begin{lstlisting}[style=veyra]
+module name { ... }                         // a module (one root per file)
+export @mechanics module name { ... }       // an annotated, exported module
+import std.mechanics as mech;               // an import
+frame base;                                 // a coordinate frame
+const name: Type = value;                   // a constant (type optional)
+fn name(a: Type, b: Type = default) -> Type = e;   // an expression body
+fn name<Q: quantity>(xs: Array<Q>) -> Q {   // generic, with a block body
+    ...
+    return e;
+}
+record Name { field: Type; other: Type; }   // a record
+enum Name { first, second, third }          // an enum
+\end{lstlisting}
+
+\subsection*{Built-in functions}
+
+Built-ins used in this guide: \texttt{abs}, \texttt{round}, \texttt{floor}, \texttt{ceil}, \texttt{nominal}, \texttt{upper}, \texttt{lower}, \texttt{text}, \texttt{point}, \texttt{vector}, \texttt{transform}, \texttt{rot\_x}, \texttt{rot\_y}, \texttt{rot\_z}, \texttt{distance}. Domain operations live in their \texttt{std.} namespaces.
+\end{document}

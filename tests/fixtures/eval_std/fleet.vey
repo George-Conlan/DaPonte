@@ -1,0 +1,34 @@
+@navigate module fleet_demo {
+    frame lab;
+
+    import std.map as map;
+    import std.navigate as nav;
+    import std.fleet as fleet;
+
+    export const floor = map.grid(frame: lab, resolution: 100 mm, size: [6 m, 4 m], revision: "lab-1",
+                                  obstacles: [map.box(center: point(3 m, 1.5 m, 0 m, frame: lab), size: [0.4 m, 3 m]),
+                                              map.box(center: point(4.5 m, 3 m, 0 m, frame: lab), size: [1 m, 0.3 m])]);
+    export const base = nav.base(name: "rover", wheel_radius: 40 mm, track: 200 mm, max_speed: 0.4 [m/s],
+                                 max_turn: 90 [deg/s], footprint: 150 mm, localization: "wheel odometry, 2% drift");
+    export const r = nav.route(floor, base, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(5.5 m, 0.5 m, 0 m, frame: lab));
+    export const blocked = nav.route(floor, base, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(3 m, 1 m, 0 m, frame: lab));
+    export const outside = nav.route(floor, base, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(7 m, 1 m, 0 m, frame: lab));
+    export const length = match r { ok(route) => route.length, err(why) => 0 m };
+    export const clearance = match r { ok(route) => route.clearance, err(why) => 0 m };
+    export const run = match r { ok(route) => nav.drive(route, base).time, err(why) => 0 s };
+
+    export const amr = fleet.robot(base: base, battery: 20 [W*h], drive_power: 60 W, idle_power: 10 W, charge_power: 100 W);
+    export const dock = fleet.dock("dock", at: point(0.5 m, 3.5 m, 0 m, frame: lab), chargers: 1);
+    export const a = fleet.station("a", at: point(1 m, 0.5 m, 0 m, frame: lab));
+    export const b = fleet.station("b", at: point(5.5 m, 0.5 m, 0 m, frame: lab));
+    export const plan = fleet.plan(floor, places: [dock, a, b],
+        units: [fleet.unit("u1", amr, at: "dock", charge: 0.9), fleet.unit("u2", amr, at: "dock", charge: 0.5)],
+        jobs: [fleet.job("j1", from: "a", to: "b", due: 4 min), fleet.job("j2", from: "b", to: "a", ready: 1 min, due: 6 min),
+               fleet.job("j3", from: "a", to: "b", handling: 10 s)]);
+    export const ok = fleet.check(plan);
+    export const greedy = fleet.plan(floor, places: [dock, a, b], units: [fleet.unit("u1", amr, at: "dock", charge: 0.3)],
+        jobs: [fleet.job("g" + text(k), from: "a", to: "b", ready: k * 1 min, due: k * 1 min + 5 min) for k in 0..9], method: "greedy");
+    export const gok = fleet.check(greedy);
+    export const need = fleet.size(floor, amr, dock: dock, from: a, to: b, rate: 30 / 1 h);
+    export const units = need.units;
+}

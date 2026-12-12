@@ -1,0 +1,21 @@
+module signal_demo {
+    import std.signal as sig;
+
+    export const raw = sig.source("glove.raw", sample: 0 deg, rate: 120 Hz, latency: 4 ms, max_age: 30 ms);
+    export const fast = sig.resample(raw, to: 500 Hz, policy: "hold_last");
+    export const slow = sig.resample(fast, to: 100 Hz, policy: "decimate");
+    export const smooth = sig.resample(raw, to: 240 Hz, policy: "linear");
+    export const cmd = sig.stage(fast, name: "retarget", latency: 2 ms);
+    export const torque = sig.stage(cmd, name: "torque", latency: 1.5 ms, output: 0 [N*m]);
+    export const budget = sig.latency_budget(from: raw, to: torque, deadline: 25 ms);
+    export const total = budget.total;
+    export const label = budget.label;
+    export const age = raw.max_age;
+    export const none_age = cmd.max_age;
+    export const rate = fast.rate;
+    export const lat = torque.latency;
+    export const taps = sig.event("button", sample: true, latency: 1 ms);
+    export const polled = sig.sample(taps, rate: 50 Hz);
+    export const back = sig.events(polled);
+    export const tap_budget = sig.latency_budget(from: taps, to: back, deadline: 30 ms);
+}

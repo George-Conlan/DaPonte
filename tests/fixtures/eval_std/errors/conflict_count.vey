@@ -1,0 +1,25 @@
+// An error case: conflict_count
+module t {
+frame floor;
+export @mechanics module m {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    export const arm = mech.chain(base: floor, joints: [
+        mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 1 kg,
+                      com: [200 mm, 0 mm, 0 mm], radius: 20 mm),
+        mech.revolute("elbow", axis: "y", offset: [400 mm, 0 mm, 0 mm], lower: -150 deg, upper: 150 deg, mass: 0.5 kg,
+                      com: [150 mm, 0 mm, 0 mm], radius: 20 mm)
+    ], tool: [300 mm, 0 mm, 0 mm]);
+    export const base = kin.drive(kind: "mecanum", wheel_radius: 50 mm, track: 400 mm, wheelbase: 500 mm, mass: 20 kg);
+    export const picker = kin.mobile(drive: base, arm: arm, mount: [0 mm, 0 mm, 300 mm], base_com_height: 150 mm);
+    }
+export @motion module work {
+    import std.motion as motion;
+    export const reach = motion.joint_path(robot: m.arm, start: [0 deg, 0 deg], goal: [0 deg, 30 deg], duration: 2 s);
+    export const swing = motion.joint_path(robot: m.arm, start: [-30 deg, 20 deg], goal: [40 deg, -60 deg], duration: 3 s);
+    export const here = motion.at(x: 0 m);
+    export const there = motion.at(x: 2 m, yaw: 180 deg);
+    export const beside = motion.at(x: 0.4 m, y: 1.1 m, z: 50 mm, yaw: -90 deg);
+    export const bad = motion.conflict(paths: [reach, reach], placements: [here]);
+}
+}

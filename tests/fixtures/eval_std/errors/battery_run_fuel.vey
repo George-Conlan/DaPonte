@@ -1,0 +1,13 @@
+@mechanics module b {
+    import std.battery as bat;
+    import std.vehicle as veh;
+    export const cell = bat.cell(name: "21700 NMC", chemistry: "nmc", capacity: 5 Ah, nominal: 3.65 V,
+                                 resistance: 20 mohm, mass: 70 g, max_current: 20 A);
+    export const pack = bat.pack(cell, series: 96, parallel: 46);
+    export const car = veh.vehicle(name: "ev", mass: 2000 kg, wheelbase: 2.9 m, cg_height: 0.5 m, front_share: 0.5,
+                                   track: 1.6 m, drag_area: 0.6 [m^2], rolling: 0.01, tyre: veh.tyre(), drive: "rear",
+                                   power: 200 kW);
+    export const cruise = veh.cycle(name: "cruise", times: [0 s, 60 s], speeds: [100 [km/h], 100 [km/h]]);
+    export const d = veh.drive(car, cruise, kind: "fuel");
+    export const trip = bat.run(pack, d, soc: 0.9);
+}

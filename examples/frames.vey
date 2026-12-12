@@ -1,0 +1,50 @@
+// Forward kinematics of a two-joint arm built from typed coordinate frames.
+// Synthetic numbers (spec 2.1).
+//
+//   python -m veyra eval examples/frames.vey
+//
+// Naming: T_a_b is a Transform<a, b>; it takes coordinates in frame a and
+// gives coordinates in frame b (spec 6.4). T_a_b.then(T_b_c) is T_a_c.
+
+module frames_demo {
+    frame base;       // fixed to the table
+    frame shoulder;   // turns with joint 1; origin on the shoulder axis
+    frame elbow;      // turns with joint 2; origin on the elbow axis
+    frame tool;       // at the tip of the forearm
+
+    const upper_arm_length = 160 mm ± 0.10 mm;
+    const forearm_length   = 180 mm ± 0.15 mm;
+    const shoulder_angle   = 30 deg ± 0.3 deg;   // servo backlash
+    const elbow_angle      = 45 deg;
+
+    const T_shoulder_base = transform(
+        from: shoulder, to: base,
+        rotation: rot_z(shoulder_angle),
+        translation: vector(0 mm, 0 mm, 0 mm, frame: base)
+    );
+    const T_elbow_shoulder = transform(
+        from: elbow, to: shoulder,
+        rotation: rot_z(elbow_angle),
+        translation: vector(upper_arm_length, 0 mm, 0 mm, frame: shoulder)
+    );
+    const T_tool_elbow = transform(
+        from: tool, to: elbow,
+        rotation: rot_z(0 deg),
+        translation: vector(forearm_length, 0 mm, 0 mm, frame: elbow)
+    );
+
+    // Chain them: tool → elbow → shoulder → base.
+    export const T_tool_base: Transform<tool, base> =
+        T_tool_elbow.then(T_elbow_shoulder).then(T_shoulder_base);
+
+    // Where the tool tip is, in table coordinates, with its tolerance.
+    export const tool_tip = T_tool_base.apply(point(0 mm, 0 mm, 0 mm, frame: tool));
+
+    // A clearance check against a fixture corner measured in table coordinates.
+    const fixture_corner = point(250 mm, 150 mm, 0 mm, frame: base);
+    export const clearance = distance(tool_tip, fixture_corner);
+    export const clears_fixture = lower(clearance) > 100 mm;
+
+    // Try uncommenting: mixing frames is caught before anything runs.
+    // const oops = tool_tip - point(0 mm, 0 mm, 0 mm, frame: tool);
+}

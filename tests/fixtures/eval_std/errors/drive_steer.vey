@@ -1,0 +1,5 @@
+@mechanics module d {
+    import std.kinematics as kin;
+    const diff = kin.drive(kind: "differential", wheel_radius: 50 mm, track: 400 mm, mass: 10 kg);
+    export const st = kin.steer(diff, vx: 1 [m/s]);
+}

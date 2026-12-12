@@ -1,0 +1,6 @@
+module he {
+export @test module checks {
+    import std.hv as hv;
+    export const x = hv.size_cable(current: 2000 A, length: 4 m, voltage: 400 V, ambient: 40 degC);
+}
+}

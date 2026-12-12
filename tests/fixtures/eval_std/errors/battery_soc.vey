@@ -1,0 +1,5 @@
+@mechanics module b {
+    import std.battery as bat;
+    const cell = bat.cell(name: "x", chemistry: "lfp", capacity: 5 Ah, nominal: 3.2 V, resistance: 20 mohm, mass: 70 g, max_current: 20 A);
+    export const p = bat.load(bat.pack(cell, series: 4, parallel: 1), power: 100 W, soc: 1.2);
+}

@@ -1,0 +1,12 @@
+module t {
+@cad module parts {
+    import std.cad as cad;
+    export const plate = cad.box(size: [100 mm, 30 mm, 6 mm]);
+}
+@fabricate(process: cnc) module mill {
+    import std.cnc as cnc;
+    const router = cnc.machine(name: "test router", travel: [300 mm, 300 mm, 60 mm], max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+    const em3 = cnc.end_mill(number: 2, diameter: 3 mm, flutes: 2, spindle: 20000 rpm, feed: 500 [mm/min]);
+    export const job = cnc.job(part: parts.plate, stock: cnc.stock(size: [110 mm, 40 mm, 6 mm], material: "aluminium"), machine: router, steps: [cnc.profile(tool: em3, depth_per_pass: 0 mm)]);
+}
+}

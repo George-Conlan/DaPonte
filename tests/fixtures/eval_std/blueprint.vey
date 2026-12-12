@@ -1,0 +1,38 @@
+module blueprint_fx {
+export @cad module parts {
+    import std.cad as cad;
+    const blank = cad.box([90 mm, 50 mm, 16 mm]);
+    const a = cad.hole(blank, x: -30 mm, y: -12 mm, diameter: 6.6 mm, name: "m6_a", counterbore: 11 mm, counterbore_depth: 6.5 mm);
+    const b = cad.hole(a, x: 30 mm, y: -12 mm, diameter: 6.6 mm, name: "m6_b", counterbore: 11 mm, counterbore_depth: 6.5 mm);
+    const c = cad.hole(b, x: 0 mm, y: 10 mm, diameter: 20 mm, name: "bore");
+    const d = cad.hole(c, x: -36 mm, y: 15 mm, diameter: 3 mm, depth: 8 mm, name: "pin");
+    export const plate = cad.fillet(d, radius: 4 mm, edges: "|z");
+    export const bracket = cad.hole(cad.box([30.25 mm, 12.5 mm, 7.125 mm]), x: 0 mm, y: 0 mm, diameter: 4 mm, name: "h1");
+    export const block = cad.box([40 mm, 30 mm, 20 mm]);
+    // a fork: a drilled base with two cheeks, a gap between them; a bolt circle; a countersunk hole; a cross hole
+    const base = cad.box([100 mm, 60 mm, 12 mm]);
+    const bc = cad.holes(base, at: [[20 mm, 0 mm], [30 mm, 10 mm], [40 mm, 0 mm], [30 mm, -10 mm]], diameter: 4 mm, name: "bc");
+    const cs = cad.hole(bc, x: -30 mm, y: 0 mm, diameter: 5.5 mm, countersink: 11 mm, name: "csk");
+    const small = cad.hole(cs, x: -42 mm, y: 15 mm, diameter: 1.5 mm, depth: 6 mm, name: "tiny");
+    const cheek = cad.translate(cad.box([100 mm, 8 mm, 30 mm]), y: -26 mm, z: 21 mm);
+    const cheek2 = cad.translate(cad.box([100 mm, 8 mm, 30 mm]), y: 26 mm, z: 21 mm);
+    const boss = cad.translate(cad.cylinder(radius: 6 mm, height: 10 mm), x: -5 mm, z: 11 mm);
+    const fork = cad.union(cad.union(cad.union(small, cheek), cheek2), boss);
+    const cross = cad.translate(cad.cylinder(radius: 3 mm, height: 80 mm), x: 0 mm, z: 26 mm);
+    export const fork_part = cad.cut(fork, cad.translate(cross, z: 0 mm));
+}
+export @cad module sheets {
+    import std.drawing as drw;
+    export const p = drw.blueprint(parts.plate, name: "plate", title: "Motor plate", material: "6061-T6");
+    export const odd = drw.blueprint(parts.bracket, name: "bracket", title: "Bracket", material: "PETG", sheet: "A4");
+    export const blk = drw.blueprint(parts.block, name: "block", style: "blue");
+    export const report = p.report;
+    export const thin = p.thinnest_wall;
+    export const gap = p.narrowest_gap;
+    export const sc = odd.scale;
+    export const f = drw.blueprint(parts.fork_part, name: "fork", title: "Fork", general: 0.1 mm);
+    export const f_report = f.report;
+    export const f_thin = f.thinnest_wall;
+    export const f_gap = f.narrowest_gap;
+}
+}

@@ -1,0 +1,17 @@
+@sensor module vision_demo {
+    frame cam;
+    import std.vision as vision;
+
+    export const c920 = vision.camera(name: "wrist camera", width: 640, height: 480, fx: 600, fy: 600, cx: 320, cy: 240, k1: -0.1, k2: 0.01, frame: cam);
+    export const plain = vision.camera(name: "plain", width: 640, height: 480, fx: 500, fy: 520, cx: 330, cy: 250, frame: cam);
+    export const toward = vision.ray(c920, pixel: [400, 260]);
+    export const cup = vision.point_at(c920, pixel: [400, 260], depth: 0.45 m);
+    export const px = vision.project(c920, point(0.05 m, -0.02 m, 0.6 m, frame: cam));
+    export const tag = vision.marker_pose(c920, corners: [[300, 200], [360, 202], [358, 262], [298, 260]], size: 40 mm,
+                                          score: 0.93, score_meaning: "detector score");
+    export const where = tag.position;
+    export const facing = tag.normal;
+    export const far = tag.distance;
+    export const err = tag.reprojection_error;
+    export const flat = vision.marker_pose(plain, corners: [[100, 100], [200, 100], [200, 200], [100, 200]], size: 50 mm);
+}

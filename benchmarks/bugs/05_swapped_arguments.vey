@@ -1,0 +1,6 @@
+// bug: arguments passed in the wrong order
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    fn average_speed(distance: Length, duration: Time) -> LinearSpeed = distance / duration;
+    export const v = average_speed(2 s, 300 mm);
+}

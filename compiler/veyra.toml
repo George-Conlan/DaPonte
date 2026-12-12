@@ -1,0 +1,6 @@
+[package]
+name = "veyra_compiler"
+version = "0.1.0"
+edition = "robotics-1"
+entry = "src/lexer.vey"
+license = "Apache-2.0"

@@ -1,0 +1,477 @@
+/// std.ground: steered and skid-steered ground robots, written in Veyra (roadmap item 168; first in Python, item 154).
+/// Ackermann cars and carts, skid-steer wheeled robots, and tracked robots on hard ground and on soil.
+///
+///     import std.ground as gnd;
+///     export const cart = gnd.ackermann(wheelbase: 400 mm, track: 300 mm, wheel: 60 mm, mass: 12 kg,
+///                                       cg_height: 120 mm, max_steer: 30 deg, motor: m, ratio: 10, drive: "rear");
+///     export const angles = gnd.steer_angles(cart, radius: 1 m);          // [inner, outer]
+///     export const linkage = gnd.ackermann_check(cart, arm: 50 mm, angle: 20 deg, max_error: 1 deg);
+///     export const corner = gnd.corner_check(cart, speed: 2 [m/s], radius: 1.5 m);
+///     export const tank = gnd.tracked(length: 500 mm, width: 80 mm, gauge: 350 mm, sprocket: 50 mm, mass: 25 kg,
+///                                     motor: m, ratio: 30);
+///     export const pivot = gnd.turn_check(tank, radius: 0 m);            // a turn on the spot
+///     export const sand = gnd.terrain(tank, soil: "dry_sand");          // sinkage, resistance, drawbar pull
+///     export const climbs = gnd.terrain_check(tank, soil: "dry_sand", grade: 15 deg);
+///
+/// Ackermann. The rear axle's centre turns about a point on the rear axle's line; the inner wheel steers more:
+/// cot(outer) - cot(inner) = track / wheelbase. A trapezoid linkage (steering arms of length `arm`, each angled
+/// `angle` inward from straight back, joined by one tie rod) only approximates that; ackermann_check solves the
+/// linkage exactly at every inner angle up to max_steer and reports the worst error in the outer wheel's angle.
+/// Arms pointing at the rear axle's centre (angle = atan(track / 2 wheelbase)) is the classic starting point.
+/// Cornering is limited by sliding (lateral acceleration mu g) or by rolling over (g track / 2 cg_height), whichever
+/// comes first; the model is steady-state and rigid (no suspension roll, no load transfer into the tyres' grip).
+///
+/// Skid-steer and tracks. Turning drags the wheels or tracks sideways. With the weight spread evenly, the resisting
+/// moment is mu_lat W wheelbase / 2 for four wheels at the corners and mu_lat W L / 4 for tracks of contact length L.
+/// Each side must push the robot forward against rolling resistance and supply that moment across the gauge B: outer
+/// side W (f / 2) + M / B, inner side W (f / 2) - M / B (negative: braking). A turn is possible when the outer
+/// side's force fits within its traction; a long, narrow footprint (L / B well above 1.5) resists turning.
+///
+/// Soil (tracked robots). Bekker's pressure-sinkage law p = (kc / b + kphi) z^n gives the sinkage z under each
+/// track's ground pressure (width b), the compaction resistance R = 2 b (kc / b + kphi) z^(n+1) / (n + 1), and
+/// Mohr-Coulomb the most thrust the soil can take, H = A c + N tan(phi) (A: both tracks' contact area, N the load
+/// pressing them in). Drawbar pull is H - R. On a slope the soil carries only W cos(grade) while gravity pulls
+/// W sin(grade) back, so a grade is climbable when H - R at that load covers W sin(grade); a slope steeper than the
+/// soil's friction angle is not climbable whatever the tracks do (loose soil does not stand that steep), so the
+/// reported grade is capped there. Soil values are Wong's (Theory of Ground Vehicles, table 2.3); real ground
+/// varies widely, so treat the answers as a model's, not a promise.
+///
+/// Bekker's constants carry fractional powers of length, so the soil arithmetic runs on plain numbers in SI units
+/// and gives its answers back as quantities.
+module ground {
+    const g = 9.80665 [m/s^2];
+
+    /// x to n significant figures (2, 3, 4 or 6: text() takes its precision as written).
+    fn num(x: Scalar, n: Int) -> Text =
+        if n == 2 { text(x, significant: 2) } else { if n == 3 { text(x, significant: 3) }
+        else { if n == 4 { text(x, significant: 4) } else { text(x, significant: 6) } } };
+    fn signed(x: Scalar, n: Int) -> Text = (if x >= 0 { "+" } else { "" }) + num(x, n);
+    fn deg(a: Angle) -> Scalar = a / 1 deg;
+    fn mm(x: Length) -> Scalar = x / 1 mm;
+    fn newtons(f: Force) -> Scalar = f / 1 N;
+    fn least(a: Scalar, b: Scalar) -> Scalar = if a < b { a } else { b };
+    fn worst(a: Text, b: Text) -> Text =
+        if a == "fail" || b == "fail" { "fail" } else { if a == "unknown" || b == "unknown" { "unknown" } else { "pass" } };
+    /// A check's status as verdict() takes it: none is unknown.
+    fn decided(status: Text) -> Option<Bool> = if status == "unknown" { none } else { some(status == "pass") };
+
+    /// A ground robot: an Ackermann car ("ackermann"), a four-wheeled skid-steer ("wheeled") or a tracked one
+    /// ("tracked"). For skid-steer and tracks `wheelbase` is the contact length (the wheelbase, or the track's
+    /// length on the ground) and `track` the gauge between the two sides; `wheel` is the wheel's or sprocket's
+    /// radius, and `width` a track's (zero for wheels).
+    export record GroundRobot {
+        kind: Text;
+        wheelbase: Length; track: Length; wheel: Length; width: Length;
+        mass: Mass; cg_height: Length; max_steer: Angle; front_share: Scalar; drive: Text;
+        motor: Option<Motor>; motors: Int; ratio: Scalar; efficiency: Scalar;
+        friction: Scalar; lateral_friction: Scalar; rolling: Scalar;
+        min_radius: Length;      // Ackermann: the rear axle centre's turning radius at full lock
+        outer_at_max: Angle;     // Ackermann: the outer wheel's angle at full lock
+        turning_moment: Torque;  // skid-steer and tracks: the scrub a turn works against
+        report: Text;
+    }
+
+    // ------------------------------------------------------------------ Ackermann
+
+    /// The outer wheel's angle for a true Ackermann turn with the inner wheel at `inner`.
+    fn ideal_outer(track: Length, wheelbase: Length, inner: Angle) -> Angle =
+        if abs(inner) < 0.000000001 deg { 0 deg } else { atan(1 / (1 / tan(inner) + track / wheelbase)) };
+
+    export fn ackermann(wheelbase: Length, track: Length, wheel: Length, mass: Mass, cg_height: Length,
+                        max_steer: Angle, front_share: Scalar = 0.5, drive: Text = "rear",
+                        motor: Option<Motor> = none, motors: Int = 1, ratio: Scalar = 1.0, efficiency: Scalar = 0.9,
+                        friction: Scalar = 0.8, rolling: Scalar = 0.02) -> GroundRobot {
+        require(drive == "rear" || drive == "front" || drive == "all", "drive is \"rear\", \"front\" or \"all\"",
+                code: "GROUND_INVALID");
+        require(wheelbase > 0 mm, "wheelbase must be positive", code: "GROUND_INVALID");
+        require(track > 0 mm, "track must be positive", code: "GROUND_INVALID");
+        require(wheel > 0 mm, "wheel must be positive", code: "GROUND_INVALID");
+        require(mass > 0 kg, "mass must be positive", code: "GROUND_INVALID");
+        require(cg_height > 0 mm, "cg_height must be positive", code: "GROUND_INVALID");
+        require(max_steer > 0 deg && max_steer < 80 deg, "max_steer is between 0 and 80 deg", code: "GROUND_INVALID");
+        require(front_share > 0 && front_share < 1, "front_share (the weight on the front axle) is between 0 and 1",
+                code: "GROUND_INVALID");
+        const min_r = wheelbase / tan(max_steer) + track / 2;
+        return GroundRobot(kind: "ackermann", wheelbase: wheelbase, track: track, wheel: wheel, width: 0 mm,
+            mass: mass, cg_height: cg_height, max_steer: max_steer, front_share: front_share, drive: drive,
+            motor: motor, motors: motors, ratio: ratio, efficiency: efficiency, friction: friction,
+            lateral_friction: friction, rolling: rolling, min_radius: min_r,
+            outer_at_max: ideal_outer(track, wheelbase, max_steer), turning_moment: 0 [N*m],
+            report: "Ackermann(wheelbase " + num(mm(wheelbase), 6) + " mm, track " + num(mm(track), 6) + " mm, "
+                + drive + "-wheel drive, " + num(mass / 1 kg, 6) + " kg; turns on a " + num(mm(min_r), 4)
+                + " mm radius at " + num(deg(max_steer), 6) + " deg lock)");
+    }
+
+    fn is_car(robot: GroundRobot, what: Text) -> Bool {
+        require(robot.kind == "ackermann", what + " is for an Ackermann car (gnd.ackermann)", code: "GROUND_INVALID");
+        return true;
+    }
+
+    /// The inner and outer wheels' angles for a turn of `radius` (to the rear axle's centre).
+    export fn steer_angles(car: GroundRobot, radius: Length) -> Array<Angle> {
+        const ok = is_car(car, "steer_angles");
+        require(radius > car.track / 2, "the radius (to the rear axle's centre) must exceed half the track",
+                code: "GROUND_INVALID");
+        const inner = atan(car.wheelbase / (radius - car.track / 2));
+        const outer = atan(car.wheelbase / (radius + car.track / 2));
+        require(inner <= car.max_steer + 0.000000001 deg,
+                "a " + num(mm(radius), 4) + " mm turn needs " + num(deg(inner), 3) + " deg on the inner wheel; the lock "
+                + "is " + num(deg(car.max_steer), 3) + " deg: the tightest turn is " + num(mm(car.min_radius), 4) + " mm",
+                code: "GROUND_TOO_TIGHT");
+        return [inner, outer];
+    }
+
+    fn wrap(t: Angle) -> Angle {
+        var x = t;
+        for k in 0..4 {
+            if x > 180 deg { x = x - 360 deg; }
+            if x <= -180 deg { x = x + 360 deg; }
+        }
+        return x;
+    }
+
+    /// The outer wheel's angle that a trapezoid linkage gives (exact: the tie rod keeps its length), or none where
+    /// the linkage cannot reach. Kingpins at (-B/2, 0) and (B/2, 0), x across the car toward the outer side, y
+    /// forward; straight ahead each arm points back and inward at `beta`; the inner wheel steers by `inner`.
+    export fn trapezoid_outer(car: GroundRobot, arm: Length, beta: Angle, inner: Angle) -> Option<Angle> {
+        const b = car.track;
+        const rod = b - 2 * arm * sin(beta);
+        const th_i = -90 deg + beta + inner;
+        const px = -b / 2 + arm * cos(th_i);
+        const py = arm * sin(th_i);
+        const cx = b / 2;
+        const d = sqrt((px - cx) * (px - cx) + py * py);
+        return if d > arm + rod || d < abs(arm - rod) { none } else {
+            some(outer_tip(arm, rod, d, (px - cx) / d, py / d, -90 deg - beta, inner)) };
+    }
+
+    /// The outer arm's angle from straight ahead (`straight`), its tip on a circle of radius `arm` about its kingpin
+    /// and `rod` from the inner tip, `d` away along (ux, uy): of the two places, the one nearest the inner wheel's.
+    fn outer_tip(arm: Length, rod: Length, d: Length, ux: Scalar, uy: Scalar, straight: Angle, inner: Angle) -> Angle {
+        const a = (arm * arm - rod * rod + d * d) / (2 * d);
+        const h2 = arm * arm - a * a;
+        const h = if h2 > 0 [mm^2] { sqrt(h2) } else { 0 mm };
+        const t1 = wrap(atan2(a * uy + h * ux, a * ux - h * uy) - straight);
+        const t2 = wrap(atan2(a * uy - h * ux, a * ux + h * uy) - straight);
+        return if abs(t1 - inner) <= abs(t2 - inner) { t1 } else { t2 };
+    }
+
+    record Worst { error: Angle; at: Angle; locked: Bool; }
+
+    /// The largest error in the outer wheel's angle over the steering range, or where the linkage first locks.
+    fn worst_of(car: GroundRobot, arm: Length, beta: Angle) -> Worst {
+        var w = 0 deg;
+        var at = 0 deg;
+        var locked = false;
+        for k in 1..61 {
+            if !locked {
+                const inner = car.max_steer * k / 60;
+                const outer = match trapezoid_outer(car, arm, beta, inner) { some(o) => o, none => 1000 deg };
+                if outer > 999 deg {
+                    locked = true;
+                    at = inner;
+                } else {
+                    const err = outer - ideal_outer(car.track, car.wheelbase, inner);
+                    if abs(err) > abs(w) { w = err; at = inner; }
+                }
+            }
+        }
+        return Worst(error: w, at: at, locked: locked);
+    }
+
+    export fn ackermann_check(car: GroundRobot, arm: Length, angle: Angle, max_error: Angle) -> TestResult {
+        const ok_car = is_car(car, "ackermann_check");
+        require(arm > 0 mm && angle >= 0 deg && angle < 90 deg, "arm must be positive and angle between 0 and 90 deg",
+                code: "GROUND_INVALID");
+        const found = worst_of(car, arm, angle);
+        require(!found.locked, "this linkage locks at " + num(deg(found.at), 3) + " deg inner, before the "
+                + num(deg(car.max_steer), 3) + " deg lock", code: "GROUND_LINKAGE_LOCKS");
+        var best_b = angle;
+        var best_w = abs(found.error);
+        for k in 0..451 {  // 0 to 45 deg in 0.1 deg steps: the arm angle with the least error
+            const b = k * 0.1 deg;
+            const w = worst_of(car, arm, b);
+            if !w.locked && abs(w.error) < best_w { best_b = b; best_w = abs(w.error); }
+        }
+        const ok = abs(found.error) <= max_error;
+        const classic = atan(car.track / (2 * car.wheelbase));
+        return verdict(ok, "worst steering error " + signed(deg(found.error), 3) + " deg on the outer wheel (at "
+            + num(deg(found.at), 3) + " deg inner), " + (if ok { "within" } else { "beyond" }) + " "
+            + num(deg(max_error), 3) + " deg; with " + num(mm(arm), 3) + " mm arms the best angle is "
+            + num(deg(best_b), 3) + " deg (" + num(deg(best_w), 2) + " deg worst), and arms pointing at the rear "
+            + "axle's centre " + num(deg(classic), 3) + " deg (the linkage solved exactly; + means the outer wheel "
+            + "steers too much)");
+    }
+
+    /// The fastest steady corner of `radius`: before it slides or tips over, whichever comes first.
+    export fn max_corner_speed(car: GroundRobot, radius: Length) -> LinearSpeed {
+        const ok = is_car(car, "max_corner_speed");
+        const slide = car.friction * g;
+        const roll = g * car.track / (2 * car.cg_height);
+        return sqrt((if slide < roll { slide } else { roll }) * radius);
+    }
+
+    export fn corner_check(car: GroundRobot, speed: LinearSpeed, radius: Length) -> TestResult {
+        const ok = is_car(car, "corner_check");
+        const slide = car.friction * g;
+        const roll = g * car.track / (2 * car.cg_height);
+        const lat = speed * speed / radius;
+        const slides_first = slide <= roll;
+        const limit = if slides_first { slide } else { roll };
+        const tight = radius < car.min_radius;
+        const passed = lat <= limit && !tight;
+        const per = 1 [m/s^2];
+        const lines = "\n  lateral acceleration " + num(lat / per, 3) + " m/s² (" + text(lat / g, digits: 2) + " g)"
+            + "\n  sliding at " + num(slide / per, 3) + " m/s² (friction " + num(car.friction, 6) + ")"
+            + "\n  tipping at " + num(roll / per, 3) + " m/s² (track / 2 cg_height = "
+            + text(car.track / (2 * car.cg_height), digits: 2) + ")"
+            + (if tight { "\n  the radius is tighter than the " + num(mm(car.min_radius), 4)
+                          + " mm the steering allows" } else { "" });
+        return verdict(passed, num(speed / 1 [m/s], 3) + " m/s on a " + num(mm(radius), 4) + " mm radius: "
+            + (if passed { "pass" } else { "fail" }) + "; it " + (if slides_first { "slides" } else { "tips over" })
+            + " first, at " + num(sqrt(limit * radius) / 1 [m/s], 3) + " m/s (steady state, rigid body)" + lines);
+    }
+
+    // ------------------------------------------------------------------ skid-steer and tracks
+
+    fn skid(kind: Text, length: Length, gauge: Length, wheel: Length, width: Length, mass: Mass,
+            motor: Option<Motor>, motors: Int, ratio: Scalar, efficiency: Scalar, friction: Scalar,
+            lateral_friction: Option<Scalar>, rolling: Scalar) -> GroundRobot {
+        const mu_lat = match lateral_friction { some(x) => x, none => friction * 0.75 };
+        const w = mass * g;
+        // four wheels at the corners, each W / 4 at L / 2 from the centre; or even pressure along both tracks
+        const moment: Torque = if kind == "wheeled" { mu_lat * w * length / 2 } else { mu_lat * w * length / 4 };
+        const what = if kind == "wheeled" { "skid-steer, four wheels" } else { "tracked" };
+        return GroundRobot(kind: kind, wheelbase: length, track: gauge, wheel: wheel, width: width, mass: mass,
+            cg_height: 0 mm, max_steer: 0 deg, front_share: 0.5, drive: "all", motor: motor, motors: motors,
+            ratio: ratio, efficiency: efficiency, friction: friction, lateral_friction: mu_lat, rolling: rolling,
+            min_radius: 0 mm, outer_at_max: 0 deg, turning_moment: moment,
+            report: "SkidSteer(" + what + ", " + num(mm(length), 6) + " mm long, " + num(mm(gauge), 6) + " mm gauge, "
+                + num(mass / 1 kg, 6) + " kg; turning against " + num(moment / 1 [N*m], 3) + " N·m of scrub, L/B "
+                + text(length / gauge, digits: 2) + ")");
+    }
+
+    export fn skid_steer(wheelbase: Length, track: Length, wheel: Length, mass: Mass, motor: Option<Motor> = none,
+                         motors: Int = 2, ratio: Scalar = 1.0, efficiency: Scalar = 0.85, friction: Scalar = 0.8,
+                         lateral_friction: Option<Scalar> = none, rolling: Scalar = 0.03) -> GroundRobot {
+        require(wheelbase > 0 mm, "wheelbase must be positive", code: "GROUND_INVALID");
+        require(track > 0 mm, "track must be positive", code: "GROUND_INVALID");
+        require(wheel > 0 mm, "wheel must be positive", code: "GROUND_INVALID");
+        require(mass > 0 kg, "mass must be positive", code: "GROUND_INVALID");
+        return skid("wheeled", wheelbase, track, wheel, 0 mm, mass, motor, motors, ratio, efficiency, friction,
+                    lateral_friction, rolling);
+    }
+
+    export fn tracked(length: Length, width: Length, gauge: Length, sprocket: Length, mass: Mass,
+                      motor: Option<Motor> = none, motors: Int = 2, ratio: Scalar = 1.0, efficiency: Scalar = 0.85,
+                      friction: Scalar = 0.8, lateral_friction: Option<Scalar> = none,
+                      rolling: Scalar = 0.06) -> GroundRobot {
+        require(length > 0 mm, "length must be positive", code: "GROUND_INVALID");
+        require(width > 0 mm, "width must be positive", code: "GROUND_INVALID");
+        require(gauge > 0 mm, "gauge must be positive", code: "GROUND_INVALID");
+        require(sprocket > 0 mm, "sprocket must be positive", code: "GROUND_INVALID");
+        require(mass > 0 kg, "mass must be positive", code: "GROUND_INVALID");
+        return skid("tracked", length, gauge, sprocket, width, mass, motor, motors, ratio, efficiency, friction,
+                    lateral_friction, rolling);
+    }
+
+    record MotorLines { status: Text; lines: Text; }
+
+    /// The torque (and speed) each motor needs for a side's force.
+    fn motor_lines(robot: GroundRobot, force_per_side: Force, speed: Option<LinearSpeed>, sides: Int) -> MotorLines {
+        return match robot.motor {
+            none => MotorLines(status: "unknown", lines: "\n  no motor model: torque and speed are unknown"),
+            some(m) => motor_lines_of(robot, m, force_per_side, speed, sides) };
+    }
+
+    fn motor_lines_of(robot: GroundRobot, m: Motor, force_per_side: Force, speed: Option<LinearSpeed>,
+                      sides: Int) -> MotorLines {
+        const per_motor = abs(force_per_side) * sides / robot.motors;
+        const need: Torque = per_motor * robot.wheel / (robot.ratio * robot.efficiency);
+        const cont = m.continuous;
+        const peak = match m.peak { some(p) => p, none => cont };
+        const nm = 1 [N*m];
+        var status = "pass";
+        var lines = "";
+        if need > peak {
+            status = "fail";
+            lines = "\n  each motor needs " + num(need / nm, 3) + " N·m, more than its peak " + num(peak / nm, 3) + " N·m";
+        } else {
+            if need > cont {
+                lines = "\n  each motor needs " + num(need / nm, 3) + " N·m: above its continuous " + num(cont / nm, 3)
+                        + " N·m (bursts only), within its peak " + num(peak / nm, 3) + " N·m";
+            } else {
+                lines = "\n  each motor needs " + num(need / nm, 3) + " N·m of its continuous " + num(cont / nm, 3)
+                        + " N·m";
+            }
+        }
+        const v = match speed { some(s) => s, none => -1 [m/s] };
+        if v >= 0 [m/s] {
+            const top_n = match m.max_speed { some(w) => w, none => -1 rpm };
+            if top_n < 0 rpm {
+                lines = lines + "\n  the motor has no max_speed: top speed unknown";
+                if status == "pass" { status = "unknown"; }
+            } else {
+                const top: LinearSpeed = top_n / robot.ratio * robot.wheel / 1 rad;
+                if v > top {
+                    status = "fail";
+                    lines = lines + "\n  top speed " + num(top / 1 [m/s], 3) + " m/s is below the " + num(v / 1 [m/s], 3)
+                            + " m/s asked for";
+                } else {
+                    lines = lines + "\n  top speed " + num(top / 1 [m/s], 3) + " m/s covers " + num(v / 1 [m/s], 3)
+                            + " m/s";
+                }
+            }
+        }
+        return MotorLines(status: status, lines: lines);
+    }
+
+    /// A steady turn of `radius` (0: on the spot), the outer side pushing against its traction.
+    export fn turn_check(robot: GroundRobot, radius: Length, speed: Option<LinearSpeed> = none) -> TestResult {
+        require(robot.kind != "ackermann", "turn_check is for a skid-steer or tracked robot (an Ackermann car steers "
+                + "its wheels: corner_check)", code: "GROUND_INVALID");
+        require(radius >= 0 mm, "radius must not be negative (0 is a turn on the spot)", code: "GROUND_INVALID");
+        const w = robot.mass * g;
+        const scrub = robot.turning_moment / robot.track;
+        const roll = robot.rolling * w / 2;
+        // a wide turn scrubs less: the full moment at the pivot, falling off with radius
+        const k = if radius == 0 mm { 1.0 } else { least(1.0, robot.track / (2 * radius)) };
+        const outer: Force = if radius == 0 mm { scrub } else { roll + k * scrub };
+        const inner: Force = if radius == 0 mm { -scrub } else { roll - k * scrub };
+        const grip = robot.friction * w / 2;
+        const traction_ok = outer <= grip;
+        const lb = robot.wheelbase / robot.track;
+        const motors = motor_lines(robot, outer, speed, 1);
+        const status = worst(if traction_ok { "pass" } else { "fail" }, motors.status);
+        const where = if radius == 0 mm { "on the spot" } else { "on a " + num(mm(radius), 4) + " mm radius" };
+        return verdict(decided(status), "a turn " + where + ": " + status + " (even weight, steady turn, rigid ground)"
+            + "\n  turning against " + num(robot.turning_moment / 1 [N*m], 3) + " N·m of scrub (lateral friction "
+            + num(robot.lateral_friction, 6) + ")"
+            + "\n  outer side pushes " + num(newtons(outer), 3) + " N, inner side " + signed(newtons(inner), 3)
+            + " N; traction allows " + num(newtons(grip), 3) + " N a side"
+            + (if traction_ok { "" } else { "\n  the outer side would spin before the robot turned" })
+            + (if lb > 1.5 { "\n  L/B " + text(lb, digits: 2) + ": a long, narrow footprint (above about 1.5) turns "
+                             + "poorly" } else { "" })
+            + motors.lines);
+    }
+
+    /// Straight ahead: accelerating up a grade to a speed, on the driven wheels' traction.
+    export fn straight_check(robot: GroundRobot, accel: Acceleration, speed: LinearSpeed,
+                             grade: Angle = 0 deg) -> TestResult {
+        const w = robot.mass * g;
+        const need: Force = robot.mass * accel + w * (sin(grade) + robot.rolling * cos(grade));
+        const share = if robot.kind != "ackermann" { 1.0 } else { if robot.drive == "rear" { 1 - robot.front_share }
+            else { if robot.drive == "front" { robot.front_share } else { 1.0 } } };
+        const grip: Force = robot.friction * w * cos(grade) * share;
+        const traction_ok = need <= grip;
+        const motors = motor_lines(robot, need / 2, some(speed), 2);
+        const status = worst(if traction_ok { "pass" } else { "fail" }, motors.status);
+        return verdict(decided(status), "straight ahead at " + num(accel / 1 [m/s^2], 3) + " m/s², up "
+            + num(deg(grade), 3) + " deg, to " + num(speed / 1 [m/s], 3) + " m/s: " + status
+            + " (rigid ground; driven-axle weight as given, no transfer under acceleration)"
+            + "\n  " + num(newtons(need), 3) + " N to push, " + num(newtons(grip), 3) + " N of traction on the driven "
+            + "wheels" + (if traction_ok { "" } else { "\n  the driven wheels would spin" }) + motors.lines);
+    }
+
+    // ------------------------------------------------------------------ soil
+
+    /// Wong, Theory of Ground Vehicles, table 2.3: n, kc (kN/m^(n+1)), kphi (kN/m^(n+2)), c (kPa), phi.
+    export record Soil { name: Text; n: Scalar; kc: Scalar; kphi: Scalar; c: Scalar; phi: Angle; }
+
+    export fn soil_named(name: Text) -> Soil {
+        require(name == "dry_sand" || name == "sandy_loam" || name == "clayey_soil" || name == "snow",
+                "soil is one of: dry_sand, sandy_loam, clayey_soil, snow", code: "GROUND_INVALID");
+        return if name == "dry_sand" { Soil(name: name, n: 1.1, kc: 0.99, kphi: 1528.43, c: 1.04, phi: 28 deg) }
+            else { if name == "sandy_loam" { Soil(name: name, n: 0.7, kc: 5.27, kphi: 1515.04, c: 1.72, phi: 29 deg) }
+            else { if name == "clayey_soil" { Soil(name: name, n: 0.5, kc: 13.19, kphi: 692.15, c: 4.14, phi: 13 deg) }
+            else { Soil(name: name, n: 1.6, kc: 4.37, kphi: 196.72, c: 1.03, phi: 19.7 deg) } } };
+    }
+
+    /// The tracks pressed into the soil with a load: everything in plain SI numbers (Pa, m, N).
+    record Pressed { pressure: Scalar; sinkage: Scalar; resistance: Scalar; thrust: Scalar; }
+
+    fn pressed(robot: GroundRobot, s: Soil, normal: Force) -> Pressed {
+        const b = robot.width / 1 m;
+        const len = robot.wheelbase / 1 m;
+        const pressure = newtons(normal) / (2 * b * len);
+        const k = (s.kc / b + s.kphi) * 1000;
+        const sinkage = (pressure / k) ^ (1 / s.n);
+        return Pressed(pressure: pressure, sinkage: sinkage,
+                       resistance: 2 * b * k * sinkage ^ (s.n + 1) / (s.n + 1),
+                       thrust: 2 * b * len * s.c * 1000 + newtons(normal) * tan(s.phi));
+    }
+
+    /// Drawbar pull left over on a slope (N): the soil presses back with W cos(grade), gravity pulls W sin(grade).
+    fn slope_margin(robot: GroundRobot, s: Soil, grade: Angle) -> Scalar {
+        const w = robot.mass * g;
+        const p = pressed(robot, s, w * cos(grade));
+        return p.thrust - p.resistance - newtons(w) * sin(grade);
+    }
+
+    export record Terrain {
+        soil: Text;
+        pressure: Pressure;      // under the tracks
+        sinkage: Length;
+        resistance: Force;       // to push through the soil
+        thrust: Force;           // the most the soil takes
+        drawbar_pull: Force;     // thrust less resistance, on level ground
+        max_grade: Angle;        // the steepest grade climbable, at most the soil's friction angle
+        report: Text;
+    }
+
+    fn is_tracked(robot: GroundRobot) -> Bool {
+        require(robot.kind == "tracked", "soil models are for tracked robots (give gnd.tracked)",
+                code: "GROUND_INVALID");
+        return true;
+    }
+
+    export fn terrain(robot: GroundRobot, soil: Text) -> Terrain {
+        const ok = is_tracked(robot);
+        const s = soil_named(soil);
+        const w = robot.mass * g;
+        const p = pressed(robot, s, w);
+        const pull = p.thrust - p.resistance;
+        // the steepest grade with pull to spare (bisection: the margin falls with grade)
+        var lo = 0 deg;
+        var hi = 89 deg;
+        if slope_margin(robot, s, lo) <= 0 {
+            hi = 0 deg;
+        } else {
+            for k in 0..60 {
+                const mid = (lo + hi) / 2;
+                if slope_margin(robot, s, mid) > 0 { lo = mid; } else { hi = mid; }
+            }
+        }
+        const traction_grade = if slope_margin(robot, s, 0 deg) <= 0 { 0 deg } else { lo };
+        const steepest = if traction_grade < s.phi { traction_grade } else { s.phi };
+        return Terrain(soil: soil, pressure: p.pressure * 1 Pa, sinkage: p.sinkage * 1 m,
+            resistance: p.resistance * 1 N, thrust: p.thrust * 1 N, drawbar_pull: pull * 1 N, max_grade: steepest,
+            report: "Terrain(" + spaced(soil) + ": " + num(p.pressure / 1000, 3) + " kPa under the tracks, sinks "
+                + num(p.sinkage * 1000, 3) + " mm, " + num(p.resistance, 3) + " N to push through, the soil takes up "
+                + "to " + num(p.thrust, 3) + " N: " + num(pull, 3) + " N of drawbar pull, grades up to "
+                + num(deg(steepest), 3) + " deg"
+                + (if traction_grade > s.phi { " (the soil's friction angle: the tracks alone could take "
+                                               + num(deg(traction_grade), 3) + " deg)" } else { "" })
+                + "; Bekker and Mohr-Coulomb, Wong's soil values)");
+    }
+
+    fn spaced(name: Text) -> Text =
+        if name == "dry_sand" { "dry sand" } else { if name == "sandy_loam" { "sandy loam" }
+        else { if name == "clayey_soil" { "clayey soil" } else { name } } };
+
+    /// Whether the tracks climb `grade` in the soil.
+    export fn terrain_check(robot: GroundRobot, soil: Text, grade: Angle = 0 deg) -> TestResult {
+        const ter = terrain(robot, soil);
+        const s = soil_named(soil);
+        const name = spaced(soil);
+        const margin = slope_margin(robot, s, grade);
+        const ok = margin >= 0;
+        return if grade > s.phi {
+            verdict(false, "a " + num(deg(grade), 3) + " deg slope of " + name + " is steeper than its friction "
+                + "angle (" + num(deg(s.phi), 3) + " deg): the slope itself slides, whatever the tracks do") } else {
+            verdict(ok, (if ok { "climbs" } else { "cannot climb" }) + " " + num(deg(grade), 3) + " deg in " + name
+                + ": " + signed(margin, 3) + " N of pull to spare on the slope; the steepest is "
+                + num(deg(ter.max_grade), 3) + " deg (the soil presses back with W cos(grade); Bekker and Mohr-Coulomb "
+                + "with Wong's soil values)") };
+    }
+}

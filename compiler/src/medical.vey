@@ -1,0 +1,220 @@
+/// std.medical worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_medical.py works it out:
+/// instruments through a port (a remote centre of motion: solved, checked along a move, and planned along a path)
+/// and human limbs from Winter's anthropometric tables, with the exoskeleton assist they need to hold a pose.
+module medical {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const pi = 3.141592653589793;
+    const length_dim = val.dm(1, 0, 0, 0, 0);
+    const mass_dim = val.dm(0, 1, 0, 0, 0);
+    const max_step = 10.0 * (pi / 180.0);
+
+    /// Winter, table 4.1: segment, length / height, mass / body mass, centre of mass / length from the proximal joint.
+    record Seg { name: Text; lf: Scalar; mf: Scalar; cf: Scalar; joint: Text; lo: Scalar; hi: Scalar; }
+
+    fn segments(kind: Text) -> Array<Seg> = if kind == "leg" {
+            [Seg(name: "thigh", lf: 0.245, mf: 0.100, cf: 0.433, joint: "hip", lo: -120.0, hi: 20.0),
+             Seg(name: "shank", lf: 0.246, mf: 0.0465, cf: 0.433, joint: "knee", lo: 0.0, hi: 140.0),
+             Seg(name: "foot", lf: 0.152, mf: 0.0145, cf: 0.50, joint: "ankle", lo: -20.0, hi: 45.0)]
+        } else {
+            [Seg(name: "upper_arm", lf: 0.186, mf: 0.028, cf: 0.436, joint: "shoulder", lo: -180.0, hi: 60.0),
+             Seg(name: "forearm", lf: 0.146, mf: 0.016, cf: 0.430, joint: "elbow", lo: -145.0, hi: 0.0),
+             Seg(name: "hand", lf: 0.108, mf: 0.006, cf: 0.506, joint: "wrist", lo: -80.0, hi: 70.0)]
+        };
+
+    fn len_q(x: Scalar) -> val.Q = val.Q(val.scalar(x), dim: length_dim);
+
+    fn angle_q(x: Scalar) -> val.Q = val.Q(val.scalar(x), kind: "angle");
+
+    fn radians_of(x: Scalar) -> Scalar = x * (pi / 180.0);
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("MEDICAL_INVALID", message);
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    fn mark(ok: Bool) -> Text = if ok { "✓" } else { "✗" };
+
+    fn limb(a: Map<Text, val.Value>) -> mech.Out {
+        const h = val.q_of(mech.arg(a, "height")).n;
+        const m = val.q_of(mech.arg(a, "mass")).n;
+        const kind = mech.text_arg(a, "kind", "leg");
+        const segs = segments(kind);
+        var joints: Array<val.Joint> = [];
+        var prev = 0.0;
+        for s in segs {
+            const length = s.lf * h;
+            const com = if s.name == "foot" { [len_q(s.cf * length), len_q(0.0), len_q(0.0)] } else { [len_q(0.0), len_q(0.0), len_q(-s.cf * length)] };
+            joints = joints + [val.Joint(name: s.joint, kind: "revolute", axis: "y", offset: [len_q(0.0), len_q(0.0), len_q(-prev)],
+                lower: angle_q(radians_of(s.lo)), upper: angle_q(radians_of(s.hi)), mass: val.Q(val.scalar(s.mf * m), dim: mass_dim), com: com,
+                radius: 0.0, motor: [], gear: [], inertia: [], zero: 0.0)];
+            prev = if s.name != "foot" { length } else { 0.0 };
+        }
+        const last = segs[2];
+        const tool = if kind == "leg" { [len_q(last.lf * h), len_q(0.0), len_q(0.0)] } else { [len_q(0.0), len_q(0.0), len_q(-last.lf * h)] };
+        return if h <= 0.0 || m <= 0.0 { mech.fail("MEDICAL_INVALID", "height and mass must be positive") }
+            else { mech.gave(val.Value.robot(r: val.Robot(base: mech.frame_q(mech.arg(a, "base")), base_name: mech.frame_name(mech.arg(a, "base")),
+                joints: joints, tool: tool, tool_axis: if kind == "leg" { "x" } else { "z" }, base_radius: 0.0))) };
+    }
+
+    fn assist_check(robot: val.Robot, a: Map<Text, val.Value>) -> mech.Out {
+        const q = mech.qs_arg(a, "q");
+        const lim = mech.limits(robot, q);
+        const payload = [val.q_of(mech.arg(a, "payload")) for k in 0..1 if mech.given(a, "payload")];
+        const need = if lim.code == "" { [abs(t.n) for t in mech.gravity_torques(robot, q, payload)] } else { [] };
+        const share = val.q_of(mech.arg(a, "share")).n;
+        const ratio = val.q_of(mech.arg(a, "ratio")).n;
+        const eff = mech.q_arg(a, "efficiency", val.scalar(0.8)).n;
+        const motors = mech.motor_of(mech.arg(a, "motor"));
+        const cont = if len(motors) > 0 { motors[0].continuous.n } else { 0.0 };
+        const ms = mech.movable(robot);
+        var lines: Array<Text> = [];
+        var ok = true;
+        for k in 0..min(len(ms), len(need)) {
+            const tau = need[k];
+            const motor_t = share * tau / (ratio * eff);
+            const good = motor_t <= cont;
+            ok = ok && good;
+            lines = lines + [mark(good) + " " + ms[k].name + ": the limb needs " + val.g_sig(tau, 3) + " N·m; the exoskeleton gives "
+                + val.g_sig(share * tau, 3) + " N·m, its motor " + val.g_sig(motor_t, 3) + " of " + val.g_sig(cont, 3) + " N·m"];
+        }
+        const st = if ok { "pass" } else { "fail" };
+        return if lim.code != "" { lim }
+            else if !(0.0 < share && share <= 1.0) || ratio <= 0.0 { invalid("share is between 0 and 1, and the ratio positive") }
+            else { verdict(st, "assisting " + val.fixed_text(share * 100.0, 0) + "% of the holding torque: " + st
+                + " (static, Winter's segment values; the person's own muscles do the rest)" + join(["\n  " + x for x in lines], "")) };
+    }
+
+    fn xyz(v: val.Value) -> Array<Scalar> = [c.n for c in val.vec_of(v)];
+
+    fn norm(d: Array<Scalar>) -> Scalar = sqrt(0.0 + d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+
+    fn angles(q: Array<Scalar>) -> val.Value = val.Value.seq(items: [val.number(angle_q(x)) for x in q]);
+
+    fn through_port(robot: val.Robot, a: Map<Text, val.Value>, port: Array<Scalar>) -> mech.Out {
+        const tip = xyz(mech.arg(a, "tip"));
+        const d = mech.minus3(tip, port);
+        const n = norm(d);
+        const seed = if mech.given(a, "seed") { [x.n for x in mech.qs_arg(a, "seed")] } else { [] };
+        const s = if n < 1e-9 { mech.Solved(q: [], code: "", message: "") } else { mech.solve(robot, seed, mech.Goal(target: tip, axis: [x / n for x in d], aim: [], orient: [])) };
+        return if n < 1e-9 { invalid("the tip is at the port: the shaft's direction is undefined") }
+            else if s.code != "" { mech.fail(s.code, s.message + mech.ik_said(s.code)) }
+            else { mech.gave(angles(s.q)) };
+    }
+
+    record Goal { tip: Array<Scalar>; axis: Array<Scalar>; }
+
+    fn biggest_change(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var m = 0.0;
+        for k in 0..len(a) { m = max(m, abs(a[k] - b[k])); }
+        return m;
+    }
+
+    fn goal_of(g: Goal) -> mech.Goal = mech.Goal(target: g.tip, axis: g.axis, aim: [], orient: []);
+
+    fn port_path(robot: val.Robot, a: Map<Text, val.Value>, port: Array<Scalar>) -> mech.Out {
+        const tips = [xyz(t) for t in val.items_of(mech.arg(a, "tips"))];
+        const step = mech.q_arg(a, "step", val.scalar(0.002)).n;
+        var goals: Array<Goal> = [];
+        var through = false;
+        for k in 0..max(0, len(tips) - 1) {
+            const p0 = tips[k];
+            const p1 = tips[k + 1];
+            const n = max(1, ceil(mech.distance_n(p0, p1) / step));
+            for i in (if k == 0 { 0 } else { 1 })..n + 1 {
+                const tip = [p0[c] + (p1[c] - p0[c]) * i / n for c in 0..3];
+                const d = mech.minus3(tip, port);
+                const nd = norm(d);
+                if nd < 1e-9 { through = true; }
+                goals = goals + [Goal(tip: tip, axis: if nd < 1e-9 { d } else { [x / nd for x in d] })];
+            }
+        }
+        return if len(tips) < 2 { invalid("a path needs at least two tips") }
+            else if through { invalid("the path passes through the port itself") }
+            else { planned(robot, a, goals) };
+    }
+
+    fn planned(robot: val.Robot, a: Map<Text, val.Value>, goals: Array<Goal>) -> mech.Out {
+        const ms = mech.movable(robot);
+        const lo = [j.lower.n for j in ms];
+        const hi = [j.upper.n for j in ms];
+        const seeds = (if mech.given(a, "seed") { [[x.n for x in mech.qs_arg(a, "seed")]] } else { [] })
+            + [[lo[k] + f * (hi[k] - lo[k]) for k in 0..len(ms)] for f in [0.5, 0.25, 0.75, 0.1, 0.9, 0.4, 0.6]];
+        var starts: Array<Array<Scalar>> = [];
+        for s in seeds {
+            const t = mech.solve_from(robot, s, goal_of(goals[0]));
+            if t.miss.pos < mech.ik_tolerance && t.miss.ang < mech.axis_tolerance && all([biggest_change(t.q, o) > 1e-3 for o in starts]) {
+                starts = starts + [t.q];
+            }
+        }
+        const fallback = if len(starts) == 0 { mech.solve(robot, [], goal_of(goals[0])) } else { mech.Solved(q: [], code: "", message: "") };
+        if len(starts) == 0 && fallback.code == "" { starts = [fallback.q]; }
+        var worst = "";
+        var found: Array<Array<Array<Scalar>>> = [];
+        for q in starts {
+            if len(found) == 0 {
+                var path = [q];
+                var ok = true;
+                for g in 1..len(goals) {
+                    if ok {
+                        const prev = path[len(path) - 1];
+                        const t = mech.solve_from(robot, prev, goal_of(goals[g]));
+                        const jump = biggest_change(t.q, prev);
+                        if t.miss.pos >= mech.ik_tolerance || t.miss.ang >= mech.axis_tolerance || jump > max_step {
+                            if worst == "" {
+                                worst = "pose " + text(g + 1) + " of " + text(len(goals)) + " cannot be reached from pose " + text(g)
+                                    + " without a jump in the joints (a joint limit, or a flip of the wrist)";
+                            }
+                            ok = false;
+                        } else { path = path + [t.q]; }
+                    }
+                }
+                if ok { found = [path]; }
+            }
+        }
+        return if fallback.code != "" { mech.fail(fallback.code, fallback.message + mech.ik_said(fallback.code)) }
+            else if len(found) > 0 { mech.gave(val.Value.seq(items: [angles(p) for p in found[0]])) }
+            else { invalid("no continuous path through the port: " + worst + ", from each of " + text(len(starts)) + " starting pose(s)" + mech.help_mark + "move the port or the tips, or start from another pose with seed:") };
+    }
+
+    fn shaft_miss(robot: val.Robot, q: Array<Scalar>, port: Array<Scalar>) -> Scalar {
+        const p = mech.pose(robot, q);
+        const d = mech.minus3(port, p.tip);
+        const along = 0.0 + d[0] * p.axis[0] + d[1] * p.axis[1] + d[2] * p.axis[2];
+        return norm([d[k] - along * p.axis[k] for k in 0..3]);
+    }
+
+    fn port_check(robot: val.Robot, a: Map<Text, val.Value>, port: Array<Scalar>) -> mech.Out {
+        const poses = [[val.q_of(x).n for x in val.items_of(p)] for p in val.items_of(mech.arg(a, "poses"))];
+        var worst = 0.0;
+        var where_ = "";
+        var checked = 0;
+        for k in 0..len(poses) {
+            const steps = if k + 1 < len(poses) { max(1, ceil(biggest_change(poses[k], poses[k + 1]) / radians_of(1.0))) } else { 1 };
+            for i in 0..steps {
+                const q = if k + 1 < len(poses) { [poses[k][c] + (poses[k + 1][c] - poses[k][c]) * i / steps for c in 0..len(poses[k])] } else { poses[k] };
+                const miss = shaft_miss(robot, q, port);
+                checked = checked + 1;
+                if miss > worst {
+                    worst = miss;
+                    where_ = if i == 0 { "pose " + text(k + 1) } else { text(i) + "/" + text(steps) + " of the way from pose " + text(k + 1) + " to " + text(k + 2) };
+                }
+            }
+        }
+        const tol = val.q_of(mech.arg(a, "tolerance")).n;
+        const ok = worst <= tol;
+        return if len(poses) == 0 { invalid("poses is a list of joint vectors, at least one") }
+            else { verdict(if ok { "pass" } else { "fail" }, "the shaft passes at most " + val.g_sig(worst * 1000.0, 3) + " mm from the port (" + where_ + "), "
+                + (if ok { "within" } else { "beyond" }) + " " + val.g_sig(tol * 1000.0, 3) + " mm (" + text(checked)
+                + " configurations; a straight joint-space move between poses does not keep a port by itself: plan through it)") };
+    }
+
+    /// One operation of std.medical, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "limb" { limb(a) }
+        else if op == "assist_check" { assist_check(mech.robot_of(mech.arg(a, "limb")), a) }
+        else if op == "through_port" { through_port(mech.robot_of(mech.arg(a, "robot")), a, xyz(mech.arg(a, "port"))) }
+        else if op == "port_path" { port_path(mech.robot_of(mech.arg(a, "robot")), a, xyz(mech.arg(a, "port"))) }
+        else { port_check(mech.robot_of(mech.arg(a, "robot")), a, xyz(mech.arg(a, "port"))) };
+}

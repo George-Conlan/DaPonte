@@ -1,0 +1,21 @@
+module bair {
+export @electrical module power {
+    import std.electrical as elec;
+    export const pack = elec.battery(name: "4S 1500", voltage: 14.8 V, capacity: 1500 [mA*h], max_current: 100 A);
+    export const big = elec.battery(name: "6S 5000", voltage: 22.2 V, capacity: 5000 [mA*h], max_current: 150 A, usable: 0.7);
+    export const buck = elec.converter(name: "5V BEC", input_min: 7 V, input_max: 26 V, output: 5 V, max_current: 3 A, efficiency: 0.9);
+}
+export module drone {
+    import std.aerial as air;
+    const prop = air.rotor(diameter: 127 mm, ct: 0.11, cp: 0.045, max_speed: 18000 rpm);
+    export const quad = air.multirotor(name: "5-inch quad", mass: 550 g, layout: "quad_x", arm: 110 mm,
+                                       rotor: prop, battery: power.buck);
+    export const ok = air.check(quad);
+    export const minutes = quad.hover_time;
+    export const lifter = air.multirotor(name: "lifter", mass: 4.5 kg, layout: "hex", arm: 400 mm,
+        rotor: air.rotor(diameter: 381 mm, ct: 0.12, cp: 0.05, max_speed: 8000 rpm), battery: power.big, efficiency: 0.7);
+    export const motor = air.motor(kv: 2400 [rpm/V], resistance: 0.05 ohm, no_load: 1.2 A, max_current: 35 A);
+    export const power_ok = air.power_check(quad, motor: motor, esc: air.esc(max_current: 40 A), voltage: 14.8 V);
+    export const lifter_check = air.check(lifter);
+}
+}

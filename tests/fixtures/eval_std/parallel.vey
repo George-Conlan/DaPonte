@@ -1,0 +1,30 @@
+@mechanics module p {
+    import std.mechanics as mech;
+    import std.parallel as par;
+
+    const servo = mech.motor(continuous: 0.5 [N*m], peak: 1.2 [N*m]);
+    export const picker = par.delta(base: 100 mm, effector: 30 mm, upper: 120 mm, lower: 280 mm,
+                                    limits: [-40 deg, 90 deg], motor: servo);
+    export const q = par.delta_ik(picker, at: [20 mm, -10 mm, -250 mm]);
+    export const p = par.delta_fk(picker, q);
+    export const reach = par.delta_workspace(picker, radius: 100 mm, top: -200 mm, bottom: -300 mm);
+    export const far = par.delta_workspace(picker, radius: 300 mm, top: -100 mm, bottom: -380 mm, samples: 8);
+    export const hold = par.delta_torques(picker, at: [0 mm, 0 mm, -250 mm], payload: 0.5 kg);
+    export const holds = par.delta_check(picker, at: [10 mm, 20 mm, -250 mm], payload: 0.5 kg);
+    export const holds_peak = par.delta_check(picker, at: [10 mm, 20 mm, -250 mm], payload: 3 kg, duty: "peak");
+    export const report = picker.report;
+
+    export const rig = par.stewart(base: 150 mm, platform: 100 mm, base_gap: 20 deg, platform_gap: 20 deg,
+                                   legs: [200 mm, 300 mm], joint_max: 40 deg);
+    export const legs = par.stewart_ik(rig, at: [0 mm, 0 mm, 250 mm], roll: 5 deg);
+    export const lens = legs.lengths;
+    export const fine = legs.reachable;
+    export const pose = par.stewart_fk(rig, lengths: legs.lengths);
+    export const yaw = pose.yaw;
+    export const box = par.stewart_workspace(rig, at: [0 mm, 0 mm, 250 mm], travel: [20 mm, 20 mm, 20 mm], tilt: 5 deg);
+    export const big = par.stewart_workspace(rig, at: [0 mm, 0 mm, 250 mm], travel: [80 mm, 20 mm, 20 mm]);
+    export const forces = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: [0 N, 0 N, -50 N]);
+    export const twist = par.stewart_forces(rig, at: [10 mm, 0 mm, 240 mm], load: [5 N, 0 N, -50 N], moment: [0 [N*m], 1 [N*m], 0 [N*m]], pitch: 3 deg);
+    export const loose = par.stewart(base: 150 mm, platform: 100 mm, base_gap: 20 deg, platform_gap: 20 deg, legs: [200 mm, 300 mm]);
+    export const far_legs = par.stewart_ik(loose, at: [0 mm, 0 mm, 400 mm]);
+}

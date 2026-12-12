@@ -1,0 +1,38 @@
+module robot {
+clock board;
+export @sensor module imu {
+    import std.sensor as sensor;
+    export const pitch = sensor.define(name: "wrist IMU pitch", range: [-90 deg, 90 deg], clock: board,
+                                       rate: 100 Hz, latency: 4 ms, sigma: 0.2 deg, calibration: "imu-cal-3");
+    export const plain = sensor.define(name: "gap", range: [0 mm, 50 mm], clock: board, rate: 10 Hz, calibration: "none");
+    export const rec = sensor.recording(pitch, file: "imu.csv", column: "pitch_rad");
+    export const good = sensor.recording(plain, file: "good.csv", column: "x");
+    export const one = sensor.recording(plain, file: "one.csv", column: "x");
+    export const m1 = sensor.at(rec, timestamp(0.255 s, clock: board), max_age: 20 ms);
+    export const m2 = sensor.at(rec, timestamp(0.252 s, clock: board), max_age: 20 ms);
+    export const m3 = sensor.at(rec, timestamp(0.47 s, clock: board), max_age: 20 ms);
+    export const m4 = sensor.at(rec, timestamp(0.002 s, clock: board), max_age: 20 ms);
+    export const m5 = sensor.at(rec, timestamp(0.705 s, clock: board), max_age: 20 ms);
+    export const m6 = sensor.at(rec, timestamp(0.805 s, clock: board), max_age: 20 ms);
+    export const m7 = sensor.at(good, timestamp(0.55 s, clock: board), max_age: 100 ms);
+    export const h1 = sensor.health(rec);
+    export const h2 = sensor.health(good);
+    export const h3 = sensor.health(one);
+}
+export @test module show {
+    export const a = imu.pitch;
+    export const b = imu.plain;
+    export const c = imu.rec;
+    export const d = imu.good;
+    export const e = imu.m1;
+    export const f = imu.m2;
+    export const g = imu.m3;
+    export const h = imu.m4;
+    export const i = imu.m5;
+    export const j = imu.m6;
+    export const k = imu.m7;
+    export const l = imu.h1;
+    export const m = imu.h2;
+    export const n = imu.h3;
+}
+}

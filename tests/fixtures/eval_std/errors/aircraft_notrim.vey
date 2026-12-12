@@ -1,0 +1,6 @@
+module t {
+    import std.aircraft as ac;
+    const w = ac.surface(name: "w", airfoil: ac.naca("0012"), span: 4 m, root_chord: 1 m, tip_chord: 1 m, at: [0 m, 0 m, 0 m], panels: 4, chordwise: 1);
+    const p = ac.aircraft(name: "p", surfaces: [w], mass: 10 kg, cg: [0 m, 0 m, 0 m]);
+    export const t = ac.trim(p, speed: 30 [m/s]);
+}

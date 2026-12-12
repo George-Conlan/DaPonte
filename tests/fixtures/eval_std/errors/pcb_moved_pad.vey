@@ -1,0 +1,7 @@
+// A device binding to an MCU pad that does not carry the port's net is refused: firmware pins are never moved.
+module pcbm { export @electrical module board {
+    import std.pcb as pcb;
+    const ctrl = pcb.load_snapshot(file: "pcb/snapshot/snapshot.json");
+    const view = pcb.electrical_view(ctrl, ports: [pcb.port("uart_tx", component: "J1", pads: ["2"])], revision: "map-1");
+    export const b = pcb.binding(view, port: "uart_tx", mcu: "U2", pad: "8", signal: "GPIO17");
+} }

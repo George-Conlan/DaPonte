@@ -1,0 +1,1343 @@
+/// The device back end, written in Veyra (roadmap item 178l, its device half): the typed IR of a checked source's
+/// functions and constants, and the C++ header `veyra compile` writes from it (no heap, no STL), byte for byte as
+/// src/veyra/ir.py and src/veyra/cpp.py write it.
+///
+/// Lowering. Each function and constant of the source is lowered to the IR, or left on the host with the reason
+/// it cannot run on a board (a CAD part, a domain operation, text joined, ...). Python's lowering stops at the
+/// first such reason by raising; here a reason, once found, is kept in the lowering state (`Low.fail`) and every
+/// step after it does nothing, so the same work is done and the same things are recorded before it, then the
+/// declaration is left out with that reason. A constant device code refers to is lowered where it is first
+/// referred to; a function is recorded once its body is lowered, after the functions it calls.
+///
+/// A constant device code needs whose value only the host can work out (a design's gain) takes the value the
+/// evaluator gives it, as Python's lowering asks its evaluator: the lowering names it in `wanted`, and is done again
+/// with the value in `host` (the evaluator is not imported here; the caller works the values out, lower_hosted).
+module device {
+    import self.syntax as ast;
+    import self.types as types;
+    import self.units as units;
+    import self.checker as checker;
+    import self.json as json;
+    import self.values as val;
+
+    // ---------------------------------------------------------------- the IR
+
+    export enum Ir {
+        lit_num(t: types.Type, x: Scalar),
+        lit_int(t: types.Type, n: Int),
+        lit_bool(b: Bool),
+        lit_msg(n: Int),
+        local(t: types.Type, name: Text),
+        global(t: types.Type, q: Text),
+        call(t: types.Type, q: Text, args: Array<Ir>, targs: Array<types.Type>),  // targs: a generic function's type arguments
+        builtin(t: types.Type, name: Text, args: Array<Ir>),
+        binop(t: types.Type, op: Text, left: Ir, right: Ir),
+        unop(t: types.Type, op: Text, operand: Ir),
+        cond(t: types.Type, c: Ir, then: Ir, otherwise: Ir),
+        make_record(t: types.Type, names: Array<Text>, values: Array<Ir>),
+        get_field(t: types.Type, obj: Ir, field: Text),
+        make_array(t: types.Type, items: Array<Ir>),
+        get_index(t: types.Type, obj: Ir, index: Ir),
+        variant(t: types.Type, name: Text),
+        make_option(t: types.Type, values: Array<Ir>),  // none: no value
+        make_result(t: types.Type, ok: Bool, value: Ir),
+        match_expr(t: types.Type, subject: Ir, kinds: Array<Text>, binds: Array<Text>, variants: Array<Text>, bodies: Array<Ir>),
+        nothing,  // what a step gives after the lowering has failed
+    }
+
+    export enum St {
+        define(name: Text, t: types.Type, value: Ir, mutable: Bool),
+        assign(name: Text, value: Ir),
+        range_loop(var_name: Text, low: Ir, high: Ir, body: Array<St>),
+        each_loop(var_name: Text, t: types.Type, items: Ir, body: Array<St>),
+        branch(cond: Ir, then: Array<St>, otherwise: Array<St>, has_else: Bool),
+    }
+
+    /// The lowering's state: the checked source, what has been lowered (in the order met), the messages (each
+    /// text the device names, numbered from 1), and the reason the declaration being lowered cannot run on a
+    /// board ("" while it can).
+    export record Low {
+        ck: checker.Ck;
+        records: Array<Text>; record_types: Map<Text, Array<types.FieldType>>; reserved: Map<Text, Bool>;
+        enums: Array<Text>;
+        consts: Array<Text>; const_types: Map<Text, types.Type>; const_values: Map<Text, Ir>; const_pending: Map<Text, Bool>;
+        checking: Bool;  // only whether a tick could run (veyra check): a value only the host works out counts as known
+        funcs: Array<Text>; fn_bodies: Map<Text, Array<St>>; fn_results: Map<Text, Ir>;
+        fn_params: Map<Text, Array<types.FieldType>>; fn_rets: Map<Text, types.Type>;
+        skipped: Array<Text>; skip_reasons: Map<Text, Text>; skip_spans: Map<Text, ast.Span>;
+        messages: Array<Text>;
+        locals: Map<Text, Bool>; local_ir: Map<Text, types.Type>;
+        fail: Text; fail_span: ast.Span;
+        refused: Array<Text>;  // what this back end cannot compile yet, by name: the source is left to the Python one
+        only: Text;  // the one @control module whose controller struct is written ("" for every one of the source's own)
+        host: Map<Text, val.Value>;  // values the evaluator gave constants only the host works out (empty: it failed)
+        wanted: Array<Text>;  // constants only the host works out whose values are not in `host` yet
+    }
+
+    /// An expression lowered, and the state after it.
+    record LE { ir: Ir; low: Low; }
+    record LS { sts: Array<St>; low: Low; }
+    record LT { t: types.Type; low: Low; }
+
+    const nowhere = ast.Span(start: 0, end: 0);
+
+    fn failed(l: Low) -> Bool = l.fail != "";
+
+    fn unsupported(l: Low, why: Text, span: ast.Span) -> Low = if failed(l) { l } else { Low(l, fail: why, fail_span: span) };
+
+    fn le_fail(l: Low, why: Text, span: ast.Span) -> LE = LE(ir: Ir.nothing, low: unsupported(l, why, span));
+
+    fn key(s: ast.Span) -> Text = text(s.start) + ":" + text(s.end);
+
+    export fn sym(ck: checker.Ck, q: Text) -> checker.Sym = match get(ck.symbols, q) {
+        some(s) => s,
+        none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: ast.Decl.frame(span: nowhere, name: "", name_span: nowhere, exported: false, kind: "", doc: none)),
+    };
+
+    // ---------------------------------------------------------------- types
+
+    /// Whether a type has a part not known yet (a bare none, ok(x) or err(e)): it takes the type of where it goes.
+    fn partial(t: types.Type) -> Bool = match t {
+        types.Type.option(elem, known) => !known || partial(elem),
+        types.Type.result(ok: o, ok_known, err: e, err_known) => !ok_known || !err_known || partial(o) || partial(e),
+        types.Type.array(elem, known) => !known || partial(elem),
+        _ => false,
+    };
+
+    export fn variants_of(ck: checker.Ck, q: Text) -> Array<ast.Variant> = match sym(ck, q).decl { ast.Decl.enumeration(variants) => variants, _ => [] };
+
+    fn has_data(ck: checker.Ck, q: Text) -> Bool = any([len(v.fields) > 0 for v in variants_of(ck, q)]);
+
+    /// A checked type as the device's: a text is a message number; what only the host has is refused, by name.
+    fn irtype(l0: Low, t: types.Type, span: ast.Span) -> LT {
+        const l = l0;
+        return if failed(l) { LT(t: t, low: l) } else { match t {
+            types.Type.option(elem, known) => if !known { LT(t: t, low: unsupported(l, "the type of this `none` is not known here; declare it, e.g. const x: Option<Length> = none;", span)) }
+                else { inner_type(irtype(l, elem, span), t) },
+            types.Type.result(ok: o, ok_known, err: e, err_known) => if !ok_known || !err_known {
+                    LT(t: t, low: unsupported(l, "the full type of this ok(...)/err(...) is not known here; declare it, e.g. const r: Result<Length, Fault> = ok(1 mm);", span)) }
+                else { both_types(irtype(irtype(l, o, span).low, e, span), t) },
+            types.Type.quantity => LT(t: t, low: l),
+            types.Type.boolean => LT(t: t, low: l),
+            types.Type.text => LT(t: t, low: l),
+            types.Type.array(elem) => inner_type(irtype(l, elem, span), t),
+            types.Type.rec(qualified, fields, targs) => record_type(l, qualified, span, t),
+            types.Type.enumeration(qualified, name) => if has_data(l.ck, qualified) {
+                    LT(t: t, low: unsupported(l, "enum " + name + " carries data, which exists only on the host (a board has no heap); device code uses an enum without data", span)) }
+                else { LT(t: t, low: if any([x == qualified for x in l.enums]) { l } else { Low(l, enums: l.enums + [qualified]) }) },
+            types.Type.param => LT(t: t, low: l),
+            _ => LT(t: t, low: unsupported(l, types.name(t) + " values exist only on the host and cannot be used in device code", span)),
+        } };
+    }
+
+    fn inner_type(inner: LT, t: types.Type) -> LT = LT(t: t, low: inner.low);
+
+    fn both_types(inner: LT, t: types.Type) -> LT = LT(t: t, low: inner.low);
+
+    /// A record's type: recorded the first time it is met (reserved first, so a field of its own type does not
+    /// recurse), its fields' types each checked for the device.
+    fn record_type(l0: Low, q: Text, span: ast.Span, t: types.Type) -> LT {
+        var l = l0;
+        if !has(l.reserved, q) {
+            l = Low(l, reserved: put(l.reserved, q, true), records: l.records + [q]);
+            const fields = match get(l.ck.records, q) { some(fs) => fs, none => [] };
+            for f in fields { l = irtype(l, f.t, span).low; }
+            // a record whose fields stay on the host is not kept: each use of it says why, where it is used
+            l = if failed(l) { Low(l, reserved: remove(l.reserved, q), records: [r for r in l.records if r != q]) }
+                else { Low(l, record_types: put(l.record_types, q, fields)) };
+        }
+        return LT(t: t, low: l);
+    }
+
+    /// An expression's type: what the checker gave it, or `want` where its own is not known all the way in.
+    fn type_of(l: Low, e: ast.Expr, want: Option<types.Type>) -> LT {
+        // a value with no place in the source (a captured local passed to a function declared inside another) has
+        // the type of the parameter it fills
+        const placed = match get(l.ck.node_types, key(ast.span_of(e))) { some(x) => x, none => types.Type.error };
+        const t = if ast.span_of(e).start < 0 { match want { some(w) => w, none => placed } } else { placed };
+        return match want {
+            some(w) => if partial(t) { LT(t: w, low: l) } else { irtype(l, t, ast.span_of(e)) },
+            none => irtype(l, t, ast.span_of(e)),
+        };
+    }
+
+    // ---------------------------------------------------------------- declarations
+
+    /// The source's own functions and constants lowered, in the order the checker met them.
+    export fn lower(ck: checker.Ck) -> Low = lower_hosted(ck, no_host);
+
+    const no_host: Map<Text, val.Value> = [:];
+
+    /// The source lowered with the values the evaluator gave constants only the host works out.
+    export fn lower_hosted(ck: checker.Ck, host: Map<Text, val.Value>) -> Low {
+        var l = Low(ck: ck, records: [], record_types: [:], reserved: [:], enums: [], consts: [], const_types: [:], const_values: [:], const_pending: [:], checking: false,
+                    funcs: [], fn_bodies: [:], fn_results: [:], fn_params: [:], fn_rets: [:], skipped: [], skip_reasons: [:], skip_spans: [:],
+                    messages: [], locals: [:], local_ir: [:], fail: "", fail_span: nowhere, refused: [], only: "", host: host, wanted: []);
+        for q in ck.order {
+            const s = sym(ck, q);
+            if (s.kind == "fn" || s.kind == "const") && own(ck, s) {
+                l = declaration(l, s);
+            }
+        }
+        return l;
+    }
+
+    /// A firmware target's functions and constants: those declared in the module `scope` and its submodules, in
+    /// the order the checker met them (targets.module_symbols).
+    export fn lower_module(ck: checker.Ck, scope: Text) -> Low = lower_module_hosted(ck, scope, no_host);
+
+    export fn lower_module_hosted(ck: checker.Ck, scope: Text, host: Map<Text, val.Value>) -> Low {
+        var l = Low(ck: ck, records: [], record_types: [:], reserved: [:], enums: [], consts: [], const_types: [:], const_values: [:], const_pending: [:], checking: false,
+                    funcs: [], fn_bodies: [:], fn_results: [:], fn_params: [:], fn_rets: [:], skipped: [], skip_reasons: [:], skip_spans: [:],
+                    messages: [], locals: [:], local_ir: [:], fail: "", fail_span: nowhere, refused: [], only: "", host: host, wanted: []);
+        for q in ck.order {
+            const s = sym(ck, q);
+            if (s.kind == "fn" || s.kind == "const") && (s.scope == scope || starts_with(s.scope, scope + ".")) {
+                l = declaration(l, s);
+            }
+        }
+        return l;
+    }
+
+    /// What a board runs of one @control module (its scope): the tick, the on_stale response and every function
+    /// they reach, then the constants those use and the initial state, as firmware.py lowers them (each one's
+    /// dependencies in order of their names, so the header is the same from run to run).
+    export fn lower_controller(ck: checker.Ck, scope: Text) -> Low {
+        const tick = checker.member_q(ck, scope, "tick");
+        const stale = checker.member_q(ck, scope, "on_stale");
+        const roots = [tick] + (if stale != "" { [stale] } else { [] });
+        const reach = walk(ck, roots, []);
+        var consts: Array<Text> = [];
+        for s in reach { consts = consts + [d for d in sorted_deps(ck, s) if sym(ck, d).kind == "const"]; }
+        var l = Low(ck: ck, records: [], record_types: [:], reserved: [:], enums: [], consts: [], const_types: [:], const_values: [:], const_pending: [:], checking: false,
+                    funcs: [], fn_bodies: [:], fn_results: [:], fn_params: [:], fn_rets: [:], skipped: [], skip_reasons: [:], skip_spans: [:],
+                    messages: [], locals: [:], local_ir: [:], fail: "", fail_span: nowhere, refused: [], only: scope, host: [:], wanted: []);
+        for q in reach + consts + [checker.member_q(ck, scope, "initial")] { l = declaration(l, sym(ck, q)); }
+        return l;
+    }
+
+    /// The checked source with what each clean controller's tick cannot run on a device (CONTROL_NOT_COMPILABLE),
+    /// each placed among the diagnostics where the checker reached the controller, as the Python checker reports it.
+    export fn with_device_faults(ck: checker.Ck) -> checker.Ck {
+        var out: Array<checker.Diag> = [];
+        var k = 0;
+        for m in ck.control_marks {
+            out = out + [ck.diags[i] for i in k..m.at];
+            k = m.at;
+            out = out + controller_faults(ck, m);
+        }
+        return if len(ck.control_marks) == 0 { ck } else { checker.Ck(ck, diags: out + [ck.diags[i] for i in k..len(ck.diags)]) };
+    }
+
+    /// One controller's tick and what it reaches, lowered: each function left on the host, last reached first, and
+    /// each cause once (the same cause shows in every caller).
+    fn controller_faults(ck: checker.Ck, m: checker.ControlMark) -> Array<checker.Diag> {
+        var l = Low(ck: ck, records: [], record_types: [:], reserved: [:], enums: [], consts: [], const_types: [:], const_values: [:], const_pending: [:], checking: true,
+                    funcs: [], fn_bodies: [:], fn_results: [:], fn_params: [:], fn_rets: [:], skipped: [], skip_reasons: [:], skip_spans: [:],
+                    messages: [], locals: [:], local_ir: [:], fail: "", fail_span: nowhere, refused: [], only: "", host: [:], wanted: []);
+        for q in m.reach + m.consts { l = declaration(l, sym(ck, q)); }
+        var seen: Array<Text> = [];
+        var out: Array<checker.Diag> = [];
+        for i in 0..len(m.reach) {
+            const s = m.reach[len(m.reach) - 1 - i];
+            if has(l.skip_reasons, s) {
+                const reason = reason_of(l, s);
+                const at = span_of(l, s);
+                const key = text(at.start) + ":" + reason;
+                if !any([x == key for x in seen]) {
+                    seen = seen + [key];
+                    out = out + [checker.Diag(code: "CONTROL_NOT_COMPILABLE", start: at.start, end: at.end,
+                                              message: sym(ck, s).name + " cannot run on a device: " + reason, help: "",
+                                              notes: ["reached from " + m.name + ".tick"], related: [])];
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Functions reached from a stack of them, depth first from its top, as firmware.py walks them.
+    fn walk(ck: checker.Ck, stack: Array<Text>, reach: Array<Text>) -> Array<Text> {
+        const s = if len(stack) > 0 { stack[len(stack) - 1] } else { "" };
+        const rest = [stack[k] for k in 0..len(stack) - 1];
+        return if len(stack) == 0 { reach }
+            else if any([r == s for r in reach]) { walk(ck, rest, reach) }
+            else { walk(ck, rest + [d for d in sorted_deps(ck, s) if sym(ck, d).kind == "fn"], reach + [s]) };
+    }
+
+    fn sorted_deps(ck: checker.Ck, q: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in match get(ck.deps, q) { some(m) => keys(m), none => [] } {
+            out = [y for y in out if !text_before(x, y)] + [x] + [y for y in out if text_before(x, y)];
+        }
+        return out;
+    }
+
+    /// Whether text a sorts before b, character code by character code.
+    fn text_before(a: Text, b: Text) -> Bool {
+        var decided = false;
+        var less = false;
+        for k in 0..min(len(a), len(b)) {
+            if !decided && a[k] != b[k] {
+                decided = true;
+                less = code(a[k]) < code(b[k]);
+            }
+        }
+        return if decided { less } else { len(a) < len(b) };
+    }
+
+    /// Whether a declaration is the source's own (not of a file it imports).
+    fn own(ck: checker.Ck, s: checker.Sym) -> Bool = decl_span(s.decl).start <= ck.entry_size;
+
+    fn decl_span(d: ast.Decl) -> ast.Span = match d {
+        ast.Decl.module_decl(span) => span, ast.Decl.imported(span) => span, ast.Decl.constant(span) => span,
+        ast.Decl.function(span) => span, ast.Decl.record_decl(span) => span, ast.Decl.enumeration(span) => span, ast.Decl.frame(span) => span,
+    };
+
+    fn declaration(l0: Low, s: checker.Sym) -> Low {
+        const tried = match s.decl {
+            ast.Decl.function(body) => match body { ast.Body.nobody => l0, _ => function(l0, s.qualified) },
+            ast.Decl.constant(span, value) => if any([x == s.qualified for x in l0.consts]) { l0 } else { top_const(l0, s.qualified, span, value) },
+            _ => l0,
+        };
+        return if failed(tried) {
+            Low(tried, skipped: if has(tried.skip_reasons, s.qualified) { tried.skipped } else { tried.skipped + [s.qualified] },
+                skip_reasons: put(tried.skip_reasons, s.qualified, tried.fail), skip_spans: put(tried.skip_spans, s.qualified, tried.fail_span),
+                fail: "", fail_span: nowhere) }
+            else { tried };
+    }
+
+    fn const_type_of(ck: checker.Ck, q: Text) -> types.Type = match get(ck.types, q) { some(t) => t, none => types.Type.error };
+
+    fn top_const(l0: Low, q: Text, span: ast.Span, value: ast.Expr) -> Low {
+        const ct = irtype(l0, const_type_of(l0.ck, q), span);
+        const v = expr(Low(ct.low, locals: [:]), value, some(ct.t));
+        return if failed(v.low) { v.low } else { add_const(v.low, q, ct.t, v.ir) };
+    }
+
+    fn add_const(l: Low, q: Text, t: types.Type, v: Ir) -> Low =
+        Low(l, consts: if any([x == q for x in l.consts]) { l.consts } else { l.consts + [q] }, const_types: put(l.const_types, q, t),
+            const_values: put(l.const_values, q, v), const_pending: remove(l.const_pending, q));
+
+    fn sig_of(ck: checker.Ck, q: Text) -> checker.Sig = match get(ck.sigs, q) { some(s) => s, none => checker.Sig(params: [], ret: types.Type.error, generic: false) };
+
+    /// A function lowered once: its parameters, its body and its result, then it is recorded.
+    fn function(l0: Low, q: Text) -> Low {
+        const s = sym(l0.ck, q);
+        const sig = sig_of(l0.ck, q);
+        const c_function = match s.decl { ast.Decl.function(body) => match body { ast.Body.nobody => true, _ => false }, _ => false };
+        return if any([x == q for x in l0.funcs]) || failed(l0) { l0 }
+            // a C function (item 178j): only the native compiler's host programs call one
+            else if c_function { unsupported(l0, s.name + " is a C function of an @native module", match s.decl { ast.Decl.function(name_span) => name_span, _ => nowhere }) }
+            else { match s.decl {
+            ast.Decl.function(span, params, ret, body) => generic_kept(function_body(l0, q, sig, span, ret_span(ret), body), q, sig),
+            _ => l0,
+        } };
+    }
+
+    /// A generic function is written as a C++ template, with its type arguments at each call; one generic over a
+    /// frame stays on the host (frames exist only there), as Python's lowering says once the body is lowered.
+    fn generic_kept(l: Low, q: Text, sig: checker.Sig) -> Low =
+        if sig.generic && checker.frame_generic(l.ck, q) && (!failed(l) || is_some(find(l.fail, "<error>"))) {
+            Low(l, fail: sym(l.ck, q).name + " is generic over a frame; frames exist only on the host", fail_span: decl_span(sym(l.ck, q).decl),
+                funcs: [x for x in l.funcs if x != q]) }
+        else if sig.generic && failed(l) && is_some(find(l.fail, "<error>")) { Low(l, refused: refuse(l.refused, "the generic function " + q)) }
+        else { l };
+
+    fn refuse(xs: Array<Text>, why: Text) -> Array<Text> = if any([x == why for x in xs]) { xs } else { xs + [why] };
+
+    fn ret_span(t: ast.Type) -> ast.Span = match t { ast.Type.named(span) => span };
+
+    fn function_body(l0: Low, q: Text, sig: checker.Sig, span: ast.Span, rspan: ast.Span, body: ast.Body) -> Low {
+        var l = l0;
+        var locals: Map<Text, Bool> = [:];
+        var local_ir: Map<Text, types.Type> = [:];
+        for p in sig.params {
+            l = irtype(l, p.t, span).low;
+            locals = put(locals, p.name, true);
+            local_ir = put(local_ir, p.name, p.t);
+        }
+        l = irtype(l, sig.ret, rspan).low;
+        l = Low(l, locals: locals, local_ir: local_ir);
+        const sts = match body { ast.Body.block(stmts: ss) => stmts(l, ss), _ => LS(sts: [], low: l) };
+        const result = match body {
+            ast.Body.block(result: r) => expr(sts.low, r, some(sig.ret)),
+            ast.Body.expr(e) => expr(sts.low, e, some(sig.ret)),
+            ast.Body.nobody => LE(ir: Ir.nothing, low: sts.low),
+        };
+        // the caller's locals again (this may be a function its call lowered first)
+        const done = Low(result.low, locals: l0.locals, local_ir: l0.local_ir);
+        return if failed(done) { done }
+            else { Low(done, funcs: done.funcs + [q], fn_bodies: put(done.fn_bodies, q, sts.sts), fn_results: put(done.fn_results, q, result.ir),
+                       fn_params: put(done.fn_params, q, [types.FieldType(name: p.name, t: p.t) for p in sig.params]), fn_rets: put(done.fn_rets, q, sig.ret)) };
+    }
+
+    // ---------------------------------------------------------------- statements
+
+    fn stmts(l0: Low, ss: Array<ast.Stmt>) -> LS {
+        var l = l0;
+        var out: Array<St> = [];
+        for s in ss {
+            if !failed(l) {
+                const r = stmt(l, s);
+                l = r.low;
+                out = out + r.sts;
+            }
+        }
+        return LS(sts: out, low: l);
+    }
+
+    fn stmt(l: Low, s: ast.Stmt) -> LS = match s {
+        ast.Stmt.local_fn => LS(sts: [], low: l),
+        ast.Stmt.local(span, name, value, mutable) => local(l, span, name, value, mutable),
+        ast.Stmt.assign(name, value) => assigned(l, name, value),
+        ast.Stmt.loop(variable, low, high, items, body) => looped(Low(l, locals: put(l.locals, variable, true)), variable, low, high, items, body),
+        ast.Stmt.require(span) => LS(sts: [], low: unsupported(l, "require runs on the host; device code reports faults with its fault policy", span)),
+        ast.Stmt.call(span) => LS(sts: [], low: unsupported(l, "a call made for what it does (its value dropped) runs on the host", span)),
+        ast.Stmt.branch(cond, then, otherwise) => branched(l, cond, then, otherwise),
+    };
+
+    fn local(l: Low, span: ast.Span, name: Text, value: ast.Expr, mutable: Bool) -> LS {
+        const lt = get(l.ck.node_types, "let:" + key(span));
+        const want = match lt { some(t) => if partial(t) { none_type } else { some(t) }, none => none_type };
+        const wt = match want { some(t) => irtype(l, t, span), none => LT(t: types.Type.error, low: l) };
+        const v = expr(wt.low, value, want);
+        const vt = ir_type(v.ir);
+        return LS(sts: [St.define(name: name, t: vt, value: v.ir, mutable: mutable)],
+                  low: Low(v.low, locals: put(v.low.locals, name, true), local_ir: put(v.low.local_ir, name, vt)));
+    }
+
+    const none_type: Option<types.Type> = none;
+
+    fn assigned(l: Low, name: Text, value: ast.Expr) -> LS {
+        const v = expr(l, value, get(l.local_ir, name));
+        return LS(sts: [St.assign(name: name, value: v.ir)], low: v.low);
+    }
+
+    fn looped(l: Low, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>, body: Array<ast.Stmt>) -> LS = match items {
+        some(xs) => each(expr(l, xs, none_type), variable, body),
+        none => ranged(expr(l, some_expr(low), none_type), variable, some_expr(high), body),
+    };
+
+    fn some_expr(e: Option<ast.Expr>) -> ast.Expr = match e { some(x) => x, none => ast.Expr.nothing(span: nowhere) };
+
+    fn each(items: LE, variable: Text, body: Array<ast.Stmt>) -> LS {
+        const b = stmts(items.low, body);
+        return LS(sts: [St.each_loop(var_name: variable, t: list_elem(ir_type(items.ir)), items: items.ir, body: b.sts)], low: b.low);
+    }
+
+    fn ranged(lo: LE, variable: Text, high: ast.Expr, body: Array<ast.Stmt>) -> LS {
+        const hi = expr(lo.low, high, none_type);
+        const b = stmts(hi.low, body);
+        return LS(sts: [St.range_loop(var_name: variable, low: lo.ir, high: hi.ir, body: b.sts)], low: b.low);
+    }
+
+    fn branched(l: Low, cond: ast.Expr, then: Array<ast.Stmt>, otherwise: Option<Array<ast.Stmt>>) -> LS {
+        const c = expr(l, cond, none_type);
+        const t = stmts(c.low, then);
+        const o = match otherwise { some(os) => stmts(t.low, os), none => LS(sts: [], low: t.low) };
+        return LS(sts: [St.branch(cond: c.ir, then: t.sts, otherwise: o.sts, has_else: match otherwise { some(_) => true, none => false })], low: o.low);
+    }
+
+    // ---------------------------------------------------------------- expressions
+
+    /// The type an IR expression has.
+    export fn ir_type(x: Ir) -> types.Type = match x {
+        Ir.lit_num(t) => t, Ir.lit_int(t) => t, Ir.lit_bool => types.Type.boolean, Ir.lit_msg => types.Type.text,
+        Ir.local(t) => t, Ir.global(t) => t, Ir.call(t) => t, Ir.builtin(t) => t, Ir.binop(t) => t, Ir.unop(t) => t,
+        Ir.cond(t) => t, Ir.make_record(t) => t, Ir.get_field(t) => t, Ir.make_array(t) => t, Ir.get_index(t) => t,
+        Ir.variant(t) => t, Ir.make_option(t) => t, Ir.make_result(t) => t, Ir.match_expr(t) => t, Ir.nothing => types.Type.error,
+    };
+
+    export fn list_elem(t: types.Type) -> types.Type = match t { types.Type.array(elem) => elem, _ => types.Type.error };
+
+    export fn is_int(t: types.Type) -> Bool = match t { types.Type.quantity(integer) => integer, _ => false };
+
+    export fn is_num(t: types.Type) -> Bool = match t { types.Type.quantity(integer) => !integer, _ => false };
+
+    fn is_q(t: types.Type) -> Bool = match t { types.Type.quantity => true, _ => false };
+
+    fn is_option(t: types.Type) -> Bool = match t { types.Type.option => true, _ => false };
+
+    fn is_text(t: types.Type) -> Bool = match t { types.Type.text => true, _ => false };
+
+    fn is_array(t: types.Type) -> Bool = match t { types.Type.array => true, _ => false };
+
+    export fn expr(l: Low, e: ast.Expr, want: Option<types.Type>) -> LE =
+        if failed(l) { LE(ir: Ir.nothing, low: l) } else { typed(type_of(l, e, want), e, want) };
+
+    fn typed(lt: LT, e: ast.Expr, want: Option<types.Type>) -> LE {
+        const l = lt.low;
+        const t = lt.t;
+        return if failed(l) { LE(ir: Ir.nothing, low: l) } else { match e {
+            ast.Expr.nothing => LE(ir: Ir.make_option(t: t, values: []), low: l),
+            ast.Expr.matching(subject, arms) => matched(l, t, subject, arms),
+            ast.Expr.number(digits, whole) => LE(ir: number(t, digits), low: l),
+            ast.Expr.quantity(value, unit) => LE(ir: Ir.lit_num(t: t, x: value * unit.scale + unit.offset), low: l),
+            ast.Expr.boolean(value) => LE(ir: Ir.lit_bool(b: value), low: l),
+            ast.Expr.text(value) => message(l, value),
+            ast.Expr.toleranced(nominal) => expr(l, nominal, none_type),
+            ast.Expr.name(span, ident) => if has(l.locals, ident) { LE(ir: Ir.local(t: t, name: ident), low: l) } else { global_ref(l, span, t) },
+            ast.Expr.member(span, obj, attr) => member(l, span, t, obj, attr),
+            ast.Expr.unary(op, operand) => unary(l, t, op, operand),
+            ast.Expr.binary(span, op, left, right) => binary(l, t, span, op, left, right),
+            ast.Expr.choice(cond, then, otherwise) => choice(l, t, cond, then, otherwise),
+            ast.Expr.array(items) => array(l, t, items, want),
+            ast.Expr.index(obj, at) => indexed(l, t, obj, at),
+            ast.Expr.call(span, callee, args) => call(l, e, t, span, callee, args),
+            ast.Expr.map(span) => le_fail(l, "MapLit is not available in device code", span),
+            ast.Expr.comprehension(span) => le_fail(l, "Comprehension is not available in device code", span),
+            ast.Expr.chosen(span) => le_fail(l, "Choose is not available in device code", span),
+        } };
+    }
+
+    /// A number as written: an Int keeps its digits (the IR holds it as a number), a Scalar its value.
+    fn number(t: types.Type, digits: Text) -> Ir =
+        if is_int(t) { Ir.lit_int(t: t, n: match parse_int(digits) { some(n) => n, none => 0 }) }
+        else { Ir.lit_num(t: t, x: match parse_number(digits) { some(x) => x, none => 0.0 }) };
+
+    /// A text: the number of its message (the host keeps the words).
+    fn message(l: Low, words: Text) -> LE {
+        const n = match first([i for i in 0..len(l.messages) if l.messages[i] == words]) { some(i) => i + 1, none => len(l.messages) + 1 };
+        return LE(ir: Ir.lit_msg(n: n), low: if n > len(l.messages) { Low(l, messages: l.messages + [words]) } else { l });
+    }
+
+    fn matched(l: Low, t: types.Type, subject: ast.Expr, arms: Array<ast.Arm>) -> LE {
+        const s = expr(l, subject, none_type);
+        var low = s.low;
+        var kinds: Array<Text> = [];
+        var binds: Array<Text> = [];
+        var variants: Array<Text> = [];
+        var bodies: Array<Ir> = [];
+        for arm in arms {
+            if !failed(low) {
+                const p = arm.pattern;
+                const kind = pattern_kind(p);
+                const nested = match pattern_sub(p) { some(sub) => pattern_kind(sub) != "bind" && pattern_kind(sub) != "wild", none => false };
+                if nested {
+                    low = unsupported(low, "nested patterns are not available in device code yet: match the outer value, then match what is inside it in the arm", ast.pattern_span(p));
+                } else {
+                    const bind = pattern_bind(p);
+                    if bind != "" { low = Low(low, locals: put(low.locals, bind, true)); }
+                    const b = expr(low, arm.body, some(t));
+                    low = b.low;
+                    kinds = kinds + [kind];
+                    binds = binds + [bind];
+                    variants = variants + [if kind == "variant" { pattern_variant(p) } else { "" }];
+                    bodies = bodies + [b.ir];
+                }
+            }
+        }
+        return LE(ir: Ir.match_expr(t: t, subject: s.ir, kinds: kinds, binds: binds, variants: variants, bodies: bodies), low: low);
+    }
+
+    fn pattern_kind(p: ast.Pattern) -> Text = match p { ast.Pattern.pattern(kind) => kind };
+
+    fn pattern_sub(p: ast.Pattern) -> Option<ast.Pattern> = match p { ast.Pattern.pattern(sub) => sub };
+
+    fn pattern_bind(p: ast.Pattern) -> Text = match p { ast.Pattern.pattern(bind) => match bind { some(b) => b, none => "" } };
+
+    fn pattern_variant(p: ast.Pattern) -> Text = match p { ast.Pattern.pattern(variant) => match variant { some(v) => last_name(v), none => "" } };
+
+    fn last_name(e: ast.Expr) -> Text = match e { ast.Expr.member(attr) => attr, ast.Expr.name(ident) => ident, _ => "" };
+
+    /// A constant device code refers to: lowered where it is first referred to (its value with its declared type).
+    fn global_ref(l: Low, span: ast.Span, t: types.Type) -> LE = match get(l.ck.refs, key(span)) {
+        none => le_fail(l, "only constants and functions can be referenced in device code", span),
+        some(q) => if sym(l.ck, q).kind != "const" { le_fail(l, "only constants and functions can be referenced in device code", span) }
+            else if any([x == q for x in l.consts]) || has(l.const_pending, q) { LE(ir: Ir.global(t: t, q: q), low: l) }
+            else { referred_const(Low(l, const_pending: put(l.const_pending, q, true)), q, t) },
+    };
+
+    fn referred_const(l: Low, q: Text, t: types.Type) -> LE {
+        const s = sym(l.ck, q);
+        const span = decl_span(s.decl);
+        const ct = irtype(l, const_type_of(l.ck, q), span);
+        const saved = ct.low.locals;
+        const v = match s.decl { ast.Decl.constant(value) => expr(Low(ct.low, locals: [:]), value, some(ct.t)), _ => LE(ir: Ir.nothing, low: ct.low) };
+        const back = Low(v.low, locals: saved);
+        // a value only the host can work out (Python asks its evaluator) stays on the host here, with its reason
+        const foldable = is_q(ct.t) || match ct.t { types.Type.boolean => true, types.Type.array(elem) => is_num(elem), _ => false };
+        const given = if failed(back) && foldable && !l.checking { match get(l.host, q) { some(hv) => some(folded(ct.t, hv)), none => none } } else { none };
+        return if failed(back) && l.checking && foldable {
+                LE(ir: Ir.global(t: t, q: q), low: add_const(Low(l, const_pending: remove(l.const_pending, q)), q, ct.t, Ir.nothing)) }
+            else { match given {
+                // the evaluator's value (as Python's lowering takes it); one it could not give leaves the constant on the host
+                some(fv) => if is_nothing(fv) { LE(ir: Ir.nothing, low: Low(back, const_pending: remove(back.const_pending, q))) }
+                    else { LE(ir: Ir.global(t: t, q: q), low: unskip(add_const(Low(back, fail: "", fail_span: nowhere), q, ct.t, fv), q)) },
+                none => if failed(back) { LE(ir: Ir.nothing, low: Low(back, const_pending: remove(back.const_pending, q),
+                                                           refused: if foldable { refuse(back.refused, "the value of " + q + ", which only the host can work out in this build") } else { back.refused },
+                                                           wanted: if foldable && !any([x == q for x in back.wanted]) { back.wanted + [q] } else { back.wanted })) }
+                    else { LE(ir: Ir.global(t: t, q: q), low: unskip(add_const(back, q, ct.t, v.ir), q)) },
+            } };
+    }
+
+    fn is_nothing(x: Ir) -> Bool = match x { Ir.nothing => true, _ => false };
+
+    /// A value the evaluator gave, as the device's: a number, a truth value or a list of numbers (Ir.nothing for
+    /// anything else), as ir.host_value takes it.
+    fn folded(t: types.Type, v: val.Value) -> Ir = match v {
+        val.Value.flag(b) => match t { types.Type.boolean => Ir.lit_bool(b: b), _ => Ir.nothing },
+        val.Value.number(q) => if is_q(t) { Ir.lit_num(t: t, x: q.n) } else { Ir.nothing },
+        val.Value.seq(items) => match t {
+            types.Type.array(elem) => if is_num(elem) && all([is_number(x) for x in items]) { Ir.make_array(t: t, items: [Ir.lit_num(t: elem, x: number_of(x)) for x in items]) } else { Ir.nothing },
+            _ => Ir.nothing,
+        },
+        _ => Ir.nothing,
+    };
+
+    fn is_number(v: val.Value) -> Bool = match v { val.Value.number => true, _ => false };
+
+    fn number_of(v: val.Value) -> Scalar = match v { val.Value.number(q) => q.n, _ => 0.0 };
+
+    /// A constant left on the host as a declaration that device code turns out to need: its value is kept after all.
+    fn unskip(l: Low, q: Text) -> Low =
+        Low(l, skipped: [x for x in l.skipped if x != q], skip_reasons: remove(l.skip_reasons, q), skip_spans: remove(l.skip_spans, q));
+
+    fn member(l: Low, span: ast.Span, t: types.Type, obj: ast.Expr, attr: Text) -> LE = match get(l.ck.refs, key(span)) {
+        some(q) => if sym(l.ck, q).kind == "enum" { LE(ir: Ir.variant(t: t, name: attr), low: l) } else { global_ref(l, span, t) },
+        none => if computed(l, obj, attr) { le_fail(l, "'" + attr + "' is a computed member, worked out on the host; device code reads only a record's fields", span) }
+            else { field_of(expr(l, obj, none_type), t, attr) },
+    };
+
+    /// Whether `obj.attr` is a record's computed member (a function of the record), not one of its fields.
+    fn computed(l: Low, obj: ast.Expr, attr: Text) -> Bool = match get(l.ck.node_types, key(ast.span_of(obj))) {
+        some(ot) => match ot { types.Type.rec(qualified) => checker.computed_member(l.ck, qualified, attr) != "", _ => false },
+        none => false,
+    };
+
+    fn field_of(o: LE, t: types.Type, attr: Text) -> LE = LE(ir: Ir.get_field(t: t, obj: o.ir, field: attr), low: o.low);
+
+    fn unary(l: Low, t: types.Type, op: Text, operand: ast.Expr) -> LE = match operand {
+        ast.Expr.quantity(value, unit) => if op == "-" { LE(ir: Ir.lit_num(t: t, x: (0.0 - value) * unit.scale + unit.offset), low: l) } else { un(expr(l, operand, none_type), t, op) },
+        _ => un(expr(l, operand, none_type), t, op),
+    };
+
+    fn un(o: LE, t: types.Type, op: Text) -> LE = LE(ir: Ir.unop(t: t, op: op, operand: o.ir), low: o.low);
+
+    fn binary(l: Low, t: types.Type, span: ast.Span, op: Text, left: ast.Expr, right: ast.Expr) -> LE =
+        if op == "+" && is_text(t) { le_fail(l, "joining text runs on the host; on the device a text is the number of a message the host keeps, so write each message out whole", span) }
+        else if op == "+" && is_array(t) { le_fail(l, "joining lists runs on the host; device code uses arrays of a fixed size", span) }
+        else if op == "^" { power(l, t, left, right) }
+        else { bin(expr(l, left, none_type), t, op, right) };
+
+    fn bin(a: LE, t: types.Type, op: Text, right: ast.Expr) -> LE {
+        const b = expr(a.low, right, none_type);
+        return LE(ir: Ir.binop(t: t, op: op, left: a.ir, right: b.ir), low: b.low);
+    }
+
+    /// x ^ n: a written whole exponent is a power of that number; a computed one a real power.
+    fn power(l: Low, t: types.Type, left: ast.Expr, right: ast.Expr) -> LE {
+        const base = expr(l, left, none_type);
+        const written = match right {
+            ast.Expr.number(digits) => some(digits),
+            ast.Expr.unary(op, operand) => if op == "-" { match operand { ast.Expr.number(digits) => some("-" + digits), _ => none_text } } else { none_text },
+            _ => none_text,
+        };
+        return match written {
+            none => pow_of(base, t, right),
+            some(d) => LE(ir: Ir.builtin(t: t, name: if is_int(t) { "ipow" } else { "pow" },
+                                         args: [base.ir, if is_int(t) { Ir.lit_int(t: types.int, n: match parse_int(d) { some(n) => n, none => 0 }) }
+                                                         else { Ir.lit_num(t: types.scalar, x: match parse_number(d) { some(x) => x, none => 0.0 }) }]), low: base.low),
+        };
+    }
+
+    const none_text: Option<Text> = none;
+
+    fn pow_of(base: LE, t: types.Type, right: ast.Expr) -> LE {
+        const r = expr(base.low, right, none_type);
+        return LE(ir: Ir.builtin(t: t, name: "pow", args: [base.ir, r.ir]), low: r.low);
+    }
+
+    fn choice(l: Low, t: types.Type, cond: ast.Expr, then: ast.Expr, otherwise: ast.Expr) -> LE {
+        const c = expr(l, cond, none_type);
+        const a = expr(c.low, then, some(t));
+        const b = expr(a.low, otherwise, some(t));
+        return LE(ir: Ir.cond(t: t, c: c.ir, then: a.ir, otherwise: b.ir), low: b.low);
+    }
+
+    fn array(l: Low, t0: types.Type, items: Array<ast.Expr>, want: Option<types.Type>) -> LE {
+        // [1, 2, 3] where a list of Scalars is expected: stored as doubles (an Int widens)
+        const t = match want { some(w) => if is_array(w) && is_int(list_elem(t0)) && is_num(list_elem(w)) { w } else { t0 }, none => t0 };
+        var low = l;
+        var out: Array<Ir> = [];
+        for x in items {
+            if !failed(low) {
+                const r = expr(low, x, some(list_elem(t)));
+                low = r.low;
+                out = out + [r.ir];
+            }
+        }
+        return LE(ir: Ir.make_array(t: t, items: out), low: low);
+    }
+
+    fn indexed(l: Low, t: types.Type, obj: ast.Expr, at: ast.Expr) -> LE {
+        const o = expr(l, obj, none_type);
+        const i = expr(o.low, at, none_type);
+        return LE(ir: Ir.get_index(t: t, obj: o.ir, index: i.ir), low: i.low);
+    }
+
+    // ---- calls
+
+    fn arg_name(a: ast.Arg) -> Text = match a.name { some(n) => n, none => "" };
+
+    fn call(l: Low, e: ast.Expr, t: types.Type, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>) -> LE = match get(l.ck.refs, key(span)) {
+        some(q) => if sym(l.ck, q).kind == "record" { record_make(l, t, q, args) }
+            else if sym(l.ck, q).kind == "fn" { fn_call(function(l, q), t, q, args, span) }
+            else { le_fail(l, "this call cannot be compiled for the device", span) },
+        none => match callee {
+            ast.Expr.name(ident) => builtin(l, t, span, ident, args),
+            _ => le_fail(l, "domain operations (CAD, mechanics, motion, simulation, CNC) run on the host, not in device code", span),
+        },
+    };
+
+    fn fields_of(t: types.Type) -> Array<types.FieldType> = match t { types.Type.rec(fields) => fields, _ => [] };
+
+    fn record_make(l: Low, t: types.Type, q: Text, args: Array<ast.Arg>) -> LE {
+        const ftypes = fields_of(t);
+        const positional = [a for a in args if arg_name(a) == ""];
+        const b = if len(positional) > 0 { expr(l, positional[0].value, some(t)) } else { LE(ir: Ir.nothing, low: l) };
+        var low = b.low;
+        var given: Map<Text, Ir> = [:];
+        for a in [x for x in args if arg_name(x) != ""] {
+            if !failed(low) {
+                const want = first([f.t for f in ftypes if f.name == arg_name(a)]);
+                const r = expr(low, a.value, want);
+                low = r.low;
+                given = put(given, arg_name(a), r.ir);
+            }
+        }
+        const decl_fields = match get(l.ck.records, q) { some(fs) => fs, none => [] };
+        return LE(ir: Ir.make_record(t: t, names: [f.name for f in decl_fields],
+                                     values: [match get(given, f.name) { some(v) => v, none => Ir.get_field(t: field_type(ftypes, f.name), obj: b.ir, field: f.name) } for f in decl_fields]),
+                  low: low);
+    }
+
+    fn field_type(fs: Array<types.FieldType>, n: Text) -> types.Type = match first([f.t for f in fs if f.name == n]) { some(t) => t, none => types.Type.error };
+
+    fn defaults_of(d: ast.Decl) -> Map<Text, ast.Expr> {
+        var out: Map<Text, ast.Expr> = [:];
+        for p in match d { ast.Decl.function(params) => params, _ => [] } {
+            out = match p.default { some(x) => put(out, p.name, x), none => out };
+        }
+        return out;
+    }
+
+    /// A call of a function of the source: the function lowered first, then its arguments in the order written,
+    /// then what is left out from its defaults.
+    fn fn_call(l: Low, t: types.Type, q: Text, args: Array<ast.Arg>, span: ast.Span) -> LE {
+        const sig0 = sig_of(l.ck, q);
+        // a generic call: its parameters' types with the call's bindings, then its type arguments, each for the device
+        const bound = if sig0.generic { match get(l.ck.generic_calls, key(span)) { some(ts) => ts, none => [] } } else { [] };
+        const names = checker.type_params(l.ck, q);
+        var b: Map<Text, types.Type> = [:];
+        for k in 0..min(len(names), len(bound)) { b = put(b, names[k], bound[k]); }
+        const sig = if sig0.generic { checker.Sig(params: [checker.Param(p, t: checker.subst(p.t, b)) for p in sig0.params], ret: sig0.ret, generic: true) } else { sig0 };
+        var low = l;
+        if sig0.generic {
+            for p in sig.params { low = irtype(low, p.t, span).low; }
+            for x in bound { low = irtype(low, x, span).low; }
+        }
+        var slots: Map<Text, Ir> = [:];
+        var pos = 0;
+        // a function declared inside another is also passed the enclosing locals it reads, by name
+        for a in args + checker.capture_args(l.ck, q, ast.Span(start: -1, end: -1)) {
+            const k = if arg_name(a) != "" { arg_name(a) } else if pos < len(sig.params) { sig.params[pos].name } else { "" };
+            if arg_name(a) == "" { pos = pos + 1; }
+            if !failed(low) {
+                const want = first([p.t for p in sig.params if p.name == k]);
+                const given = match get(low.ck.node_types, key(ast.span_of(a.value))) { some(x) => x, none => types.Type.error };
+                // a plain value for an optional parameter: some(value)
+                const lifted = ast.span_of(a.value).start >= 0 && match want { some(w) => match w { types.Type.option(known) => known && !is_option(given), _ => false }, none => false };
+                const r = if lifted { expr(low, a.value, match want { some(w) => some(option_elem(w)), none => none_type }) } else { expr(low, a.value, want) };
+                low = r.low;
+                slots = put(slots, k, if lifted { Ir.make_option(t: match want { some(w) => w, none => types.Type.error }, values: [r.ir]) } else { r.ir });
+            }
+        }
+        const defaults = defaults_of(sym(l.ck, q).decl);
+        var out: Array<Ir> = [];
+        for p in sig.params {
+            if has(slots, p.name) { out = out + [match get(slots, p.name) { some(v) => v, none => Ir.nothing }]; }
+            else if !failed(low) {
+                const d = match get(defaults, p.name) { some(x) => expr(Low(low, locals: [:]), x, none_type), none => LE(ir: Ir.nothing, low: low) };
+                low = Low(d.low, locals: low.locals);
+                out = out + [d.ir];
+            }
+        }
+        return LE(ir: Ir.call(t: t, q: q, args: out, targs: bound), low: low);
+    }
+
+    fn builtin(l: Low, t: types.Type, span: ast.Span, n: Text, args: Array<ast.Arg>) -> LE {
+        const geometry = ["point", "vector", "direction", "rot_x", "rot_y", "rot_z", "transform", "norm", "distance", "dot", "cross",
+                          "identity", "quaternion", "euler", "wrench", "twist", "timestamp", "measurement", "clock_map", "rotation"];
+        const host_text = ["code", "char", "slice", "find", "starts_with", "ends_with", "split", "join", "trim", "parse_int", "parse_number"];
+        const lists = ["sum", "min", "max", "any", "all", "first", "get"];
+        return if any([g == n for g in geometry]) { le_fail(l, n + "() (frames and geometry) is host-only in this build", span) }
+            else if n == "upper" || n == "lower" { le_fail(l, n + "() is tolerance analysis; it runs on the host, and device code computes with nominal values", span) }
+            else if n == "some" || n == "ok" || n == "err" { wrapped(l, t, n, args) }
+            else if n == "len" { le_fail(l, "len() runs on the host in this build; device arrays have a fixed size", span) }
+            else if n == "text" { le_fail(l, "text(...) writes a number out as words, which runs on the host; a device sends the number itself, or a fixed message", span) }
+            else if n == "put" || n == "remove" { le_fail(l, n + "() on a map runs on the host; device code has no maps", span) }
+            else if any([x == n for x in lists]) { le_fail(l, n + "() over a list runs on the host in this build; device code loops over its fixed-size arrays", span) }
+            else if n == "verdict" { le_fail(l, "verdict() makes a test result, which exists only on the host", span) }
+            else if any([x == n for x in host_text]) { le_fail(l, n + "() works on text, which exists only on the host", span) }
+            else if n == "bit_and" || n == "bit_or" || n == "bit_xor" || n == "shift_left" || n == "shift_right" || n == "atan2" { two(l, t, n, args) }
+            else { one(expr(l, args[0].value, none_type), t, n, args) };
+    }
+
+    fn wrapped(l: Low, t: types.Type, n: Text, args: Array<ast.Arg>) -> LE {
+        const inner_want = match t {
+            types.Type.option(elem) => some(elem),
+            types.Type.result(ok: o, err: e) => if n == "err" { some(e) } else { some(o) },
+            _ => none_type,
+        };
+        const inner = expr(l, args[0].value, inner_want);
+        return LE(ir: if n == "some" { Ir.make_option(t: t, values: [inner.ir]) } else { Ir.make_result(t: t, ok: n == "ok", value: inner.ir) }, low: inner.low);
+    }
+
+    fn two(l: Low, t: types.Type, n: Text, args: Array<ast.Arg>) -> LE {
+        const a = expr(l, args[0].value, none_type);
+        const b = expr(a.low, args[1].value, none_type);
+        return LE(ir: Ir.builtin(t: t, name: n, args: [a.ir, b.ir]), low: b.low);
+    }
+
+    fn one(arg: LE, t: types.Type, n: Text, args: Array<ast.Arg>) -> LE {
+        const markers = ["synthetic", "catalog", "measured", "fitted", "inferred", "unwrap_provenance"];
+        const same = ["nominal", "radians", "torque", "energy", "frequency", "angular_velocity"];
+        const value = first([a.value for a in args if arg_name(a) == ""]);
+        return if any([m == n for m in markers]) { match value { some(v) => expr(arg.low, v, none_type), none => arg } }
+            else if any([x == n for x in same]) { arg }
+            else { LE(ir: Ir.builtin(t: t, name: n, args: [arg.ir]), low: arg.low) };
+    }
+
+    // ---------------------------------------------------------------- the header (cpp.py's CppGen)
+
+    /// What writing carries: the C++ so far, the temporaries' counter, whether it is inside a function, and the
+    /// helpers a constant's initializer needs (written just before it).
+    record W { text: Text; tmp: Int; in_fn: Bool; pre: Array<Text>; }
+
+    fn cname(q: Text) -> Text = join(split(q, "."), "__");
+
+    fn si_text(d: units.Dim) -> Text {
+        const syms = ["m", "kg", "s", "A", "K", "mol", "cd"];
+        const es = [d.m, d.kg, d.s, d.a, d.k, d.mol, d.cd];
+        return join([if es[i] == 1 { syms[i] } else { syms[i] + "^" + text(es[i]) } for i in 0..7 if es[i] != 0], "*");
+    }
+
+    fn unit_comment(t: types.Type) -> Text = match t {
+        types.Type.quantity(dim, kind, integer) => if integer || (types.same_dim(dim, units.dimless) && kind == "") { "" }
+            else { " /* " + types.type_name_for(dim, kind) + ", " + (if kind == "angle" { "rad" } else if kind == "angular_velocity" { "rad/s" } else { si_text(dim) }) + " */" },
+        _ => "",
+    };
+
+    export fn ctype(t: types.Type) -> Text = match t {
+        types.Type.param(name) => name,
+        types.Type.quantity(integer) => if integer { "int64_t" } else { "double" },
+        types.Type.boolean => "bool",
+        types.Type.text => "uint16_t",
+        types.Type.rec(qualified, targs) => cname(qualified) + (if len(targs) > 0 { "<" + join([ctype(a) for a in targs], ", ") + ">" } else { "" }),
+        types.Type.enumeration(qualified) => cname(qualified),
+        types.Type.array(elem) => "veyra::List<" + ctype(elem) + ">",
+        types.Type.option(elem) => "veyra::Option<" + ctype(elem) + ">",
+        types.Type.result(ok: o, err: e) => "veyra::Result<" + ctype(o) + ", " + ctype(e) + ">",
+        _ => "void",
+    };
+
+    /// A message's words inside a C comment: quoted, never closing the comment early.
+    fn comment_safe(words: Text) -> Text = "\"" + join(split(join(split(words, "*/"), "* /"), "\n"), " ") + "\"";
+
+    /// A double as Python's repr writes it, with a point.
+    export fn float_text(x: Scalar) -> Text {
+        const v = text(x, exact: true);
+        return if is_some(find(v, ".")) || is_some(find(v, "e")) || is_some(find(v, "inf")) { v } else { v + ".0" };
+    }
+
+    fn is_some(o: Option<Int>) -> Bool = match o { some(_) => true, none => false };
+
+    /// One expression as C++, and the writer after it (the counter, the helpers).
+    record WE { code: Text; w: W; }
+
+    fn ex(l: Low, w: W, x: Ir) -> WE = match x {
+        Ir.lit_bool(b) => WE(code: if b { "true" } else { "false" }, w: w),
+        Ir.lit_msg(n) => WE(code: "UINT16_C(" + text(n) + ") /* " + comment_safe(l.messages[n - 1]) + " */", w: w),
+        Ir.lit_int(n) => WE(code: "INT64_C(" + text(n) + ")", w: w),
+        Ir.lit_num(t, x: v) => WE(code: if is_int(t) { "INT64_C(" + text(round(v)) + ")" } else { float_text(v) }, w: w),
+        Ir.local(name) => WE(code: name, w: w),
+        Ir.global(q) => WE(code: cname(q), w: w),
+        Ir.call(q, args, targs) => joined(l, w, args, cname(q) + (if len(targs) > 0 { "<" + join([ctype(a) for a in targs], ", ") + ">" } else { "" }) + "(", ")"),
+        Ir.builtin(t, name, args) => builtin_code(l, w, t, name, args),
+        Ir.binop(t, op, left, right) => binop_code(l, w, t, op, left, right),
+        Ir.unop(t, op, operand) => wrap1(ex(l, w, operand), if op == "-" && is_int(t) { "veyra::ineg(" } else { "(" + op }, ")"),
+        Ir.cond(c, then, otherwise) => cond_code(l, w, c, then, otherwise),
+        Ir.make_record(t, values) => joined(l, w, values, ctype(t) + "{", "}"),
+        Ir.get_field(obj, field) => wrap1(ex(l, w, obj), "", "." + field),
+        Ir.make_array(t, items) => array_code(l, w, t, items),
+        Ir.get_index(obj, index) => joined(l, w, [obj, index], "veyra::at(", ")"),
+        Ir.variant(t, name) => WE(code: cname(enum_q(t)) + "::" + name, w: w),
+        Ir.make_option(t, values) => if len(values) == 0 { WE(code: ctype(t) + "{false, " + ctype(option_elem(t)) + "{}}", w: w) }
+            else { wrap1(ex(l, w, values[0]), ctype(t) + "{true, ", "}") },
+        Ir.make_result(t, ok, value) => if ok { wrap1(ex(l, w, value), ctype(t) + "{true, ", ", " + ctype(result_part(t, false)) + "{}}") }
+            else { wrap1(ex(l, w, value), ctype(t) + "{false, " + ctype(result_part(t, true)) + "{}, ", "}") },
+        Ir.match_expr => match_code(l, w, x),
+        Ir.nothing => WE(code: "/*nothing*/", w: w),
+    };
+
+    export fn enum_q(t: types.Type) -> Text = match t { types.Type.enumeration(qualified) => qualified, _ => "" };
+
+    fn option_elem(t: types.Type) -> types.Type = match t { types.Type.option(elem) => elem, _ => types.Type.error };
+
+    fn result_part(t: types.Type, ok: Bool) -> types.Type = match t { types.Type.result(ok: o, err: e) => if ok { o } else { e }, _ => types.Type.error };
+
+    fn wrap1(r: WE, before: Text, after: Text) -> WE = WE(code: before + r.code + after, w: r.w);
+
+    /// Expressions written in turn, joined by ", " between an opening and a closing.
+    fn joined(l: Low, w0: W, xs: Array<Ir>, open: Text, close: Text) -> WE {
+        var w = w0;
+        var parts: Array<Text> = [];
+        for x in xs {
+            const r = ex(l, w, x);
+            w = r.w;
+            parts = parts + [r.code];
+        }
+        return WE(code: open + join(parts, ", ") + close, w: w);
+    }
+
+    fn builtin_code(l: Low, w: W, t: types.Type, name: Text, args: Array<Ir>) -> WE {
+        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right"];
+        const c_names = ["sqrt", "fabs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "veyra::ipow", "veyra::iround", "veyra::ifloor",
+                         "veyra::iceil", "veyra::ishl", "veyra::ishr"];
+        const fn_name = if name == "abs" && is_int(t) { "veyra::iabs" } else { match first([c_names[i] for i in 0..len(table) if table[i] == name]) { some(c) => c, none => "None" } };
+        return if name == "bit_and" || name == "bit_or" || name == "bit_xor" {
+                bit_code(ex(l, w, args[0]), l, args[1], if name == "bit_and" { "&" } else if name == "bit_or" { "|" } else { "^" }) }
+            else { joined(l, w, args, fn_name + "(", ")") };
+    }
+
+    fn bit_code(a: WE, l: Low, right: Ir, op: Text) -> WE {
+        const b = ex(l, a.w, right);
+        return WE(code: "(" + a.code + " " + op + " " + b.code + ")", w: b.w);
+    }
+
+    fn binop_code(l: Low, w: W, t: types.Type, op: Text, left: Ir, right: Ir) -> WE =
+        if op == "/" { joined(l, w, [left, right], "veyra::div(", ")") }
+        else if op == "%" { joined(l, w, [left, right], if is_int(t) { "veyra::imod(" } else { "veyra::mod(" }, ")") }
+        else if is_int(t) && (op == "+" || op == "-" || op == "*") { joined(l, w, [left, right], "veyra::" + (if op == "+" { "iadd" } else if op == "-" { "isub" } else { "imul" }) + "(", ")") }
+        else { bit_code(ex(l, w, left), l, right, op) };
+
+    fn cond_code(l: Low, w: W, c: Ir, then: Ir, otherwise: Ir) -> WE {
+        const a = ex(l, w, c);
+        const b = ex(l, a.w, then);
+        const d = ex(l, b.w, otherwise);
+        return WE(code: "(" + a.code + " ? " + b.code + " : " + d.code + ")", w: d.w);
+    }
+
+    fn item_code(l: Low, w: W, i: Ir, elem: types.Type) -> WE {
+        const r = ex(l, w, i);
+        return if is_int(ir_type(i)) && is_num(elem) { WE(code: "(double)" + r.code, w: r.w) } else { r };
+    }
+
+    fn items_code(l: Low, w0: W, t: types.Type, items: Array<Ir>) -> WE {
+        var w = w0;
+        var parts: Array<Text> = [];
+        for i in items {
+            const r = item_code(l, w, i, list_elem(t));
+            w = r.w;
+            parts = parts + [r.code];
+        }
+        return WE(code: join(parts, ", "), w: w);
+    }
+
+    fn array_code(l: Low, w: W, t: types.Type, items: Array<Ir>) -> WE {
+        const el = ctype(list_elem(t));
+        const r = items_code(l, w, t, items);
+        return WE(code: "veyra::List<" + el + ">(veyra::Array<" + el + ", " + text(len(items)) + ">{{" + r.code + "}})", w: r.w);
+    }
+
+    /// match -> [&]() -> T { const auto m = subject; if (case) { return arm; } ... }() inside a function; outside
+    /// one, a named helper (g++ 13 on MinGW miscompiles a namespace-scope lambda that reads another global).
+    fn match_code(l: Low, w0: W, x: Ir) -> WE = match x {
+        Ir.match_expr(t, subject, kinds, binds, variants, bodies) => match_arms(l, W(w0, tmp: w0.tmp + 1), t, subject, kinds, binds, variants, bodies),
+        _ => WE(code: "", w: w0),
+    };
+
+    fn match_arms(l: Low, w0: W, t: types.Type, subject: Ir, kinds: Array<Text>, binds: Array<Text>, variants: Array<Text>, bodies: Array<Ir>) -> WE {
+        const n = w0.tmp;
+        const m = "veyra_m" + text(n);
+        const s = ex(l, w0, subject);
+        var w = s.w;
+        var parts = if w0.in_fn { ["[&]() -> " + ctype(t) + " { const auto " + m + " = " + s.code + "; (void)" + m + ";"] }
+            else { ["const auto " + m + " = " + s.code + "; (void)" + m + ";"] };
+        var done = false;
+        for i in 0..len(kinds) {
+            if !done {
+                const bound = if binds[i] != "" { "const auto " + binds[i] + " = " + m + "." + (if kinds[i] == "err" { "error" } else { "value" }) + "; (void)" + binds[i] + "; " } else { "" };
+                const b = ex(l, w, bodies[i]);
+                w = b.w;
+                const ret = bound + "return " + b.code + ";";
+                if i == len(kinds) - 1 || kinds[i] == "wild" {
+                    parts = parts + [ret];
+                    done = true;
+                } else {
+                    const c = if kinds[i] == "some" { m + ".has" } else if kinds[i] == "none" { "!" + m + ".has" } else if kinds[i] == "ok" { m + ".ok" }
+                        else if kinds[i] == "err" { "!" + m + ".ok" } else { m + " == " + cname(enum_q(ir_type(subject))) + "::" + variants[i] };
+                    parts = parts + ["if (" + c + ") { " + ret + " }"];
+                }
+            }
+        }
+        const helper = "veyra_match" + text(n);
+        return if w0.in_fn { WE(code: join(parts + ["}()"], " "), w: w) }
+            else { WE(code: helper + "()", w: W(w, pre: w.pre + ["inline " + ctype(t) + " " + helper + "() { " + join(parts, " ") + " }"])) };
+    }
+
+    // ---- statements
+
+    record WS { lines: Array<Text>; w: W; }
+
+    fn storage(l: Low, w: W, name: Text, t: types.Type, items: Array<Ir>, prefix: Text) -> WE {
+        const r = items_code(l, w, t, items);
+        return WE(code: prefix + "veyra::Array<" + ctype(list_elem(t)) + ", " + text(len(items)) + "> " + name + " = {{" + r.code + "}};", w: r.w);
+    }
+
+    fn statements(l: Low, w0: W, ss: Array<St>, ind: Text) -> WS {
+        var w = w0;
+        var out: Array<Text> = [];
+        for s in ss {
+            const r = statement(l, w, s, ind);
+            w = r.w;
+            out = out + r.lines;
+        }
+        return WS(lines: out, w: w);
+    }
+
+    fn statement(l: Low, w: W, s: St, ind: Text) -> WS = match s {
+        St.define(name, t, value, mutable) => define_code(l, w, name, t, value, if mutable { "" } else { "const " }, ind),
+        St.assign(name, value) => line_of(ex(l, w, value), ind + name + " = ", ";"),
+        St.range_loop(var_name, low, high, body) => range_code(l, W(w, tmp: w.tmp + 1), var_name, low, high, body, ind),
+        St.each_loop(var_name, t, items, body) => each_code(l, W(w, tmp: w.tmp + 1), var_name, t, items, body, ind),
+        St.branch(cond, then, otherwise, has_else) => branch_code(l, w, cond, then, otherwise, has_else, ind),
+    };
+
+    fn line_of(r: WE, before: Text, after: Text) -> WS = WS(lines: [before + r.code + after], w: r.w);
+
+    fn define_code(l: Low, w: W, name: Text, t: types.Type, value: Ir, q: Text, ind: Text) -> WS = match value {
+        Ir.make_array(t: at, items) => store_then(storage(l, w, name + "_items", at, items, "const "), ind, ind + q + ctype(t) + " " + name + " = " + name + "_items;"),
+        _ => line_of(ex(l, w, value), ind + q + ctype(t) + " " + name + unit_comment(t) + " = ", ";"),
+    };
+
+    fn store_then(r: WE, ind: Text, then: Text) -> WS = WS(lines: [ind + r.code, then], w: r.w);
+
+    fn range_code(l: Low, w: W, v: Text, low: Ir, high: Ir, body: Array<St>, ind: Text) -> WS {
+        const k = "veyra_i" + text(w.tmp);
+        const a = ex(l, w, low);
+        const b = ex(l, a.w, high);
+        const inner = statements(l, b.w, body, ind + "    ");
+        return WS(lines: [ind + "for (int64_t " + k + " = " + a.code + "; " + k + " < " + b.code + "; ++" + k + ") {", ind + "    const int64_t " + v + " = " + k + ";"]
+                         + inner.lines + [ind + "}"], w: inner.w);
+    }
+
+    fn each_code(l: Low, w: W, v: Text, t: types.Type, items: Ir, body: Array<St>, ind: Text) -> WS {
+        const k = "veyra_k" + text(w.tmp);
+        const lst = "veyra_list" + text(w.tmp);
+        const it = ir_type(items);
+        const head = match items {
+            Ir.make_array(t: at, items: xs) => store_then(storage(l, w, lst + "_items", at, xs, "const "), ind, ind + "const " + ctype(it) + " " + lst + " = " + lst + "_items;"),
+            _ => line_of(ex(l, w, items), ind + "const " + ctype(it) + " " + lst + " = ", ";"),
+        };
+        const inner = statements(l, head.w, body, ind + "    ");
+        return WS(lines: head.lines + [ind + "for (size_t " + k + " = 0; " + k + " < " + lst + ".len; ++" + k + ") {", ind + "    const " + ctype(t) + " " + v + " = " + lst + ".data[" + k + "];"]
+                         + inner.lines + [ind + "}"], w: inner.w);
+    }
+
+    fn branch_code(l: Low, w: W, cond: Ir, then: Array<St>, otherwise: Array<St>, has_else: Bool, ind: Text) -> WS {
+        const c = ex(l, w, cond);
+        const a = statements(l, c.w, then, ind + "    ");
+        const b = if has_else { statements(l, a.w, otherwise, ind + "    ") } else { WS(lines: [], w: a.w) };
+        return WS(lines: [ind + "if (" + c.code + ") {"] + a.lines + (if has_else { [ind + "} else {"] + b.lines } else { [] }) + [ind + "}"], w: b.w);
+    }
+
+    // ---- the file
+
+    /// The records in an order where each comes after those it holds (the order met, otherwise).
+    fn record_order(l: Low) -> Array<Text> {
+        var out: Array<Text> = [];
+        for q in l.records { out = visit_record(l, q, out); }
+        return out;
+    }
+
+    fn visit_record(l: Low, q: Text, done: Array<Text>) -> Array<Text> {
+        var out = done;
+        if !any([x == q for x in out]) && has(l.record_types, q) {
+            out = out + [q];  // marked first: a record cannot hold itself
+            const fields = match get(l.record_types, q) { some(fs) => fs, none => [] };
+            var deps: Array<Text> = [];
+            for f in fields { deps = deps + records_in(f.t); }
+            for d in deps { out = visit_record(l, d, out); }
+            out = [x for x in out if x != q] + [q];
+        }
+        return out;
+    }
+
+    fn records_in(t: types.Type) -> Array<Text> = match t {
+        types.Type.rec(qualified) => [qualified],
+        types.Type.array(elem) => records_in(elem),
+        types.Type.option(elem) => records_in(elem),
+        types.Type.result(ok: o, err: e) => records_in(o) + records_in(e),
+        _ => [],
+    };
+
+    /// The constants in an order where each comes after those its value reads.
+    fn const_order(l: Low) -> Array<Text> {
+        var out: Array<Text> = [];
+        var seen: Map<Text, Bool> = [:];
+        for q in l.consts {
+            const r = visit_const(l, q, out, seen);
+            out = r.order;
+            seen = r.seen;
+        }
+        return out;
+    }
+
+    record Visit { order: Array<Text>; seen: Map<Text, Bool>; }
+
+    fn visit_const(l: Low, q: Text, order: Array<Text>, seen0: Map<Text, Bool>) -> Visit {
+        var o = order;
+        var seen = seen0;
+        if !has(seen, q) && any([x == q for x in l.consts]) {
+            seen = put(seen, q, true);
+            for d in globals_in(match get(l.const_values, q) { some(v) => v, none => Ir.nothing }) {
+                const r = visit_const(l, d, o, seen);
+                o = r.order;
+                seen = r.seen;
+            }
+            o = o + [q];
+        }
+        return Visit(order: o, seen: seen);
+    }
+
+    fn globals_in(x: Ir) -> Array<Text> = match x {
+        Ir.global(q) => [q],
+        Ir.call(args) => globals_all(args), Ir.builtin(args) => globals_all(args),
+        Ir.binop(left, right) => globals_in(left) + globals_in(right), Ir.unop(operand) => globals_in(operand),
+        Ir.cond(c, then, otherwise) => globals_in(c) + globals_in(then) + globals_in(otherwise),
+        Ir.make_record(values) => globals_all(values), Ir.get_field(obj) => globals_in(obj),
+        Ir.make_array(items) => globals_all(items), Ir.get_index(obj, index) => globals_in(obj) + globals_in(index),
+        Ir.make_option(values) => globals_all(values), Ir.make_result(value) => globals_in(value),
+        Ir.match_expr(subject, bodies) => globals_in(subject) + globals_all(bodies),
+        _ => [],
+    };
+
+    fn globals_all(xs: Array<Ir>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { out = out + globals_in(x); }
+        return out;
+    }
+
+    /// The locals a function's body reads.
+    fn used_in(x: Ir) -> Array<Text> = match x {
+        Ir.local(name) => [name],
+        Ir.call(args) => used_all(args), Ir.builtin(args) => used_all(args),
+        Ir.binop(left, right) => used_in(left) + used_in(right), Ir.unop(operand) => used_in(operand),
+        Ir.cond(c, then, otherwise) => used_in(c) + used_in(then) + used_in(otherwise),
+        Ir.make_record(values) => used_all(values), Ir.get_field(obj) => used_in(obj),
+        Ir.make_array(items) => used_all(items), Ir.get_index(obj, index) => used_in(obj) + used_in(index),
+        Ir.make_option(values) => used_all(values), Ir.make_result(value) => used_in(value),
+        Ir.match_expr(subject, bodies) => used_in(subject) + used_all(bodies),
+        _ => [],
+    };
+
+    fn used_all(xs: Array<Ir>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { out = out + used_in(x); }
+        return out;
+    }
+
+    fn used_by(ss: Array<St>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for s in ss {
+            out = out + match s {
+                St.define(value) => used_in(value), St.assign(value) => used_in(value),
+                St.range_loop(low, high, body) => used_in(low) + used_in(high) + used_by(body),
+                St.each_loop(items, body) => used_in(items) + used_by(body),
+                St.branch(cond, then, otherwise) => used_in(cond) + used_by(then) + used_by(otherwise),
+            };
+        }
+        return out;
+    }
+
+    /// Where a place is in its file: line and column from 1, as Python's Span.location writes them.
+    fn line_col(t: Text, at: Int) -> Text {
+        var line = 1;
+        var col = 1;
+        for i in 0..min(at, len(t)) {
+            if t[i] == "\n" { line = line + 1; col = 1; } else { col = col + 1; }
+        }
+        return text(line) + ":" + text(col);
+    }
+
+    /// The device header of a checked source, as cpp.py's CppGen.header writes it. `file` is the source's path,
+    /// as the skipped declarations' places name it.
+    export fn header(l: Low, title: Text, file: Text) -> Text {
+        var out = ["// " + title + ": generated by Veyra from the .vey source. Edit the source, not this file.",
+                   "// Quantities are doubles in SI units (m, kg, s, rad); comments give each one's meaning.",
+                   "// Int is int64_t with overflow-checked arithmetic.", "#pragma once", "#include \"veyra_runtime.hpp\"", "", "namespace veyra_gen {", ""];
+        if len(l.messages) > 0 {
+            out = out + ["// Messages: a Text is its message number here; the host keeps the words (<name>.messages.json)."]
+                + ["//   " + text(i + 1) + ": " + comment_safe(l.messages[i]) for i in 0..len(l.messages)] + [""];
+        }
+        for q in l.enums { out = out + ["enum class " + cname(q) + " { " + join([v.name for v in variants_of(l.ck, q)], ", ") + " };", ""]; }
+        for q in record_order(l) {
+            const tps = match sym(l.ck, q).decl { ast.Decl.record_decl(tparams) => [p.name for p in tparams], _ => [] };
+            if len(tps) > 0 { out = out + ["template <" + join(["typename " + p for p in tps], ", ") + ">"]; }
+            out = out + ["struct " + cname(q) + " {"] + ["    " + ctype(f.t) + " " + f.name + ";" + unit_comment(f.t) for f in match get(l.record_types, q) { some(fs) => fs, none => [] }] + ["};", ""];
+        }
+        for q in l.funcs {
+            const ps = match get(l.fn_params, q) { some(x) => x, none => [] };
+            out = out + [template_of(l, q) + "inline " + ctype(ret_of(l, q)) + " " + cname(q) + "(" + join([ctype(p.t) + " " + p.name + unit_comment(p.t) for p in ps], ", ") + ");"];
+        }
+        if len(l.funcs) > 0 { out = out + [""]; }
+        var w = W(text: "", tmp: 0, in_fn: false, pre: []);
+        for q in const_order(l) {
+            const t = match get(l.const_types, q) { some(x) => x, none => types.Type.error };
+            const v = match get(l.const_values, q) { some(x) => x, none => Ir.nothing };
+            const r = match v {
+                Ir.make_array(t: at, items) => store_then(storage(l, w, cname(q) + "_items", at, items, "static const "), "", "static const " + ctype(t) + " " + cname(q) + " = " + cname(q) + "_items;"),
+                _ => init_line(ex(l, w, v), q, t),
+            };
+            out = out + r.lines;
+            w = W(r.w, pre: []);
+        }
+        if len(l.consts) > 0 { out = out + [""]; }
+        w = W(w, in_fn: true);
+        for q in l.funcs {
+            const ps = match get(l.fn_params, q) { some(x) => x, none => [] };
+            const doc = match sym(l.ck, q).decl { ast.Decl.function(doc) => match doc { some(d) => d, none => "" }, _ => "" };
+            const body = match get(l.fn_bodies, q) { some(x) => x, none => [] };
+            const result = match get(l.fn_results, q) { some(x) => x, none => Ir.nothing };
+            const used = used_by(body) + used_in(result);
+            out = out + [trim_end("/// " + line) for line in (if doc == "" { [] } else { split(doc, "\n") })]
+                + [template_of(l, q) + "inline " + ctype(ret_of(l, q)) + " " + cname(q) + "(" + join([ctype(p.t) + " " + p.name for p in ps], ", ") + ") {"]
+                + ["    (void)" + p.name + ";  // not used by the Veyra source" for p in ps if !any([u == p.name for u in used])];
+            const sb = statements(l, w, body, "    ");
+            const rr = ex(l, sb.w, result);
+            w = rr.w;
+            out = out + sb.lines + ["    return " + rr.code + ";", "}", ""];
+        }
+        out = out + controllers(l);
+        out = out + ["// not compiled (host only): " + q + ": " + reason_of(l, q) + " [" + place(l, file, span_of(l, q)) + "]" for q in l.skipped];
+        return join(out + ["}  // namespace veyra_gen"], "\n") + "\n";
+    }
+
+    /// `template <typename T> ` for a generic function (spec 5.6), else nothing.
+    fn template_of(l: Low, q: Text) -> Text {
+        const tps = match sym(l.ck, q).decl { ast.Decl.function(tparams) => [p.name for p in tparams], _ => [] };
+        return if len(tps) > 0 { "template <" + join(["typename " + p for p in tps], ", ") + "> " } else { "" };
+    }
+
+    /// A place as file:line:col, in the source or in the file loaded beside it that the place is in.
+    export fn place(l: Low, file: Text, s: ast.Span) -> Text {
+        const at = [i for i in 0..len(l.ck.units) if s.start >= l.ck.units[i].base && s.start <= l.ck.units[i].base + l.ck.units[i].size];
+        return if s.start <= l.ck.entry_size || len(at) == 0 { file + ":" + line_col(l.ck.texts[0], s.start) }
+            else { l.ck.units[at[len(at) - 1]].file + ":" + line_col(l.ck.texts[at[len(at) - 1] + 1], s.start - l.ck.units[at[len(at) - 1]].base) };
+    }
+
+    /// What was compiled, as `veyra compile` reports it.
+    export fn summary(l: Low) -> Array<Text> =
+        [text(len(l.funcs)) + " function(s), " + text(len(l.consts)) + " constant(s) compiled"
+         + (if len(l.skipped) > 0 { "; " + text(len(l.skipped)) + " host-only declaration(s) left out" } else { "" })]
+        + ["  host only: " + q + ": " + reason_of(l, q) for q in l.skipped];
+
+    /// The words each message number stands for, as JSON, for the host to print ("" when there are none).
+    export fn messages_json(l: Low) -> Text =
+        if len(l.messages) == 0 { "" }
+        else { "{\n" + join(["  \"" + text(i + 1) + "\": " + json.quoted(l.messages[i]) for i in 0..len(l.messages)], ",\n") + "\n}\n" };
+
+    fn init_line(r: WE, q: Text, t: types.Type) -> WS = WS(lines: r.w.pre + ["static const " + ctype(t) + " " + cname(q) + unit_comment(t) + " = " + r.code + ";"], w: r.w);
+
+    export fn ret_of(l: Low, q: Text) -> types.Type = match get(l.fn_rets, q) { some(t) => t, none => types.Type.error };
+
+    /// Why a declaration stays on the host, lowered on its own ("" when it compiles for devices); a constant the
+    /// evaluator can work out counts as known, as when a source is checked.
+    export fn skip_reason(ck: checker.Ck, q: Text) -> Text {
+        const l = Low(ck: ck, records: [], record_types: [:], reserved: [:], enums: [], consts: [], const_types: [:], const_values: [:], const_pending: [:], checking: true,
+                      funcs: [], fn_bodies: [:], fn_results: [:], fn_params: [:], fn_rets: [:], skipped: [], skip_reasons: [:], skip_spans: [:],
+                      messages: [], locals: [:], local_ir: [:], fail: "", fail_span: nowhere, refused: [], only: "", host: [:], wanted: []);
+        return reason_of(declaration(l, sym(ck, q)), q);
+    }
+
+    export fn reason_of(l: Low, q: Text) -> Text = match get(l.skip_reasons, q) { some(r) => r, none => "" };
+
+    export fn span_of(l: Low, q: Text) -> ast.Span = match get(l.skip_spans, q) { some(s) => s, none => nowhere };
+
+    fn trim_end(t: Text) -> Text = if ends_with(t, " ") { trim_end(slice(t, 0, len(t) - 1)) } else { t };
+
+    // ---- controllers
+
+    /// The source's @control modules whose tick and initial (and on_stale, when it has one) were lowered: a struct
+    /// that runs the tick at its rate.
+    fn controllers(l: Low) -> Array<Text> {
+        var out: Array<Text> = [];
+        for key in control_keys(l) {
+            const sc = match get(l.ck.scopes, key) { some(s) => s, none => checker.Scope(key: "", name: "", parent: "", decl: ast.Decl.frame(span: nowhere, name: "", name_span: nowhere, exported: false, kind: "", doc: none), members: [:], supported: false, annotations: [], process: "") };
+            out = out + controller(l, sc, scope_member(sc, "tick"), scope_member(sc, "initial"), scope_member(sc, "on_stale"));
+        }
+        return out;
+    }
+
+    export fn scope_member(sc: checker.Scope, name: Text) -> Text = match get(sc.members, name) { some(q) => q, none => "" };
+
+    /// The @control modules whose controllers are written: their tick, initial state (and on_stale) lowered.
+    export fn control_keys(l: Low) -> Array<Text> {
+        var out: Array<Text> = [];
+        for key in l.ck.scope_order {
+            const sc = match get(l.ck.scopes, key) { some(s) => s, none => checker.Scope(key: "", name: "", parent: "", decl: ast.Decl.frame(span: nowhere, name: "", name_span: nowhere, exported: false, kind: "", doc: none), members: [:], supported: false, annotations: [], process: "") };
+            const tick = match get(sc.members, "tick") { some(q) => q, none => "" };
+            const initial = match get(sc.members, "initial") { some(q) => q, none => "" };
+            const stale = match get(sc.members, "on_stale") { some(q) => q, none => "" };
+            const lowered = tick != "" && any([x == tick for x in l.funcs]) && initial != "" && any([x == initial for x in l.consts])
+                && (stale == "" || any([x == stale for x in l.funcs]));
+            if any([a == "control" for a in sc.annotations]) && lowered && (if l.only != "" { key == l.only } else { own_scope(l.ck, sc) }) {
+                out = out + [key];
+            }
+        }
+        return out;
+    }
+
+    export fn own_scope(ck: checker.Ck, sc: checker.Scope) -> Bool = decl_span(sc.decl).start <= ck.entry_size;
+
+    export fn control_arg(sc: checker.Scope, name: Text) -> Option<Scalar> {
+        const anns = match sc.decl { ast.Decl.module_decl(annotations) => annotations, _ => [] };
+        var found: Option<Scalar> = none;
+        for a in anns {
+            if a.name == "control" {
+                for x in a.args {
+                    if arg_name(x) == name { found = match x.value { ast.Expr.quantity(value, unit) => some(value * unit.scale + unit.offset), _ => found }; }
+                }
+            }
+        }
+        return found;
+    }
+
+    fn controller(l: Low, sc: checker.Scope, tick: Text, initial: Text, stale: Text) -> Array<Text> {
+        const rate = match control_arg(sc, "rate") { some(r) => r, none => 0.0 };
+        const age = control_arg(sc, "max_input_age");
+        const st = ctype(match get(l.const_types, initial) { some(t) => t, none => types.Type.error });
+        const step = ctype(ret_of(l, tick));
+        const inp = ctype(match get(l.fn_params, tick) { some(ps) => if len(ps) > 1 { ps[1].t } else { types.Type.error }, none => types.Type.error });
+        const has_age = match age { some(_) => true, none => false };
+        return ["/// Controller " + sc.name + ": declared rate " + g_text(rate) + " Hz. The rate is a request to the target;",
+                "/// timing on the target must be measured before it is relied on (spec 11.2).",
+                "struct " + sc.name + "_controller {",
+                "    static constexpr double rate_hz = " + float_text(rate) + ";",
+                "    static constexpr double period_s = " + float_text(1.0 / rate) + ";"]
+            + (match age { some(a) => ["    static constexpr double max_input_age_s = " + float_text(a) + ";"], none => [] })
+            + ["    " + st + " state = " + cname(initial) + ";", "    " + step + " step(const " + inp + "& input) {"]
+            + (if has_age { ["        " + step + " s = input.age > max_input_age_s ? " + cname(stale) + "(state)",
+                             "                                                : " + cname(tick) + "(state, input);"] }
+               else { ["        " + step + " s = " + cname(tick) + "(state, input);"] })
+            + ["        state = s.state;", "        return s;", "    }", "};", ""];
+    }
+
+    /// A number as Python's %g writes it (six significant digits, the trailing zeros dropped).
+    export fn g_text(x: Scalar) -> Text {
+        const whole = round(x);
+        return if x == whole * 1.0 && x < 1000000.0 && x > -1000000.0 { text(whole) } else { text(x) };
+    }
+}

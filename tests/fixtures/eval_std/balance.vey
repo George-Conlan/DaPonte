@@ -1,0 +1,22 @@
+@mechanics module b {
+    import std.balance as bal;
+    export const bot = bal.wheeled(body: 1.2 kg, height: 80 mm, wheel: 40 mm, wheels: 0.1 kg, max_torque: 0.6 [N*m]);
+    export const free = bal.wheeled(body: 3 kg, height: 200 mm, wheel: 60 mm, wheels: 0.4 kg, body_inertia: 0.02 [kg*m^2]);
+    export const k = bal.lqr(bot, rate: 200 Hz, position: 200 mm, speed: 0.5 [m/s], tilt: 5 deg, tilt_rate: 60 [deg/s]);
+    export const k2 = bal.lqr(free, rate: 100 Hz);
+    export const ok = bal.check(k, tilt: 8 deg, duration: 3 s);
+    export const big = bal.check(k, tilt: 40 deg);
+    export const run = bal.simulate(k2, tilt: 10 deg, duration: 2 s);
+    export const short = bal.simulate(k, tilt: 3 deg, duration: 0.2 s);
+    export const k_tilt = k.tilt;
+    export const k_rate = k.tilt_rate;
+    export const kp = k.position;
+    export const ks = k.speed;
+    export const stable = k.stable;
+    export const tip = bot.tip_time;
+    export const mt = run.max_tilt;
+    export const mq = run.max_torque;
+    export const st = run.settle;
+    export const dr = run.drift;
+    export const rec = run.recovered;
+}

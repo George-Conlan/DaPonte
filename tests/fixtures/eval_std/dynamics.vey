@@ -1,0 +1,20 @@
+@mechanics
+module dyn_test {
+    import std.mechanics as mech;
+    import std.dynamics as dyn;
+    frame base;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 80 mm], lower: -170 deg, upper: 170 deg, mass: 0.6 kg, com: [0 mm, 0 mm, 20 mm]),
+        mech.revolute("upper", axis: "y", offset: [0 mm, 0 mm, 40 mm], lower: -100 deg, upper: 100 deg, mass: 0.4 kg, com: [100 mm, 0 mm, 0 mm]),
+        mech.revolute("fore", axis: "y", offset: [200 mm, 0 mm, 0 mm], lower: -140 deg, upper: 140 deg, mass: 0.25 kg, com: [80 mm, 0 mm, 0 mm]),
+        mech.fixed("flange", offset: [150 mm, 0 mm, 0 mm], mass: 0.05 kg)],
+        tool: [30 mm, 0 mm, 0 mm]);
+    export const q = [20 deg, -30 deg, 50 deg];
+    export const hold = dyn.inverse(arm, q, [0 [rad/s], 0 [rad/s], 0 [rad/s]], [0 [rad/s^2], 0 [rad/s^2], 0 [rad/s^2]]);
+    export const moving = dyn.inverse(arm, q, [0.5 [rad/s], -1 [rad/s], 2 [rad/s]], [3 [rad/s^2], 1 [rad/s^2], -2 [rad/s^2]], payload: 0.2 kg);
+    export const m = dyn.mass_matrix(arm, q);
+    export const acc = dyn.forward(arm, q, [0.5 [rad/s], -1 [rad/s], 2 [rad/s]], [0.1 [N*m], 0.5 [N*m], 0.2 [N*m]], payload: 0.2 kg);
+    export const j = dyn.jacobian(arm, q, length_scale: 300 mm);
+    export const w = dyn.manipulability(arm, q, length_scale: 300 mm);
+    export const k = dyn.condition(arm, q, length_scale: 300 mm);
+}

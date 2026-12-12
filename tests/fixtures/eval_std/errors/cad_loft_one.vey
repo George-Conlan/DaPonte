@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const l = cad.loft([cad.circle(10 mm)]);
+} }

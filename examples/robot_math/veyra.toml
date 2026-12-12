@@ -1,0 +1,6 @@
+[package]
+name = "robot_math"
+version = "0.1.0"
+edition = "robotics-1"
+entry = "src/lib.vey"
+license = "UNLICENSED"

@@ -1,0 +1,125 @@
+/// XML read into elements: what the compiler reads from the XML files a program names (a URDF's links and joints).
+/// Elements, their attributes (entities such as &amp; read) and their children are kept; text, comments,
+/// declarations (<?xml ...?>, <!DOCTYPE ...>) and CDATA are skipped. Text that is not well-formed gives none.
+module xml {
+    /// An element: its tag, its attributes in a map (their order in `names`), and the elements inside it. (An enum
+    /// with one variant, since an element holds elements: a record cannot hold itself, an enum can.)
+    export enum Element { element(tag: Text, names: Array<Text>, attrs: Map<Text, Text>, children: Array<Element>) }
+
+    export fn tag(e: Element) -> Text = match e { Element.element(tag) => tag };
+    export fn names(e: Element) -> Array<Text> = match e { Element.element(names) => names };
+    export fn children(e: Element) -> Array<Element> = match e { Element.element(children) => children };
+
+    /// What reading has got to: the elements read and the position after them.
+    record Read { items: Array<Element>; at: Int; ok: Bool; }
+
+    fn is_some(o: Option<Int>) -> Bool = match o { some(_) => true, none => false };
+
+    fn space(t: Text, at: Int) -> Int = if at < len(t) && is_some(find(" \n\t" + char(13), t[at])) { space(t, at + 1) } else { at };
+
+    fn name_end(t: Text, at: Int) -> Int =
+        if at < len(t) && !is_some(find(" \n\t/>=\"'" + char(13), t[at])) { name_end(t, at + 1) } else { at };
+
+    /// The document's top element, or none.
+    export fn parse(t: Text) -> Option<Element> {
+        const r = content(t, 0, []);
+        return if r.ok && r.at >= len(t) && len(r.items) == 1 { some(r.items[0]) } else { none };
+    }
+
+    /// The position after something that ends with `close` and starts at `at` (-1 if it never ends).
+    fn skip_past(t: Text, at: Int, close: Text) -> Int = match find(t, close, at) { some(k) => k + len(close), none => -1 };
+
+    /// Elements and what lies between them, up to a closing tag `</` or the end of the text.
+    fn content(t: Text, at: Int, got: Array<Element>) -> Read {
+        const next = match find(t, "<", at) { some(k) => k, none => len(t) };
+        const rest = slice(t, next, len(t));
+        return if next >= len(t) { Read(items: got, at: len(t), ok: true) }
+            else if starts_with(rest, "</") { Read(items: got, at: next, ok: true) }
+            else if starts_with(rest, "<!--") { skipped(t, skip_past(t, next, "-->"), got) }
+            else if starts_with(rest, "<![CDATA[") { skipped(t, skip_past(t, next, "]]>"), got) }
+            else if starts_with(rest, "<?") { skipped(t, skip_past(t, next, "?>"), got) }
+            else if starts_with(rest, "<!") { skipped(t, skip_past(t, next, ">"), got) }
+            else { after_element(t, element(t, next), got) };
+    }
+
+    fn skipped(t: Text, at: Int, got: Array<Element>) -> Read =
+        if at < 0 { Read(items: got, at: 0, ok: false) } else { content(t, at, got) };
+
+    fn after_element(t: Text, r: Read, got: Array<Element>) -> Read =
+        if !r.ok { r } else { content(t, r.at, got + r.items) };
+
+    /// One element, from its `<`: its tag, attributes, and (unless it closes itself) its content and closing tag.
+    fn element(t: Text, at: Int) -> Read {
+        const tag_end = name_end(t, at + 1);
+        const tag = slice(t, at + 1, tag_end);
+        return if tag == "" { Read(items: [], at: 0, ok: false) } else { attributes(t, space(t, tag_end), tag, [], [:]) };
+    }
+
+    fn attributes(t: Text, at: Int, tag: Text, names: Array<Text>, attrs: Map<Text, Text>) -> Read {
+        const rest = slice(t, at, len(t));
+        return if at >= len(t) { Read(items: [], at: 0, ok: false) }
+            else if starts_with(rest, "/>") { Read(items: [Element.element(tag: tag, names: names, attrs: attrs, children: [])], at: at + 2, ok: true) }
+            else if starts_with(rest, ">") { inside(t, tag, names, attrs, content(t, at + 1, [])) }
+            else { attribute(t, at, tag, names, attrs) };
+    }
+
+    fn attribute(t: Text, at: Int, tag: Text, names: Array<Text>, attrs: Map<Text, Text>) -> Read {
+        const n_end = name_end(t, at);
+        const name = slice(t, at, n_end);
+        const eq = space(t, n_end);
+        const q = space(t, eq + 1);
+        const quote = if q < len(t) { t[q] } else { "" };
+        const close = if quote == "\"" || quote == "'" { match find(t, quote, q + 1) { some(k) => k, none => -1 } } else { -1 };
+        return if name == "" || eq >= len(t) || t[eq] != "=" || close < 0 { Read(items: [], at: 0, ok: false) }
+            else { attributes(t, space(t, close + 1), tag, names + [name], put(attrs, name, unescaped(slice(t, q + 1, close)))) };
+    }
+
+    /// An element's content read: what follows must be its own closing tag.
+    fn inside(t: Text, tag: Text, names: Array<Text>, attrs: Map<Text, Text>, r: Read) -> Read {
+        const closing = "</" + tag;
+        const after = r.at + len(closing);
+        const end = space(t, after);
+        return if !r.ok || !starts_with(slice(t, r.at, len(t)), closing) || end >= len(t) || t[end] != ">" { Read(items: [], at: 0, ok: false) }
+            else { Read(items: [Element.element(tag: tag, names: names, attrs: attrs, children: r.items)], at: end + 1, ok: true) };
+    }
+
+    /// An attribute's text with its entities read: &amp; &lt; &gt; &quot; &apos; and numbered ones.
+    fn unescaped(t: Text) -> Text {
+        const pieces = split(t, "&");
+        var out = pieces[0];
+        for i in 1..len(pieces) {
+            const p = pieces[i];
+            const semi = match find(p, ";") { some(k) => k, none => -1 };
+            out = out + (if semi < 0 { "&" + p } else { entity(slice(p, 0, semi)) + slice(p, semi + 1, len(p)) });
+        }
+        return out;
+    }
+
+    fn entity(name: Text) -> Text =
+        if name == "amp" { "&" } else if name == "lt" { "<" } else if name == "gt" { ">" }
+        else if name == "quot" { "\"" } else if name == "apos" { "'" }
+        else if starts_with(name, "#x") { match hex_number(slice(name, 2, len(name))) { some(n) => char(n), none => "&" + name + ";" } }
+        else if starts_with(name, "#") { match parse_int(slice(name, 1, len(name))) { some(n) => char(n), none => "&" + name + ";" } }
+        else { "&" + name + ";" };
+
+    fn hex_number(t: Text) -> Option<Int> {
+        var n = 0;
+        var fine = len(t) > 0;
+        for i in 0..len(t) {
+            const d = match find("0123456789abcdef0123456789ABCDEF", t[i]) { some(k) => k % 16, none => -1 };
+            if d < 0 { fine = false; } else { n = n * 16 + d; }
+        }
+        return if fine { some(n) } else { none };
+    }
+
+    // ---- reading an element
+
+    /// An attribute's text, or none.
+    export fn attr(e: Element, name: Text) -> Option<Text> = match e { Element.element(attrs) => get(attrs, name) };
+
+    /// The elements inside `e` with this tag, in order.
+    export fn all_of(e: Element, wanted: Text) -> Array<Element> = [c for c in children(e) if tag(c) == wanted];
+
+    /// The first element inside `e` with this tag, or none.
+    export fn first_of(e: Element, wanted: Text) -> Option<Element> = first(all_of(e, wanted));
+}

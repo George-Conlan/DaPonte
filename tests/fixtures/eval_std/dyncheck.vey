@@ -1,0 +1,23 @@
+module d {
+    frame base;
+    export @mechanics module m {
+        import std.mechanics as mech;
+        const servo = mech.motor(continuous: 0.6 [N*m], peak: 1.8 [N*m]);
+        const weak = mech.motor(continuous: 0.05 [N*m]);
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("yaw", axis: "z", offset: [0 mm, 0 mm, 50 mm], lower: -170 deg, upper: 170 deg, mass: 0.3 kg, motor: servo, transmission: mech.transmission(ratio: 10, efficiency: 0.8)),
+            mech.revolute("pitch", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -100 deg, upper: 100 deg, mass: 0.5 kg, com: [0 mm, 0 mm, 100 mm], motor: servo, transmission: mech.transmission(ratio: 20, efficiency: 0.9)),
+            mech.revolute("elbow", axis: "y", offset: [0 mm, 0 mm, 200 mm], lower: -140 deg, upper: 140 deg, mass: 0.3 kg, com: [0 mm, 0 mm, 80 mm], motor: weak),
+            mech.revolute("wrist", axis: "y", offset: [0 mm, 0 mm, 160 mm], lower: -120 deg, upper: 120 deg)
+        ], tool: [0 mm, 0 mm, 60 mm]);
+    }
+    export @motion module p {
+        import std.motion as motion;
+        const path = motion.joint_path(m.arm, start: [0 deg, 0 deg, 0 deg, 0 deg], goal: [90 deg, 60 deg, -45 deg, 30 deg], duration: 2 s);
+        export const fast = motion.retime(path, max_speed: 90 [deg/s], max_accel: 300 [deg/s^2]);
+        export const slow = motion.retime(path, max_speed: 20 [deg/s], max_accel: 40 [deg/s^2], max_jerk: 200 [deg/s^3]);
+        export const linear = motion.dynamic_check(path);
+        export const fast_ok = motion.dynamic_check(fast, payload: 0.2 kg);
+        export const slow_peak = motion.dynamic_check(slow, payload: 0.5 kg, duty: "peak", samples: 80);
+    }
+}

@@ -1,0 +1,1106 @@
+/// The Veyra parser, written in Veyra (roadmap item 178f): tokens into the syntax tree, function by function as
+/// src/veyra/parser.py does it, with the same messages, so the two trees can be compared on every file.
+///
+/// Precedence, loosest to tightest: || && == != (< <= > >=) ± (+ -) (* / %) unary ^ postfix.
+///
+/// Veyra has no exceptions, so every parsing function takes the tokens and where it is (`At`: a position, and
+/// the first mistake if there has been one) and gives back what it read with the new `At`. A function that meets
+/// a mistake records it and goes no further; everything after it sees the mistake and stops too, so the first
+/// mistake is the one reported, as in the Python parser. Lists (statements, arguments, declarations) are read by
+/// a function that calls itself once per item.
+module parser {
+    import self.lexer as lexer;
+    import self.syntax as ast;
+    import self.units as units;
+
+    export record ParseError { start: Int; end: Int; message: Text; code: Text; }
+
+    /// Where the parser is: the next token's position, and the first mistake met so far.
+    export record At { pos: Int; error: Option<ParseError>; }
+
+    // ---------------------------------------------------------------- what the parser gives back
+
+    export record PExpr { e: ast.Expr; at: At; }
+    export record PExprs { es: Array<ast.Expr>; at: At; }
+    export record PTok { t: lexer.Token; at: At; }
+    export record PType { t: ast.Type; at: At; }
+    export record PArgs { args: Array<ast.Arg>; at: At; }
+    export record PStmts { stmts: Array<ast.Stmt>; result: Option<ast.Expr>; at: At; }
+    export record PStmt { s: ast.Stmt; at: At; }
+    export record PDecl { d: ast.Decl; at: At; }
+    export record PDecls { ds: Array<ast.Decl>; at: At; }
+    export record PPattern { p: ast.Pattern; at: At; }
+    export record PArms { arms: Array<ast.Arm>; at: At; }
+    export record PTParams { ps: Array<ast.TParam>; at: At; }
+    export record PParams { ps: Array<ast.Param>; at: At; }
+    export record PFields { fs: Array<ast.Field>; members: Array<ast.Decl>; at: At; }
+    export record PVariants { vs: Array<ast.Variant>; at: At; }
+    export record PAnnotations { anns: Array<ast.Annotation>; at: At; }
+    export record PNames { names: Array<Text>; last: lexer.Token; at: At; }
+    export record PEntries { entries: Array<ast.Entry>; at: At; }
+    export record PFieldPatterns { fs: Array<ast.FieldPattern>; at: At; }
+    export record PFactors { fs: Array<units.Factor>; at: At; }
+    export record PBody { body: ast.Body; at: At; }
+    export record PNamed { args: Array<ast.TypeArg>; named: Map<Text, Text>; at: At; }
+
+    /// The words that may follow a number without being a unit.
+    const contextual = ["tol", "in", "to", "minimizing", "maximizing", "subject", "with"];
+
+    const nowhere = ast.Span(start: 0, end: 0);
+    const no_expr = ast.Expr.nothing(span: nowhere);
+
+    // ---------------------------------------------------------------- tokens
+
+    fn failed(a: At) -> Bool = match a.error { some(_) => true, none => false };
+
+    fn tok(ts: Array<lexer.Token>, a: At) -> lexer.Token = ts[a.pos];
+
+    fn peek(ts: Array<lexer.Token>, a: At, k: Int) -> lexer.Token = ts[min(a.pos + k, len(ts) - 1)];
+
+    fn advance(ts: Array<lexer.Token>, a: At) -> At =
+        if ts[a.pos].kind == "EOF" { a } else { At(pos: a.pos + 1, error: a.error) };
+
+    fn is_tok(t: lexer.Token, kind: Text, text: Text) -> Bool = t.kind == kind && t.text == text;
+
+    fn at_p(ts: Array<lexer.Token>, a: At, text: Text) -> Bool = is_tok(tok(ts, a), "PUNCT", text);
+
+    fn at_kw(ts: Array<lexer.Token>, a: At, text: Text) -> Bool = is_tok(tok(ts, a), "KEYWORD", text);
+
+    fn at_word(ts: Array<lexer.Token>, a: At, text: Text) -> Bool = is_tok(tok(ts, a), "IDENT", text);
+
+    fn at_kind(ts: Array<lexer.Token>, a: At, kind: Text) -> Bool = tok(ts, a).kind == kind;
+
+    /// `x` past it if the next token is the punctuation, else where it was.
+    fn skip_p(ts: Array<lexer.Token>, a: At, text: Text) -> At = if at_p(ts, a, text) { advance(ts, a) } else { a };
+
+    fn tspan(t: lexer.Token) -> ast.Span = ast.Span(start: t.start, end: t.end);
+
+    fn span_from(ts: Array<lexer.Token>, a: At, start: ast.Span) -> ast.Span {
+        const prev = if a.pos > 0 { ts[a.pos - 1] } else { ts[a.pos] };
+        return ast.Span(start: start.start, end: max(start.end, prev.end));
+    }
+
+    // ---------------------------------------------------------------- mistakes
+
+    /// A text as Python's repr writes it, for messages: 'x', or "it's".
+    export fn py_repr(s: Text) -> Text {
+        const q = if contains(s, "'") && !contains(s, "\"") { "\"" } else { "'" };
+        var out = q;
+        for i in 0..len(s) {
+            const c = s[i];
+            const n = code(c);
+            out = out + (if c == "\\" { "\\\\" } else if c == q { "\\" + q } else if c == "\n" { "\\n" }
+                else if n == 13 { "\\r" } else if c == "\t" { "\\t" } else if n < 32 || n == 127 { "\\x" + hex2(n) }
+                else { c });
+        }
+        return out + q;
+    }
+
+    fn contains(s: Text, part: Text) -> Bool = match find(s, part) { some(_) => true, none => false };
+
+    fn hex2(n: Int) -> Text = hex_digit(n / 16) + hex_digit(n % 16);
+
+    fn hex_digit(d: Scalar) -> Text = slice("0123456789abcdef", floor(d), floor(d) + 1);
+
+    fn found(t: lexer.Token) -> Text = if t.kind == "EOF" { "end of file" } else { py_repr(t.text) };
+
+    /// The first mistake is kept: what follows it is never reported.
+    fn fail_at(a: At, t: lexer.Token, message: Text, code_name: Text) -> At = if failed(a) { a } else {
+        At(pos: a.pos, error: some(ParseError(start: t.start, end: t.end,
+                                              message: join(split(message, "{found}"), found(t)), code: code_name))) };
+
+    fn fail(ts: Array<lexer.Token>, a: At, message: Text) -> At = fail_at(a, tok(ts, a), message, "SYNTAX_ERROR");
+
+    fn expect_p(ts: Array<lexer.Token>, a: At, text: Text) -> At =
+        if at_p(ts, a, text) { advance(ts, a) } else { fail(ts, a, "expected " + py_repr(text) + ", found {found}") };
+
+    fn expect_kind(ts: Array<lexer.Token>, a: At, kind: Text, want: Text) -> PTok =
+        if at_kind(ts, a, kind) { PTok(t: tok(ts, a), at: advance(ts, a)) }
+        else { PTok(t: tok(ts, a), at: fail(ts, a, "expected " + py_repr(want) + ", found {found}")) };
+
+    fn ident(ts: Array<lexer.Token>, a: At, what: Text) -> PTok =
+        if at_kind(ts, a, "IDENT") { PTok(t: tok(ts, a), at: advance(ts, a)) }
+        else { PTok(t: tok(ts, a), at: fail(ts, a, "expected " + what + ", found {found}")) };
+
+    /// An identifier or a reserved word (annotation names and import paths may use either).
+    fn word(ts: Array<lexer.Token>, a: At, what: Text) -> PTok =
+        if at_kind(ts, a, "IDENT") || at_kind(ts, a, "KEYWORD") { PTok(t: tok(ts, a), at: advance(ts, a)) }
+        else { ident(ts, a, what) };
+
+    fn doc_of(t: lexer.Token) -> Option<Text> = match t.doc { some(d) => some(d), none => some("") };
+
+    // ---------------------------------------------------------------- the file and its modules
+
+    export record Parsed { root: ast.Decl; error: Option<ParseError>; }
+
+    /// Brackets inside brackets, or signs in a row, at most this deep (item 179a).
+    const most_nested = 1000;
+
+    /// Where brackets nest, or signs follow each other, more than `most_nested` deep: refused before parsing,
+    /// so the parser never runs out of stack on it (as parser.py refuses it).
+    fn too_deep(ts: Array<lexer.Token>) -> At {
+        var depth = 0;
+        var run = 0;
+        var a = At(pos: 0, error: none);
+        for t in ts {
+            const opens = t.kind == "PUNCT" && (t.text == "(" || t.text == "[" || t.text == "{");
+            const closes = t.kind == "PUNCT" && (t.text == ")" || t.text == "]" || t.text == "}");
+            depth = if opens { depth + 1 } else if closes { depth - 1 } else { depth };
+            run = if t.kind == "PUNCT" && (t.text == "-" || t.text == "!") { run + 1 } else { 0 };
+            if opens && depth > most_nested { a = fail_at(a, t, "brackets nest more than " + text(most_nested) + " deep here", "SYNTAX_ERROR"); }
+            if run > most_nested { a = fail_at(a, t, "more than " + text(most_nested) + " signs in a row here", "SYNTAX_ERROR"); }
+        }
+        return a;
+    }
+
+    /// A whole file: exactly one root module.
+    export fn parse_file(ts: Array<lexer.Token>) -> Parsed {
+        const deep = too_deep(ts);
+        return if failed(deep) { Parsed(root: ast.Decl.module_decl(span: tspan(ts[0]), name: "", name_span: tspan(ts[0]), exported: false,
+                                                                    annotations: [], decls: [], doc: none), error: deep.error) }
+            else { parse_whole(ts) };
+    }
+
+    fn parse_whole(ts: Array<lexer.Token>) -> Parsed {
+        const m = module_decl(ts, At(pos: 0, error: none));
+        const a = if at_kind(ts, m.at, "EOF") { m.at }
+            else { fail(ts, m.at, "each file contains exactly one root module; found {found} after it") };
+        return Parsed(root: m.d, error: a.error);
+    }
+
+    fn module_decl(ts: Array<lexer.Token>, a0: At) -> PDecl {
+        const first = tok(ts, a0);
+        const start = tspan(first);
+        const exported = at_kw(ts, a0, "export");
+        const a1 = if exported { advance(ts, a0) } else { a0 };
+        const anns = annotations(ts, a1, []);
+        const a2 = if at_kw(ts, anns.at, "module") { advance(ts, anns.at) }
+            else if len(anns.anns) > 0 { fail(ts, anns.at, "an annotation must precede a module declaration; found {found}") }
+            else { fail(ts, anns.at, "expected 'module', found {found}") };
+        const name = ident(ts, a2, "module name");
+        const a3 = expect_p(ts, name.at, "{");
+        const body = module_body(ts, a3, []);
+        const a4 = expect_p(ts, body.at, "}");
+        return PDecl(d: ast.Decl.module_decl(span: span_from(ts, a4, start), name: name.t.text, name_span: tspan(name.t),
+                                             exported: exported, annotations: anns.anns, decls: body.ds,
+                                             doc: doc_of(first)), at: a4);
+    }
+
+    fn annotations(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Annotation>) -> PAnnotations {
+        return if failed(a) || !at_p(ts, a, "@") { PAnnotations(anns: sofar, at: a) } else {
+            annotations_next(ts, sofar, annotation(ts, a)) };
+    }
+
+    fn annotations_next(ts: Array<lexer.Token>, sofar: Array<ast.Annotation>, p: PAnnotation) -> PAnnotations =
+        annotations(ts, p.at, sofar + [p.ann]);
+
+    export record PAnnotation { ann: ast.Annotation; at: At; }
+
+    fn annotation(ts: Array<lexer.Token>, a0: At) -> PAnnotation {
+        const start = tspan(tok(ts, a0));
+        const a1 = expect_p(ts, a0, "@");
+        const first = word(ts, a1, "annotation name");
+        const rest = dotted_words(ts, first.at, [first.t.text]);
+        const has_args = at_p(ts, rest.at, "(");
+        const args = if has_args { call_args(ts, advance(ts, rest.at), true, false, []) }
+            else { PArgs(args: [], at: rest.at) };
+        return PAnnotation(ann: ast.Annotation(span: span_from(ts, args.at, start), name: join(rest.names, "."),
+                                                    args: args.args), at: args.at);
+    }
+
+    /// `.word` after `.word`, while a word follows the point.
+    fn dotted_words(ts: Array<lexer.Token>, a: At, sofar: Array<Text>) -> PNames {
+        const more = !failed(a) && at_p(ts, a, ".")
+            && (peek(ts, a, 1).kind == "IDENT" || peek(ts, a, 1).kind == "KEYWORD");
+        return if more { dotted_words(ts, advance(ts, advance(ts, a)), sofar + [peek(ts, a, 1).text]) }
+            else { PNames(names: sofar, last: tok(ts, a), at: a) };
+    }
+
+    fn module_body(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Decl>) -> PDecls {
+        return if failed(a) || at_p(ts, a, "}") { PDecls(ds: sofar, at: a) }
+            else if at_kind(ts, a, "EOF") { PDecls(ds: sofar, at: fail(ts, a, "unclosed module body: expected '}', found {found}")) }
+            else { module_body_next(ts, sofar, declaration(ts, a)) };
+    }
+
+    fn module_body_next(ts: Array<lexer.Token>, sofar: Array<ast.Decl>, d: PDecl) -> PDecls =
+        module_body(ts, d.at, sofar + [d.d]);
+
+    fn starts_module(ts: Array<lexer.Token>, a: At) -> Bool =
+        at_p(ts, a, "@") || at_kw(ts, a, "module")
+        || (at_kw(ts, a, "export") && (is_tok(peek(ts, a, 1), "PUNCT", "@") || is_tok(peek(ts, a, 1), "KEYWORD", "module")));
+
+    fn declaration(ts: Array<lexer.Token>, a: At) -> PDecl {
+        const first = tok(ts, a);
+        return if starts_module(ts, a) { module_decl(ts, a) } else { with_doc(other_declaration(ts, a), first) };
+    }
+
+    /// A declaration with the `///` text before its first token.
+    fn with_doc(p: PDecl, first: lexer.Token) -> PDecl {
+        const doc = doc_of(first);
+        const d = match p.d {
+            ast.Decl.imported(span, name, name_span, exported, path) =>
+                ast.Decl.imported(span: span, name: name, name_span: name_span, exported: exported, path: path, doc: doc),
+            ast.Decl.constant(span, name, name_span, exported, type_expr, value) =>
+                ast.Decl.constant(span: span, name: name, name_span: name_span, exported: exported, type_expr: type_expr,
+                                  value: value, doc: doc),
+            ast.Decl.function(span, name, name_span, exported, params, ret, body, tparams) =>
+                ast.Decl.function(span: span, name: name, name_span: name_span, exported: exported, params: params,
+                                  ret: ret, body: body, tparams: tparams, doc: doc),
+            ast.Decl.record_decl(span, name, name_span, exported, fields, tparams, members) =>
+                ast.Decl.record_decl(span: span, name: name, name_span: name_span, exported: exported, fields: fields,
+                                     tparams: tparams, members: members, doc: doc),
+            ast.Decl.enumeration(span, name, name_span, exported, variants) =>
+                ast.Decl.enumeration(span: span, name: name, name_span: name_span, exported: exported,
+                                     variants: variants, doc: doc),
+            ast.Decl.frame(span, name, name_span, exported, kind) =>
+                ast.Decl.frame(span: span, name: name, name_span: name_span, exported: exported, kind: kind, doc: doc),
+            ast.Decl.module_decl => p.d,
+        };
+        return PDecl(d: d, at: p.at);
+    }
+
+    const no_decl = ast.Decl.frame(span: nowhere, name: "", name_span: nowhere, exported: false, kind: "",
+                                   doc: none);
+
+    fn other_declaration(ts: Array<lexer.Token>, a0: At) -> PDecl {
+        const start = tspan(tok(ts, a0));
+        const exported = at_kw(ts, a0, "export");
+        const a = if exported { advance(ts, a0) } else { a0 };
+        return if at_kw(ts, a, "import") { import_decl(ts, a, start, exported) }
+            else if at_kw(ts, a, "const") { const_decl(ts, a, start, exported) }
+            else if at_kw(ts, a, "fn") { fn_decl(ts, a, start, exported) }
+            else if (at_word(ts, a, "frame") || at_word(ts, a, "clock")) && peek(ts, a, 1).kind == "IDENT" {
+                frame_decl(ts, a, start, exported) }
+            else if at_kw(ts, a, "record") { record_decl(ts, a, start, exported) }
+            else if at_kw(ts, a, "enum") { enum_decl(ts, a, start, exported) }
+            else if at_kw(ts, a, "var") {
+                PDecl(d: no_decl, at: fail_at(a, tok(ts, a), "'var' is only allowed inside function bodies: modules "
+                    + "hold constants, not changing state (spec 5.1); use 'const' here", "VAR_NOT_ALLOWED")) }
+            else { PDecl(d: no_decl, at: fail(ts, a, "expected a declaration (module, import, const, fn, record, enum, "
+                                                        + "frame), found {found}")) };
+    }
+
+    fn frame_decl(ts: Array<lexer.Token>, a: At, start: ast.Span, exported: Bool) -> PDecl {
+        const what = tok(ts, a).text;
+        const name = ident(ts, advance(ts, a), what + " name");
+        const a2 = expect_p(ts, name.at, ";");
+        return PDecl(d: ast.Decl.frame(span: span_from(ts, a2, start), name: name.t.text, name_span: tspan(name.t),
+                                       exported: exported, kind: what, doc: none), at: a2);
+    }
+
+    fn import_path(ts: Array<lexer.Token>, a: At, sofar: Array<Text>, last: lexer.Token) -> PNames {
+        return if !failed(a) && at_p(ts, a, ".") {
+            import_path_next(ts, sofar, word(ts, advance(ts, a), "name"))
+        } else { PNames(names: sofar, last: last, at: a) };
+    }
+
+    fn import_path_next(ts: Array<lexer.Token>, sofar: Array<Text>, w: PTok) -> PNames =
+        import_path(ts, w.at, sofar + [w.t.text], w.t);
+
+    fn import_decl(ts: Array<lexer.Token>, a0: At, start: ast.Span, exported: Bool) -> PDecl {
+        const a1 = advance(ts, a0);
+        const first = tok(ts, a1);
+        const head = word(ts, a1, "package or module name");
+        const path = import_path(ts, head.at, [head.t.text], head.t);
+        const has_alias = at_kw(ts, path.at, "as");
+        const alias = if has_alias { ident(ts, advance(ts, path.at), "import alias") } else { PTok(t: first, at: path.at) };
+        const a2 = if !has_alias && path.last.kind == "KEYWORD" {
+            fail_at(alias.at, path.last, "'" + join(path.names, ".") + "' ends in the reserved word '" + path.last.text
+                    + "', which cannot name the import", "SYNTAX_ERROR")
+        } else { alias.at };
+        const a3 = expect_p(ts, a2, ";");
+        const name = if has_alias { alias.t.text } else { path.names[len(path.names) - 1] };
+        return PDecl(d: ast.Decl.imported(span: span_from(ts, a3, start), name: name, name_span: tspan(alias.t),
+                                          exported: exported, path: path.names, doc: none), at: a3);
+    }
+
+    fn const_decl(ts: Array<lexer.Token>, a0: At, start: ast.Span, exported: Bool) -> PDecl {
+        const name = ident(ts, advance(ts, a0), "constant name");
+        const typed = at_p(ts, name.at, ":");
+        const t = if typed { type_expr(ts, advance(ts, name.at)) } else { PType(t: no_type, at: name.at) };
+        const value = expr(ts, expect_p(ts, t.at, "="));
+        const a = expect_p(ts, value.at, ";");
+        return PDecl(d: ast.Decl.constant(span: span_from(ts, a, start), name: name.t.text, name_span: tspan(name.t),
+                                          exported: exported, type_expr: if typed { some(t.t) } else { none },
+                                          value: value.e, doc: none), at: a);
+    }
+
+    const no_type = ast.Type.named(span: nowhere, name: "", args: [], named: []);
+
+    // ---------------------------------------------------------------- records and enums
+
+    fn record_decl(ts: Array<lexer.Token>, a0: At, start: ast.Span, exported: Bool) -> PDecl {
+        const name = ident(ts, advance(ts, a0), "record name");
+        const tps = generic_params(ts, name.at);
+        const body = record_body(ts, expect_p(ts, tps.at, "{"), name.t, exported, len(tps.ps) > 0, [], []);
+        const a = expect_p(ts, body.at, "}");
+        return PDecl(d: ast.Decl.record_decl(span: span_from(ts, a, start), name: name.t.text, name_span: tspan(name.t),
+                                             exported: exported, fields: body.fs, tparams: tps.ps,
+                                             members: body.members, doc: none), at: a);
+    }
+
+    fn record_body(ts: Array<lexer.Token>, a: At, owner: lexer.Token, exported: Bool, generic: Bool,
+                   fields: Array<ast.Field>, members: Array<ast.Decl>) -> PFields {
+        const ftok = tok(ts, a);
+        return if failed(a) || at_p(ts, a, "}") { PFields(fs: fields, members: members, at: a) }
+            else if at_kw(ts, a, "fn") {
+                if generic { PFields(fs: fields, members: members, at: fail(ts, a, "a generic record cannot have "
+                                                                                + "computed members yet: write a function instead")) }
+                else { record_body_member(ts, owner, exported, fields, members, record_member(ts, a, owner, exported), ftok) }
+            }
+            else { record_body_field(ts, owner, exported, generic, fields, members, a, ftok) };
+    }
+
+    fn record_body_member(ts: Array<lexer.Token>, owner: lexer.Token, exported: Bool, fields: Array<ast.Field>,
+                          members: Array<ast.Decl>, m: PDecl, ftok: lexer.Token) -> PFields =
+        record_body(ts, m.at, owner, exported, false, fields, members + [with_doc(m, ftok).d]);
+
+    fn record_body_field(ts: Array<lexer.Token>, owner: lexer.Token, exported: Bool, generic: Bool,
+                         fields: Array<ast.Field>, members: Array<ast.Decl>, a: At, ftok: lexer.Token) -> PFields {
+        const fname = ident(ts, a, "field name");
+        const t = type_expr(ts, expect_p(ts, fname.at, ":"));
+        const a2 = expect_p(ts, t.at, ";");
+        const f = ast.Field(span: span_from(ts, a2, tspan(ftok)), name: fname.t.text, type_expr: t.t, doc: doc_of(ftok));
+        return record_body(ts, a2, owner, exported, generic, fields + [f], members);
+    }
+
+    /// `fn name(self) -> T` inside a record: a value computed from the record when it is read.
+    fn record_member(ts: Array<lexer.Token>, a0: At, owner: lexer.Token, exported: Bool) -> PDecl {
+        const start = tspan(tok(ts, a0));
+        const name = ident(ts, advance(ts, a0), "member name");
+        const me = ident(ts, expect_p(ts, name.at, "("), "self");
+        const a1 = if me.t.text != "self" && !failed(me.at) {
+            fail_at(me.at, me.t, "a computed member takes only `self`: fn " + name.t.text + "(self) -> ...", "SYNTAX_ERROR")
+        } else { me.at };
+        const ret = type_expr(ts, expect_p(ts, expect_p(ts, a1, ")"), "->"));
+        const body = if at_p(ts, ret.at, "=") { expr_body(ts, advance(ts, ret.at)) }
+            else if at_p(ts, ret.at, "{") { block(ts, ret.at) }
+            else { PBody(body: ast.Body.nobody, at: fail(ts, ret.at, "expected '=' or '{' to begin the member's body, found {found}")) };
+        const own = ast.Type.named(span: tspan(owner), name: owner.text, args: [], named: []);
+        const param = ast.Param(span: tspan(me.t), name: "self", type_expr: own, default: none);
+        return PDecl(d: ast.Decl.function(span: span_from(ts, body.at, start), name: name.t.text,
+                                          name_span: tspan(name.t), exported: exported, params: [param], ret: ret.t,
+                                          body: body.body, tparams: [], doc: none), at: body.at);
+    }
+
+    fn expr_body(ts: Array<lexer.Token>, a: At) -> PBody {
+        const e = expr(ts, a);
+        return PBody(body: ast.Body.expr(e: e.e), at: expect_p(ts, e.at, ";"));
+    }
+
+    fn enum_decl(ts: Array<lexer.Token>, a0: At, start: ast.Span, exported: Bool) -> PDecl {
+        const name = ident(ts, advance(ts, a0), "enum name");
+        const vs = variants(ts, expect_p(ts, name.at, "{"), []);
+        const a1 = expect_p(ts, vs.at, "}");
+        const a2 = if len(vs.vs) == 0 && !failed(a1) { fail_at(a1, ts[a1.pos - 1], "an enum needs at least one variant", "SYNTAX_ERROR") }
+            else { a1 };
+        return PDecl(d: ast.Decl.enumeration(span: span_from(ts, a2, start), name: name.t.text, name_span: tspan(name.t),
+                                             exported: exported, variants: vs.vs, doc: none), at: a2);
+    }
+
+    fn variants(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Variant>) -> PVariants {
+        return if failed(a) || at_p(ts, a, "}") { PVariants(vs: sofar, at: a) } else { variant_then(ts, a, sofar) };
+    }
+
+    fn variant_then(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Variant>) -> PVariants {
+        const v = ident(ts, a, "variant name");
+        const has_fields = at_p(ts, v.at, "(");
+        const fs = if has_fields { variant_fields(ts, advance(ts, v.at), []) } else { PFields(fs: [], members: [], at: v.at) };
+        const a1 = if has_fields { expect_p(ts, fs.at, ")") } else { fs.at };
+        const a2 = if has_fields && len(fs.fs) == 0 && !failed(a1) {
+            fail_at(a1, ts[a1.pos - 1], "a variant with parentheses needs at least one field, e.g. " + v.t.text
+                    + "(value: Float); a variant without data has no parentheses", "SYNTAX_ERROR")
+        } else { a1 };
+        const variant = ast.Variant(span: span_from(ts, a2, tspan(v.t)), name: v.t.text, fields: fs.fs, doc: doc_of(v.t));
+        return if at_p(ts, a2, ",") { variants(ts, advance(ts, a2), sofar + [variant]) }
+            else { PVariants(vs: sofar + [variant], at: a2) };
+    }
+
+    fn variant_fields(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Field>) -> PFields {
+        return if failed(a) || at_p(ts, a, ")") { PFields(fs: sofar, members: [], at: a) } else {
+            variant_field_then(ts, a, sofar) };
+    }
+
+    fn variant_field_then(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Field>) -> PFields {
+        const fstart = tspan(tok(ts, a));
+        const fname = ident(ts, a, "field name");
+        const t = type_expr(ts, expect_p(ts, fname.at, ":"));
+        const f = ast.Field(span: span_from(ts, t.at, fstart), name: fname.t.text, type_expr: t.t, doc: none);
+        return if at_p(ts, t.at, ",") { variant_fields(ts, advance(ts, t.at), sofar + [f]) }
+            else { PFields(fs: sofar + [f], members: [], at: t.at) };
+    }
+
+    // ---------------------------------------------------------------- functions
+
+    fn fn_decl(ts: Array<lexer.Token>, a0: At, start: ast.Span, exported: Bool) -> PDecl {
+        const name = ident(ts, advance(ts, a0), "function name");
+        const tps = generic_params(ts, name.at);
+        const ps = params(ts, expect_p(ts, tps.at, "("), []);
+        const ret = type_expr(ts, expect_p(ts, expect_p(ts, ps.at, ")"), "->"));
+        const body = if at_p(ts, ret.at, "=") { expr_body(ts, advance(ts, ret.at)) }
+            else if at_p(ts, ret.at, "{") { block(ts, ret.at) }
+            else if at_p(ts, ret.at, ";") { PBody(body: ast.Body.nobody, at: advance(ts, ret.at)) }
+            else { PBody(body: ast.Body.nobody, at: fail(ts, ret.at, "expected '=' or '{' to begin the function body, found {found}")) };
+        return PDecl(d: ast.Decl.function(span: span_from(ts, body.at, start), name: name.t.text,
+                                          name_span: tspan(name.t), exported: exported, params: ps.ps, ret: ret.t,
+                                          body: body.body, tparams: tps.ps, doc: none), at: body.at);
+    }
+
+    fn params(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Param>) -> PParams {
+        return if failed(a) || at_p(ts, a, ")") { PParams(ps: sofar, at: a) } else { param_then(ts, a, sofar) };
+    }
+
+    fn param_then(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Param>) -> PParams {
+        const pstart = tspan(tok(ts, a));
+        const pname = ident(ts, a, "parameter name");
+        const t = type_expr(ts, expect_p(ts, pname.at, ":"));
+        const has_default = at_p(ts, t.at, "=");
+        const d = if has_default { expr(ts, advance(ts, t.at)) } else { PExpr(e: no_expr, at: t.at) };
+        const p = ast.Param(span: span_from(ts, d.at, pstart), name: pname.t.text, type_expr: t.t,
+                            default: if has_default { some(d.e) } else { none });
+        return if at_p(ts, d.at, ",") { params(ts, advance(ts, d.at), sofar + [p]) } else { PParams(ps: sofar + [p], at: d.at) };
+    }
+
+    /// <T, Q: quantity, F: frame> after a function or record name.
+    fn generic_params(ts: Array<lexer.Token>, a: At) -> PTParams {
+        return if !at_p(ts, a, "<") { PTParams(ps: [], at: a) } else { generic_params_close(ts, tparams(ts, advance(ts, a), [])) };
+    }
+
+    fn generic_params_close(ts: Array<lexer.Token>, ps: PTParams) -> PTParams {
+        const a = expect_p(ts, ps.at, ">");
+        return PTParams(ps: ps.ps, at: if len(ps.ps) == 0 { fail(ts, a, "empty <>: name at least one type parameter, e.g. <T>") } else { a });
+    }
+
+    fn tparams(ts: Array<lexer.Token>, a: At, sofar: Array<ast.TParam>) -> PTParams {
+        return if failed(a) || at_p(ts, a, ">") { PTParams(ps: sofar, at: a) } else { tparam_then(ts, a, sofar) };
+    }
+
+    fn tparam_then(ts: Array<lexer.Token>, a: At, sofar: Array<ast.TParam>) -> PTParams {
+        const t = ident(ts, a, "a type parameter name, e.g. T");
+        const bounded = at_p(ts, t.at, ":");
+        const b = if bounded { ident(ts, advance(ts, t.at), "a bound: quantity or frame") } else { PTok(t: t.t, at: t.at) };
+        const a2 = if bounded && b.t.text != "quantity" && b.t.text != "frame" && !failed(b.at) {
+            fail_at(b.at, b.t, "unknown bound '" + b.t.text + "'; write `" + t.t.text + ": quantity`, `" + t.t.text
+                    + ": frame`, or just `" + t.t.text + "` for any type", "SYNTAX_ERROR")
+        } else { b.at };
+        const p = ast.TParam(span: span_from(ts, a2, tspan(t.t)), name: t.t.text, bound: if bounded { b.t.text } else { "any" });
+        return if at_p(ts, a2, ",") { tparams(ts, advance(ts, a2), sofar + [p]) } else { PTParams(ps: sofar + [p], at: a2) };
+    }
+
+    // ---------------------------------------------------------------- statements
+
+    /// A function body: statements, ending with `return expr;`.
+    fn block(ts: Array<lexer.Token>, a0: At) -> PBody {
+        const start = tspan(tok(ts, a0));
+        const ss = statements(ts, expect_p(ts, a0, "{"), true, [], none);
+        const end_tok = tok(ts, ss.at);
+        const a = expect_p(ts, ss.at, "}");
+        const result = match ss.result { some(r) => r, none => no_expr };
+        const a2 = match ss.result {
+            some(_) => a,
+            none => if failed(a) { a } else { fail_at(a, end_tok, "a function body must end with a 'return' statement", "SYNTAX_ERROR") },
+        };
+        return PBody(body: ast.Body.block(span: span_from(ts, a2, start), stmts: ss.stmts, result: result), at: a2);
+    }
+
+    fn statements(ts: Array<lexer.Token>, a: At, allow_return: Bool, sofar: Array<ast.Stmt>,
+                  result: Option<ast.Expr>) -> PStmts {
+        return if failed(a) || at_p(ts, a, "}") { PStmts(stmts: sofar, result: result, at: a) }
+            else if at_kind(ts, a, "EOF") { PStmts(stmts: sofar, result: result, at: fail(ts, a, "unclosed block: expected '}', found {found}")) }
+            else if at_kw(ts, a, "return") { return_stmt(ts, a, allow_return, sofar) }
+            else { statement_then(ts, statement(ts, a), allow_return, sofar, result) };
+    }
+
+    fn statement_then(ts: Array<lexer.Token>, s: PStmt, allow_return: Bool, sofar: Array<ast.Stmt>,
+                      result: Option<ast.Expr>) -> PStmts =
+        statements(ts, s.at, allow_return, if failed(s.at) { sofar } else { sofar + [s.s] }, result);
+
+    fn return_stmt(ts: Array<lexer.Token>, a: At, allow_return: Bool, sofar: Array<ast.Stmt>) -> PStmts {
+        const a1 = if allow_return { advance(ts, a) } else {
+            fail(ts, a, "'return' is only allowed as the last statement of a function body") };
+        const e = if failed(a1) { PExpr(e: no_expr, at: a1) } else { expr(ts, a1) };
+        const a2 = expect_p(ts, e.at, ";");
+        const a3 = if at_p(ts, a2, "}") { a2 } else { fail(ts, a2, "'return' must be the last statement in a function body; found {found}") };
+        return PStmts(stmts: sofar, result: some(e.e), at: a3);
+    }
+
+    const no_stmt = ast.Stmt.call(span: nowhere, call: ast.Expr.nothing(span: nowhere));
+
+    fn statement(ts: Array<lexer.Token>, a: At) -> PStmt {
+        const s = tspan(tok(ts, a));
+        return if at_kw(ts, a, "const") || at_kw(ts, a, "var") { local_stmt(ts, a, s) }
+            else if at_kw(ts, a, "fn") { local_fn(ts, a, s) }
+            else if at_kw(ts, a, "for") { for_stmt(ts, a) }
+            else if at_kw(ts, a, "if") { if_stmt(ts, a) }
+            else if at_kind(ts, a, "IDENT") && tok(ts, a).text == "require" && is_tok(peek(ts, a, 1), "PUNCT", "(") {
+                require_stmt(ts, a) }
+            else if at_kind(ts, a, "IDENT") && is_tok(peek(ts, a, 1), "PUNCT", "=") { assign_stmt(ts, a, s) }
+            else if at_kind(ts, a, "IDENT") { call_stmt(ts, a, s) }
+            else { PStmt(s: no_stmt, at: fail(ts, a, "expected a statement (const, var, fn, assignment, for, if, require, "
+                                                     + "return or a call), found {found}")) };
+    }
+
+    /// A function declared inside a function body: the same as one at module level, never exported.
+    fn local_fn(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const d = fn_decl(ts, a, s, false);
+        return PStmt(s: ast.Stmt.local_fn(span: span_from(ts, d.at, s), decl: d.d), at: d.at);
+    }
+
+    fn local_stmt(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const mutable = tok(ts, a).text == "var";
+        const name = ident(ts, advance(ts, a), "local name");
+        const typed = at_p(ts, name.at, ":");
+        const t = if typed { type_expr(ts, advance(ts, name.at)) } else { PType(t: no_type, at: name.at) };
+        const v = expr(ts, expect_p(ts, t.at, "="));
+        const a2 = expect_p(ts, v.at, ";");
+        return PStmt(s: ast.Stmt.local(span: span_from(ts, a2, s), name: name.t.text,
+                                       type_expr: if typed { some(t.t) } else { none }, value: v.e, mutable: mutable), at: a2);
+    }
+
+    fn assign_stmt(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const name = tok(ts, a);
+        const v = expr(ts, advance(ts, advance(ts, a)));
+        const a2 = expect_p(ts, v.at, ";");
+        return PStmt(s: ast.Stmt.assign(span: span_from(ts, a2, s), name: name.text, name_span: tspan(name), value: v.e),
+                     at: a2);
+    }
+
+    fn is_call(e: ast.Expr) -> Bool = match e { ast.Expr.call => true, _ => false };
+
+    fn call_stmt(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const e = expr(ts, a);
+        const a1 = if is_call(e.e) || failed(e.at) { e.at } else {
+            fail_at(e.at, ts[e.at.pos - 1], "expected a statement (const, var, fn, assignment, for, if, require, return "
+                    + "or a call), found an expression whose value would be lost", "SYNTAX_ERROR") };
+        const a2 = expect_p(ts, a1, ";");
+        return PStmt(s: ast.Stmt.call(span: span_from(ts, a2, s), call: e.e), at: a2);
+    }
+
+    fn nested_block(ts: Array<lexer.Token>, a: At) -> PStmts {
+        const ss = statements(ts, expect_p(ts, a, "{"), false, [], none);
+        return PStmts(stmts: ss.stmts, result: none, at: expect_p(ts, ss.at, "}"));
+    }
+
+    fn for_stmt(ts: Array<lexer.Token>, a0: At) -> PStmt {
+        const start = tspan(tok(ts, a0));
+        const var_tok = ident(ts, advance(ts, a0), "loop variable");
+        const a1 = if at_word(ts, var_tok.at, "in") { advance(ts, var_tok.at) }
+            else { fail(ts, var_tok.at, "expected 'in' after the loop variable, found {found}") };
+        const first = additive(ts, a1);
+        const ranged = at_p(ts, first.at, "..");
+        const high = if ranged { additive(ts, advance(ts, first.at)) } else { PExpr(e: no_expr, at: first.at) };
+        const body = nested_block(ts, high.at);
+        const s = if ranged {
+            ast.Stmt.loop(span: span_from(ts, body.at, start), variable: var_tok.t.text, var_span: tspan(var_tok.t),
+                          low: some(first.e), high: some(high.e), items: none, body: body.stmts)
+        } else {
+            ast.Stmt.loop(span: span_from(ts, body.at, start), variable: var_tok.t.text, var_span: tspan(var_tok.t),
+                          low: none, high: none, items: some(first.e), body: body.stmts)
+        };
+        return PStmt(s: s, at: body.at);
+    }
+
+    fn require_stmt(ts: Array<lexer.Token>, a0: At) -> PStmt {
+        const s = tspan(tok(ts, a0));
+        const cond = expr(ts, expect_p(ts, advance(ts, a0), "("));
+        const why = expr(ts, expect_p(ts, cond.at, ","));
+        const coded = at_p(ts, why.at, ",");
+        const name = if coded { ident(ts, advance(ts, why.at), "code") } else { PTok(t: tok(ts, why.at), at: why.at) };
+        const a1 = if coded && name.t.text != "code" && !failed(name.at) {
+            fail(ts, name.at, "require takes a condition, a reason and optionally code: \"SOME_CODE\"") } else { name.at };
+        const lit = if coded { expr(ts, expect_p(ts, a1, ":")) } else { PExpr(e: no_expr, at: a1) };
+        const code_text = match lit.e { ast.Expr.text(value) => some(value), _ => none_text };
+        const code_span = match lit.e { ast.Expr.text(span) => some(span), _ => none_span };
+        const quoted = match code_text { some(_) => true, none => false };
+        const a2 = if coded && !quoted && !failed(lit.at) { fail(ts, lit.at, "code: is a diagnostic code in quotes") }
+            else { lit.at };
+        const a3 = expect_p(ts, expect_p(ts, a2, ")"), ";");
+        return PStmt(s: ast.Stmt.require(span: span_from(ts, a3, s), cond: cond.e, why: why.e,
+                                         code: if coded { code_text } else { none }, code_span: if coded { code_span } else { none }),
+                     at: a3);
+    }
+
+    const none_text: Option<Text> = none;
+    const none_span: Option<ast.Span> = none;
+
+    fn if_stmt(ts: Array<lexer.Token>, a0: At) -> PStmt {
+        const start = tspan(tok(ts, a0));
+        const cond = expr(ts, advance(ts, a0));
+        const then = nested_block(ts, cond.at);
+        const has_else = at_kw(ts, then.at, "else");
+        const a1 = if has_else { advance(ts, then.at) } else { then.at };
+        const chained = has_else && at_kw(ts, a1, "if");
+        const inner = if chained { if_stmt(ts, a1) } else { PStmt(s: no_stmt, at: a1) };
+        const other = if has_else && !chained { nested_block(ts, a1) } else { PStmts(stmts: [], result: none, at: inner.at) };
+        const otherwise: Option<Array<ast.Stmt>> = if chained { some([inner.s]) } else if has_else { some(other.stmts) } else { none };
+        return PStmt(s: ast.Stmt.branch(span: span_from(ts, other.at, start), cond: cond.e, then: then.stmts,
+                                        otherwise: otherwise), at: other.at);
+    }
+
+    // ---------------------------------------------------------------- types
+
+    fn qualified(ts: Array<lexer.Token>, a: At) -> PNames {
+        const first = ident(ts, a, "identifier");
+        return qualified_rest(ts, first.at, [first.t.text]);
+    }
+
+    fn qualified_rest(ts: Array<lexer.Token>, a: At, sofar: Array<Text>) -> PNames {
+        return if !failed(a) && at_p(ts, a, ".") && peek(ts, a, 1).kind == "IDENT" {
+            qualified_rest(ts, advance(ts, advance(ts, a)), sofar + [peek(ts, a, 1).text])
+        } else { PNames(names: sofar, last: tok(ts, a), at: a) };
+    }
+
+    fn type_expr(ts: Array<lexer.Token>, a: At) -> PType {
+        const start = tspan(tok(ts, a));
+        const name = qualified(ts, a);
+        const has_args = at_p(ts, name.at, "<");
+        const args = if has_args { type_args(ts, advance(ts, name.at), [], [:]) } else { PNamed(args: [], named: [:], at: name.at) };
+        const a2 = if has_args { expect_p(ts, args.at, ">") } else { args.at };
+        const named = [ast.NamedType(key: k, value: match get(args.named, k) { some(v) => v, none => "" }) for k in keys(args.named)];
+        return PType(t: ast.Type.named(span: span_from(ts, a2, start), name: join(name.names, "."), args: args.args,
+                                       named: named), at: a2);
+    }
+
+    fn type_args(ts: Array<lexer.Token>, a: At, args: Array<ast.TypeArg>, named: Map<Text, Text>) -> PNamed {
+        return if failed(a) { PNamed(args: args, named: named, at: a) }
+            else if at_kind(ts, a, "IDENT") && is_tok(peek(ts, a, 1), "PUNCT", ":") {
+                type_args_named(ts, a, args, named) }
+            else if at_kind(ts, a, "NUMBER") || at_p(ts, a, "-") { type_args_more(ts, additive_arg(ts, a), args, named) }
+            else { type_args_type(ts, type_expr(ts, a), args, named) };
+    }
+
+    fn additive_arg(ts: Array<lexer.Token>, a: At) -> PExpr = additive(ts, a);
+
+    fn type_args_named(ts: Array<lexer.Token>, a: At, args: Array<ast.TypeArg>, named: Map<Text, Text>) -> PNamed {
+        const key = tok(ts, a).text;
+        const v = ident(ts, advance(ts, advance(ts, a)), "a value for " + key + ":");
+        const m = put(named, key, v.t.text);
+        return if at_p(ts, v.at, ",") { type_args(ts, advance(ts, v.at), args, m) } else { PNamed(args: args, named: m, at: v.at) };
+    }
+
+    fn type_args_more(ts: Array<lexer.Token>, e: PExpr, args: Array<ast.TypeArg>, named: Map<Text, Text>) -> PNamed {
+        const more = args + [ast.TypeArg.of_expr(e: e.e)];
+        return if at_p(ts, e.at, ",") { type_args(ts, advance(ts, e.at), more, named) } else { PNamed(args: more, named: named, at: e.at) };
+    }
+
+    fn type_args_type(ts: Array<lexer.Token>, t: PType, args: Array<ast.TypeArg>, named: Map<Text, Text>) -> PNamed {
+        const more = args + [ast.TypeArg.of_type(t: t.t)];
+        return if at_p(ts, t.at, ",") { type_args(ts, advance(ts, t.at), more, named) } else { PNamed(args: more, named: named, at: t.at) };
+    }
+
+    // ---------------------------------------------------------------- expressions
+
+    export fn expr(ts: Array<lexer.Token>, a: At) -> PExpr = or_expr(ts, a);
+
+    /// An expression and nothing after it (parser.parse_expression): its first mistake, if it has one.
+    export fn expression_only(ts: Array<lexer.Token>) -> Option<ParseError> {
+        const e = expr(ts, At(pos: 0, error: none));
+        return match e.at.error { some(x) => some(x), none => expect_kind(ts, e.at, "EOF", "eof").at.error };
+    }
+
+    fn binary_rest(ts: Array<lexer.Token>, left: PExpr, level: Int) -> PExpr {
+        const t = tok(ts, left.at);
+        const ops = if level == 0 { ["||"] } else if level == 1 { ["&&"] } else if level == 2 { ["==", "!="] }
+            else if level == 3 { ["+", "-"] } else { ["*", "/", "%"] };
+        const matches = !failed(left.at) && t.kind == "PUNCT" && any([t.text == o for o in ops]);
+        return if matches { binary_more(ts, left, t.text, level, next_level(ts, advance(ts, left.at), level)) } else { left };
+    }
+
+    fn binary_more(ts: Array<lexer.Token>, left: PExpr, op: Text, level: Int, right: PExpr) -> PExpr =
+        binary_rest(ts, PExpr(e: ast.Expr.binary(span: ast.span_to(ast.span_of(left.e), ast.span_of(right.e)), op: op,
+                                                 left: left.e, right: right.e), at: right.at), level);
+
+    fn next_level(ts: Array<lexer.Token>, a: At, level: Int) -> PExpr =
+        if level == 0 { and_expr(ts, a) } else if level == 1 { equality(ts, a) } else if level == 2 { comparison(ts, a) }
+        else if level == 3 { multiplicative(ts, a) } else { unary(ts, a) };
+
+    fn or_expr(ts: Array<lexer.Token>, a: At) -> PExpr = binary_rest(ts, and_expr(ts, a), 0);
+
+    fn and_expr(ts: Array<lexer.Token>, a: At) -> PExpr = binary_rest(ts, equality(ts, a), 1);
+
+    fn equality(ts: Array<lexer.Token>, a: At) -> PExpr = binary_rest(ts, comparison(ts, a), 2);
+
+    fn additive(ts: Array<lexer.Token>, a: At) -> PExpr = binary_rest(ts, multiplicative(ts, a), 3);
+
+    fn multiplicative(ts: Array<lexer.Token>, a: At) -> PExpr = binary_rest(ts, unary(ts, a), 4);
+
+    fn is_comparison(t: lexer.Token) -> Bool =
+        t.kind == "PUNCT" && (t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=");
+
+    fn comparison(ts: Array<lexer.Token>, a: At) -> PExpr {
+        const left = tolerance(ts, a);
+        const t = tok(ts, left.at);
+        return if failed(left.at) || !is_comparison(t) { left } else { comparison_more(ts, left, t.text, tolerance(ts, advance(ts, left.at))) };
+    }
+
+    fn comparison_more(ts: Array<lexer.Token>, left: PExpr, op: Text, right: PExpr) -> PExpr {
+        const e = ast.Expr.binary(span: ast.span_to(ast.span_of(left.e), ast.span_of(right.e)), op: op, left: left.e, right: right.e);
+        const a = if is_comparison(tok(ts, right.at)) {
+            fail(ts, right.at, "chained comparisons are not allowed; combine with && instead") } else { right.at };
+        return PExpr(e: e, at: a);
+    }
+
+    fn tolerance(ts: Array<lexer.Token>, a: At) -> PExpr {
+        const e = additive(ts, a);
+        return if failed(e.at) { e }
+            else if at_p(ts, e.at, "±") { symmetric(ts, e, additive(ts, advance(ts, e.at))) }
+            else if at_word(ts, e.at, "tol") { asymmetric(ts, e, tok(ts, e.at)) }
+            else { e };
+    }
+
+    fn symmetric(ts: Array<lexer.Token>, e: PExpr, dev: PExpr) -> PExpr {
+        const a = if at_p(ts, dev.at, "±") {
+            fail(ts, dev.at, "`±` applies to everything to its left, so a second `±` is ambiguous; parenthesize each "
+                 + "toleranced term, e.g. (100 mm ± 0.1 mm) + (50 mm ± 0.2 mm)") } else { dev.at };
+        return PExpr(e: ast.Expr.toleranced(span: ast.span_to(ast.span_of(e.e), ast.span_of(dev.e)), nominal: e.e,
+                                            minus: dev.e, plus: dev.e, symmetric: true), at: a);
+    }
+
+    fn asymmetric(ts: Array<lexer.Token>, e: PExpr, tol_tok: lexer.Token) -> PExpr {
+        const a = advance(ts, e.at);
+        const bad = PExpr(e: e.e, at: fail_at(a, tol_tok, "asymmetric tolerance must have the form `nominal + upper - lower tol`",
+                                              "SYNTAX_ERROR"));
+        return match e.e {
+            ast.Expr.binary(op: o, left: l, right: r) => if o != "-" { bad } else {
+                match l {
+                    ast.Expr.binary(op: o2, left: nominal, right: upper) => if o2 != "+" { bad } else {
+                        PExpr(e: ast.Expr.toleranced(span: ast.span_to(ast.span_of(e.e), tspan(tol_tok)), nominal: nominal,
+                                                     minus: r, plus: upper, symmetric: false), at: a) },
+                    _ => bad,
+                } },
+            _ => bad,
+        };
+    }
+
+    fn unary(ts: Array<lexer.Token>, a: At) -> PExpr {
+        const t = tok(ts, a);
+        return if at_p(ts, a, "-") || at_p(ts, a, "!") { unary_of(t, unary(ts, advance(ts, a))) } else { power(ts, a) };
+    }
+
+    fn unary_of(t: lexer.Token, operand: PExpr) -> PExpr =
+        PExpr(e: ast.Expr.unary(span: ast.span_to(tspan(t), ast.span_of(operand.e)), op: t.text, operand: operand.e),
+              at: operand.at);
+
+    fn power(ts: Array<lexer.Token>, a: At) -> PExpr {
+        const base = postfix(ts, a);
+        return if !failed(base.at) && at_p(ts, base.at, "^") { power_of(base, unary(ts, advance(ts, base.at))) } else { base };
+    }
+
+    fn power_of(base: PExpr, exp: PExpr) -> PExpr =
+        PExpr(e: ast.Expr.binary(span: ast.span_to(ast.span_of(base.e), ast.span_of(exp.e)), op: "^", left: base.e,
+                                 right: exp.e), at: exp.at);
+
+    fn postfix(ts: Array<lexer.Token>, a: At) -> PExpr = postfix_rest(ts, primary(ts, a));
+
+    fn postfix_rest(ts: Array<lexer.Token>, e: PExpr) -> PExpr {
+        const a = e.at;
+        return if failed(a) { e }
+            else if at_p(ts, a, ".") { postfix_member(ts, e, ident(ts, advance(ts, a), "member name")) }
+            else if at_p(ts, a, "(") { postfix_call(ts, e, call_args(ts, advance(ts, a), false, false, [])) }
+            else if at_p(ts, a, "[") { postfix_index(ts, e, expr(ts, advance(ts, a))) }
+            else { e };
+    }
+
+    fn postfix_member(ts: Array<lexer.Token>, e: PExpr, attr: PTok) -> PExpr =
+        postfix_rest(ts, PExpr(e: ast.Expr.member(span: ast.span_to(ast.span_of(e.e), tspan(attr.t)), obj: e.e,
+                                                  attr: attr.t.text, attr_span: tspan(attr.t)), at: attr.at));
+
+    fn postfix_call(ts: Array<lexer.Token>, e: PExpr, args: PArgs) -> PExpr =
+        postfix_rest(ts, PExpr(e: ast.Expr.call(span: span_from(ts, args.at, ast.span_of(e.e)), callee: e.e,
+                                                args: args.args), at: args.at));
+
+    fn postfix_index(ts: Array<lexer.Token>, e: PExpr, idx: PExpr) -> PExpr {
+        const a = expect_p(ts, idx.at, "]");
+        return postfix_rest(ts, PExpr(e: ast.Expr.index(span: span_from(ts, a, ast.span_of(e.e)), obj: e.e, at: idx.e), at: a));
+    }
+
+    /// Arguments after '(' up to and including ')'.
+    fn call_args(ts: Array<lexer.Token>, a: At, require_named: Bool, seen_named: Bool, sofar: Array<ast.Arg>) -> PArgs {
+        return if failed(a) { PArgs(args: sofar, at: a) }
+            else if at_p(ts, a, ")") { PArgs(args: sofar, at: advance(ts, a)) }
+            else { call_arg(ts, a, require_named, seen_named, sofar) };
+    }
+
+    fn call_arg(ts: Array<lexer.Token>, a: At, require_named: Bool, seen_named: Bool, sofar: Array<ast.Arg>) -> PArgs {
+        const start = tspan(tok(ts, a));
+        const named = at_kind(ts, a, "IDENT") && is_tok(peek(ts, a, 1), "PUNCT", ":");
+        const a1 = if named { advance(ts, advance(ts, a)) }
+            else if require_named { fail(ts, a, "annotation arguments must be named (name: value); found {found}") }
+            else if seen_named { fail(ts, a, "a positional argument cannot follow a named argument") }
+            else { a };
+        const v = if failed(a1) { PExpr(e: no_expr, at: a1) } else { expr(ts, a1) };
+        const arg = ast.Arg(name: if named { some(tok(ts, a).text) } else { none }, value: v.e,
+                            span: span_from(ts, v.at, start));
+        return if at_p(ts, v.at, ",") { call_args(ts, advance(ts, v.at), require_named, seen_named || named, sofar + [arg]) }
+            else { PArgs(args: sofar + [arg], at: expect_p(ts, v.at, ")")) };
+    }
+
+    fn primary(ts: Array<lexer.Token>, a: At) -> PExpr {
+        const t = tok(ts, a);
+        return if t.kind == "NUMBER" { maybe_unit(ts, advance(ts, a), t) }
+            else if t.kind == "STRING" { PExpr(e: ast.Expr.text(span: tspan(t), value: t.value), at: advance(ts, a)) }
+            else if is_tok(t, "KEYWORD", "true") || is_tok(t, "KEYWORD", "false") {
+                PExpr(e: ast.Expr.boolean(span: tspan(t), value: t.text == "true"), at: advance(ts, a)) }
+            else if is_tok(t, "KEYWORD", "choose") { choose_expr(ts, a) }
+            else if is_tok(t, "KEYWORD", "if") { if_expr(ts, a) }
+            else if is_tok(t, "KEYWORD", "match") { match_expr(ts, a) }
+            else if is_tok(t, "KEYWORD", "none") { PExpr(e: ast.Expr.nothing(span: tspan(t)), at: advance(ts, a)) }
+            else if t.kind == "IDENT" { PExpr(e: ast.Expr.name(span: tspan(t), ident: t.text), at: advance(ts, a)) }
+            else if at_p(ts, a, "(") { parenthesized(ts, expr(ts, advance(ts, a))) }
+            else if at_p(ts, a, "[") { bracketed(ts, advance(ts, a), tspan(t)) }
+            else { PExpr(e: no_expr, at: fail(ts, a, "expected an expression, found {found}")) };
+    }
+
+    fn parenthesized(ts: Array<lexer.Token>, e: PExpr) -> PExpr = PExpr(e: e.e, at: expect_p(ts, e.at, ")"));
+
+    fn bracketed(ts: Array<lexer.Token>, a: At, start: ast.Span) -> PExpr {
+        return if at_p(ts, a, ":") { empty_map(ts, expect_p(ts, advance(ts, a), "]"), start) }
+            else { list_items(ts, a, start, []) };
+    }
+
+    fn empty_map(ts: Array<lexer.Token>, a: At, start: ast.Span) -> PExpr =
+        PExpr(e: ast.Expr.map(span: span_from(ts, a, start), entries: []), at: a);
+
+    fn list_items(ts: Array<lexer.Token>, a: At, start: ast.Span, sofar: Array<ast.Expr>) -> PExpr {
+        return if failed(a) || at_p(ts, a, "]") { list_close(ts, a, start, sofar) } else { list_item(ts, expr(ts, a), start, sofar) };
+    }
+
+    fn list_item(ts: Array<lexer.Token>, item: PExpr, start: ast.Span, sofar: Array<ast.Expr>) -> PExpr {
+        const items = sofar + [item.e];
+        return if failed(item.at) { list_close(ts, item.at, start, items) }
+            else if len(items) == 1 && at_kw(ts, item.at, "for") { comprehension(ts, item.at, start, item.e) }
+            else if len(items) == 1 && at_p(ts, item.at, ":") { map_literal(ts, item.at, start, item.e, []) }
+            else if at_p(ts, item.at, ",") { list_items(ts, advance(ts, item.at), start, items) }
+            else { list_close(ts, item.at, start, items) };
+    }
+
+    fn list_close(ts: Array<lexer.Token>, a: At, start: ast.Span, items: Array<ast.Expr>) -> PExpr {
+        const a2 = expect_p(ts, a, "]");
+        return PExpr(e: ast.Expr.array(span: span_from(ts, a2, start), items: items), at: a2);
+    }
+
+    /// The rest of `[key: value, ...]` after a key.
+    fn map_literal(ts: Array<lexer.Token>, a: At, start: ast.Span, key: ast.Expr, sofar: Array<ast.Entry>) -> PExpr {
+        const v = expr(ts, expect_p(ts, a, ":"));
+        const entries = sofar + [ast.Entry(key: key, value: v.e)];
+        const more = !failed(v.at) && at_p(ts, v.at, ",") && !at_p(ts, advance(ts, v.at), "]");
+        const after = if at_p(ts, v.at, ",") { advance(ts, v.at) } else { v.at };
+        return if more { map_next(ts, expr(ts, after), start, entries) }
+            else { map_close(ts, expect_p(ts, after, "]"), start, entries) };
+    }
+
+    fn map_next(ts: Array<lexer.Token>, key: PExpr, start: ast.Span, entries: Array<ast.Entry>) -> PExpr =
+        if failed(key.at) { map_close(ts, key.at, start, entries) } else { map_literal(ts, key.at, start, key.e, entries) };
+
+    fn map_close(ts: Array<lexer.Token>, a: At, start: ast.Span, entries: Array<ast.Entry>) -> PExpr =
+        PExpr(e: ast.Expr.map(span: span_from(ts, a, start), entries: entries), at: a);
+
+    /// The rest of `[elem for x in xs if cond]` (or `in lo..hi`) after its first expression.
+    fn comprehension(ts: Array<lexer.Token>, a0: At, start: ast.Span, elem: ast.Expr) -> PExpr {
+        const v = ident(ts, advance(ts, a0), "loop variable");
+        const a1 = if at_word(ts, v.at, "in") { advance(ts, v.at) } else { fail(ts, v.at, "expected 'in' after the loop variable, found {found}") };
+        const first = additive(ts, a1);
+        const ranged = at_p(ts, first.at, "..");
+        const high = if ranged { additive(ts, advance(ts, first.at)) } else { PExpr(e: no_expr, at: first.at) };
+        const filtered = at_kw(ts, high.at, "if");
+        const cond = if filtered { expr(ts, advance(ts, high.at)) } else { PExpr(e: no_expr, at: high.at) };
+        const a2 = expect_p(ts, cond.at, "]");
+        return PExpr(e: ast.Expr.comprehension(span: span_from(ts, a2, start), elem: elem, variable: v.t.text,
+                                               var_span: tspan(v.t), low: if ranged { some(first.e) } else { none },
+                                               high: if ranged { some(high.e) } else { none },
+                                               items: if ranged { none } else { some(first.e) },
+                                               cond: if filtered { some(cond.e) } else { none }), at: a2);
+    }
+
+    // ---------------------------------------------------------------- numbers and units
+
+    fn number_of(t: lexer.Token) -> Scalar = match parse_number(t.value) { some(x) => x, none => 0.0 };
+
+    fn is_whole(digits: Text) -> Bool = len(digits) > 0 && all([code(digits[k]) >= 48 && code(digits[k]) <= 57 for k in 0..len(digits)]);
+
+    fn maybe_unit(ts: Array<lexer.Token>, a: At, num: lexer.Token) -> PExpr {
+        const nxt = tok(ts, a);
+        const symbol = match units.lookup(nxt.text) { some(u) => nxt.kind == "IDENT", none => false };
+        return if symbol { PExpr(e: ast.Expr.quantity(span: ast.span_to(tspan(num), tspan(nxt)), value: number_of(num),
+                                                      unit: unit_named(nxt.text)), at: advance(ts, a)) }
+            else if at_p(ts, a, "[") { bracket_unit(ts, factors(ts, advance(ts, a), 1, []), num) }
+            else if nxt.kind == "IDENT" && !any([nxt.text == w for w in contextual]) {
+                PExpr(e: no_expr, at: fail_at(a, nxt, "unknown unit " + py_repr(nxt.text), "UNIT_UNKNOWN")) }
+            else { PExpr(e: ast.Expr.number(span: tspan(num), digits: num.value, whole: is_whole(num.value)), at: a) };
+    }
+
+    fn unit_named(s: Text) -> units.Unit = match units.lookup(s) { some(u) => u, none => units.compose([]) };
+
+    fn bracket_unit(ts: Array<lexer.Token>, fs: PFactors, num: lexer.Token) -> PExpr {
+        const close = tok(ts, fs.at);
+        const a = expect_p(ts, fs.at, "]");
+        return PExpr(e: ast.Expr.quantity(span: ast.span_to(tspan(num), tspan(close)), value: number_of(num),
+                                          unit: units.compose(fs.fs)), at: a);
+    }
+
+    /// The factors of `[a*b/c^2]` (or `[1/K]`), each with its power.
+    fn factors(ts: Array<lexer.Token>, a: At, sign: Int, sofar: Array<units.Factor>) -> PFactors {
+        const reciprocal = len(sofar) == 0 && at_kind(ts, a, "NUMBER") && tok(ts, a).text == "1";
+        return if failed(a) { PFactors(fs: sofar, at: a) }
+            else if reciprocal { factor_then(ts, expect_p(ts, advance(ts, a), "/"), -1, sofar) }
+            else { factor_then(ts, a, sign, sofar) };
+    }
+
+    fn factor_then(ts: Array<lexer.Token>, a: At, sign: Int, sofar: Array<units.Factor>) -> PFactors {
+        const t = ident(ts, a, "unit symbol");
+        const known = match units.lookup(t.t.text) { some(_) => true, none => false };
+        const a1 = if known || failed(t.at) { t.at } else { fail_at(t.at, t.t, "unknown unit " + py_repr(t.t.text), "UNIT_UNKNOWN") };
+        const powered = at_p(ts, a1, "^");
+        const a2 = if powered { advance(ts, a1) } else { a1 };
+        const neg = powered && at_p(ts, a2, "-");
+        const n = if powered { expect_kind(ts, if neg { advance(ts, a2) } else { a2 }, "NUMBER", "number") } else { PTok(t: t.t, at: a2) };
+        const x = number_of(n.t);
+        const a3 = if powered && !failed(n.at) && abs(x) > 12.0 { fail_at(n.at, n.t, "a unit exponent must be between -12 and 12", "SYNTAX_ERROR") }
+            else if powered && !failed(n.at) && x != floor(x) { fail_at(n.at, n.t, "unit exponents must be integers", "SYNTAX_ERROR") } else { n.at };
+        const exp = if powered && !failed(a3) { floor(x) * (if neg { -1 } else { 1 }) } else { 1 };
+        const f = units.Factor(unit: unit_named(t.t.text), power: exp * sign);
+        return if failed(a3) { PFactors(fs: sofar + [f], at: a3) }
+            else if at_p(ts, a3, "*") { factor_then(ts, advance(ts, a3), 1, sofar + [f]) }
+            else if at_p(ts, a3, "/") { factor_then(ts, advance(ts, a3), -1, sofar + [f]) }
+            else { PFactors(fs: sofar + [f], at: a3) };
+    }
+
+    // ---------------------------------------------------------------- if, match and choose
+
+    fn if_expr(ts: Array<lexer.Token>, a0: At) -> PExpr {
+        const start = tspan(tok(ts, a0));
+        const cond = expr(ts, advance(ts, a0));
+        const then = expr(ts, expect_p(ts, cond.at, "{"));
+        const a1 = expect_p(ts, then.at, "}");
+        const a2 = if at_kw(ts, a1, "else") || failed(a1) { a1 } else {
+            fail(ts, a1, "an `if` expression needs an `else` branch (it must always produce a value); found {found}") };
+        const a3 = if failed(a2) { a2 } else { advance(ts, a2) };
+        const other = if at_kw(ts, a3, "if") { if_expr(ts, a3) } else { braced(ts, expr(ts, expect_p(ts, a3, "{"))) };
+        return PExpr(e: ast.Expr.choice(span: span_from(ts, other.at, start), cond: cond.e, then: then.e,
+                                        otherwise: other.e), at: other.at);
+    }
+
+    fn braced(ts: Array<lexer.Token>, e: PExpr) -> PExpr = PExpr(e: e.e, at: expect_p(ts, e.at, "}"));
+
+    fn match_expr(ts: Array<lexer.Token>, a0: At) -> PExpr {
+        const start = tspan(tok(ts, a0));
+        const subject = expr(ts, advance(ts, a0));
+        const arms = match_arms(ts, expect_p(ts, subject.at, "{"), []);
+        const a1 = expect_p(ts, arms.at, "}");
+        const a2 = if len(arms.arms) == 0 && !failed(a1) { fail(ts, a1, "a match needs at least one arm, e.g. `some(x) => x, none => 0 mm`") } else { a1 };
+        return PExpr(e: ast.Expr.matching(span: span_from(ts, a2, start), subject: subject.e, arms: arms.arms), at: a2);
+    }
+
+    fn match_arms(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Arm>) -> PArms {
+        return if failed(a) || at_p(ts, a, "}") { PArms(arms: sofar, at: a) } else { match_arm(ts, pattern(ts, a), sofar) };
+    }
+
+    fn match_arm(ts: Array<lexer.Token>, p: PPattern, sofar: Array<ast.Arm>) -> PArms {
+        const a1 = if at_p(ts, p.at, "=>") || failed(p.at) { skip_p(ts, p.at, "=>") } else { fail(ts, p.at, "expected '=>' after the pattern, found {found}") };
+        const body = if failed(a1) { PExpr(e: no_expr, at: a1) } else { expr(ts, a1) };
+        const arm = ast.Arm(span: ast.span_to(ast.pattern_span(p.p), ast.span_of(body.e)), pattern: p.p, body: body.e);
+        return if at_p(ts, body.at, ",") { match_arms(ts, advance(ts, body.at), sofar + [arm]) }
+            else { PArms(arms: sofar + [arm], at: body.at) };
+    }
+
+    fn simple(span: ast.Span, kind: Text) -> ast.Pattern =
+        ast.Pattern.pattern(span: span, kind: kind, bind: none, bind_span: none, variant: none, sub: none, fields: none);
+
+    fn bind_pattern(t: lexer.Token) -> ast.Pattern =
+        ast.Pattern.pattern(span: tspan(t), kind: "bind", bind: some(t.text), bind_span: some(tspan(t)), variant: none,
+                            sub: none, fields: none);
+
+    fn pattern(ts: Array<lexer.Token>, a: At) -> PPattern {
+        const t = tok(ts, a);
+        return if is_tok(t, "KEYWORD", "none") { PPattern(p: simple(tspan(t), "none"), at: advance(ts, a)) }
+            else if t.kind == "IDENT" && t.text == "_" { PPattern(p: simple(tspan(t), "wild"), at: advance(ts, a)) }
+            else if t.kind == "IDENT" && (t.text == "some" || t.text == "ok" || t.text == "err") && is_tok(peek(ts, a, 1), "PUNCT", "(") {
+                wrapped_pattern(ts, t, inner_pattern(ts, advance(ts, advance(ts, a)))) }
+            else if t.kind == "IDENT" { variant_pattern(ts, t, dotted(ts, advance(ts, a), ast.Expr.name(span: tspan(t), ident: t.text))) }
+            else { PPattern(p: simple(tspan(t), "wild"), at: fail_at(a, t, "expected a pattern: some(x), none, ok(x), err(e), Enum.variant or _; found {found}", "SYNTAX_ERROR")) };
+    }
+
+    fn wrapped_pattern(ts: Array<lexer.Token>, t: lexer.Token, sub: PPattern) -> PPattern {
+        const a = expect_p(ts, sub.at, ")");
+        const bind = match sub.p { ast.Pattern.pattern(kind, bind, bind_span) => if kind == "bind" { bind } else { none_text } };
+        const bind_span = match sub.p { ast.Pattern.pattern(kind, bind_span) => if kind == "bind" { bind_span } else { none_span } };
+        return PPattern(p: ast.Pattern.pattern(span: span_from(ts, a, tspan(t)), kind: t.text, bind: bind, bind_span: bind_span,
+                                               variant: none, sub: some(sub.p), fields: none), at: a);
+    }
+
+    /// Enum.variant, or module.Enum.variant.
+    fn dotted(ts: Array<lexer.Token>, a: At, e: ast.Expr) -> PExpr {
+        return if failed(a) || !at_p(ts, a, ".") { PExpr(e: e, at: a) } else { dotted_next(ts, e, ident(ts, advance(ts, a), "variant name")) };
+    }
+
+    fn dotted_next(ts: Array<lexer.Token>, e: ast.Expr, attr: PTok) -> PExpr =
+        dotted(ts, attr.at, ast.Expr.member(span: ast.span_to(ast.span_of(e), tspan(attr.t)), obj: e, attr: attr.t.text,
+                                            attr_span: tspan(attr.t)));
+
+    fn is_member(e: ast.Expr) -> Bool = match e { ast.Expr.member => true, _ => false };
+
+    fn variant_pattern(ts: Array<lexer.Token>, t: lexer.Token, e: PExpr) -> PPattern {
+        return if failed(e.at) || !is_member(e.e) {
+            PPattern(p: simple(tspan(t), "wild"), at: fail_at(e.at, t, "expected a pattern: some(x), none, ok(x), err(e), Enum.variant or _; found {found}", "SYNTAX_ERROR")) }
+            else if !at_p(ts, e.at, "(") {
+                PPattern(p: ast.Pattern.pattern(span: ast.span_of(e.e), kind: "variant", bind: none, bind_span: none,
+                                                variant: some(e.e), sub: none, fields: none), at: e.at) }
+            else { variant_fields_pattern(ts, t, e.e, field_patterns(ts, advance(ts, e.at), [])) };
+    }
+
+    fn variant_fields_pattern(ts: Array<lexer.Token>, t: lexer.Token, variant: ast.Expr, fs: PFieldPatterns) -> PPattern {
+        const a = expect_p(ts, fs.at, ")");
+        return PPattern(p: ast.Pattern.pattern(span: span_from(ts, a, tspan(t)), kind: "variant", bind: none, bind_span: none,
+                                               variant: some(variant), sub: none, fields: some(fs.fs)), at: a);
+    }
+
+    fn field_patterns(ts: Array<lexer.Token>, a: At, sofar: Array<ast.FieldPattern>) -> PFieldPatterns {
+        return if failed(a) || at_p(ts, a, ")") { PFieldPatterns(fs: sofar, at: a) } else { field_pattern(ts, ident(ts, a, "field name"), sofar) };
+    }
+
+    fn field_pattern(ts: Array<lexer.Token>, name: PTok, sofar: Array<ast.FieldPattern>) -> PFieldPatterns {
+        const sub = if at_p(ts, name.at, ":") { inner_pattern(ts, advance(ts, name.at)) } else { PPattern(p: bind_pattern(name.t), at: name.at) };
+        const f = ast.FieldPattern(name: name.t.text, span: tspan(name.t), pattern: sub.p);
+        return if at_p(ts, sub.at, ",") { field_patterns(ts, advance(ts, sub.at), sofar + [f]) }
+            else { PFieldPatterns(fs: sofar + [f], at: sub.at) };
+    }
+
+    /// What goes inside some(...), ok(...) or err(...): a name to bind, or any pattern.
+    fn inner_pattern(ts: Array<lexer.Token>, a: At) -> PPattern {
+        const t = tok(ts, a);
+        return if t.kind == "IDENT" && t.text != "_" && !is_tok(peek(ts, a, 1), "PUNCT", ".") && !is_tok(peek(ts, a, 1), "PUNCT", "(") {
+            PPattern(p: bind_pattern(t), at: advance(ts, a)) } else { pattern(ts, a) };
+    }
+
+    fn choose_expr(ts: Array<lexer.Token>, a0: At) -> PExpr {
+        const start = tspan(tok(ts, a0));
+        const a1 = advance(ts, a0);
+        const a2 = if at_word(ts, a1, "in") { advance(ts, a1) } else { fail(ts, a1, "expected 'in' after 'choose', found {found}") };
+        const listed = at_p(ts, a2, "[");
+        const options = if listed { primary(ts, a2) } else { PExpr(e: no_expr, at: a2) };
+        const low = if listed { PExpr(e: no_expr, at: options.at) } else { additive(ts, a2) };
+        const high = if listed { PExpr(e: no_expr, at: low.at) } else { additive(ts, expect_p(ts, low.at, "..")) };
+        const directed = at_word(ts, high.at, "minimizing") || at_word(ts, high.at, "maximizing");
+        const objective = if directed { expr(ts, advance(ts, high.at)) } else { PExpr(e: no_expr, at: high.at) };
+        const subject = at_word(ts, objective.at, "subject");
+        const a3 = if subject { advance(ts, objective.at) } else { objective.at };
+        const a4 = if subject { if at_word(ts, a3, "to") { advance(ts, a3) } else { fail(ts, a3, "expected 'to' after 'subject', found {found}") } } else { a3 };
+        const cs = if subject { constraints(ts, expect_p(ts, a4, "["), []) } else { PExprs(es: [], at: a4) };
+        const a5 = if subject { expect_p(ts, cs.at, "]") } else { cs.at };
+        const with = at_word(ts, a5, "with");
+        const settings = if with { call_args(ts, expect_p(ts, advance(ts, a5), "("), true, false, []) } else { PArgs(args: [], at: a5) };
+        const opts: Option<Array<ast.Expr>> = if listed { match options.e { ast.Expr.array(items) => some(items), _ => none } } else { none };
+        return PExpr(e: ast.Expr.chosen(span: span_from(ts, settings.at, start), low: if listed { none } else { some(low.e) },
+                                        high: if listed { none } else { some(high.e) }, options: opts,
+                                        direction: if directed { some(tok(ts, high.at).text) } else { none },
+                                        objective: if directed { some(objective.e) } else { none },
+                                        constraints: cs.es, settings: settings.args), at: settings.at);
+    }
+
+    fn constraints(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Expr>) -> PExprs {
+        return if failed(a) || at_p(ts, a, "]") { PExprs(es: sofar, at: a) } else { constraint(ts, expr(ts, a), sofar) };
+    }
+
+    fn constraint(ts: Array<lexer.Token>, e: PExpr, sofar: Array<ast.Expr>) -> PExprs =
+        if at_p(ts, e.at, ",") { constraints(ts, advance(ts, e.at), sofar + [e.e]) } else { PExprs(es: sofar + [e.e], at: e.at) };
+}

@@ -1,0 +1,461 @@
+/// std.chip: the open-source digital chip flow, written in Veyra (roadmap item 178i; first in Python, items 124 and
+/// 131). Veyra drives the tools, it does not replace Verilog.
+///
+///     import std.chip as chip;
+///     export const core = chip.design(name: "tiny_rv", sources: ["chip/tiny_rv.v"], top: "tiny_rv", clock: "clk",
+///                                     period: 5 ns);
+///     export const clean = chip.lint(core);
+///     export const runs = chip.simulate(core, testbench: "chip/tiny_rv_tb.v", top: "tiny_rv_tb");
+///     export const built = chip.implement(core);            // .area, .cells, .slack, .fmax, .power, .met
+///     export const closes = chip.timing_check(built);
+///
+/// - lint: Verilator (`--lint-only -Wall`);
+/// - simulation: Icarus Verilog (`iverilog` + `vvp`): a testbench passes when it prints PASS and never FAIL;
+/// - synthesis: Yosys (`synth`, flip-flops mapped with `dfflibmap`, logic with ABC) onto a Liberty cell library,
+///   reporting cells and area;
+/// - static timing: OpenSTA on the mapped netlist with one clock of the stated period, inputs and outputs
+///   constrained to it; worst slack, critical path delay, the highest clock it closes at, and power at a default
+///   switching activity;
+/// - place and route (`chip.layout`): OpenROAD's floorplan, placement, clock tree and routing, when the design
+///   names its process's Liberty file and LEF files; without it, wire delay is not included, which the synthesis
+///   reports say.
+///
+/// The tools run on Linux (in WSL on Windows), each in a folder of its own through std.tool. Sources, testbenches,
+/// libraries and LEF files are files next to the Veyra source; builds hash them. Without a real process library
+/// Veyra uses its own illustrative `veyra_generic.lib`, which is labelled as not a real process.
+module chip {
+    import std.tool as tool;
+
+    /// Veyra's illustrative cell library: NOT a real process.
+    const generic_library: File = "chip/veyra_generic.lib";
+    const flow_tools = ["yosys", "iverilog", "vvp", "sta", "verilator"];
+    const no_files: Map<Text, Text> = [:];
+
+    // ---------------------------------------------------------------- reading what the tools write
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+    fn is_word(c: Text) -> Bool = is_digit(c) || (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122) || c == "_";
+    fn all_chars(t: Text, digits_and_dots: Bool) -> Bool {
+        var good = len(t) > 0;
+        for k in 0..len(t) {
+            const c = t[k];
+            if !(if digits_and_dots { is_digit(c) || c == "." } else { is_word(c) }) { good = false; }
+        }
+        return good;
+    }
+    fn is_number_char(c: Text) -> Bool = is_digit(c) || c == "." || c == "-" || c == "+" || c == "e" || c == "E";
+
+    /// The lines of a tool's output, without the carriage returns Windows adds.
+    fn lines(t: Text) -> Array<Text> = [if ends_with(x, char(13)) { slice(x, 0, len(x) - 1) } else { x } for x in split(t, "\n")];
+
+    /// The words of a line: what is between spaces and tabs.
+    fn words(t: Text) -> Array<Text> = [w for w in split(join(split(t, "\t"), " "), " ") if w != ""];
+
+    fn number(t: Text) -> Scalar = match parse_number(t) { some(x) => x, none => 0 };
+
+    /// The characters of `t` from `at` on that may be part of a number (digits, dots, signs, exponents).
+    fn number_from(t: Text, at: Int, signed: Bool) -> Text {
+        var out = "";
+        var going = true;
+        for k in at..len(t) {
+            if going && (if signed { is_number_char(t[k]) } else { is_digit(t[k]) || t[k] == "." }) { out = out + t[k]; }
+            else { going = false; }
+        }
+        return out;
+    }
+
+    /// The number written right after the first `marker`, or none.
+    fn number_after(t: Text, marker: Text, signed: Bool) -> Option<Scalar> = match find(t, marker) {
+        some(at) => parse_number(number_from(t, at + len(marker), signed)),
+        none => none,
+    };
+
+    /// The number on the line before `marker` (`0.83   data arrival time`): the first such line, or with `last`, the
+    /// last.
+    fn number_before(t: Text, marker: Text, last: Bool) -> Option<Scalar> {
+        var out: Option<Scalar> = none;
+        for line in lines(t) {
+            const before = match find(line, marker) { some(at) => words(slice(line, 0, at)), none => [] };
+            const got = if len(before) > 0 && all_chars(before[len(before) - 1], true) { parse_number(before[len(before) - 1]) } else { none };
+            const take = match got { some(_) => last || match out { some(_) => false, none => true }, none => false };
+            if take { out = got; }
+        }
+        return out;
+    }
+
+    /// The number after `after` on the first line holding `marker` (and `after` after it).
+    fn number_on_line(t: Text, marker: Text, after: Text) -> Option<Scalar> {
+        var out: Option<Scalar> = none;
+        for line in lines(t) {
+            const at = match find(line, marker) { some(k) => k, none => -1 };
+            const rest = if at >= 0 { slice(line, at + len(marker), len(line)) } else { "" };
+            const got = if at >= 0 { match find(rest, after) { some(k) => parse_number(number_from(rest, k + len(after), false)), none => none } } else { none };
+            if match out { some(_) => false, none => true } { out = got; }
+        }
+        return out;
+    }
+
+    fn tail(t: Text, n: Int) -> Text = if len(t) > n { slice(t, len(t) - n, len(t)) } else { t };
+    fn head(t: Text, n: Int) -> Text = if len(t) > n { slice(t, 0, n) } else { t };
+    fn contains(t: Text, part: Text) -> Bool = match find(t, part) { some(_) => true, none => false };
+
+    fn signed4(x: Scalar) -> Text = (if x >= 0 { "+" } else { "" }) + text(x, significant: 4);
+    fn percent(x: Scalar) -> Text = text(round(x * 100), digits: 0) + "%";
+
+    /// What a tool gave: its exit status, everything it wrote (output, then errors), and the files read back.
+    record Ran { status: Int; output: Text; files: Map<Text, Text>; }
+
+    /// A tool's run, or a stop (CHIP_TOOL_FAILED) when it could not be started or ran past its time limit.
+    fn ran(r: Result<ToolRun, Text>) -> Ran {
+        const why = match r { ok(_) => "", err(w) => w };
+        require(why == "", why, code: "CHIP_TOOL_FAILED");
+        return match r { ok(x) => Ran(status: x.status, output: x.output + x.errors, files: x.files), err(_) => Ran(status: -1, output: "", files: no_files) };
+    }
+
+    fn file_of(r: Ran, name: Text) -> Option<Text> = get(r.files, name);
+
+    // ---------------------------------------------------------------- designs
+
+    /// A design: its Verilog sources, the top module, its clock and period, and the cell library it is built on.
+    export record ChipDesign {
+        name: Text; sources: Array<File>; top: Text; clock: Text; period: Time;
+        library: File; generic: Bool;
+        lefs: Array<File>;  // the technology LEF, then the cell LEF: for place and route
+
+        fn library_name(self) -> Text = if self.generic { "veyra_generic (illustrative, NOT a real process)" } else { self.library.name };
+        fn report(self) -> Text = self.name + ": top " + self.top + ", " + text(len(self.sources)) + " source(s), clock " + self.clock
+            + " at " + text(self.period / 1 ns, significant: 6) + " ns, library " + (if self.generic { "veyra_generic (illustrative)" } else { self.library.name });
+    }
+
+    /// The tools the flow needs, and a stop (BACKEND_MISSING) naming those that are not installed.
+    fn need_tools() -> Bool {
+        const missing = [t for t in flow_tools if !tool.found(t, linux: true)];
+        require(len(missing) == 0, "the chip flow needs its tools: missing: " + join(missing, ", ") + " (apt install yosys iverilog verilator opensta)",
+                code: "BACKEND_MISSING");
+        return true;
+    }
+
+    /// A design from its sources. Without `library:` it is built on veyra_generic, which is not a real process.
+    export fn design(name: Text, sources: Array<File>, top: Text, clock: Text = "clk", period: Time,
+                     library: File = generic_library, lefs: Array<File> = []) -> ChipDesign {
+        require(len(sources) > 0, "sources is a list of file names written in the source, e.g. [\"rtl/core.v\"]", code: "CHIP_INVALID");
+        require(len(lefs) == 0 || len(lefs) == 2, "lefs is the technology LEF then the cell LEF, e.g. [\"pdk/tech.lef\", \"pdk/cells.lef\"]",
+                code: "CHIP_INVALID");
+        const ready = need_tools();
+        require(ready && period > 0 s, "the clock period is positive", code: "CHIP_TOOL_FAILED");
+        return ChipDesign(name: name, sources: sources, top: top, clock: clock, period: period, library: library,
+                          generic: library.name == "veyra_generic.lib", lefs: lefs);
+    }
+
+    fn source_names(d: ChipDesign) -> Array<Text> = [f.name for f in d.sources];
+
+    // ---------------------------------------------------------------- lint and simulation
+
+    /// Verilator's lint with every warning on: passes when it finds nothing.
+    export fn lint(design: ChipDesign) -> TestResult {
+        const r = ran(tool.run("verilator", args: ["--lint-only", "-Wall", "-Wno-DECLFILENAME", "--top-module", design.top] + source_names(design),
+                               files: design.sources + [design.library], linux: true));
+        const warnings = [trim(x) for x in lines(r.output) if starts_with(x, "%Warning") || starts_with(x, "%Error")];
+        const shown = [warnings[k] for k in 0..(if len(warnings) > 6 { 6 } else { len(warnings) })];
+        return verdict(r.status == 0 && len(warnings) == 0, if len(warnings) > 0 { join(shown, "; ") } else { "Verilator lint clean (-Wall)" });
+    }
+
+    fn joined_with(xs: Array<Text>, part: Text) -> Text = join([x for x in xs if contains(x, part)], " | ");
+    fn last_of(xs: Array<Text>, n: Int) -> Array<Text> = [xs[k] for k in (if len(xs) > n { len(xs) - n } else { 0 })..len(xs)];
+
+    /// A testbench run in Icarus Verilog: it passes when it prints PASS and never FAIL.
+    export fn simulate(design: ChipDesign, testbench: File, top: Text) -> TestResult {
+        const script = "iverilog -g2012 -s \"$1\" -o sim.vvp \"${@:2}\" && timeout 120 vvp -n sim.vvp";
+        const r = ran(tool.run("bash", args: ["-c", script, "sim", top, testbench.name] + source_names(design),
+                               files: [testbench] + design.sources + [design.library], linux: true));
+        const shown = [x for x in lines(r.output) if trim(x) != "" && !starts_with(x, "VCD")];
+        const passed = len([x for x in shown if contains(x, "PASS")]) > 0;
+        const failed = len([x for x in shown if contains(x, "FAIL")]) > 0;
+        return if r.status != 0 && !passed && !failed { verdict(false, "simulation did not run: " + join(last_of(shown, 6), " | ")) }
+            else if failed { verdict(false, head(joined_with(shown, "FAIL"), 600)) }
+            else if passed { verdict(true, head(joined_with(shown, "PASS"), 600)) }
+            else { verdict(none, "the testbench printed neither PASS nor FAIL: " + join(last_of(shown, 4), " | ")) };
+    }
+
+    // ---------------------------------------------------------------- synthesis and timing
+
+    /// A design synthesized and timed: its cells by name, area, and the worst path at its clock.
+    export record ChipImplementation {
+        design: ChipDesign;
+        cell_counts: Map<Text, Int>;   // cells of each kind, in the order Yosys lists them
+        area: Area; sequential: Area;  // all cells, and the flip-flops among them
+        slack: Time;                   // the worst setup slack
+        arrival: Time;                 // the critical path's data arrival
+        setup: Time;                   // the capturing flop's setup (or output delay) on the critical path
+        power: Power; power_reported: Bool;
+
+        fn cells(self) -> Int {
+            var n = 0;
+            for c in values(self.cell_counts) { n = n + c; }
+            return n;
+        }
+        fn met(self) -> Bool = self.slack >= 0 s;
+        /// The highest clock it closes at.
+        fn fmax(self) -> Frequency = 1 / ((self.design.period - self.slack) / 1 us) * 1 MHz;
+        fn report(self) -> Text {
+            const d = self.design;
+            const pw = if self.power_reported { ", power " + text(self.power / 1 mW, significant: 4) + " mW at default activity" } else { "" };
+            return d.name + ": " + text(self.cells) + " cells (" + top_cells(self.cell_counts, 6) + "), area " + text(self.area / 1 [um^2], significant: 5)
+                + " um^2 (" + percent(self.sequential / self.area) + " sequential); clock " + d.clock + " at " + text(d.period / 1 ns, significant: 6)
+                + " ns: worst slack " + signed4(self.slack / 1 ns) + " ns (" + (if self.met { "met" } else { "VIOLATED" }) + "), critical path "
+                + text(self.arrival / 1 ns, significant: 4) + " ns, closes up to " + text(self.fmax / 1 MHz, significant: 4) + " MHz" + pw
+                + "; library " + d.library_name + "; Yosys + ABC + OpenSTA, no place and route (no wire delay)";
+        }
+    }
+
+    /// The n most numerous cells, most first (in Yosys's order where they tie): "DFF_X1 992, NAND2_X1 310".
+    fn top_cells(counts: Map<Text, Int>, n: Int) -> Text {
+        const names = keys(counts);
+        var taken: Array<Text> = [];
+        var out: Array<Text> = [];
+        for k in 0..n {
+            var best = "";
+            var most = -1;
+            for name in names {
+                const c = match get(counts, name) { some(x) => x, none => 0 };
+                if c > most && !any([t == name for t in taken]) { best = name; most = c; }
+            }
+            if best != "" { taken = taken + [best]; out = out + [best + " " + text(most)]; }
+        }
+        return join(out, ", ");
+    }
+
+    /// The Yosys script that reads the sources, synthesizes onto the library and writes the netlist (with `stat`
+    /// for synthesis reports).
+    fn synth_script(d: ChipDesign, stat: Bool) -> Text {
+        const lib = d.library.name;
+        return join(["read_verilog -sv " + join(source_names(d), " "), "synth -top " + d.top, "dfflibmap -liberty " + lib,
+                     "abc -liberty " + lib, "opt_clean"] + (if stat { ["stat -liberty " + lib] } else { [] }) + ["write_verilog -noattr netlist.v"], "\n") + "\n";
+    }
+
+    /// Yosys's cell counts: after the last "Number of cells:", each indented line of a name and a count.
+    fn cell_counts(log: Text) -> Map<Text, Int> {
+        var counts: Map<Text, Int> = [:];
+        var after = false;
+        for x in lines(log) {
+            if contains(x, "Number of cells:") { after = true; counts = [:]; }
+            else if after && (starts_with(x, " ") || starts_with(x, "\t")) {
+                const w = words(x);
+                if len(w) == 2 && all_chars(w[0], false) && all_chars(w[1], true) && !contains(w[1], ".") {
+                    counts = put(counts, w[0], match parse_int(w[1]) { some(c) => c, none => 0 });
+                }
+            }
+        }
+        return counts;
+    }
+
+    /// The total power OpenSTA reports: the fourth number on its line that starts with "Total".
+    fn total_power(sta: Text) -> Option<Scalar> {
+        var out: Option<Scalar> = none;
+        for x in lines(sta) {
+            const w = words(x);
+            const numeric = len(w) >= 5 && all([all_signed(w[k]) for k in 1..5]);
+            if starts_with(x, "Total") && numeric && match out { some(_) => false, none => true } { out = parse_number(w[4]); }
+        }
+        return out;
+    }
+    fn all_signed(t: Text) -> Bool = len(t) > 0 && all([is_number_char(t[k]) for k in 0..len(t)]);
+
+    fn yosys(d: ChipDesign, stat: Bool) -> Ran {
+        const r = ran(tool.run("yosys", args: ["-q", "-l", "synth.log", "synth.ys"], files: d.sources + [d.library],
+                               write: ["synth.ys": synth_script(d, stat)], read: ["synth.log", "netlist.v"], linux: true));
+        const log = match file_of(r, "synth.log") { some(t) => t, none => r.output };
+        const errors = [x for x in lines(log) if contains(x, "ERROR")];
+        require(r.status == 0, "Yosys failed: " + (if stat && len(errors) > 0 { errors[0] } else { tail(if stat { log } else { r.output }, 400) }),
+                code: "CHIP_TOOL_FAILED");
+        return Ran(status: r.status, output: log, files: r.files);
+    }
+
+    fn constraints(d: ChipDesign) -> Array<Text> = [
+        "create_clock -name " + d.clock + " -period " + text(d.period / 1 ns, significant: 6) + " [get_ports " + d.clock + "]",
+        "set_input_delay 0 -clock " + d.clock + " [delete_from_list [all_inputs] [get_ports " + d.clock + "]]",
+        "set_output_delay 0 -clock " + d.clock + " [all_outputs]",
+    ];
+
+    /// The design synthesized by Yosys onto its library and timed by OpenSTA.
+    export fn implement(design: ChipDesign) -> ChipImplementation {
+        const d = design;
+        const synth = yosys(d, true);
+        const log = synth.output;
+        const area = number_on_line(log, "Chip area for module '", "': ");
+        require(contains(log, "Chip area for module '") && match area { some(_) => true, none => false }, "Yosys reported no area: is the top module empty?",
+                code: "CHIP_TOOL_FAILED");
+        const netlist = match file_of(synth, "netlist.v") { some(t) => t, none => "" };
+        const tcl = join(["read_liberty " + d.library.name, "read_verilog netlist.v", "link_design " + d.top] + constraints(d) + [
+            "report_checks -path_delay max -digits 5 -format full", "puts \"WNS [sta::worst_slack -max]\"",
+            "set_power_activity -global -activity 0.1", "report_power -digits 6"], "\n") + "\n";
+        const sta = ran(tool.run("sta", args: ["-exit", "sta.tcl"], files: [d.library], write: ["netlist.v": netlist, "sta.tcl": tcl], linux: true)).output;
+        require(!(contains(sta, "Error") && !contains(sta, "slack")), "OpenSTA failed: " + tail(sta, 400), code: "CHIP_TOOL_FAILED");
+        const wns = number_after(sta, "WNS ", true);
+        const arrival = number_before(sta, "data arrival time", false);
+        const found = match wns { some(_) => match arrival { some(_) => true, none => false }, none => false };
+        require(found, "OpenSTA found no timing path: is the clock port named right?", code: "CHIP_TOOL_FAILED");
+        const arrival_t = match arrival { some(x) => x, none => 0 } * 1 ns;
+        const required = match number_before(sta, "data required time", false) { some(x) => x * 1 ns, none => d.period };
+        const seq = match number_after(log, "of which used for sequential elements: ", false) { some(x) => x, none => 0 };
+        const power = total_power(sta);
+        return ChipImplementation(design: d, cell_counts: cell_counts(log), area: match area { some(x) => x, none => 0 } * 1 [um^2],
+            sequential: seq * 1 [um^2], slack: required - arrival_t, arrival: arrival_t, setup: d.period - required,
+            power: match power { some(x) => x, none => 0 } * 1000 * 1 mW, power_reported: match power { some(_) => true, none => false });
+    }
+
+    /// Passes when the worst setup slack is not negative.
+    export fn timing_check(implementation: ChipImplementation) -> TestResult {
+        const im = implementation;
+        return if im.met { verdict(true, im.report) } else { verdict(false, "setup slack " + signed4(im.slack / 1 ns) + " ns: " + im.report) };
+    }
+
+    // ---------------------------------------------------------------- place and route (roadmap item 131)
+
+    /// A design placed and routed by OpenROAD.
+    export record ChipLayout {
+        design: ChipDesign;
+        area: Area;            // of the standard cells
+        utilization: Scalar;
+        wirelength: Length;
+        violations: Int;       // design-rule violations left after detailed routing
+        slack: Time;           // post-route (parasitics from global routing)
+        arrival: Time; setup: Time;
+        tool: Text;
+
+        fn met(self) -> Bool = self.slack >= 0 s;
+        fn fmax(self) -> Frequency = 1 / ((self.design.period - self.slack) / 1 us) * 1 MHz;
+        fn report(self) -> Text = self.design.name + " placed and routed: cell area " + text(self.area / 1 [um^2], significant: 5) + " um^2 at "
+            + percent(self.utilization) + " utilization, wire " + text(self.wirelength / 1 um, significant: 6) + " um, " + text(self.violations)
+            + " design-rule violations after detailed routing; post-route slack " + signed4(self.slack / 1 ns) + " ns at "
+            + text(self.design.period / 1 ns, significant: 6) + " ns (" + (if self.met { "met" } else { "VIOLATED" }) + "), closes up to "
+            + text(self.fmax / 1 MHz, significant: 4) + " MHz; OpenROAD floorplan, global and detailed placement, clock tree, global and "
+            + "detailed routing; parasitics estimated from global routing (no extraction, no power grid)";
+    }
+
+    /// Where OpenROAD is on Linux: on the path, or in ~/eda/env from a micromamba install ("" when it is not).
+    fn openroad() -> Text = match tool.run("bash", args: ["-c", "command -v openroad || ls ~/eda/env/bin/openroad 2>/dev/null"], limit: 60 s, linux: true) {
+        ok(r) => match first(lines(trim(r.output))) { some(x) => x, none => "" },
+        err(_) => "",
+    };
+
+    /// The named blocks of a LEF file (`SITE name` ... `END name`, `LAYER name` ... `END name`): each name and
+    /// whether its body has the two words given in a row (CLASS CORE, TYPE ROUTING).
+    record Block { name: Text; has: Bool; }
+
+    fn blocks(text_: Text, kind: Text, a: Text, b: Text) -> Array<Block> {
+        var out: Array<Block> = [];
+        var open = "";
+        var has = false;
+        for x in split(text_, "\n") {
+            const t = trim(x);
+            const may = starts_with(t, kind) || starts_with(t, "END") || (open != "" && !has && contains(t, a));
+            const w = if may { words(t) } else { [] };
+            if open == "" {
+                if len(w) == 2 && w[0] == kind { open = w[1]; has = false; }
+            } else if len(w) >= 2 && w[0] == "END" && w[1] == open {
+                out = out + [Block(name: open, has: has)];
+                open = "";
+            } else if any([w[k] == a && w[k + 1] == b for k in 0..(if len(w) > 0 { len(w) - 1 } else { 0 })]) {
+                has = true;
+            }
+        }
+        return out;
+    }
+
+    /// The library's clock-tree buffer: CLKBUF_X3, CLKBUF_X2 or any CLKBUF, else any buffer. A Liberty file is large
+    /// (a cell library's runs to 100,000 lines), so it is cut at each word "cell", and only the pieces after one that
+    /// begins a line are read: `cell (NAME)` or `cell ("NAME")`.
+    fn clock_buffer(lib: Text) -> Text {
+        const pieces = split(lib, "cell");
+        var names: Array<Text> = [];
+        for k in 1..len(pieces) {
+            const before = pieces[k - 1];
+            // "cell" begins a line when only spaces or tabs come between it and the line break before it
+            const segs = split(tail(before, 200), "\n");
+            const line_start = (len(segs) > 1 || (k == 1 && len(before) <= 200)) && trim(segs[len(segs) - 1]) == "";
+            const rest = trim(pieces[k]);
+            const inside = if line_start && starts_with(rest, "(") { match find(rest, ")") { some(at) => trim(slice(rest, 1, at)), none => "" } } else { "" };
+            const bare = if starts_with(inside, "\"") && ends_with(inside, "\"") && len(inside) >= 2 { slice(inside, 1, len(inside) - 1) } else { inside };
+            if bare != "" && all_chars(bare, false) { names = names + [bare]; }
+        }
+        var hit = "";
+        for want in ["CLKBUF_X3", "CLKBUF_X2", "CLKBUF"] {
+            if hit == "" { for n in names { if hit == "" && starts_with(n, want) { hit = n; } } }
+        }
+        for n in names { if hit == "" && starts_with(upper(n), "BUF") { hit = n; } }
+        require(hit != "", "the library has no buffer cell for the clock tree", code: "CHIP_TOOL_FAILED");
+        return hit;
+    }
+
+    fn upper(t: Text) -> Text = join([if code(t[k]) >= 97 && code(t[k]) <= 122 { char(code(t[k]) - 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn all_numbers_after(t: Text, marker: Text, at_line_start: Bool) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in lines(t) {
+            const at = match find(x, marker) { some(k) => if at_line_start && k != 0 { -1 } else { k }, none => -1 };
+            const got = if at >= 0 { parse_number(number_from(x, at + len(marker), false)) } else { none };
+            if match got { some(_) => true, none => false } { out = out + [match got { some(n) => n, none => 0 }]; }
+        }
+        return out;
+    }
+
+    fn last_number(xs: Array<Scalar>) -> Scalar = if len(xs) > 0 { xs[len(xs) - 1] } else { 0 };
+
+    /// The design placed and routed by OpenROAD on its process: utilization of the core (0.05..0.9) and the
+    /// placement density (0.1..1).
+    export fn layout(design: ChipDesign, utilization: Scalar = 0.3, density: Scalar = 0.6) -> ChipLayout {
+        const d = design;
+        require(0.05 <= utilization && utilization <= 0.9 && 0.1 <= density && density <= 1, "utilization within 0.05..0.9 and density within 0.1..1",
+                code: "CHIP_TOOL_FAILED");
+        require(!d.generic, "place and route needs a real process: give chip.design a library: and its lefs:", code: "CHIP_TOOL_FAILED");
+        require(len(d.lefs) >= 2, "place and route needs the technology LEF and the cell LEF (chip.design(..., lefs: [\"pdk/tech.lef\", \"pdk/cells.lef\"]))",
+                code: "CHIP_TOOL_FAILED");
+        const or_tool = openroad();
+        require(or_tool != "", "place and route needs OpenROAD (for example micromamba create -p ~/eda/env -c litex-hub -c conda-forge openroad, inside WSL on Windows)",
+                code: "BACKEND_MISSING");
+        const lef = tool.read(d.lefs[0]) + "\n" + tool.read(d.lefs[1]);
+        const sites = blocks(lef, "SITE", "CLASS", "CORE");
+        const cores = [s.name for s in sites if s.has];
+        const layers = [b.name for b in blocks(lef, "LAYER", "TYPE", "ROUTING") if b.has];
+        require(len(sites) > 0 && len(layers) >= 3, "the LEF files name no core site or fewer than three routing layers", code: "CHIP_TOOL_FAILED");
+        const site = if len(cores) > 0 { cores[0] } else { sites[0].name };
+        const buf = clock_buffer(tool.read(d.library));
+        const hor = layers[2];
+        const ver = layers[1];
+        const clock_layer = layers[if len(layers) - 1 < 4 { len(layers) - 1 } else { 4 }];
+        const netlist = match file_of(yosys(d, false), "netlist.v") { some(t) => t, none => "" };
+        const tcl = join(["read_lef " + d.lefs[0].name, "read_lef " + d.lefs[1].name, "read_liberty " + d.library.name, "read_verilog netlist.v",
+            "link_design " + d.top] + constraints(d) + [
+            "initialize_floorplan -utilization " + text(utilization * 100, significant: 6) + " -aspect_ratio 1 -core_space 2 -site " + site,
+            "make_tracks", "place_pins -hor_layers " + hor + " -ver_layers " + ver,
+            "global_placement -density " + text(density, significant: 6), "detailed_placement", "check_placement",
+            "clock_tree_synthesis -root_buf " + buf + " -buf_list " + buf, "set_propagated_clock [all_clocks]", "detailed_placement",
+            "set_wire_rc -signal -layer " + hor, "set_wire_rc -clock -layer " + clock_layer,
+            "global_route -guide_file route.guide", "detailed_route -output_drc drc.rpt", "estimate_parasitics -global_routing",
+            "report_checks -path_delay max -digits 6", "report_design_area", "puts \"VEYRA_DONE\""], "\n") + "\n";
+        const log = ran(tool.run("timeout", args: ["1800", or_tool, "-exit", "pnr.tcl"], files: d.lefs + [d.library],
+                                 write: ["netlist.v": netlist, "pnr.tcl": tcl], limit: 2000 s, linux: true)).output;
+        const errors = [x for x in lines(log) if contains(x, "ERROR") || contains(x, "Error")];
+        require(contains(log, "VEYRA_DONE"), "OpenROAD failed: " + (if len(errors) > 0 { errors[0] } else { tail(log, 400) }), code: "CHIP_TOOL_FAILED");
+        const viol = all_numbers_after(log, "Number of violations = ", false);
+        const wire = all_numbers_after(log, "Total wire length = ", true);
+        const area = number_on_line(log, "Design area", " ");
+        const util = number_on_line(log, "Design area", " u^2 ");
+        const arrivals = [x for x in [number_before(log, "data arrival time", true)] if match x { some(_) => true, none => false }];
+        require(len(viol) > 0 && len(wire) > 0 && match area { some(_) => true, none => false } && len(arrivals) > 0,
+                "OpenROAD's reports could not be read", code: "CHIP_TOOL_FAILED");
+        const arrival = match number_before(log, "data arrival time", true) { some(x) => x, none => 0 } * 1 ns;
+        const required = match number_before(log, "data required time", true) { some(x) => x * 1 ns, none => d.period };
+        return ChipLayout(design: d, area: match area { some(x) => x, none => 0 } * 1 [um^2], utilization: match util { some(x) => x, none => 0 } / 100,
+            wirelength: last_number(wire) * 1 um, violations: round(last_number(viol)), slack: required - arrival, arrival: arrival,
+            setup: d.period - required, tool: or_tool);
+    }
+
+    /// Passes when routing left no design-rule violations and timing is met after routing.
+    export fn layout_check(layout: ChipLayout) -> TestResult {
+        const problems = (if layout.violations > 0 { [text(layout.violations) + " design-rule violations remain after detailed routing"] } else { [] })
+            + (if !layout.met { ["post-route setup slack " + signed4(layout.slack / 1 ns) + " ns"] } else { [] });
+        return verdict(len(problems) == 0, (if len(problems) > 0 { join(problems, "; ") + ": " } else { "" }) + layout.report);
+    }
+}

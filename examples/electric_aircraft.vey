@@ -1,0 +1,66 @@
+// A small electric aircraft (roadmap item 113), from geometry to endurance, in one file. Its size follows the
+// published figures for two-seat electric trainers of the Velis Electro class (about 600 kg, 10.7 m span,
+// 9.5 m^2 of wing, a 57.6 kW motor and about 25 kWh of battery, flying for about 50 minutes); the design here is
+// our own, built from those numbers. Every model states its assumptions in its report; see roadmap items 104-111.
+
+module electric_aircraft {
+    export module airframe {
+        import std.aircraft as ac;
+
+        export const wing = ac.surface(name: "wing", airfoil: ac.naca("4415"), span: 10.7 m, root_chord: 1.05 m,
+                                       tip_chord: 0.73 m, dihedral: 2 deg, twist: -2 deg, incidence: 1.5 deg,
+                                       at: [0 m, 0 m, 0 m], panels: 14, chordwise: 3);
+        export const tail = ac.surface(name: "tail", airfoil: ac.naca("0012"), span: 2.9 m, root_chord: 0.75 m,
+                                       tip_chord: 0.5 m, incidence: -1.5 deg, at: [4.6 m, 0 m, 0.2 m], panels: 8,
+                                       chordwise: 2);
+        export const fin = ac.surface(name: "fin", airfoil: ac.naca("0010"), span: 1.2 m, root_chord: 1.0 m,
+                                      tip_chord: 0.55 m, sweep: 25 deg, at: [4.4 m, 0 m, 0 m], vertical: true,
+                                      panels: 6, chordwise: 2);
+        export const body = ac.fuselage(name: "fuselage", length: 6.4 m, diameter: 1.05 m, at: [-1.6 m, 0 m, -0.3 m]);
+        export const plane = ac.aircraft(name: "e-trainer", surfaces: [wing, tail, fin], mass: 600 kg,
+                                         cg: [0.3 m, 0 m, 0 m], bodies: [body]);
+        export const wing_area = wing.area;
+    }
+
+    export module flight {
+        import std.aircraft as ac;
+        import std.battery as bat;
+        import std.motor as mot;
+
+        export const cell = bat.cell(name: "pouch NMC", chemistry: "nmc", capacity: 21 Ah, nominal: 3.65 V,
+                                     resistance: 1.5 mohm, mass: 380 g, max_current: 120 A);
+        export const pack = bat.pack(cell, series: 108, parallel: 3, overhead: 1.35);
+        export const battery = pack.energy;
+
+        export const motor = mot.pmsm(name: "direct drive", pole_pairs: 12, flux: 0.075 Wb, ld: 0.25 mH,
+                                      resistance: 25 mohm, max_current: 220 A);
+        export const envelope = mot.envelope(motor, dc_voltage: 380 V, max_speed: 2700 rpm);
+
+        export const prop = ac.propeller(name: "two-blade", diameter: 1.6 m, hub: 0.22 m, blades: 2, pitch: 1.35 m,
+                                         chord_root: 140 mm, chord_tip: 70 mm);
+        export const stab = ac.stability(airframe.plane, speed: 45 [m/s],
+                                         inertia: [800 [kg*m^2], 900 [kg*m^2], 1550 [kg*m^2]]);
+        export const cruise = ac.trim(airframe.plane, speed: 45 [m/s]);
+        export const matched = ac.prop_match(airframe.plane, prop, speed: 45 [m/s], motor: motor, dc_voltage: 380 V);
+        export const perf = ac.performance(airframe.plane, cl_max: 1.6, power: 57.6 kW, battery: pack.energy * 0.85,
+                                           prop_efficiency: 0.8, system_efficiency: 0.9);
+        export const takeoff = bat.load(pack, power: 64 kW, soc: 0.9);
+        // endurance at the 45 m/s cruise: usable energy over the battery power the matched propeller needs
+        export const cruise_endurance = pack.energy * 0.85 / (matched.power / 0.9);
+    }
+
+    export module structure {
+        import std.aircraft as ac;
+        import std.composite as comp;
+
+        export const vn = ac.vn(airframe.plane, cl_max: 1.6, cruise: 55 [m/s], dive: 80 [m/s]);
+        export const loads = ac.wing_loads(airframe.plane, load_factor: 4.4 * 1.5, speed: 55 [m/s]);
+        // carbon spar caps 120 mm wide, 140 mm apart at the root (15% of the 1.05 m chord less the skins)
+        // a first try with ten 0-degree plies a side failed first-ply at 0.79 x the ultimate load; sixteen hold it
+        export const cap = comp.laminate(comp.carbon(), angles: [0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg,
+                                         0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 45 deg,
+                                         -45 deg], symmetric: true);
+        export const running = loads.root_bending / (140 mm) / (120 mm);
+        export const caps_hold = comp.check(cap, nx: running, min_factor: 1.0);
+    }
+}

@@ -1,0 +1,32 @@
+@mechanics
+module spider {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    frame body;
+    const servo = mech.motor(continuous: 0.15 [N*m], peak: 0.3 [N*m]);
+    fn leg(name: Text, x: Length, y: Length, yaw: Angle) -> Branch = kin.branch(name, mount: [x, y, 0 mm], rotate: rot_z(yaw),
+        joints: [mech.revolute("hip", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -60 deg, upper: 60 deg, mass: 20 g, motor: servo),
+                 mech.revolute("knee", axis: "y", offset: [40 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 30 g, com: [30 mm, 0 mm, 0 mm], motor: servo),
+                 mech.fixed("foot", offset: [60 mm, 0 mm, 0 mm], mass: 10 g)],
+        tool: [0 mm, 0 mm, -70 mm]);
+    export const robot = kin.tree(base: body, body_mass: 400 g, body_com: [5 mm, 0 mm, 10 mm], branches: [
+        leg("fl", 60 mm, 40 mm, 30 deg), leg("fr", 60 mm, -40 mm, -30 deg), leg("rl", -60 mm, 40 mm, 150 deg), leg("rr", -60 mm, -40 mm, -150 deg)]);
+    export const q = [10 deg, 20 deg, -10 deg, 20 deg, 5 deg, 25 deg, -5 deg, 25 deg];
+    export const feet = kin.tips(robot, q);
+    export const fl = kin.tip(robot, "fl", q);
+    export const centre = kin.com(robot, q);
+    export const hold = kin.gravity_torques(robot, q);
+    export const st = kin.stability(robot, q, stance: ["fl", "fr", "rl", "rr"]);
+    export const tri = kin.stability(robot, q, stance: ["fl", "fr", "rl"]);
+    export const two = kin.stability(robot, q, stance: ["fl", "rr"]);
+    export const loads = kin.stance_torques(robot, q, stance: ["fl", "fr", "rl", "rr"], dynamic: 1.5);
+    export const check = kin.stance_check(robot, q, stance: ["fl", "fr", "rl", "rr"], duty: "peak");
+    export const weak = kin.stance_check(robot, q, stance: ["fl", "fr", "rr"], dynamic: 3);
+    export const reach = kin.ik(robot, "fl", point(x: 120 mm, y: 80 mm, z: -60 mm, frame: body), q);
+    export const miss = kin.ik(robot, "fl", point(x: 900 mm, y: 80 mm, z: -60 mm, frame: body), q);
+    export const keep = kin.joint_keepout(robot, joint: "hip", other: "knee", rule: [[0 deg, 22 deg]], q: q);
+    export const clear = kin.joint_keepout(robot, joint: "hip", other: "knee", rule: [[-20 deg, 0 deg]], q: q);
+    export const hand = kin.tree(base: body, branches: [kin.branch("palm", joints: [mech.fixed("p", offset: [0 mm, 0 mm, 10 mm], mass: 50 g)], tool: [0 mm, 0 mm, 0 mm]),
+        kin.branch("finger", parent: "palm", mount: [10 mm, 0 mm, 0 mm], joints: [mech.revolute("k1", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -10 deg, upper: 90 deg, mass: 5 g, com: [10 mm, 0 mm, 0 mm])], tool: [20 mm, 0 mm, 0 mm])]);
+    export const hand_hold = kin.gravity_torques(hand, [30 deg]);
+}

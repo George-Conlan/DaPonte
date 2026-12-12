@@ -1,0 +1,8 @@
+// bug: upper-arm length written in mm added to a tool offset copied from a datasheet in m
+// expect: correct
+module bug {
+    const upper_arm   = 160 mm;
+    const tool_offset = 0.02 m;
+    export const reach = upper_arm + tool_offset;
+    export const ok = abs(reach - 180 mm) < 0.001 mm;
+}

@@ -1,0 +1,16 @@
+// A blueprint of tapped holes: blind and through, a pair, and one in a side face, each with its thread callout
+module bp3 {
+export @cad module parts {
+    import std.cad as cad;
+    const blank = cad.box([80 mm, 40 mm, 20 mm]);
+    const a = cad.hole(blank, x: -25 mm, y: 0 mm, thread: "M6", depth: 10 mm, name: "blind");
+    const b = cad.hole(a, x: 0 mm, y: 0 mm, thread: "M8x1", name: "through");
+    const c = cad.holes(b, at: [[20 mm, -10 mm], [30 mm, -10 mm]], thread: "M4", depth: 8 mm, name: "pair");
+    export const block = cad.hole(c, x: 12 mm, y: 6 mm, face: "+x", thread: "M5", depth: 10 mm, name: "side");
+}
+export @cad module sheets {
+    import std.drawing as drw;
+    export const t = drw.blueprint(parts.block, name: "tapped", title: "Tapped block");
+    export const report = t.report;
+}
+}

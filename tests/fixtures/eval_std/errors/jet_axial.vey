@@ -1,0 +1,6 @@
+module je {
+export @test module checks {
+    import std.jet as jet;
+    export const x = jet.axial(kind: "compressor", rpm: 30000 rpm, mean_radius: 60 mm, axial_velocity: 150 [m/s], loading: 0, inlet_temp: 288 K);
+}
+}

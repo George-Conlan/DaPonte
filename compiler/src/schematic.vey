@@ -1,0 +1,1044 @@
+/// std.schematic worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_schematic.py and
+/// schematic.py work it out: parts from KiCad's own libraries, nets by pin, every pin accounted for; Veyra's own
+/// checks (pins against pads, power, electrical sense); and KiCad's: the schematic written as KiCad files, checked
+/// by kicad-cli's ERC, and its netlist read back, which must be exactly the nets declared.
+module schematic {
+    import std.io as io;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.kicad as kc;
+    import self.json as json;
+
+    /// Where KiCad is, for the evaluator: its kicad-cli ("" when it was not found), the library folders (KiCad's
+    /// share folder first, then vendor libraries), and a work folder holding the empty folders "erc", "netlist", "board" and "boardnet".
+    export record Kicad { cli: Text; libs: kc.Libs; work: Text; }
+
+    const grid = 1.27;
+    const stub = 2.54;
+    const char_w = 1.05;
+
+    export record Part { ref: Text; sym: kc.Symbol; footprint: Text; value: Text; on_board: Bool; sheet: Text; }
+    export record Net { name: Text; pins: Array<Text>; driven: Bool; volts: Array<Scalar>; }
+    export record Rating { pin: Text; max: Scalar; }
+    export record Logic { pin: Text; family: Text; direction: Text; }
+    export record Circuit { name: Text; title: Text; parts: Array<Part>; nets: Array<Net>; unused: Array<Text>; ratings: Array<Rating>; logic: Array<Logic>; }
+
+    export fn bad(message: Text) -> mech.Out = mech.fail("SCHEMATIC_INVALID", message);
+
+    // ---------------------------------------------------------------- logic families (JESD8)
+
+    export record Family { voh: Scalar; vol: Scalar; vih: Scalar; vil: Scalar; vmax: Scalar; high: Scalar; }
+
+    export const families = ["lvcmos33", "lvcmos25", "lvcmos18", "ttl5", "cmos5"];
+
+    export fn family(name: Text) -> Family =
+        if name == "lvcmos33" { Family(voh: 2.4, vol: 0.4, vih: 2.0, vil: 0.8, vmax: 3.6, high: 3.3) }
+        else if name == "lvcmos25" { Family(voh: 1.7, vol: 0.7, vih: 1.7, vil: 0.7, vmax: 2.75, high: 2.5) }
+        else if name == "lvcmos18" { Family(voh: 1.35, vol: 0.45, vih: 1.17, vil: 0.63, vmax: 1.98, high: 1.8) }
+        else if name == "ttl5" { Family(voh: 2.4, vol: 0.4, vih: 2.0, vil: 0.8, vmax: 5.5, high: 5.0) }
+        else { Family(voh: 4.4, vol: 0.5, vih: 3.5, vil: 1.5, vmax: 5.5, high: 5.0) };
+
+    // ---------------------------------------------------------------- resolving pins
+
+    fn key(ref: Text, number: Text) -> Text = ref + "\t" + number;
+
+    fn key_ref(k: Text) -> Text = match find(k, "\t") { some(i) => slice(k, 0, i), none => k };
+
+    fn key_num(k: Text) -> Text = match find(k, "\t") { some(i) => slice(k, i + 1, len(k)), none => "" };
+
+    fn no_texts() -> Array<Text> = [];
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    export record Resolved { part: Array<Part>; pins: Array<kc.Pin>; message: Text; }
+
+    fn part_named(c: Circuit, ref: Text) -> Array<Part> {
+        const ps = [p for p in c.parts if p.ref == ref];
+        return if len(ps) > 0 { [ps[0]] } else { [] };
+    }
+
+    /// (part, pins) for "U1.4", "U1.SDA" or "U1.GND*" (every pin named GND); a stacked pin brings all its numbers,
+    /// and so do pins drawn on the same spot of one unit.
+    export fn resolve(c: Circuit, t: Text) -> Resolved {
+        const dot = find(t, ".");
+        const ref = match dot { some(d) => slice(t, 0, d), none => "" };
+        const pin = match dot { some(d) => slice(t, d + 1, len(t)), none => "" };
+        const ps = part_named(c, ref);
+        return match dot {
+            none => Resolved(part: [], pins: [], message: "'" + t + "' is not a pin: write PART.PIN, e.g. U1.4 or U1.SDA"),
+            some(_) => if len(ps) == 0 { Resolved(part: [], pins: [], message: "'" + t + "': there is no part " + ref) }
+                else { resolve_in(ps[0], t, ref, pin) },
+        };
+    }
+
+    fn resolve_in(part: Part, t: Text, ref: Text, pin: Text) -> Resolved {
+        const pins = part.sym.pins;
+        const every = ends_with(pin, "*");
+        const k = if every { slice(pin, 0, len(pin) - 1) } else { pin };
+        const by_num = [i for i in 0..len(pins) if pins[i].number == k];
+        const by_name = [i for i in 0..len(pins) if pins[i].name == k];
+        const found = if len(by_num) > 0 && !every { by_num } else { by_name };
+        const names = kc.sorted_texts(unique([p.name for p in pins if p.name != "" && p.name != "~"]));
+        return if len(found) == 0 { Resolved(part: [], pins: [], message: "'" + t + "': " + part.ref + " (" + part.sym.lib_id + ") has no pin numbered or named " + k) }
+            else if len(found) > 1 && !every && !(len(by_num) > 0) { Resolved(part: [], pins: [], message: "'" + t + "': " + part.ref + " has " + text(len(found))
+                + " pins named " + k + " (numbers " + join([pins[i].number for i in found], ", ") + ")") }
+            else { Resolved(part: [part], pins: joined_pins(pins, found), message: "") };
+    }
+
+    fn unique(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !among(out, x) { out = out + [x]; } }
+        return out;
+    }
+
+    fn joined_pins(pins: Array<kc.Pin>, found: Array<Int>) -> Array<kc.Pin> {
+        var out: Array<Int> = [];
+        for i in found {
+            const p = pins[i];
+            out = out + (if p.stack != "" { [j for j in 0..len(pins) if pins[j].stack == p.stack] } else { [i] });
+            out = out + [j for j in 0..len(pins) if j != i && pins[j].x == p.x && pins[j].y == p.y && (pins[j].unit == p.unit || pins[j].unit == 0)
+                                                    && (p.unit == pins[j].unit || p.unit == 0)];
+        }
+        // one pin a number: the first place it came, the last pin given it (a dict by number)
+        var numbers: Array<Text> = [];
+        var last: Map<Text, Int> = [:];
+        for j in out {
+            if !among(numbers, pins[j].number) { numbers = numbers + [pins[j].number]; }
+            last = put(last, pins[j].number, j);
+        }
+        return [pins[match get(last, n) { some(j) => j, none => 0 }] for n in numbers];
+    }
+
+    /// Every net's pins, which net owns each pin, and the pins declared unused; `message` when a pin is in two.
+    export record Conn { names: Array<Text>; members: Map<Text, Array<Text>>; owner: Map<Text, Text>; unused: Array<Text>; message: Text; }
+
+    export fn connectivity(c: Circuit) -> Conn {
+        var names: Array<Text> = [];
+        var members: Map<Text, Array<Text>> = [:];
+        var owner: Map<Text, Text> = [:];
+        var unused: Array<Text> = [];
+        var message = "";
+        for n in c.nets {
+            if message == "" {
+                if !among(names, n.name) {
+                    names = names + [n.name];
+                    members = put(members, n.name, no_texts());
+                }
+                for t in n.pins {
+                    if message == "" {
+                        const r = resolve(c, t);
+                        if r.message != "" { message = r.message; }
+                        else {
+                            for p in r.pins {
+                                const k = key(r.part[0].ref, p.number);
+                                const held = match get(owner, k) { some(o) => o, none => "" };
+                                if message == "" && held != "" && held != n.name {
+                                    message = r.part[0].ref + "." + p.number + " (" + p.name + ") is in two nets, " + held + " and " + n.name;
+                                }
+                                if message == "" {
+                                    owner = put(owner, k, n.name);
+                                    const now = match get(members, n.name) { some(ks) => ks, none => [] };
+                                    if !among(now, k) { members = put(members, n.name, now + [k]); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for t in c.unused {
+            if message == "" {
+                const r = resolve(c, t);
+                if r.message != "" { message = r.message; }
+                else {
+                    for p in r.pins {
+                        const k = key(r.part[0].ref, p.number);
+                        const o = owner_of_map(owner, k);
+                        if message == "" && o != "" { message = r.part[0].ref + "." + p.number + " (" + p.name + ") is declared unused but is in net " + o; }
+                        else if message == "" && !among(unused, k) { unused = unused + [k]; }
+                    }
+                }
+            }
+        }
+        return Conn(names: names, members: members, owner: owner, unused: unused, message: message);
+    }
+
+    fn owner_of_map(owner: Map<Text, Text>, k: Text) -> Text = match get(owner, k) { some(o) => o, none => "" };
+
+    fn members_of(cn: Conn, name: Text) -> Array<Text> = match get(cn.members, name) { some(ks) => ks, none => [] };
+
+    fn owner_of(cn: Conn, k: Text) -> Text = match get(cn.owner, k) { some(o) => o, none => "" };
+
+    // ---------------------------------------------------------------- natural order
+
+    /// Python's natural sort key compare: runs of digits by value, the rest by code point.
+    fn natural_before(a: Text, b: Text) -> Bool {
+        const pa = runs(a);
+        const pb = runs(b);
+        var decided = false;
+        var less = false;
+        for k in 0..min(len(pa), len(pb)) {
+            if !decided && pa[k] != pb[k] {
+                decided = true;
+                less = if k % 2 == 1 { num_of(pa[k]) < num_of(pb[k]) } else { kc.before(pa[k], pb[k]) };
+            }
+        }
+        return if decided { less } else { len(pa) < len(pb) };
+    }
+
+    fn num_of(t: Text) -> Scalar = match parse_number(t) { some(v) => v, none => 0.0 };
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    /// re.split(r"(\d+)", s): text, digits, text, ... (always starting and ending with text).
+    fn runs(s: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var cur = "";
+        var digits = false;
+        for k in 0..len(s) {
+            const d = is_digit(s[k]);
+            if d != digits {
+                out = out + [cur];
+                cur = "";
+                digits = d;
+            }
+            cur = cur + s[k];
+        }
+        out = out + [cur];
+        return if digits { out + [""] } else { out };
+    }
+
+    fn natural_sorted(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const lo = [y for y in out if !natural_before(x, y)];
+            const hi = [y for y in out if natural_before(x, y)];
+            out = lo + [x] + hi;
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- the checks Veyra makes itself
+
+    export record Checked { ok: Bool; lines: Array<Text>; message: Text; }
+
+    fn type_of(c: Circuit, k: Text) -> Text {
+        var t = "";
+        for part in c.parts {
+            if part.ref == key_ref(k) {
+                for p in part.sym.pins { if p.number == key_num(k) { t = p.kind; } }
+            }
+        }
+        return t;
+    }
+
+    export fn check(c: Circuit, l: kc.Libs) -> Checked {
+        const refs = [p.ref for p in c.parts];
+        const dup = kc.sorted_texts(unique([r for r in refs if len([x for x in refs if x == r]) > 1]));
+        const cn = connectivity(c);
+        return if len(dup) > 0 { Checked(ok: false, lines: ["✗ references used twice: " + join(dup, ", ")], message: "") }
+            else if cn.message != "" { Checked(ok: false, lines: ["✗ " + cn.message], message: "") }
+            else { checked(c, l, cn) };
+    }
+
+    fn checked(c: Circuit, l: kc.Libs, cn: Conn) -> Checked {
+        var ok = true;
+        var lines: Array<Text> = [];
+        var loose: Array<Text> = [];
+        for part in c.parts {
+            for p in part.sym.pins {
+                const k = key(part.ref, p.number);
+                if !(owner_of(cn, k) != "" || among(cn.unused, k) || p.kind == "no_connect") && !(p.hidden && p.kind == "power_in") {
+                    loose = loose + [part.ref + "." + p.number + " (" + (if p.name == "" { "~" } else { p.name }) + ")"];
+                }
+            }
+        }
+        if len(loose) > 0 {
+            ok = false;
+            lines = lines + ["✗ " + text(len(loose)) + " pins are in no net and not declared unused: " + join([loose[k] for k in 0..min(12, len(loose))], ", ")
+                + (if len(loose) > 12 { " ..." } else { "" })];
+        } else { lines = lines + ["✓ every pin is in a net or declared unused"]; }
+        for part in c.parts {
+            for p in part.sym.pins {
+                if p.hidden && p.kind == "power_in" && owner_of(cn, key(part.ref, p.number)) == "" && !among(cn.names, p.name) {
+                    ok = false;
+                    lines = lines + ["✗ " + part.ref + "." + p.number + " is a hidden power pin; KiCad joins it to a net named " + p.name
+                        + ", which the schematic does not declare"];
+                }
+            }
+        }
+        var pads_ok = true;
+        for part in c.parts {
+            if part.on_board {
+                const pads = kc.pads(l, part.footprint);
+                if pads.message != "" {
+                    ok = false;
+                    pads_ok = false;
+                    lines = lines + ["✗ " + part.ref + ": " + pads.message];
+                } else {
+                    const pins = unique([p.number for p in part.sym.pins]);
+                    const missing = natural_sorted([n for n in pins if !among(pads.names, n)]);
+                    const extra = natural_sorted([n for n in pads.names if !among(pins, n) && n != ""]);
+                    if len(missing) > 0 {
+                        ok = false;
+                        pads_ok = false;
+                        lines = lines + ["✗ " + part.ref + " (" + part.sym.lib_id + " on " + part.footprint + "): pins " + join(missing, ", ")
+                            + " have no pad: the footprint does not fit the symbol"];
+                    }
+                    if len(extra) > 0 { lines = lines + ["- " + part.ref + ": pads " + join(extra, ", ") + " have no symbol pin (mounting or shield pads, left unconnected)"]; }
+                }
+            }
+        }
+        if pads_ok {
+            const on = len([p for p in c.parts if p.on_board]);
+            lines = lines + ["✓ every symbol pin of the " + text(on) + " parts on the board is a pad of its footprint"
+                + (if on < len(c.parts) { " (" + text(len(c.parts) - on) + " more wired to it from off the board)" } else { "" })];
+        }
+        const drivers = [n.name for n in c.nets if n.driven];
+        for name in cn.names {
+            const ks = members_of(cn, name);
+            const kinds = [type_of(c, k) for k in ks];
+            if among(kinds, "power_in") && !among(kinds, "power_out") && !among(drivers, name) {
+                ok = false;
+                lines = lines + ["✗ net " + name + " feeds power inputs but nothing drives it",
+                                 "  (if power enters it from outside, from a connector or a battery, mark it sch.net(\"" + name + "\", ..., driven: true))"];
+            }
+            const outs = [k for k in ks if type_of(c, k) == "output" || type_of(c, k) == "power_out"];
+            if len(outs) > 1 && all([type_of(c, k) == "output" for k in outs]) {
+                ok = false;
+                lines = lines + ["✗ net " + name + " has " + text(len(outs)) + " outputs driving it: " + join(natural_sorted([key_ref(k) + "." + key_num(k) for k in outs]), ", ")];
+            }
+            if len(ks) == 1 { lines = lines + ["- net " + name + " has a single pin (" + key_ref(ks[0]) + "." + key_num(ks[0]) + ")"]; }
+        }
+        const sense = if len(c.ratings) > 0 || len(c.logic) > 0 || any([len(n.volts) > 0 for n in c.nets]) { electrical(c, cn) } else { Checked(ok: true, lines: [], message: "") };
+        return Checked(ok: ok && sense.ok, lines: lines + sense.lines, message: sense.message);
+    }
+
+    fn v3(x: Scalar) -> Text = val.g_sig(x, 3) + " V";
+
+    /// The one net a pin reference is in ("" when it is in none, or its pins are in several).
+    fn net_of(c: Circuit, cn: Conn, t: Text) -> Text {
+        const r = resolve(c, t);
+        const names = unique([owner_of(cn, key(r.part[0].ref, p.number)) for p in r.pins]);
+        return if r.message != "" || len(r.part) == 0 { "" } else if len(names) == 1 { names[0] } else { "" };
+    }
+
+    fn volts_of(c: Circuit, name: Text) -> Array<Scalar> {
+        const vs = [n.volts for n in c.nets if n.name == name && len(n.volts) > 0];
+        return if len(vs) > 0 { vs[len(vs) - 1] } else { [] };
+    }
+
+    /// Each pin's rating against its net's voltage, and each logic output against the inputs it drives.
+    fn electrical(c: Circuit, cn: Conn) -> Checked {
+        var ok = true;
+        var lines: Array<Text> = [];
+        var message = "";
+        var checked = 0;
+        for r in c.ratings {
+            const net = net_of(c, cn, r.pin);
+            const vs = volts_of(c, net);
+            if net == "" || len(vs) == 0 { lines = lines + ["- " + r.pin + " is rated " + v3(r.max) + ", but its net has no declared voltage to compare"]; }
+            else {
+                checked = checked + 1;
+                if vs[1] > r.max + 1e-9 {
+                    ok = false;
+                    lines = lines + ["✗ " + r.pin + " is rated " + v3(r.max) + " at most, but net " + net + " reaches " + v3(vs[1]) + " (" + v3(vs[0]) + " to " + v3(vs[1]) + ")"];
+                }
+            }
+        }
+        var net_names: Array<Text> = [];
+        var by_net: Map<Text, Array<Logic>> = [:];
+        for lg in c.logic {
+            const net = net_of(c, cn, lg.pin);
+            if message == "" && net == "" { message = lg.pin + " is in no net, so its logic level has nothing to meet"; }
+            if net != "" {
+                if !among(net_names, net) { net_names = net_names + [net]; }
+                by_net = put(by_net, net, match get(by_net, net) { some(xs) => xs, none => [] } + [lg]);
+                const fam = family(lg.family);
+                const vs = volts_of(c, net);
+                if len(vs) > 0 && vs[1] > fam.vmax + 1e-9 {
+                    ok = false;
+                    lines = lines + ["✗ " + lg.pin + " (" + lg.family + ") stands " + v3(fam.vmax) + " at most, but net " + net + " reaches " + v3(vs[1])];
+                }
+            }
+        }
+        var pairs = 0;
+        for net in net_names {
+            const pins = match get(by_net, net) { some(xs) => xs, none => [] };
+            for o in [p for p in pins if p.direction == "output"] {
+                const fo = family(o.family);
+                for i in [p for p in pins if p.direction == "input"] {
+                    const fi = family(i.family);
+                    pairs = pairs + 1;
+                    const high = fo.voh - fi.vih;
+                    const low = fi.vil - fo.vol;
+                    if fo.high > fi.vmax + 1e-9 {
+                        ok = false;
+                        lines = lines + ["✗ net " + net + ": " + o.pin + " (" + o.family + ") drives up to " + v3(fo.high) + " into " + i.pin + " (" + i.family
+                            + "), which stands " + v3(fi.vmax) + " at most: it needs a level shifter (or a divider)"];
+                    } else if high < 0.0 || low < 0.0 {
+                        ok = false;
+                        const why = (if high < 0.0 { ["its high is " + v3(fo.voh) + " where " + i.pin + " needs " + v3(fi.vih)] } else { [] })
+                            + (if low < 0.0 { ["its low is " + v3(fo.vol) + " where " + i.pin + " needs " + v3(fi.vil) + " or less"] } else { [] });
+                        lines = lines + ["✗ net " + net + ": " + o.pin + " (" + o.family + ") cannot drive " + i.pin + " (" + i.family + "): " + join(why, "; ")];
+                    } else {
+                        lines = lines + ["✓ net " + net + ": " + o.pin + " (" + o.family + ") drives " + i.pin + " (" + i.family + ") with " + v3(high)
+                            + " to spare high and " + v3(low) + " low"];
+                    }
+                }
+            }
+        }
+        if ok { lines = lines + ["✓ electrical sense: " + text(checked) + " pin ratings within their nets' voltages, " + text(pairs) + " logic connections at compatible levels"]; }
+        return Checked(ok: ok, lines: lines, message: message);
+    }
+
+    // ---------------------------------------------------------------- layout
+
+    fn py_round(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - (0.0 + f);
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    fn snap(v: Scalar) -> Scalar = kc.round4((0.0 + py_round(v / grid)) * grid);
+
+    export record Placed { part: Part; unit: Int; x: Scalar; y: Scalar; }
+
+    record Box { part: Part; unit: Int; left: Scalar; right: Scalar; top: Scalar; bottom: Scalar; }
+
+    export record Layout { placed: Array<Placed>; paper: Text; w: Scalar; h: Scalar; used: Scalar; message: Text; }
+
+    fn side_of(d: Array<Int>) -> Text =
+        if d[0] == 1 && d[1] == 0 { "l" } else if d[0] == -1 && d[1] == 0 { "r" } else if d[0] == 0 && d[1] == 1 { "t" } else if d[0] == 0 && d[1] == -1 { "b" } else { "l" };
+
+    fn box_of(part: Part, unit: Int, cn: Conn) -> Box {
+        const bb = kc.bbox(part.sym, unit);
+        var l = 0;
+        var r = 0;
+        var t = 0;
+        var b = 0;
+        for p in kc.unit_pins(part.sym, unit) {
+            const side = side_of(kc.pin_direction(p.angle));
+            const n = len(owner_of(cn, key(part.ref, p.number)));
+            if side == "l" { l = max(l, n); } else if side == "r" { r = max(r, n); } else if side == "t" { t = max(t, n); } else { b = max(b, n); }
+        }
+        const vertical = t > 0 || b > 0;
+        const names = (0.0 + max(len(part.ref), len(part.value))) * char_w;
+        return Box(part: part, unit: unit, left: -bb[0] + stub + (0.0 + l) * char_w + 6.0,
+                   right: bb[2] + stub + (0.0 + r) * char_w + 6.0 + (if vertical { names + 3.0 } else { 0.0 }),
+                   top: bb[3] + stub + (if t > 0 { (0.0 + t) * char_w } else { 0.0 }) + (if vertical { 6.0 } else { 9.0 }),
+                   bottom: -bb[1] + stub + (if b > 0 { (0.0 + b) * char_w } else { 0.0 }) + 6.0);
+    }
+
+    /// Every unit of the parts placed on the page, left to right in rows, with room for its pins' labels.
+    export fn layout(c: Circuit, cn: Conn, parts: Array<Part>) -> Layout {
+        var boxes: Array<Box> = [];
+        for part in parts { for unit in 1..part.sym.units + 1 { boxes = boxes + [box_of(part, unit, cn)]; } }
+        var out = Layout(placed: [], paper: "", w: 0.0, h: 0.0, used: 0.0, message: c.name + ": the parts do not fit on an A0 sheet; split the design into sheets");
+        for sheet in [["A4", "297", "210"], ["A3", "420", "297"], ["A2", "594", "420"], ["A1", "841", "594"], ["A0", "1189", "841"]] {
+            if out.message != "" {
+                const w = num_of(sheet[1]);
+                const h = num_of(sheet[2]);
+                var x = 15.0;
+                var y = 15.0;
+                var row_h = 0.0;
+                var placed: Array<Placed> = [];
+                var fits = true;
+                for bx in boxes {
+                    if fits {
+                        const wd = bx.left + bx.right;
+                        const ht = bx.top + bx.bottom;
+                        if x + wd > w - 15.0 {
+                            x = 15.0;
+                            y = y + row_h;
+                            row_h = 0.0;
+                        }
+                        if wd > w - 30.0 || y + ht > h - 40.0 { fits = false; }
+                        else {
+                            placed = placed + [Placed(part: bx.part, unit: bx.unit, x: snap(x + bx.left), y: snap(y + bx.top))];
+                            x = x + wd;
+                            row_h = max(row_h, ht);
+                        }
+                    }
+                }
+                if fits { out = Layout(placed: placed, paper: sheet[0], w: w, h: h, used: y + row_h, message: ""); }
+            }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- writing
+
+    fn u(seed: Text, k: Text) -> Text = kc.uuid5_url("veyra:" + seed + ":" + k);
+
+    fn r(x: Scalar) -> Text = kc.py_repr(x);
+
+    fn types_of(c: Circuit) -> Map<Text, Text> {
+        var m: Map<Text, Text> = [:];
+        for p in c.parts { for q in p.sym.pins { m = put(m, key(p.ref, q.number), q.kind); } }
+        return m;
+    }
+
+    /// A power flag where power enters, and only on a net no power output already drives.
+    fn flagged(c: Circuit, cn: Conn) -> Array<Net> {
+        const types = types_of(c);
+        return [n for n in c.nets if n.driven && !any([match get(types, k) { some(t) => t == "power_out", none => false } for k in members_of(cn, n.name)])];
+    }
+
+    export fn sheets_of(c: Circuit) -> Array<Text> {
+        var out: Array<Text> = [];
+        for p in c.parts { if !among(out, p.sheet) { out = out + [p.sheet]; } }
+        return if len(out) == 0 { [""] } else { out };
+    }
+
+    fn alnum(ch: Text) -> Bool = (code(ch) >= 48 && code(ch) <= 57) || (code(ch) >= 65 && code(ch) <= 90) || (code(ch) >= 97 && code(ch) <= 122);
+
+    fn lower(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn strip_underscores(t: Text) -> Text {
+        const keep = [k for k in 0..len(t) if t[k] != "_"];
+        return if len(keep) == 0 { "" } else { slice(t, keep[0], keep[len(keep) - 1] + 1) };
+    }
+
+    fn slug(name: Text) -> Text {
+        const low = lower(name);
+        const s = strip_underscores(join([if alnum(low[k]) { low[k] } else { "_" } for k in 0..len(low)], ""));
+        return if s == "" { "sheet" } else { s };
+    }
+
+    export record File { name: Text; text: Text; }
+
+    /// {file name: text}: one file for a one-sheet circuit; for several sheets, a root sheet with a block per
+    /// subsystem and a file per subsystem.
+    export fn write_files(c: Circuit, l: kc.Libs, all_on_board: Bool) -> Array<File> {
+        const names = sheets_of(c);
+        const cn = connectivity(c);
+        const flags = flagged(c, cn);
+        const root = u(c.name, "root");
+        return if len(names) == 1 { [File(name: c.name + ".kicad_sch", text: sheet_text(c, cn, c.parts, l, all_on_board, "", root, [], flags, c.name,
+                                                                                     if c.title != "" { c.title } else { c.name }, true))] }
+            else { several(c, cn, l, all_on_board, names, flags, root) };
+    }
+
+    fn sheet_of_part(c: Circuit, ref: Text) -> Text {
+        const ps = [p.sheet for p in c.parts if p.ref == ref];
+        return if len(ps) > 0 { ps[len(ps) - 1] } else { "" };
+    }
+
+    fn several(c: Circuit, cn: Conn, l: kc.Libs, all_on_board: Bool, names: Array<Text>, flags: Array<Net>, root: Text) -> Array<File> {
+        var crossing: Array<Text> = [];
+        var on: Map<Text, Array<Text>> = [:];
+        for n in cn.names {
+            const ss = unique([sheet_of_part(c, key_ref(k)) for k in members_of(cn, n)]);
+            on = put(on, n, ss);
+            if len(ss) > 1 { crossing = crossing + [n]; }
+        }
+        var first: Map<Text, Text> = [:];
+        for n in flags {
+            const there = match get(on, n.name) { some(ss) => ss, none => [] };
+            const hit = [s for s in names if among(there, s)];
+            first = put(first, n.name, if len(hit) > 0 { hit[0] } else { names[0] });
+        }
+        var files: Array<File> = [];
+        var blocks: Array<Text> = [];
+        const font = "(effects (font (size 1.27 1.27))";
+        const title = if c.title != "" { c.title } else { c.name };
+        for k in 0..len(names) {
+            const s = names[k];
+            const su = u(c.name, "sheet:" + s);
+            const fu = u(c.name, "file:" + s);
+            const fname = c.name + "-" + slug(s) + ".kicad_sch";
+            files = files + [File(name: fname, text: sheet_text(c, cn, [p for p in c.parts if p.sheet == s], l, all_on_board, "/" + root + "/" + su, fu, crossing,
+                                                         [n for n in flags if match get(first, n.name) { some(f) => f == s, none => false }], c.name + ":" + s, title + ": " + s, false))];
+            const x = 25.4 + 63.5 * (0.0 + k % 4);
+            const y = 30.48 + 30.48 * (0.0 + floor((0.0 + k) / 4.0));
+            blocks = blocks + ["\t(sheet (at " + r(x) + " " + r(y) + ") (size 50.8 20.32) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)\n"
+                + "\t\t(fields_autoplaced yes) (stroke (width 0.1524) (type solid)) (fill (color 0 0 0 0.0000))\n"
+                + "\t\t(uuid \"" + su + "\")\n"
+                + "\t\t(property \"Sheetname\" " + kc.quote(s) + " (at " + r(x) + " " + r(kc.round4(y - 0.7112)) + " 0) " + font + " (justify left bottom)))\n"
+                + "\t\t(property \"Sheetfile\" " + kc.quote(fname) + " (at " + r(x) + " " + r(kc.round4(y + 20.9296)) + " 0) " + font + " (justify left top)))\n"
+                + "\t\t(instances (project " + kc.quote(c.name) + " (path \"/" + root + "\" (page \"" + text(k + 2) + "\"))))\n\t)"];
+        }
+        const top = "(kicad_sch\n\t(version 20250114)\n\t(generator \"veyra\")\n\t(generator_version \"1\")\n\t(uuid \"" + root + "\")\n"
+            + "\t(paper \"A4\")\n\t(title_block\n\t\t(title " + kc.quote(title) + ")\n"
+            + "\t\t(comment 1 \"Generated by Veyra; one sheet per subsystem, joined by global labels\")\n\t)\n\t(lib_symbols)";
+        return files + [File(name: c.name + ".kicad_sch", text: join([top] + blocks + ["\t(sheet_instances (path \"/\" (page \"1\")))\n)"], "\n") + "\n")];
+    }
+
+    fn sorted_ids(xs: Array<Text>) -> Array<Text> = kc.sorted_texts(unique(xs));
+
+    fn label(name: Text, x: Scalar, y: Scalar, outward: Array<Int>, global_nets: Array<Text>, seed: Text) -> Text {
+        const angle = if outward[0] == -1 { 180 } else if outward[0] == 1 { 0 } else if outward[1] == -1 { 90 } else { 270 };
+        const font = "(effects (font (size 1.27 1.27))";
+        const at = "(at " + r(x) + " " + r(y) + " " + text(angle) + ")";
+        return if among(global_nets, name) { global_label(name, x, y, at, angle, seed) }
+            else { "\t(label " + kc.quote(name) + " " + at + " " + font + " (justify " + (if angle == 180 || angle == 270 { "right bottom" } else { "left bottom" })
+                + ")) (uuid \"" + u(seed, "label:" + name + ":" + r(x) + ":" + r(y)) + "\"))" };
+    }
+
+    fn global_label(name: Text, x: Scalar, y: Scalar, at: Text, angle: Int, seed: Text) -> Text {
+        const font = "(effects (font (size 1.27 1.27))";
+        const just = if angle == 180 || angle == 270 { "right" } else { "left" };
+        return "\t(global_label " + kc.quote(name) + " (shape passive) " + at + " (fields_autoplaced yes) " + font + " (justify " + just + ")) (uuid \""
+            + u(seed, "glabel:" + name + ":" + r(x) + ":" + r(y)) + "\")\n"
+            + "\t\t(property \"Intersheetrefs\" \"${INTERSHEET_REFS}\" (at " + r(x) + " " + r(y) + " 0) " + font + " (justify " + just + ") (hide yes))))";
+    }
+
+    /// One sheet's file: its parts, a stub and a label on each pin, no-connect flags, and its power flags.
+    fn sheet_text(c: Circuit, cn: Conn, parts: Array<Part>, l: kc.Libs, all_on_board: Bool, path: Text, file_uuid: Text, global_nets: Array<Text>,
+                  flags: Array<Net>, seed: Text, title: Text, top: Bool) -> Text {
+        const lay = layout(c, cn, parts);
+        const root = u(c.name, "root");
+        const inst = if path != "" { path } else { "/" + root };
+        const pwr = kc.symbol(l, "power:PWR_FLAG");
+        var syms: Map<Text, kc.Symbol> = [:];
+        for p in parts { syms = put(syms, p.sym.lib_id, p.sym); }
+        if len(flags) > 0 && len(pwr.sym) > 0 { syms = put(syms, "power:PWR_FLAG", pwr.sym[0]); }
+        var out = ["(kicad_sch\n\t(version 20250114)\n\t(generator \"veyra\")\n\t(generator_version \"1\")\n\t(uuid \"" + file_uuid + "\")\n"
+            + "\t(paper \"" + lay.paper + "\")\n\t(title_block\n\t\t(title " + kc.quote(title) + ")\n"
+            + "\t\t(comment 1 \"Generated by Veyra; every connection is a net label\")\n\t)\n\t(lib_symbols"];
+        for id in sorted_ids(keys(syms)) {
+            out = out + [match get(syms, id) { some(s) => "\t\t" + kc.dump(s.tree, 2), none => "" }];
+        }
+        out = out + ["\t)"];
+        for pl in lay.placed {
+            const part = pl.part;
+            const sym = part.sym;
+            const ups = kc.unit_pins(sym, pl.unit);
+            for p in ups {
+                const at = kc.pin_on_sheet(p.x, p.y, pl.x, pl.y);
+                const k = key(part.ref, p.number);
+                const later_twin = p.stack != "" && any([q.stack == p.stack && kc.before(q.number, p.number) for q in ups]);
+                if !later_twin {
+                    if among(cn.unused, k) || p.kind == "no_connect" {
+                        if among(cn.unused, k) { out = out + ["\t(no_connect (at " + r(at[0]) + " " + r(at[1]) + ") (uuid \"" + u(seed, "nc:" + part.ref + ":" + p.number) + "\"))"]; }
+                    } else if owner_of(cn, k) != "" {
+                        const d = kc.pin_direction(p.angle);
+                        const ex = kc.round4(at[0] - (0.0 + d[0]) * stub);
+                        const ey = kc.round4(at[1] - (0.0 + d[1]) * stub);
+                        out = out + ["\t(wire (pts (xy " + r(at[0]) + " " + r(at[1]) + ") (xy " + r(ex) + " " + r(ey) + ")) (stroke (width 0) (type default)) (uuid \""
+                            + u(seed, "wire:" + part.ref + ":" + p.number) + "\"))",
+                            label(owner_of(cn, k), ex, ey, [-d[0], -d[1]], global_nets, seed)];
+                    }
+                }
+            }
+            out = out + [placed_symbol(c, pl, ups, all_on_board, seed, inst)];
+        }
+        const fy = snap(min(lay.used + 10.0, lay.h - 30.0));
+        for k in 0..len(flags) {
+            const n = flags[k];
+            const x = snap(20.0 + 25.4 * (0.0 + k));
+            const pin = if len(pwr.sym) > 0 && len(pwr.sym[0].pins) > 0 { pwr.sym[0].pins[0] }
+                else { kc.Pin(number: "1", name: "", kind: "power_out", unit: 0, x: 0.0, y: 0.0, angle: 0.0, length: 0.0, hidden: false, stack: "") };
+            const at = kc.pin_on_sheet(pin.x, pin.y, x, fy);
+            const ref = "#FLG" + (if k + 1 < 10 { "0" } else { "" }) + text(k + 1);
+            const font = "(effects (font (size 1.27 1.27))";
+            out = out + ["\t(wire (pts (xy " + r(at[0]) + " " + r(at[1]) + ") (xy " + r(at[0]) + " " + r(kc.round4(at[1] + stub)) + ")) (stroke (width 0) (type default)) (uuid \""
+                    + u(seed, "flagwire:" + n.name) + "\"))",
+                label(n.name, at[0], kc.round4(at[1] + stub), [0, 1], global_nets, seed),
+                "\t(symbol (lib_id \"power:PWR_FLAG\") (at " + r(x) + " " + r(fy) + " 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (uuid \""
+                    + u(seed, "flag:" + n.name) + "\")\n"
+                    + "\t\t(property \"Reference\" \"" + ref + "\" (at " + r(x) + " " + r(kc.round4(fy - 3.0)) + " 0) " + font + " (hide yes)))\n"
+                    + "\t\t(property \"Value\" \"PWR_FLAG\" (at " + r(x) + " " + r(kc.round4(fy - 3.81)) + " 0) " + font + "))\n"
+                    + "\t\t(pin \"1\" (uuid \"" + u(seed, "flagpin:" + n.name) + "\"))\n"
+                    + "\t\t(instances (project " + kc.quote(c.name) + " (path \"" + inst + "\" (reference \"" + ref + "\") (unit 1))))\n\t)"];
+        }
+        out = out + [if top { "\t(sheet_instances (path \"/\" (page \"1\")))\n)" } else { ")" }];
+        return join(out, "\n") + "\n";
+    }
+
+    fn prop_line(k: Text, v: Text, x: Scalar, y: Scalar, j: Text, hide: Bool) -> Text =
+        "\t\t(property " + kc.quote(k) + " " + kc.quote(v) + " (at " + r(x) + " " + r(y) + " 0) (effects (font (size 1.27 1.27))"
+            + (if j != "" { " (justify " + j + ")" } else { "" }) + (if hide { " (hide yes)" } else { "" }) + "))\n";
+
+    fn placed_symbol(c: Circuit, pl: Placed, ups: Array<kc.Pin>, all_on_board: Bool, seed: Text, inst: Text) -> Text {
+        const part = pl.part;
+        const sym = part.sym;
+        const bb = kc.bbox(sym, pl.unit);
+        const sides = [side_of(kc.pin_direction(p.angle)) for p in ups];
+        const spots = if !among(sides, "t") { [[pl.x, snap(pl.y - bb[3] - 5.08)], [pl.x, snap(pl.y - bb[3] - 2.54)]] }
+            else if !among(sides, "r") { [[snap(pl.x + max(bb[2], 1.27) + 1.27), snap(pl.y - 1.27)], [snap(pl.x + max(bb[2], 1.27) + 1.27), snap(pl.y + 1.27)]] }
+            else if !among(sides, "b") { [[pl.x, snap(pl.y - bb[1] + 2.54)], [pl.x, snap(pl.y - bb[1] + 5.08)]] }
+            else { [[snap(pl.x + bb[2] + stub + 12.7), snap(pl.y - bb[3] - 5.08)], [snap(pl.x + bb[2] + stub + 12.7), snap(pl.y - bb[3] - 2.54)]] };
+        const just = if !among(sides, "t") { "" } else if !among(sides, "r") { "left" } else if !among(sides, "b") { "" } else { "left" };
+        const props = prop_line("Reference", part.ref, spots[0][0], spots[0][1], just, false) + prop_line("Value", part.value, spots[1][0], spots[1][1], just, false)
+            + prop_line("Footprint", part.footprint, pl.x, pl.y, "", true) + prop_line("Datasheet", kc.prop(sym, "Datasheet"), pl.x, pl.y, "", true)
+            + prop_line("Description", kc.prop(sym, "Description"), pl.x, pl.y, "", true);
+        var raws: Array<Text> = [];
+        for p in ups {
+            const raw = if p.stack != "" { p.stack } else { p.number };
+            if !among(raws, raw) { raws = raws + [raw]; }
+        }
+        const pin_text = join(["\t\t(pin " + kc.quote(x) + " (uuid \"" + u(seed, "pin:" + part.ref + ":" + text(pl.unit) + ":" + x) + "\"))\n" for x in raws], "");
+        return "\t(symbol\n\t\t(lib_id " + kc.quote(sym.lib_id) + ")\n\t\t(at " + r(pl.x) + " " + r(pl.y) + " 0)\n\t\t(unit " + text(pl.unit) + ")\n"
+            + "\t\t(exclude_from_sim no)\n\t\t(in_bom yes)\n\t\t(on_board " + (if part.on_board || all_on_board { "yes" } else { "no" }) + ")\n\t\t(dnp no)\n"
+            + "\t\t(uuid \"" + u(seed, "sym:" + part.ref + ":" + text(pl.unit)) + "\")\n" + props + pin_text
+            + "\t\t(instances (project " + kc.quote(c.name) + " (path \"" + inst + "\" (reference " + kc.quote(part.ref) + ") (unit " + text(pl.unit) + "))))\n\t)";
+    }
+
+    // ---------------------------------------------------------------- proof by KiCad
+
+    export record Proof { status: Text; lines: Array<Text>; }
+
+    fn under(path: Text, root: Text) -> Bool = starts_with(lower(kc.posix(path)), lower(kc.posix(root)) + "/");
+
+    fn lib_table(kind: Text, names: Array<Text>, uris: Map<Text, Text>) -> Text =
+        "(" + kind + "\n  (version 7)\n" + join(["  (lib (name \"" + n + "\")(type \"KiCad\")(uri \"" + match get(uris, n) { some(x) => x, none => "" }
+            + "\")(options \"\")(descr \"\"))\n" for n in kc.sorted_texts(names)], "") + ")\n";
+
+    fn folder_of(path: Text) -> Text = match find_last(kc.posix(path), "/") { some(k) => slice(path, 0, k), none => path };
+
+    fn find_last(t: Text, part: Text) -> Option<Int> {
+        var at = -1;
+        for k in 0..len(t) { if slice(t, k, k + len(part)) == part { at = k; } }
+        return if at >= 0 { some(at) } else { none };
+    }
+
+    fn write(path: Text, contents: Text) -> Bool = match io.write_text(path, contents) { ok(_) => true, err(_) => false };
+
+    /// KiCad's ERC on the written schematic, and its netlist compared with the declared nets.
+    /// The project's library tables (the vendor libraries, not KiCad's own, its parts use) and the project file.
+    fn tables(c: Circuit, kd: Kicad) -> Array<File> {
+        const share = if len(kd.libs.roots) > 0 { kd.libs.roots[0] } else { "" };
+        var sym_names: Array<Text> = [];
+        var sym_uris: Map<Text, Text> = [:];
+        var fp_names: Array<Text> = [];
+        var fp_uris: Map<Text, Text> = [:];
+        for part in c.parts {
+            const lib = match find(part.sym.lib_id, ":") { some(k) => slice(part.sym.lib_id, 0, k), none => part.sym.lib_id };
+            const path = kc.symbol_path(kd.libs, lib).path;
+            if share == "" || !under(path, share) {
+                if !among(sym_names, lib) { sym_names = sym_names + [lib]; }
+                sym_uris = put(sym_uris, lib, kc.posix(path));
+            }
+            if part.on_board && match find(part.footprint, ":") { some(_) => true, none => false } {
+                const flib = match find(part.footprint, ":") { some(k) => slice(part.footprint, 0, k), none => "" };
+                const fpath = folder_of(kc.footprint_path(kd.libs, part.footprint).path);
+                if share == "" || !under(fpath, share) {
+                    if !among(fp_names, flib) { fp_names = fp_names + [flib]; }
+                    fp_uris = put(fp_uris, flib, kc.posix(fpath));
+                }
+            }
+        }
+        return (if len(sym_names) > 0 { [File(name: "sym-lib-table", text: lib_table("sym_lib_table", sym_names, sym_uris))] } else { [] })
+            + (if len(fp_names) > 0 { [File(name: "fp-lib-table", text: lib_table("fp_lib_table", fp_names, fp_uris))] } else { [] })
+            + [File(name: c.name + ".kicad_pro", text: "{\"meta\": {\"filename\": \"" + c.name + ".kicad_pro\", \"version\": 1}}")];
+    }
+
+    /// What `veyra build` writes of a schematic: its files (the sheets, then the project), or why not.
+    export record Built { files: Array<Text>; code: Text; message: Text; }
+
+    /// A schematic built into `folder` as std_schematic.build builds it: KiCad's netlist of it must be the declared
+    /// nets (checked in the work folder, so its netlist and rule report stay there), then the sheets, library
+    /// tables and project are written.
+    export fn build(v: val.Value, kd: Kicad, folder: Text) -> Built {
+        const made = circuit_of(v, kd.libs);
+        const c = made.c;
+        const p = if made.message != "" || kd.cli == "" { Proof(status: "unknown", lines: []) } else { prove(c, kd) };
+        var wrote = true;
+        if made.message == "" && kd.cli != "" && p.status != "fail" {
+            wrote = match io.make_dir(folder) { ok(_) => true, err(_) => false };
+            for f in write_files(c, kd.libs, false) + tables(c, kd) { wrote = write(folder + "/" + f.name, f.text) && wrote; }
+        }
+        return if made.message != "" { Built(files: [], code: "SCHEMATIC_INVALID", message: made.message) }
+            else if kd.cli == "" { Built(files: [], code: "NOT_EVALUATED", message: "building a schematic needs KiCad (kicad-cli)") }
+            else if p.status == "fail" { Built(files: [], code: "SCHEMATIC_INVALID", message: c.name + ": KiCad does not read the schematic as declared:\n  " + join(p.lines, "\n  ")) }
+            else if !wrote { Built(files: [], code: "BUILD_FAILED", message: "could not write the schematic into " + folder) }
+            else { Built(files: [folder + "/" + f.name for f in write_files(c, kd.libs, false)] + [folder + "/" + c.name + ".kicad_pro"], code: "", message: "") };
+    }
+
+    export fn prove(c: Circuit, kd: Kicad) -> Proof {
+        const cn = connectivity(c);
+        return if kd.cli == "" { Proof(status: "unknown", lines: ["KiCad (kicad-cli) was not found: the schematic was not checked by KiCad"]) }
+            else { proved(c, cn, kd) };
+    }
+
+    fn proved(c: Circuit, cn: Conn, kd: Kicad) -> Proof {
+        const d = kd.work + "/erc";
+        const proof = kd.work + "/netlist";
+        var wrote = true;
+        for f in write_files(c, kd.libs, false) { wrote = write(d + "/" + f.name, f.text) && wrote; }
+        for f in write_files(c, kd.libs, true) { wrote = write(proof + "/" + f.name, f.text) && wrote; }
+        for f in tables(c, kd) { wrote = write(d + "/" + f.name, f.text) && wrote; }
+        const net_file = d + "/" + c.name + ".net";
+        const erc_file = d + "/" + c.name + ".erc.json";
+        wrote = write(net_file, "") && write(erc_file, "") && wrote;
+        const p1 = io.run(kd.cli, args: ["sch", "export", "netlist", "--format", "kicadsexpr", "-o", net_file, proof + "/" + c.name + ".kicad_sch"], limit: 600 s);
+        const p2 = io.run(kd.cli, args: ["sch", "erc", "--format", "json", "--severity-all", "-o", erc_file, d + "/" + c.name + ".kicad_sch"], limit: 600 s);
+        const net_text = match io.read_text(net_file) { ok(t) => t, err(_) => "" };
+        const erc_text = match io.read_text(erc_file) { ok(t) => t, err(_) => "" };
+        const failed = match p1 { ok(run) => if run.status != 0 || trim(net_text) == "" { trim(if run.errors != "" { run.errors } else { run.output }) } else { "" },
+                                  err(why) => why };
+        return if failed != "" || !wrote { Proof(status: "fail", lines: ["✗ KiCad could not read the schematic: " + slice(failed, 0, min(300, len(failed)))]) }
+            else { compared(c, cn, net_text, erc_text) };
+    }
+
+    export record NetList { names: Array<Text>; nodes: Map<Text, Array<Text>>; }
+
+    export fn read_netlist(t: Text) -> NetList {
+        const tree = kc.parse(t);
+        var names: Array<Text> = [];
+        var nodes: Map<Text, Array<Text>> = [:];
+        const ns = match kc.kid(tree, "nets") { some(x) => x, none => kc.Sx.list(items: []) };
+        for net in kc.kids(ns, "net") {
+            const name = match kc.kid(net, "name") { some(x) => kc.at(x, 1), none => "" };
+            if !among(names, name) { names = names + [name]; }
+            nodes = put(nodes, name, [key(match kc.kid(n, "ref") { some(x) => kc.at(x, 1), none => "" }, match kc.kid(n, "pin") { some(x) => kc.at(x, 1), none => "" })
+                                      for n in kc.kids(net, "node")]);
+        }
+        return NetList(names: names, nodes: nodes);
+    }
+
+    fn last_part(name: Text) -> Text {
+        const parts = split(name, "/");
+        return parts[len(parts) - 1];
+    }
+
+    fn key_before(a: Text, b: Text) -> Bool = if key_ref(a) != key_ref(b) { kc.before(key_ref(a), key_ref(b)) } else { kc.before(key_num(a), key_num(b)) };
+
+    fn sorted_keys(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const lo = [y for y in out if !key_before(x, y)];
+            const hi = [y for y in out if key_before(x, y)];
+            out = lo + [x] + hi;
+        }
+        return out;
+    }
+
+    fn shown_keys(xs: Array<Text>) -> Text = join([key_ref(k) + "." + key_num(k) for k in sorted_keys(xs)], ", ");
+
+    fn same_set(a: Array<Text>, b: Array<Text>) -> Bool = all([among(b, x) for x in a]) && all([among(a, x) for x in b]);
+
+    fn compared(c: Circuit, cn: Conn, net_text: Text, erc_text: Text) -> Proof {
+        const theirs = read_netlist(net_text);
+        var owned: Array<Text> = [];
+        for n in cn.names { owned = owned + members_of(cn, n); }
+        // hidden power pins: KiCad adds them to the net of their name
+        var hidden: Map<Text, Array<Text>> = [:];
+        for part in c.parts {
+            for p in part.sym.pins {
+                const k = key(part.ref, p.number);
+                if p.hidden && p.kind == "power_in" && !among(owned, k) {
+                    const now = match get(hidden, p.name) { some(xs) => xs, none => [] };
+                    if !among(now, k) { hidden = put(hidden, p.name, now + [k]); }
+                }
+            }
+        }
+        var expected: Map<Text, Array<Text>> = [:];
+        for n in cn.names { expected = put(expected, n, unique(members_of(cn, n) + match get(hidden, n) { some(xs) => xs, none => [] })); }
+        var got_names: Array<Text> = [];
+        var got: Map<Text, Array<Text>> = [:];
+        for name in theirs.names {
+            const members = unique([k for k in match get(theirs.nodes, name) { some(xs) => xs, none => [] } if !starts_with(key_ref(k), "#")]);
+            const clean = last_part(name);
+            const skip = len(members) == 0 || (all([among(cn.unused, k) for k in members]) && starts_with(clean, "unconnected-"));
+            if !skip {
+                if !among(got_names, clean) { got_names = got_names + [clean]; }
+                got = put(got, clean, unique(match get(got, clean) { some(xs) => xs, none => [] } + members));
+            }
+        }
+        var diffs: Array<Text> = [];
+        for n in cn.names {
+            const want = match get(expected, n) { some(xs) => xs, none => [] };
+            const have = match get(got, n) { some(xs) => xs, none => [] };
+            if !same_set(have, want) {
+                const extra = [k for k in have if !among(want, k)];
+                const lost = [k for k in want if !among(have, k)];
+                diffs = diffs + ["net " + n + ": " + join((if len(extra) > 0 { ["KiCad also joins " + shown_keys(extra)] } else { [] })
+                    + (if len(lost) > 0 { ["KiCad leaves out " + shown_keys(lost)] } else { [] }), ", ")];
+            }
+        }
+        for n in got_names {
+            const have = match get(got, n) { some(xs) => xs, none => [] };
+            if !among(cn.names, n) && len(have) > 1 { diffs = diffs + ["KiCad has a net " + n + " the schematic does not declare: " + shown_keys(have)]; }
+        }
+        var ok = true;
+        var lines: Array<Text> = [];
+        if len(diffs) > 0 {
+            ok = false;
+            lines = lines + ["✗ " + x for x in [diffs[k] for k in 0..min(10, len(diffs))]];
+        } else {
+            var total = 0;
+            for n in cn.names { total = total + len(match get(expected, n) { some(xs) => xs, none => [] }); }
+            lines = lines + ["✓ KiCad's netlist is exactly the " + text(len(cn.names)) + " declared nets (" + text(total) + " pin connections)"];
+        }
+        var errs: Array<Text> = [];
+        var warns: Array<Text> = [];
+        const erc = match json.parse(erc_text) { some(x) => x, none => json.Value.null_value };
+        for sheet in json.items_of(match json.field(erc, "sheets") { some(v) => v, none => json.Value.null_value }) {
+            for v in json.items_of(match json.field(sheet, "violations") { some(x) => x, none => json.Value.null_value }) {
+                const item = jtext(v, "type") + ": " + jtext(v, "description") + " (" + join([jtext(i, "description")
+                    for i in json.items_of(match json.field(v, "items") { some(x) => x, none => json.Value.null_value })], "; ") + ")";
+                if jtext(v, "severity") == "error" { errs = errs + [item]; } else { warns = warns + [item]; }
+            }
+        }
+        if len(errs) > 0 {
+            ok = false;
+            lines = lines + ["✗ ERC " + x for x in [errs[k] for k in 0..min(10, len(errs))]];
+        } else { lines = lines + ["✓ KiCad's electrical rules check: no errors (" + text(len(warns)) + " warnings)"]; }
+        lines = lines + ["- ERC " + x for x in [warns[k] for k in 0..min(6, len(warns))]];
+        return Proof(status: if ok { "pass" } else { "fail" }, lines: lines);
+    }
+
+    /// A JSON object's field as Python's str() of it would read (None when missing).
+    fn jtext(v: json.Value, name: Text) -> Text = match json.field(v, name) {
+        some(x) => match x { json.Value.string(t) => t, json.Value.number(n) => val.g_text(n), json.Value.boolean(b) => if b { "True" } else { "False" }, _ => "None" },
+        none => "None",
+    };
+
+    // ---------------------------------------------------------------- values
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn text_of(a: Map<Text, val.Value>, name: Text) -> Text = mech.text_arg(a, name, "");
+
+    fn given(a: Map<Text, val.Value>, name: Text) -> Bool = match get(a, name) { some(_) => true, none => false };
+
+    fn texts(v: val.Value) -> Array<Text> = [val.text_value(x) for x in val.items_of(v)];
+
+    fn hid(v: val.Value, name: Text) -> val.Value = val.member_of(v, "@" + name);
+
+    fn part_value(ref: Text, sym: kc.Symbol, footprint: Text, value: Text) -> val.Value = placed_part(ref, sym, footprint, value, true, "");
+
+    fn placed_part(ref: Text, sym: kc.Symbol, footprint: Text, value: Text, on_board: Bool, sheet: Text) -> val.Value {
+        const shown = "SchPart(" + ref + ": " + sym.lib_id + " " + value + ", " + text(len(sym.pins)) + " pins, on " + footprint + ")";
+        return val.thing("SchPart", shown, ["report": words(shown), "@ref": words(ref), "@symbol": words(sym.lib_id), "@footprint": words(footprint),
+                                           "@value": words(value), "@on_board": val.Value.flag(b: on_board), "@sheet": words(sheet)]);
+    }
+
+    /// A finished circuit (sch.robot's) as the value sch.schematic gives.
+    export fn circuit_value(c: Circuit) -> val.Value {
+        var pins = 0;
+        for p in c.parts { pins = pins + len(p.sym.pins); }
+        const shown = "Schematic(" + c.name + ": " + text(len(c.parts)) + " parts, " + text(pins) + " pins, " + text(len(c.nets)) + " nets, " + text(len(c.unused)) + " unused)";
+        return val.thing("Schematic", shown, ["report": words(shown), "@name": words(c.name), "@title": words(c.title),
+            "@parts": val.Value.seq(items: [placed_part(p.ref, p.sym, p.footprint, p.value, p.on_board, p.sheet) for p in c.parts]),
+            "@nets": val.Value.seq(items: [val.thing("SchNet", "", ["@name": words(n.name), "@pins": val.Value.seq(items: [words(t) for t in n.pins]),
+                                                                  "@driven": val.Value.flag(b: n.driven), "@volts": val.Value.seq(items: [val.number(val.scalar(x)) for x in n.volts])])
+                                            for n in c.nets]),
+            "@unused": val.Value.seq(items: [words(x) for x in c.unused]), "@ratings": val.Value.seq(items: []), "@logic": val.Value.seq(items: [])]);
+    }
+
+    fn bad_ref(ref: Text) -> Bool =
+        ref == "" || !((code(ref[0]) >= 65 && code(ref[0]) <= 90) || (code(ref[0]) >= 97 && code(ref[0]) <= 122) || code(ref[0]) > 127)
+        || any([among([" ", ".", ",", ":", ";", "\"", "'"], ref[k]) for k in 0..len(ref)]);
+
+    fn make_part(a: Map<Text, val.Value>, l: kc.Libs) -> mech.Out {
+        const ref = text_of(a, "ref");
+        const got = if bad_ref(ref) { kc.Got(sym: [], message: "") } else { kc.symbol(l, text_of(a, "symbol")) };
+        const sym = if len(got.sym) > 0 { got.sym[0] } else { kc.Symbol(lib_id: "", tree: kc.Sx.list(items: []), pins: [], units: 1, prop_names: [], props: [:], power: false) };
+        const fp = if given(a, "footprint") && text_of(a, "footprint") != "" { text_of(a, "footprint") } else { kc.prop(sym, "Footprint") };
+        const value = if given(a, "value") && text_of(a, "value") != "" { text_of(a, "value") } else if kc.has_prop(sym, "Value") { kc.prop(sym, "Value") } else { sym.lib_id };
+        return if bad_ref(ref) { bad("'" + ref + "' is not a reference: a letter, then letters and digits (R1, U2, J10)") }
+            else if got.message != "" { bad(got.message) }
+            else if fp == "" { bad(ref + ": " + sym.lib_id + " has no footprint of its own; give one, e.g. footprint: \"Resistor_SMD:R_0805_2012Metric\"") }
+            else { mech.gave(part_value(ref, sym, fp, value)) };
+    }
+
+    fn make_net(a: Map<Text, val.Value>) -> mech.Out {
+        const name = text_of(a, "name");
+        const pins = texts(mech.arg(a, "pins"));
+        const driven = val.bool_of(mech.arg(a, "driven"));
+        const volts = if given(a, "voltage") { mech.band(val.q_of(mech.arg(a, "voltage")), "worst_case_linear") } else { [] };
+        const at = if len(volts) > 0 { ", " + val.g_sig(volts[0], 3) + " to " + val.g_sig(volts[1], 3) + " V" } else { "" };
+        const shown = "SchNet(" + name + ": " + join(pins, ", ") + (if driven { ", driven" } else { "" }) + at + ")";
+        return if name == "" || any([among([" ", "\"", "\\"], name[k]) for k in 0..len(name)]) { bad("'" + name + "' is not a net name: no spaces or quotes") }
+            else if len(pins) == 0 { bad("net " + name + " has no pins") }
+            else { mech.gave(val.thing("SchNet", shown, ["report": words(shown), "@name": words(name), "@pins": mech.arg(a, "pins"), "@driven": val.Value.flag(b: driven),
+                                                        "@volts": val.Value.seq(items: [val.number(val.scalar(x)) for x in volts])])) };
+    }
+
+    export fn bad_file(name: Text) -> Bool = name == "" || any([among(["/", "\\", ":", "*", "?", "\"", "<", ">", "|", " "], name[k]) for k in 0..len(name)]);
+
+    /// A circuit made from the values sch.schematic was given; `message` when a symbol can no longer be read.
+    export record Made { c: Circuit; message: Text; }
+
+    export fn circuit_of(v: val.Value, l: kc.Libs) -> Made {
+        var parts: Array<Part> = [];
+        var message = "";
+        for p in val.items_of(hid(v, "parts")) {
+            const got = kc.symbol(l, val.text_value(hid(p, "symbol")));
+            if len(got.sym) > 0 {
+                parts = parts + [Part(ref: val.text_value(hid(p, "ref")), sym: got.sym[0], footprint: val.text_value(hid(p, "footprint")), value: val.text_value(hid(p, "value")),
+                                      on_board: val.bool_of(hid(p, "on_board")), sheet: val.text_value(hid(p, "sheet")))];
+            } else if message == "" { message = got.message; }
+        }
+        const nets = [Net(name: val.text_value(hid(n, "name")), pins: texts(hid(n, "pins")), driven: val.bool_of(hid(n, "driven")),
+                          volts: [val.q_of(x).n for x in val.items_of(hid(n, "volts"))]) for n in val.items_of(hid(v, "nets"))];
+        const ratings = [Rating(pin: val.text_value(hid(x, "pin")), max: val.q_of(hid(x, "max")).n) for x in val.items_of(hid(v, "ratings"))];
+        const logic = [Logic(pin: val.text_value(hid(x, "pin")), family: val.text_value(hid(x, "family")), direction: val.text_value(hid(x, "direction")))
+                       for x in val.items_of(hid(v, "logic"))];
+        return Made(c: Circuit(name: val.text_value(hid(v, "name")), title: val.text_value(hid(v, "title")), parts: parts, nets: nets, unused: texts(hid(v, "unused")),
+                               ratings: ratings, logic: logic), message: message);
+    }
+
+    fn schematic_value(a: Map<Text, val.Value>, c: Circuit) -> val.Value {
+        var pins = 0;
+        for p in c.parts { pins = pins + len(p.sym.pins); }
+        const shown = "Schematic(" + c.name + ": " + text(len(c.parts)) + " parts, " + text(pins) + " pins, " + text(len(c.nets)) + " nets, " + text(len(c.unused)) + " unused)";
+        return val.thing("Schematic", shown, ["report": words(shown), "@name": words(c.name), "@title": words(c.title), "@parts": mech.arg(a, "parts"),
+                                             "@nets": mech.arg(a, "nets"), "@unused": val.Value.seq(items: [words(x) for x in c.unused]),
+                                             "@ratings": if given(a, "ratings") { mech.arg(a, "ratings") } else { val.Value.seq(items: []) },
+                                             "@logic": if given(a, "logic") { mech.arg(a, "logic") } else { val.Value.seq(items: []) }]);
+    }
+
+    fn make_schematic(a: Map<Text, val.Value>, l: kc.Libs) -> mech.Out {
+        const name = text_of(a, "name");
+        const names = [val.text_value(hid(n, "name")) for n in val.items_of(mech.arg(a, "nets"))];
+        const dup = kc.sorted_texts(unique([n for n in names if len([x for x in names if x == n]) > 1]));
+        const pre = val.thing("Schematic", "", ["@name": words(name), "@title": words(if given(a, "title") { text_of(a, "title") } else { name }), "@parts": mech.arg(a, "parts"),
+                                                "@nets": mech.arg(a, "nets"), "@unused": if given(a, "unused") { mech.arg(a, "unused") } else { val.Value.seq(items: []) },
+                                                "@ratings": if given(a, "ratings") { mech.arg(a, "ratings") } else { val.Value.seq(items: []) },
+                                                "@logic": if given(a, "logic") { mech.arg(a, "logic") } else { val.Value.seq(items: []) }]);
+        const made = if bad_file(name) || len(dup) > 0 { Made(c: Circuit(name: name, title: "", parts: [], nets: [], unused: [], ratings: [], logic: []), message: "") }
+            else { circuit_of(pre, l) };
+        const cn = if bad_file(name) || len(dup) > 0 || made.message != "" { Conn(names: [], members: [:], owner: [:], unused: [], message: "") } else { connectivity(made.c) };
+        return if bad_file(name) { bad("'" + name + "' cannot be a file name: use letters, digits, - and _") }
+            else if len(dup) > 0 { bad("each net is declared once; " + join(dup, ", ") + " is declared twice" + mech.help_mark + "put all of a net's pins in one sch.net(...)") }
+            else if made.message != "" { bad(made.message) }
+            else if cn.message != "" { bad(cn.message) }
+            else { mech.gave(schematic_value(a, made.c)) };
+    }
+
+    fn rating_value(a: Map<Text, val.Value>) -> mech.Out {
+        const pin = text_of(a, "pin");
+        const max_v = val.q_of(mech.arg(a, "max")).n;
+        const shown = "SchRating(" + pin + ": " + val.g_text(max_v) + " V at most)";
+        return if max_v <= 0.0 { bad(pin + ": a rating is a positive voltage") }
+            else { mech.gave(val.thing("SchRating", shown, ["report": words(shown), "@pin": words(pin), "@max": mech.arg(a, "max")])) };
+    }
+
+    fn logic_value(a: Map<Text, val.Value>) -> mech.Out {
+        const shown = "SchLogic(" + text_of(a, "pin") + ": " + text_of(a, "family") + " " + text_of(a, "direction") + ")";
+        return mech.gave(val.thing("SchLogic", shown, ["report": words(shown), "@pin": words(text_of(a, "pin")), "@family": words(text_of(a, "family")),
+                                                      "@direction": words(text_of(a, "direction"))]));
+    }
+
+    /// The operations of std.schematic, their arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>, kd: Kicad) -> mech.Out {
+        const sv = mech.arg(a, "schematic");
+        const made = if op == "check" || op == "erc" { circuit_of(sv, kd.libs) } else { Made(c: Circuit(name: "", title: "", parts: [], nets: [], unused: [], ratings: [], logic: []), message: "") };
+        return if op == "part" { make_part(a, kd.libs) }
+            else if op == "net" { make_net(a) }
+            else if op == "rating" { rating_value(a) }
+            else if op == "logic" { logic_value(a) }
+            else if op == "schematic" { make_schematic(a, kd.libs) }
+            else if (op == "check" || op == "erc") && made.message != "" { bad(made.message) }
+            else if op == "check" { checked_out(made.c, kd.libs) }
+            else if op == "erc" { proved_out(made.c, kd) }
+            else { mech.fail("NOT_EVALUATED", "sch." + op + " is not worked out by the evaluator in Veyra yet") };
+    }
+
+    fn checked_out(c: Circuit, l: kc.Libs) -> mech.Out {
+        const ch = check(c, l);
+        const st = if ch.ok { "pass" } else { "fail" };
+        return if ch.message != "" { bad(ch.message) }
+            else { mech.gave(val.Value.verdict(status: st, message: join([c.name + ": " + st + " (Veyra's schematic rules)"] + ["  " + x for x in ch.lines], "\n"))) };
+    }
+
+    fn proved_out(c: Circuit, kd: Kicad) -> mech.Out {
+        const p = prove(c, kd);
+        return mech.gave(val.Value.verdict(status: p.status, message: join([c.name + ": " + p.status + " (KiCad's ERC and netlist, read back)"] + ["  " + x for x in p.lines], "\n")));
+    }
+}

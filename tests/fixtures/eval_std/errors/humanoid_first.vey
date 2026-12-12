@@ -1,0 +1,23 @@
+module hfx {
+    frame pelvis;
+    export @mechanics module m {
+        import std.humanoid as hum;
+        import std.kinematics as kin;
+        export const body = hum.humanoid(base: pelvis, height: 1.6 m, mass: 55 kg);
+        const zero = [0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg];
+        const bent = [10 deg, 5 deg, -30 deg, 60 deg, -30 deg, -5 deg, -10 deg, -5 deg, -20 deg, 40 deg, -20 deg, 5 deg, -40 deg, 20 deg, -60 deg, 30 deg, -10 deg, -90 deg, 20 deg, 15 deg];
+        const qd = [0 [rad/s], 0.1 [rad/s], 0.5 [rad/s], -1 [rad/s], 0.5 [rad/s], 0 [rad/s], 0 [rad/s], 0 [rad/s], 0.3 [rad/s], -0.6 [rad/s], 0.3 [rad/s], 0 [rad/s], 1 [rad/s], 0 [rad/s], 0.5 [rad/s], -1 [rad/s], 0 [rad/s], 0.2 [rad/s], 0.4 [rad/s], -0.3 [rad/s]];
+        export const com = kin.com(body, zero);
+        export const still = hum.centroidal(body, zero);
+        export const moving = hum.centroidal(body, bent, rates: qd, base_velocity: [0.3 [m/s], 0 [m/s]], base_rate: [0 [rad/s], 0 [rad/s], 0.5 [rad/s]]);
+        export const p = moving.linear;
+        export const h = moving.angular;
+        export const report = moving.report;
+        export const steady = hum.capture_check(body, zero, stance: ["left_leg", "right_leg"], com_velocity: [0.2 [m/s], 0 [m/s]]);
+        export const fast = hum.capture_check(body, bent, stance: ["left_leg"], com_velocity: [1.5 [m/s], 0.4 [m/s]], margin: 5 mm);
+        export const shove = hum.push_check(body, zero, stance: ["left_leg", "right_leg"], impulse: 15 [N*s], direction: 90 deg);
+        export const big = hum.push_check(body, zero, stance: ["left_leg", "right_leg"], impulse: 60 [N*s], direction: 200 deg);
+        export const child = hum.humanoid(base: pelvis, height: 0.9 m, mass: 18 kg);
+        export const kid = hum.capture_check(child, zero, stance: ["right_leg"]);
+    }
+}

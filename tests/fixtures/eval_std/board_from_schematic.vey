@@ -1,0 +1,78 @@
+/// A small power board's schematic, written in Veyra from KiCad's own parts: 5 V in on a JST connector, a 3.3 V
+/// regulator with its capacitors, a power LED, and a dual op-amp buffering a sensor (its second half unused).
+/// `veyra build` writes the KiCad project, and KiCad's own netlist of it must be exactly these nets.
+module schematics {
+    export @electrical module power {
+        import std.schematic as sch;
+
+        const fp0805 = "Capacitor_SMD:C_0805_2012Metric";
+
+        export const board = sch.schematic(name: "power_board", title: "5 V to 3.3 V with a sensor buffer",
+            parts: [
+                sch.part("J1", "Connector_Generic:Conn_01x02",
+                         footprint: "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical", value: "5V in"),
+                sch.part("U1", "Regulator_Linear:AMS1117-3.3", footprint: "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
+                sch.part("C1", "Device:C", footprint: fp0805, value: "10u"),
+                sch.part("C2", "Device:C", footprint: fp0805, value: "22u"),
+                sch.part("R1", "Device:R", footprint: "Resistor_SMD:R_0805_2012Metric", value: "1k"),
+                sch.part("D1", "Device:LED", footprint: "LED_SMD:LED_0805_2012Metric", value: "green"),
+                sch.part("U2", "Amplifier_Operational:LM358", footprint: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"),
+                sch.part("J2", "Connector_Generic:Conn_01x03",
+                         footprint: "Connector_JST:JST_XH_B3B-XH-A_1x03_P2.50mm_Vertical", value: "sensor")],
+            nets: [
+                sch.net("+5V", ["J1.1", "U1.VI", "C1.1", "U2.V+"], driven: true),   // power enters at J1
+                sch.net("GND", ["J1.2", "U1.GND", "C1.2", "C2.2", "D1.K", "U2.V-", "J2.3"], driven: true),
+                sch.net("+3V3", ["U1.VO", "C2.1", "R1.1", "J2.1"]),
+                sch.net("LED_A", ["R1.2", "D1.A"]),
+                sch.net("SENSE", ["J2.2", "U2.3"]),
+                sch.net("BUF", ["U2.1", "U2.2"])],
+            unused: ["U2.5", "U2.6", "U2.7"]);       // the op-amp's second half
+
+        export const rules = sch.check(board);
+        import std.board as brd;
+
+        /// The board, laid out from the schematic: KiCad's own footprints, the schematic's nets. Ground runs on
+        /// the bottom layer, with a via beside each surface-mount ground pad; everything else on top.
+        export const pcb = brd.board(name: "power_board", schematic: board,
+            outline: [[0 mm, 0 mm], [60 mm, 0 mm], [60 mm, 40 mm], [0 mm, 40 mm]],
+            nets: [brd.net("+5V", current: 1 A), brd.net("GND", current: 1 A), brd.net("+3V3", current: 0.8 A)],
+            places: [brd.at("J1", [6 mm, 20 mm]), brd.at("U1", [20 mm, 20 mm]), brd.at("C1", [12 mm, 30 mm]),
+                     brd.at("C2", [28 mm, 30 mm]), brd.at("R1", [36 mm, 10 mm]), brd.at("D1", [46 mm, 10 mm]),
+                     brd.at("U2", [40 mm, 26 mm]), brd.at("J2", [54 mm, 26 mm], rotation: 90 deg)],
+            tracks: [
+                brd.track("+5V", from: "J1.1", to: "U1.3", via: [[6 mm, 17.7 mm]], width: 0.8 mm),
+                brd.track("+5V", from: "J1.1", to: "C1.1", via: [[6 mm, 26 mm], [11.05 mm, 26 mm]], width: 0.8 mm),
+                brd.track("+5V", from: "C1.1", to: "U2.8", width: 0.8 mm,
+                          via: [[11.05 mm, 36 mm], [46 mm, 36 mm], [46 mm, 27.91 mm]]),
+                brd.track("+3V3", from: "U1.2", to: "C2.1", via: [[25.5 mm, 20 mm], [25.5 mm, 30 mm]], width: 0.8 mm),
+                brd.track("+3V3", from: "U1.2", to: "R1.1", via: [[23.15 mm, 10 mm]], width: 0.8 mm),
+                // the regulator's pin 2 and its tab are both pad 2; this footprint wants them joined in copper
+                brd.track("+3V3", points: [[16.85 mm, 20 mm], [23.15 mm, 20 mm]], width: 0.8 mm),
+                brd.track("+3V3", from: "R1.1", to: "J2.1", width: 0.8 mm,
+                          via: [[35.09 mm, 6 mm], [56 mm, 6 mm], [56 mm, 26 mm]]),
+                brd.track("LED_A", from: "R1.2", to: "D1.2", width: 0.3 mm,
+                          via: [[36.91 mm, 8 mm], [48.5 mm, 8 mm], [48.5 mm, 10 mm]]),
+                brd.track("SENSE", from: "J2.2", to: "U2.3", width: 0.3 mm,
+                          via: [[50 mm, 28.5 mm], [50 mm, 22.5 mm], [35 mm, 22.5 mm], [35 mm, 25.37 mm]]),
+                brd.track("BUF", from: "U2.1", to: "U2.2", via: [[36 mm, 27.91 mm], [36 mm, 26.64 mm]], width: 0.3 mm),
+                // ground: a trunk on the bottom, and a short hop down from each surface-mount pad
+                brd.track("GND", layer: "bottom", width: 0.8 mm, points: [[8.5 mm, 20 mm], [8.5 mm, 33 mm],
+                          [54 mm, 33 mm], [54 mm, 31 mm]]),
+                brd.track("GND", points: [[16.85 mm, 22.3 mm], [16.85 mm, 24.5 mm]], width: 0.8 mm),
+                brd.track("GND", layer: "bottom", points: [[16.85 mm, 24.5 mm], [16.85 mm, 33 mm]], width: 0.8 mm),
+                brd.track("GND", points: [[12.95 mm, 30 mm], [12.95 mm, 31.5 mm]], width: 0.8 mm),
+                brd.track("GND", layer: "bottom", points: [[12.95 mm, 31.5 mm], [12.95 mm, 33 mm]], width: 0.8 mm),
+                brd.track("GND", points: [[28.95 mm, 30 mm], [28.95 mm, 31.5 mm]], width: 0.8 mm),
+                brd.track("GND", layer: "bottom", points: [[28.95 mm, 31.5 mm], [28.95 mm, 33 mm]], width: 0.8 mm),
+                brd.track("GND", points: [[37.53 mm, 24.1 mm], [40 mm, 24.1 mm]], width: 0.5 mm),
+                brd.track("GND", layer: "bottom", points: [[40 mm, 24.1 mm], [40 mm, 33 mm]], width: 0.8 mm),
+                brd.track("GND", points: [[45.06 mm, 10 mm], [45.06 mm, 12.5 mm]], width: 0.5 mm),
+                brd.track("GND", layer: "bottom", points: [[45.06 mm, 12.5 mm], [45.06 mm, 33 mm]], width: 0.8 mm)],
+            vias: [brd.via("GND", at: [16.85 mm, 24.5 mm]), brd.via("GND", at: [12.95 mm, 31.5 mm]),
+                   brd.via("GND", at: [28.95 mm, 31.5 mm]), brd.via("GND", at: [40 mm, 24.1 mm]),
+                   brd.via("GND", at: [45.06 mm, 12.5 mm])]);
+        export const pcb_rules = brd.check(pcb);
+        export const pcb_kicad = brd.drc(pcb);
+        export const kicad = sch.erc(board);
+    }
+}

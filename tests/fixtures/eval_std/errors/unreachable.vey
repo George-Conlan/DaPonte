@@ -1,0 +1,5 @@
+@mechanics module p {
+    import std.parallel as par;
+    export const picker = par.delta(base: 100 mm, effector: 30 mm, upper: 120 mm, lower: 280 mm);
+    export const q = par.delta_ik(picker, at: [20 mm, -10 mm, -500 mm]);
+}

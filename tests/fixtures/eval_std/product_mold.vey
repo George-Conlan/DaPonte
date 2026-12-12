@@ -1,0 +1,20 @@
+module t {
+@cad module parts {
+    import std.cad as cad;
+    export const block = cad.box(size: [40 mm, 30 mm, 20 mm]);
+    export const cup = cad.shell(cad.box(size: [40 mm, 30 mm, 20 mm]), thickness: 2 mm, open: "+z");
+    export const tee = cad.union(cad.box(size: [10 mm, 10 mm, 20 mm]), cad.translate(cad.box(size: [40 mm, 10 mm, 4 mm]), z: 8 mm));
+    export const thin = cad.shell(cad.box(size: [40 mm, 30 mm, 20 mm]), thickness: 0.5 mm, open: "+z");
+    export const pin = cad.cylinder(radius: 5 mm, height: 30 mm);
+}
+export @test module checks {
+    import std.product as prod;
+    export const block = prod.mold_check(parts.block);
+    export const cup = prod.mold_check(parts.cup, pull: [0, 0, 1], min_draft: 0.5 deg, min_wall: 1 mm, samples: 4);
+    export const tee = prod.mold_check(parts.tee, pull: [0, 0, 1], min_draft: 0 deg, samples: 3);
+    export const thin = prod.mold_check(parts.thin, min_wall: 0.8 mm, process: "blow", samples: 3);
+    export const sideways = prod.mold_check(parts.cup, pull: [1, 0, 0], samples: 3, max_wall_ratio: 30);
+    export const blown = prod.mold_check(parts.cup, process: "blow", samples: 3, max_wall_ratio: 1.5);
+    export const pin = prod.mold_check(parts.pin, samples: 3);
+}
+}

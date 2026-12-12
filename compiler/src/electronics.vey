@@ -1,0 +1,263 @@
+/// std.electronics worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_electronics.py and
+/// electronics.py work it out: microstrip (Hammerstad-Jensen with Wheeler's thickness correction) and stripline
+/// (Cohn) impedance, delay and critical length; impedance and length-match checks; IPC-2221 trace current and width;
+/// a power delivery network's impedance swept against its target; and board cooling, a fan curve against the
+/// system's resistance with the air warming part by part.
+module electronics {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+
+    const pi = 3.141592653589793;
+    const e = 2.718281828459045;
+    const c0 = 299792458.0;
+    const eta0 = 376.730313668;
+
+    fn fail(message: Text) -> mech.Out = mech.fail("ELECTRONICS_INVALID", message);
+
+    fn q(x: Scalar, unit: Text, kind: Text) -> val.Value = match units.parse(unit) {
+        some(u) => val.number(val.Q(val.scalar(x), dim: u.dim, kind: kind, unit: some(u))),
+        none => val.number(val.scalar(x)),
+    };
+
+    fn qd(x: Scalar, d: units.Dim) -> val.Value = val.number(val.Q(val.scalar(x), dim: d));
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn n_arg(a: Map<Text, val.Value>, k: Text, otherwise: Scalar) -> Scalar = mech.q_arg(a, k, val.scalar(otherwise)).n;
+
+    fn hidden(v: val.Value, k: Text) -> Scalar = val.q_of(val.member_of(v, k)).n;
+
+    fn pw(x: Scalar, y: Scalar) -> Scalar = if x == 0.0 { 0.0 } else { exp(y * ln(x)) };
+
+    fn sq(x: Scalar) -> Scalar = x * x;
+
+    fn verdict(ok: Bool, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: if ok { "pass" } else { "fail" }, message: message));
+
+    // ---------------------------------------------------------------- traces
+
+    /// [Z0, effective permittivity] of a surface microstrip.
+    fn microstrip(w0: Scalar, h: Scalar, t: Scalar, er: Scalar) -> Array<Scalar> {
+        const dw = if t > 0.0 { t / pi * ln(4.0 * e / sqrt(sq(t / h) + sq(t / (w0 * pi + 1.1 * t * pi)))) } else { 0.0 };
+        const w = if t > 0.0 { w0 + dw * (1.0 + 1.0 / er) / 2.0 } else { w0 };
+        const u = w / h;
+        const u4 = u * u * u * u;
+        const a = 1.0 + ln((u4 + sq(u / 52.0)) / (u4 + 0.432)) / 49.0 + ln(1.0 + (u / 18.1) * (u / 18.1) * (u / 18.1)) / 18.7;
+        const b = 0.564 * pw((er - 0.9) / (er + 3.0), 0.053);
+        const e_eff = (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * pw(1.0 + 10.0 / u, -a * b);
+        const f = 6.0 + (2.0 * pi - 6.0) * exp(-pw(30.666 / u, 0.7528));
+        const z01 = eta0 / (2.0 * pi) * ln(f / u + sqrt(1.0 + sq(2.0 / u)));
+        return [z01 / sqrt(e_eff), e_eff];
+    }
+
+    fn delay_per_m(e_eff: Scalar) -> Scalar = sqrt(e_eff) / c0;
+
+    fn critical(rise: Scalar, e_eff: Scalar) -> Scalar = rise / (6.0 * delay_per_m(e_eff));
+
+    fn trace_value(kind: Text, z: Scalar, ee: Scalar, rise: Scalar) -> val.Value {
+        const rep = kind + ": " + val.g_sig(z, 4) + " ohm, effective permittivity " + val.fixed_text(ee, 3) + ", " + val.g_sig(delay_per_m(ee) * 1.0e9, 4)
+            + " ps/mm, critical length " + val.g_sig(critical(rise, ee) * 1000.0, 4) + " mm at a " + val.g_text(rise * 1.0e12) + " ps edge";
+        const m0 = put(put(put(val.no_values, "impedance", q(z, "ohm", "")), "effective_permittivity", num(ee)),
+                       "delay", qd(delay_per_m(ee), units.Dim(m: -1, kg: 0, s: 1, a: 0, k: 0, mol: 0, cd: 0)));
+        return val.thing("Trace", "Trace(" + rep + ")",
+                         put(put(put(put(m0, "critical_length", q(critical(rise, ee), "mm", "")), "report", words(rep)), "@z", num(z)), "@e_eff", num(ee)));
+    }
+
+    fn trace(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const w = n_arg(a, "width", 0.0);
+        const er = n_arg(a, "permittivity", 0.0);
+        const t = n_arg(a, "thickness", 35.0e-6);
+        const rise = n_arg(a, "rise", 100.0e-12);
+        const h = if op == "microstrip" { n_arg(a, "height", 0.0) } else { n_arg(a, "spacing", 0.0) };
+        return if w <= 0.0 || h <= 0.0 || t < 0.0 || er < 1.0 || rise <= 0.0 { fail("positive width, height and rise time; permittivity at least 1") }
+            else if op == "microstrip" {
+                if !(0.05 <= w / h && w / h <= 20.0) { fail("width / height " + val.g_sig(w / h, 3) + " is outside 0.05..20, where the closed form holds") }
+                else { mech.gave(trace_value("microstrip", microstrip(w, h, t, er)[0], microstrip(w, h, t, er)[1], rise)) }
+            }
+            else if 0.8 * w + t >= h { fail("the strip is too wide for its plane spacing for Cohn's formula") }
+            else { mech.gave(trace_value("stripline", 60.0 / sqrt(er) * ln(4.0 * h / (0.67 * pi * (0.8 * w + t))), er, rise)) };
+    }
+
+    // ---------------------------------------------------------------- copper current (IPC-2221)
+
+    fn ipc_k(internal: Bool) -> Scalar = if internal { 0.024 } else { 0.048 };
+
+    fn trace_current(width: Scalar, thickness: Scalar, rise: Scalar, internal: Bool) -> Scalar =
+        ipc_k(internal) * pw(rise, 0.44) * pw((width / 25.4e-6) * (thickness / 25.4e-6), 0.725);
+
+    fn width_for(current: Scalar, thickness: Scalar, rise: Scalar, internal: Bool) -> Scalar =
+        pw(current / (ipc_k(internal) * pw(rise, 0.44)), 1.0 / 0.725) / (thickness / 25.4e-6) * 25.4e-6;
+
+    // ---------------------------------------------------------------- power delivery
+
+    fn cdiv(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const d = b[0] * b[0] + b[1] * b[1];
+        return [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d];
+    }
+
+    /// |Z| of the regulator and capacitors (each [c, esr, esl, count]) in parallel at f.
+    fn pdn_z(caps: Array<Array<Scalar>>, f: Scalar, r: Scalar, l: Scalar) -> Scalar {
+        const w = 2.0 * pi * f;
+        var y = cdiv([1.0, 0.0], [r, w * l]);
+        for c in caps {
+            const z = [c[1] / c[3], (w * c[2] - 1.0 / (w * c[0])) / c[3]];
+            const yc = cdiv([1.0, 0.0], z);
+            y = [y[0] + yc[0], y[1] + yc[1]];
+        }
+        const z = cdiv([1.0, 0.0], y);
+        return sqrt(z[0] * z[0] + z[1] * z[1]);
+    }
+
+    fn pdn(a: Map<Text, val.Value>) -> mech.Out {
+        const v = n_arg(a, "voltage", 0.0);
+        const rip = n_arg(a, "ripple", 0.0);
+        const di = n_arg(a, "transient", 0.0);
+        const bw = n_arg(a, "bandwidth", 0.0);
+        const r = n_arg(a, "regulator_resistance", 0.0);
+        const l = n_arg(a, "regulator_inductance", 0.0);
+        const caps = [[hidden(c, "@c"), hidden(c, "@esr"), hidden(c, "@esl"), hidden(c, "@count")] for c in val.items_of(mech.arg(a, "capacitors"))];
+        return if v <= 0.0 || !(0.0 < rip && rip < 1.0) || di <= 0.0 || bw <= 1.0e3 { fail("positive voltage and transient, ripple between 0 and 1, bandwidth above 1 kHz") }
+            else { mech.gave(pdn_value(v * rip / di, caps, r, l, bw)) };
+    }
+
+    fn pdn_value(target: Scalar, caps: Array<Array<Scalar>>, r: Scalar, l: Scalar, bw: Scalar) -> val.Value {
+        const n = 400;
+        var worst = -1.0;
+        var f_worst = 0.0;
+        var over: Array<Scalar> = [];
+        for k in 0..n {
+            const f = 1.0e3 * pw(bw / 1.0e3, (0.0 + k) / (0.0 + n - 1));
+            const z = pdn_z(caps, f, r, l);
+            if z > worst { worst = z; f_worst = f; }
+            if z > target { over = over + [f]; }
+        }
+        const ok = worst <= target;
+        const span = if len(over) > 0 { "; above target from " + val.g_sig(over[0] / 1.0e6, 4) + " to " + val.g_sig(over[len(over) - 1] / 1.0e6, 4) + " MHz" } else { "" };
+        const rep = "target " + val.g_sig(target * 1000.0, 4) + " mohm up to " + val.g_text(bw / 1.0e6) + " MHz; worst " + val.g_sig(worst * 1000.0, 4) + " mohm at "
+            + val.g_sig(f_worst / 1.0e6, 4) + " MHz (" + (if ok { "met" } else { "NOT met" }) + ")" + span
+            + "; lumped capacitors (C, ESR, ESL) in parallel with the regulator, no plane spreading or via inductance beyond the ESL given";
+        return val.thing("Pdn", "Pdn(" + rep + ")",
+                         put(put(put(put(val.no_values, "target", q(target, "mohm", "")), "worst", q(worst, "mohm", "")), "ok", val.Value.flag(b: ok)), "report", words(rep)));
+    }
+
+    // ---------------------------------------------------------------- cooling
+
+    fn fan_point(flows: Array<Scalar>, pressures: Array<Scalar>, k: Scalar) -> Scalar {
+        const hi = flows[len(flows) - 1];
+        return if fan_g(flows, pressures, k, hi) > 0.0 { hi } else { bisect(flows, pressures, k, flows[0], hi) };
+    }
+
+    fn bisect(flows: Array<Scalar>, pressures: Array<Scalar>, k: Scalar, lo0: Scalar, hi0: Scalar) -> Scalar {
+        var lo = lo0;
+        var hi = hi0;
+        for i in 0..200 {
+            const mid = 0.5 * (lo + hi);
+            if fan_g(flows, pressures, k, mid) > 0.0 { lo = mid; } else { hi = mid; }
+        }
+        return 0.5 * (lo + hi);
+    }
+
+    fn fan_g(flows: Array<Scalar>, pressures: Array<Scalar>, k: Scalar, x: Scalar) -> Scalar {
+        const last = len(flows) - 1;
+        var j = 0;
+        for i in 0..last { if flows[i] <= x { j = i; } }
+        const p = if x <= flows[0] { pressures[0] } else if x >= flows[last] { pressures[last] }
+            else { pressures[j] + (pressures[j + 1] - pressures[j]) * (x - flows[j]) / (flows[j + 1] - flows[j]) };
+        return p - k * x * x;
+    }
+
+    fn thermal(a: Map<Text, val.Value>) -> mech.Out {
+        const flows = [val.q_of(x).n for x in val.items_of(mech.arg(a, "fan_flows"))];
+        const pressures = [val.q_of(x).n for x in val.items_of(mech.arg(a, "fan_pressures"))];
+        const k = n_arg(a, "resistance", 0.0);
+        const rising = all([flows[i + 1] > flows[i] for i in 0..len(flows) - 1]);
+        return if len(flows) != len(pressures) || len(flows) < 2 || !rising { fail("the fan curve pairs rising flows with pressures, at least two points") }
+            else if k <= 0.0 { fail("the system resistance is positive") }
+            else { at_flow(a, fan_point(flows, pressures, k), k) };
+    }
+
+    fn at_flow(a: Map<Text, val.Value>, flow: Scalar, k: Scalar) -> mech.Out =
+        if flow <= 0.0 { fail("the fan moves no air against this resistance") } else { thermal_at(a, flow, k) };
+
+    fn thermal_at(a: Map<Text, val.Value>, flow: Scalar, k: Scalar) -> mech.Out {
+        const inlet = n_arg(a, "inlet", 0.0);
+        const comps = val.items_of(mech.arg(a, "components"));
+        var air = inlet;
+        var parts: Array<Text> = [];
+        var margin = 0.0;
+        for i in 0..len(comps) {
+            const c = comps[i];
+            const tj = air + hidden(c, "@power") * hidden(c, "@theta");
+            const m = hidden(c, "@tmax") - tj;
+            if i == 0 || m < margin { margin = m; }
+            parts = parts + [val.text_value(val.member_of(c, "@name")) + " junction " + val.g_sig(tj - 273.15, 4) + " degC (limit " + val.g_text(hidden(c, "@tmax") - 273.15)
+                             + ", air " + val.g_sig(air - 273.15, 4) + ")"];
+            air = air + hidden(c, "@power") / (1.16 * 1007.0 * flow);
+        }
+        const dp = k * flow * flow;
+        const rep = "fan at " + val.g_sig(flow * 1000.0, 4) + " L/s against " + val.g_sig(dp, 4) + " Pa; air " + val.g_sig(inlet - 273.15, 4) + " -> "
+            + val.g_sig(air - 273.15, 4) + " degC; " + join(parts, "; ") + "; worst margin " + val.g_sig(margin, 3)
+            + " K; lumped: well-mixed air warming in the listed order, junction-to-air resistance per part";
+        return mech.gave(val.thing("Thermal", "Thermal(" + rep + ")",
+                                       put(put(put(put(put(val.no_values, "airflow", q(flow, "L/s", "")), "air_rise", q(air - inlet, "delta_K", "temperature_difference")),
+                                                   "hottest_margin", q(margin, "delta_K", "temperature_difference")), "ok", val.Value.flag(b: margin >= 0.0)), "report", words(rep))));
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const internal = mech.given(a, "internal") && val.bool_of(mech.arg(a, "internal"));
+        const th = n_arg(a, "thickness", 0.0);
+        const dt = n_arg(a, "temp_rise", 0.0);
+        const tr = mech.arg(a, "trace");
+        const z = hidden(tr, "@z");
+        const target = n_arg(a, "target", 0.0);
+        const tol = n_arg(a, "tolerance", 0.1);
+        const ls = [val.q_of(x).n for x in val.items_of(mech.arg(a, "lengths"))];
+        const count = n_arg(a, "count", 1.0);
+        return if op == "microstrip" || op == "stripline" { trace(op, a) }
+            else if op == "impedance_check" {
+                verdict(abs(z - target) / target <= tol, val.g_sig(z, 4) + " ohm against " + val.g_text(target) + " ohm +/- " + val.fixed_text(tol * 100.0, 0) + "% ("
+                        + val.fixed_text(abs(z - target) / target * 100.0, 1) + "% off)")
+            }
+            else if op == "length_match" {
+                if len(ls) < 2 { fail("match at least two lengths") }
+                else { length_match(ls, hidden(tr, "@e_eff"), n_arg(a, "skew", 0.0)) }
+            }
+            else if op == "trace_current" || op == "trace_width" {
+                if th <= 0.0 || dt <= 0.0 { fail("positive copper thickness and temperature rise") }
+                else if op == "trace_current" { mech.gave(q(trace_current(n_arg(a, "width", 0.0), th, dt, internal), "A", "")) }
+                else { mech.gave(q(width_for(n_arg(a, "current", 0.0), th, dt, internal), "mm", "")) }
+            }
+            else if op == "capacitor" {
+                if n_arg(a, "c", 0.0) <= 0.0 || n_arg(a, "esr", 0.0) < 0.0 || n_arg(a, "esl", 0.0) < 0.0 || count < 1.0 { fail("positive capacitance and count; ESR and ESL not negative") }
+                else {
+                    mech.gave(val.thing("Capacitor", "Capacitor(" + text(floor(count)) + " x " + val.g_text(n_arg(a, "c", 0.0) * 1.0e6) + " uF, ESR " + val.g_text(n_arg(a, "esr", 0.0) * 1000.0)
+                                        + " mohm, ESL " + val.g_text(n_arg(a, "esl", 0.0) * 1.0e9) + " nH)",
+                                        put(put(put(put(val.no_values, "@c", num(n_arg(a, "c", 0.0))), "@esr", num(n_arg(a, "esr", 0.0))), "@esl", num(n_arg(a, "esl", 0.0))), "@count", num(0.0 + floor(count)))))
+                }
+            }
+            else if op == "pdn" { pdn(a) }
+            else if op == "component" {
+                if n_arg(a, "power", 0.0) < 0.0 || n_arg(a, "theta_ja", 0.0) <= 0.0 { fail("power not negative and a positive junction-to-air resistance") }
+                else {
+                    mech.gave(val.thing("Component", "Component(" + mech.text_arg(a, "name", "") + ": " + val.g_text(n_arg(a, "power", 0.0)) + " W, " + val.g_text(n_arg(a, "theta_ja", 0.0))
+                                        + " K/W, max " + val.g_text(n_arg(a, "max_junction", 0.0) - 273.15) + " degC)",
+                                        put(put(put(put(val.no_values, "@name", words(mech.text_arg(a, "name", ""))), "@power", num(n_arg(a, "power", 0.0))), "@theta", num(n_arg(a, "theta_ja", 0.0))),
+                                            "@tmax", num(n_arg(a, "max_junction", 0.0)))))
+                }
+            }
+            else { thermal(a) };
+    }
+
+    fn length_match(ls: Array<Scalar>, ee: Scalar, allowed: Scalar) -> mech.Out {
+        var lo = ls[0];
+        var hi = ls[0];
+        for x in ls { lo = min(lo, x); hi = max(hi, x); }
+        const skew = (hi - lo) * delay_per_m(ee);
+        return verdict(skew <= allowed, "lengths " + val.g_sig(lo * 1000.0, 4) + ".." + val.g_sig(hi * 1000.0, 4) + " mm: skew " + val.g_sig(skew * 1.0e12, 4) + " ps against "
+                       + val.g_text(allowed * 1.0e12) + " ps");
+    }
+}

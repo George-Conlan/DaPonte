@@ -1,0 +1,7 @@
+// An error case: marine_max
+module t {
+export module rov {
+    import std.marine as sea;
+    export const t0 = sea.thruster(at: [0 mm, 0 mm, 0 mm], direction: [1, 0, 0], max: 0 N);
+}
+}

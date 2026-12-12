@@ -1,0 +1,6 @@
+// bug: a joint angle written in degrees passed to cos(), which works in radians
+// expect: TYPE_KIND_MISMATCH
+module bug {
+    const shoulder = 30;
+    export const tip_x = 160 mm * cos(shoulder);
+}

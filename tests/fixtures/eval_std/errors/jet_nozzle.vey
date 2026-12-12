@@ -1,0 +1,6 @@
+module je {
+export @test module checks {
+    import std.jet as jet;
+    export const x = jet.nozzle(throat_area: 3 [cm^2], exit_area: 2 [cm^2], supply: 2 bar, supply_temp: 300 K, back: 1 bar);
+}
+}

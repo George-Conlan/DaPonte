@@ -1,0 +1,10 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    import std.assembly as asm;
+    const bar = cad.translate(cad.box(size: [40 mm, 10 mm, 10 mm]), x: 20 mm);
+    const two = asm.assembly([asm.place(bar, id: "a"), asm.place(bar, id: "b", at: [45 mm, 0 mm, 0 mm])]);
+    // the elbow rides on a joint listed after it
+    export const arm = asm.posable(two, joints: [
+        asm.joint(name: "elbow", at: [45 mm, 0 mm, 0 mm], axis: [0, 0, 1], parts: ["b"], parent: "base"),
+        asm.joint(name: "base", at: [0 mm, 0 mm, 0 mm], axis: [0, 0, 1], parts: ["a"])]);
+} }

@@ -1,0 +1,6 @@
+// bug: a bore depth checked against a limit using only its nominal value
+// expect: TOLERANCE_DROPPED
+module bug {
+    const bore_depth = 12 mm ± 0.2 mm;
+    export const fits = bore_depth < 12.1 mm;
+}

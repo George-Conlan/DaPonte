@@ -1,0 +1,7 @@
+// bug: misspelled field name
+// expect: MEMBER_UNDEFINED
+module bug {
+    record Link { length: Length; mass: Mass; }
+    const forearm = Link(length: 180 mm, mass: 84 g);
+    export const reach = forearm.lenght * 2;
+}

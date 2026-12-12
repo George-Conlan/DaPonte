@@ -1,0 +1,181 @@
+/// The drivetrains of std.kinematics worked out by the evaluator in Veyra (roadmap item 178k), as
+/// src/veyra/std_drive.py works them out: differential, mecanum, omni and swerve kinematics, the traction, torque and
+/// speed check, and the odometry error bound. Body frame x forward, y left, z up; wheels front-left, front-right,
+/// back-left, back-right (differential: left, right; omni3: front, back-left, back-right).
+module drive {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const g = 9.80665;
+    const pi = 3.141592653589793;
+
+    export record Drive { kind: Text; radius: Scalar; track: Scalar; wheelbase: Scalar; mass: Scalar; motor: Array<val.Motor>; ratio: Scalar;
+                   efficiency: Scalar; friction: Scalar; rolling: Scalar; }
+
+    export fn wheels(d: Drive) -> Int = if d.kind == "differential" { 2 } else if d.kind == "omni3" { 3 } else { 4 };
+
+    record Spot { x: Scalar; y: Scalar; }
+
+    fn positions(d: Drive) -> Array<Spot> {
+        const a = d.wheelbase / 2.0;
+        const b = d.track / 2.0;
+        return if d.kind == "differential" { [Spot(x: 0.0, y: b), Spot(x: 0.0, y: -b)] }
+            else if d.kind == "omni3" { [Spot(x: b * mech.r_cos(t), y: b * mech.r_sin(t)) for t in [0.0, 2.0 * pi / 3.0, 4.0 * pi / 3.0]] }
+            else { [Spot(x: a, y: b), Spot(x: a, y: -b), Spot(x: -a, y: b), Spot(x: -a, y: -b)] };
+    }
+
+    /// Where the wheels touch the floor, [x, y] each.
+    export fn spots(d: Drive) -> Array<Array<Scalar>> = [[p.x, p.y] for p in positions(d)];
+
+    fn omni_speed(p: Spot, vx: Scalar, vy: Scalar, wz: Scalar, r: Scalar) -> Scalar {
+        const big_r = sqrt(p.x * p.x + p.y * p.y);
+        return (-p.y / big_r * vx + p.x / big_r * vy + big_r * wz) / r;
+    }
+
+    /// Wheel speeds (rad/s) for a body velocity.
+    export fn inverse(d: Drive, vx: Scalar, vy: Scalar, wz: Scalar) -> Array<Scalar> {
+        const r = d.radius;
+        const b = d.track / 2.0;
+        const k = (d.wheelbase + d.track) / 2.0;
+        return if d.kind == "differential" { [(vx - wz * b) / r, (vx + wz * b) / r] }
+            else if d.kind == "mecanum" { [(vx - vy - k * wz) / r, (vx + vy + k * wz) / r, (vx + vy - k * wz) / r, (vx - vy + k * wz) / r] }
+            else if d.kind == "swerve" { [sqrt((vx - wz * p.y) * (vx - wz * p.y) + (vy + wz * p.x) * (vy + wz * p.x)) / r for p in positions(d)] }
+            else { [omni_speed(p, vx, vy, wz, r) for p in positions(d)] };
+    }
+
+    export fn top_speed(d: Drive) -> Scalar = if len(d.motor) > 0 && len(d.motor[0].max_speed) > 0 { d.motor[0].max_speed[0].n / d.ratio * d.radius } else { 0.0 };
+
+    export fn report(d: Drive) -> Text {
+        const top = top_speed(d);
+        return d.kind + " drive, " + text(wheels(d)) + " wheels of " + val.g_sig(d.radius * 2000.0, 3) + " mm, track " + mech.g4(d.track * 1000.0) + " mm"
+            + (if d.kind != "differential" && d.kind != "omni3" { ", wheelbase " + mech.g4(d.wheelbase * 1000.0) + " mm" } else { "" })
+            + ", " + val.g_sig(d.mass, 3) + " kg" + (if top != 0.0 { ", top speed " + val.g_sig(top, 3) + " m/s" } else { "" });
+    }
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn drive_value(d: Drive, motor: val.Value) -> val.Value {
+        const shown = "Drive(" + report(d) + ")";
+        return val.thing("Drive", shown, ["kind": val.Value.words(t: d.kind), "radius": num(d.radius), "track": num(d.track),
+            "wheelbase": num(d.wheelbase), "mass": num(d.mass), "motor": motor, "ratio": num(d.ratio), "efficiency": num(d.efficiency),
+            "friction": num(d.friction), "rolling": num(d.rolling), "report": val.Value.words(t: report(d)),
+            "top_speed": val.number(val.Q(val.scalar(top_speed(d)), dim: val.dm(1, 0, -1, 0, 0), unit: units.parse("m/s"))),
+            "wheels": val.number(val.int_q(wheels(d)))]);
+    }
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    export fn drive_of(v: val.Value) -> Drive = Drive(kind: val.text_value(val.member_of(v, "kind")), radius: n_of(v, "radius"), track: n_of(v, "track"),
+        wheelbase: n_of(v, "wheelbase"), mass: n_of(v, "mass"), motor: mech.motor_of(val.member_of(v, "motor")), ratio: n_of(v, "ratio"),
+        efficiency: n_of(v, "efficiency"), friction: n_of(v, "friction"), rolling: n_of(v, "rolling"));
+
+    fn impossible(message: Text) -> mech.Out = mech.fail("DRIVE_MOTION_IMPOSSIBLE", message);
+
+    fn n_arg(a: Map<Text, val.Value>, name: Text, otherwise: Scalar) -> Scalar = mech.q_arg(a, name, val.scalar(otherwise)).n;
+
+    fn make(a: Map<Text, val.Value>) -> mech.Out {
+        const d = Drive(kind: mech.text_arg(a, "kind", ""), radius: n_arg(a, "wheel_radius", 0.0), track: n_arg(a, "track", 0.0),
+            wheelbase: n_arg(a, "wheelbase", 0.0), mass: n_arg(a, "mass", 0.0), motor: mech.motor_of(mech.arg(a, "motor")),
+            ratio: n_arg(a, "ratio", 1.0), efficiency: n_arg(a, "efficiency", 0.9), friction: n_arg(a, "friction", 0.8), rolling: n_arg(a, "rolling", 0.015));
+        return if min(min(d.radius, d.track), min(d.mass, d.ratio)) <= 0.0 || !(0.0 < d.efficiency && d.efficiency <= 1.0) {
+                impossible("radius, track, mass and ratio must be positive and efficiency in (0, 1]") }
+            else { mech.gave(drive_value(d, mech.arg(a, "motor"))) };
+    }
+
+    fn wheel_speeds(d: Drive, vx: Scalar, vy: Scalar, wz: Scalar) -> mech.Out {
+        const w = if d.kind == "differential" && abs(vy) > 1e-12 { [] } else { inverse(d, vx, vy, wz) };
+        const lim = if len(d.motor) > 0 && len(d.motor[0].max_speed) > 0 { d.motor[0].max_speed[0].n / d.ratio } else { -1.0 };
+        var worst = 0.0;
+        for x in w { worst = max(worst, abs(x)); }
+        return if d.kind == "differential" && abs(vy) > 1e-12 { mech.gave(val.Value.res(ok: false, inner: val.Value.words(t: "a differential drive cannot move sideways (vy must be 0)"))) }
+            else if lim >= 0.0 && worst > lim * (1.0 + 1e-9) { mech.gave(val.Value.res(ok: false, inner: val.Value.words(t: "a wheel would need " + mech.g4(worst)
+                + " rad/s, more than the motor allows (" + mech.g4(lim) + " rad/s at the wheel)"))) }
+            else { mech.gave(val.Value.res(ok: true, inner: val.Value.seq(items: [val.number(val.Q(val.scalar(x), dim: val.dm(0, 0, -1, 0, 0), kind: "angular_velocity",
+                unit: units.parse("rpm"))) for x in w]))) };
+    }
+
+    fn check(d: Drive, accel: Scalar, speed: Scalar, grade: Scalar) -> mech.Out {
+        var lines: Array<Text> = [];
+        var status = "pass";
+        const force = d.mass * (accel + g * (mech.r_sin(grade) + d.rolling * mech.r_cos(grade)));
+        const per = force / wheels(d);
+        const traction = d.friction * d.mass * g * mech.r_cos(grade) / wheels(d);
+        if per > traction {
+            status = "fail";
+            lines = lines + ["each wheel must push " + val.g_sig(per, 3) + " N but traction allows " + val.g_sig(traction, 3) + " N (friction "
+                + val.g_text(d.friction) + "): the wheels would spin"];
+        } else { lines = lines + ["traction: " + val.g_sig(per, 3) + " N needed per wheel of " + val.g_sig(traction, 3) + " N available"]; }
+        if len(d.motor) == 0 {
+            status = "unknown";
+            lines = lines + ["no motor model, so torque and speed are unknown"];
+        } else {
+            const need = per * d.radius / (d.ratio * d.efficiency);
+            const cont = d.motor[0].continuous.n;
+            const peak = if len(d.motor[0].peak) > 0 { d.motor[0].peak[0].n } else { cont };
+            if need > peak {
+                status = "fail";
+                lines = lines + ["each motor needs " + val.g_sig(need, 3) + " N m, more than its peak " + val.g_sig(peak, 3) + " N m"];
+            } else if need > cont {
+                lines = lines + ["each motor needs " + val.g_sig(need, 3) + " N m: above its continuous " + val.g_sig(cont, 3) + " N m (bursts only), within its peak "
+                    + val.g_sig(peak, 3) + " N m"];
+            } else { lines = lines + ["each motor needs " + val.g_sig(need, 3) + " N m of its continuous " + val.g_sig(cont, 3) + " N m"]; }
+            if len(d.motor[0].max_speed) == 0 {
+                if status == "pass" { status = "unknown"; }
+                lines = lines + ["the motor has no max_speed, so top speed is unknown"];
+            } else if speed > top_speed(d) {
+                status = "fail";
+                lines = lines + ["top speed is " + val.g_sig(top_speed(d), 3) + " m/s, below the " + val.g_sig(speed, 3) + " m/s asked for"];
+            } else { lines = lines + ["top speed " + val.g_sig(top_speed(d), 3) + " m/s covers " + val.g_sig(speed, 3) + " m/s"]; }
+        }
+        return mech.gave(val.Value.verdict(status: status, message: join(lines, "; ")));
+    }
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(a) { s = s + a[k] * b[k]; }
+        return s;
+    }
+
+    fn twist_value(vx: Scalar, vy: Scalar, wz: Scalar) -> val.Value {
+        const speed = val.dm(1, 0, -1, 0, 0);
+        const shown = "BodyTwist(vx " + val.g_sig(vx, 4) + " m/s, vy " + val.g_sig(vy, 4) + " m/s, wz " + val.g_sig(wz * 180.0 / pi, 4) + " deg/s)";
+        return val.thing("BodyTwist", shown, ["vx": val.number(val.Q(val.scalar(vx), dim: speed, unit: units.parse("m/s"))),
+            "vy": val.number(val.Q(val.scalar(vy), dim: speed, unit: units.parse("m/s"))),
+            "wz": val.number(val.Q(val.scalar(wz), dim: val.dm(0, 0, -1, 0, 0), kind: "angular_velocity", unit: units.parse("deg/s")))]);
+    }
+
+    /// The body velocity from wheel speeds (rad/s): solved exactly for a differential drive, by least squares
+    /// (the normal equations) for the others.
+    fn body_velocity(d: Drive, w: Array<Scalar>) -> mech.Out {
+        const n = wheels(d);
+        const cols = if d.kind == "differential" { [inverse(d, 1.0, 0.0, 0.0), inverse(d, 0.0, 0.0, 1.0)] }
+            else { [inverse(d, 1.0, 0.0, 0.0), inverse(d, 0.0, 1.0, 0.0), inverse(d, 0.0, 0.0, 1.0)] };
+        const sol = if len(w) != n || d.kind == "swerve" { [] }
+            else if d.kind == "differential" { mech.lu_solve([[cols[0][i], cols[1][i]] for i in 0..n], w) }
+            else { mech.lu_solve([[dot(cols[i], cols[j]) for j in 0..3] for i in 0..3],
+                [dot(cols[i], w) for i in 0..3]) };
+        return if len(w) != n { impossible("a " + d.kind + " drive has " + text(n) + " wheels, got " + text(len(w)) + " speeds") }
+            else if d.kind == "swerve" { impossible("swerve body velocity needs the module angles too") }
+            else if d.kind == "differential" { mech.gave(twist_value(sol[0], 0.0, sol[1])) }
+            else { mech.gave(twist_value(sol[0], sol[1], sol[2])) };
+    }
+
+    /// The drivetrain operations of std.kinematics, their arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const d = drive_of(mech.arg(a, "drive"));
+        const vx = n_arg(a, "vx", 0.0);
+        const vy = n_arg(a, "vy", 0.0);
+        const wz = n_arg(a, "wz", 0.0);
+        return if op == "drive" { make(a) }
+            else if op == "wheel_speeds" { wheel_speeds(d, vx, vy, wz) }
+            else if op == "steer" { if d.kind != "swerve" { impossible("a " + d.kind + " drive has no steering") }
+                else { mech.gave(val.Value.seq(items: [val.number(val.Q(val.scalar(val.r_atan2(vy + wz * p.x, vx - wz * p.y)), kind: "angle", unit: units.parse("deg")))
+                    for p in positions(d)])) } }
+            else if op == "body_velocity" { body_velocity(d, [q.n for q in mech.qs_arg(a, "wheels")]) }
+            else if op == "drive_check" { check(d, n_arg(a, "accel", 0.0), n_arg(a, "speed", 0.0), n_arg(a, "grade", 0.0)) }
+            else if op == "odometry" { mech.gave(val.number(val.Q(val.scalar(2.0 * pi * d.radius / (n_arg(a, "counts_per_rev", 1.0) * d.ratio) + n_arg(a, "slip", 0.0) * n_arg(a, "distance", 0.0)),
+                dim: val.dm(1, 0, 0, 0, 0), unit: units.parse("mm")))) }
+            else { mech.fail("NOT_EVALUATED", "kin." + op + " is not worked out by the evaluator in Veyra yet") };
+    }
+}

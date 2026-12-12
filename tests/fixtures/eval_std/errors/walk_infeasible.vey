@@ -1,0 +1,26 @@
+// An error case: walk_infeasible
+module t {
+frame body;
+export @mechanics module bot {
+    import std.mechanics as mech;
+    import std.kinematics as kin;
+    fn leg(name: Text, y: Length) -> Branch = kin.branch(name, mount: [0 mm, y, -40 mm], joints: [
+            mech.revolute("hip_yaw", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -30 deg, upper: 30 deg, mass: 30 g),
+            mech.revolute("hip_roll", axis: "x", offset: [0 mm, 0 mm, 0 mm], lower: -30 deg, upper: 30 deg, mass: 30 g),
+            mech.revolute("hip_pitch", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 60 deg, mass: 80 g,
+                          com: [0 mm, 0 mm, -60 mm]),
+            mech.revolute("knee", axis: "y", offset: [0 mm, 0 mm, -120 mm], lower: -5 deg, upper: 130 deg, mass: 60 g,
+                          com: [0 mm, 0 mm, -60 mm]),
+            mech.revolute("ankle_pitch", axis: "y", offset: [0 mm, 0 mm, -120 mm], lower: -70 deg, upper: 70 deg, mass: 20 g),
+            mech.revolute("ankle_roll", axis: "x", offset: [0 mm, 0 mm, 0 mm], lower: -30 deg, upper: 30 deg, mass: 40 g,
+                          com: [0 mm, 0 mm, -20 mm])],
+        tool: [0 mm, 0 mm, -30 mm]);
+    export const robot = kin.tree(base: body, body_mass: 1 kg, body_com: [0 mm, 0 mm, 20 mm],
+                                  branches: [leg("left", 50 mm), leg("right", -50 mm)]);
+    const bent = [0 deg, 0 deg, -20 deg, 40 deg, -20 deg, 0 deg];
+    const stand = [0 deg, 0 deg, -20 deg, 40 deg, -20 deg, 0 deg, 0 deg, 0 deg, -20 deg, 40 deg, -20 deg, 0 deg];
+    export const plan = kin.zmp_walk(robot, stand: stand, feet: ["left", "right"], steps: 4, step_length: 40 mm, step_time: 0.8 s, lift: 20 mm, foot: [20 mm, 12 mm]);
+    export const w = kin.walk(plan, kp: 200 [N*m/rad]);
+    export const said = w.report;
+}
+}

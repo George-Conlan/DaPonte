@@ -1,0 +1,5 @@
+@mechanics module c {
+    import std.cable as cab;
+    const r = cab.robot(anchors: [[0 m, 0 m, 10 m], [20 m, 0 m, 10 m], [20 m, 15 m, 10 m], [0 m, 15 m, 10 m]], mass: 12 kg, tension: [20 N, 2000 N]);
+    export const t = cab.tensions(r, at: [10 m, 7.5 m, 10 m]);
+}

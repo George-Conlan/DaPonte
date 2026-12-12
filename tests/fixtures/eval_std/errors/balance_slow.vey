@@ -1,0 +1,5 @@
+@mechanics module b {
+    import std.balance as bal;
+    const bot = bal.wheeled(body: 1.2 kg, height: 80 mm, wheel: 40 mm, wheels: 0.1 kg, max_torque: 0.6 [N*m]);
+    export const k = bal.lqr(bot, rate: 20 Hz);
+}

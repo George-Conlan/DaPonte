@@ -1,0 +1,6 @@
+module ee {
+export @test module checks {
+    import std.electronics as el;
+    export const x = el.microstrip(width: 5 mm, height: 0.1 mm, permittivity: 4.3);
+}
+}

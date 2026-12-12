@@ -1,0 +1,4 @@
+@cad module p {
+    import std.material as mat;
+    export const r = mat.material(name: "x", density: 1 [g/cm^3], poisson: 0.7);
+}

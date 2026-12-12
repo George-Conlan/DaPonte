@@ -1,0 +1,30 @@
+# Veyra roadmap
+
+Veyra is complete against its specification (revision 1.0): every spec test ID and every diagnostic code is
+tested, all 21 annotations are supported, and the compiler is written in Veyra itself, built natively from a
+Python stage 0.
+
+## Done
+
+- The core language: units and dimensions, `Int`, `Option`/`Result` with `match`, generics, text, rotations,
+  wrenches and twists, clocks and measurements, `choose` and `veyra resolve`, provenance, doc comments and the
+  frozen grammar (spec 5.5).
+- Packages, builds and reproducibility: `[targets]`, the build cache, `veyra build`, `veyra explain`, deploy
+  bundles and extensions.
+- Tooling: the language server, formatter, `veyra view`, `veyra diagram`, and the editor extensions.
+- Engineering domains: `@cad` (sketches, features, assemblies, blueprints, SolidWorks export), `@mechanics`,
+  `@motion`, `@sim`, analysis and optimisation, fabrication (CNC, printing), `@electrical` and PCB, sensing and
+  estimation, `@control`, `@device` drivers, firmware generation, `@teleop`, and whole-robot systems.
+- Self-hosting: the compiler, checker, evaluator and back ends written in Veyra, compiling to native code and
+  calling C libraries directly.
+
+## Next
+
+- Fixing the bugs found by the post-self-hosting audit (crashes and silent mistakes in both compilers).
+- Publishing to PyPI and the VS Code Marketplace.
+- Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
+  measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
+
+## Parked
+
+- A Java VM back end beyond the current Java class output.

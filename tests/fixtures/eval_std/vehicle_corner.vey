@@ -1,0 +1,17 @@
+module t {
+    import std.vehicle as veh;
+    export const corner = veh.double_wishbone(upper_front: [150 mm, 450 mm, 480 mm], upper_rear: [-150 mm, 450 mm, 480 mm], upper_ball: [0 mm, 680 mm, 460 mm], lower_front: [150 mm, 300 mm, 140 mm], lower_rear: [-150 mm, 300 mm, 140 mm], lower_ball: [0 mm, 720 mm, 120 mm], tie_inner: [-120 mm, 320 mm, 280 mm], tie_outer: [-120 mm, 700 mm, 280 mm], wheel_centre: [0 mm, 780 mm, 300 mm], contact: [0 mm, 800 mm, 0 mm]);
+    export const bump = veh.corner_at(corner, travel: 40 mm);
+    export const camber = bump.camber;
+    export const toe = bump.toe;
+    export const track = bump.track_change;
+    export const rc = veh.corner_at(corner, travel: 0 mm).roll_centre;
+    export const droop = veh.corner_at(corner, travel: -35 mm, rack: 8 mm);
+    export const steer = veh.corner_at(corner, travel: 0 mm, rack: -12 mm);
+    export const other = veh.double_wishbone(upper_front: [120 mm, 420 mm, 500 mm], upper_rear: [-140 mm, 440 mm, 470 mm], upper_ball: [10 mm, 660 mm, 470 mm], lower_front: [160 mm, 290 mm, 150 mm], lower_rear: [-170 mm, 310 mm, 130 mm], lower_ball: [5 mm, 730 mm, 110 mm], tie_inner: [130 mm, 330 mm, 260 mm], tie_outer: [125 mm, 690 mm, 250 mm], wheel_centre: [0 mm, 790 mm, 300 mm], contact: [0 mm, 810 mm, 0 mm]);
+    export const o1 = veh.corner_at(other, travel: 25 mm, rack: 5 mm);
+    export const o1rc = o1.roll_centre;
+    export const par = veh.double_wishbone(upper_front: [150 mm, 450 mm, 480 mm], upper_rear: [-150 mm, 450 mm, 480 mm], upper_ball: [0 mm, 720 mm, 480 mm], lower_front: [150 mm, 450 mm, 140 mm], lower_rear: [-150 mm, 450 mm, 140 mm], lower_ball: [0 mm, 720 mm, 140 mm], tie_inner: [-120 mm, 450 mm, 280 mm], tie_outer: [-120 mm, 720 mm, 280 mm], wheel_centre: [0 mm, 780 mm, 300 mm], contact: [0 mm, 800 mm, 0 mm]);
+    export const p1 = veh.corner_at(par, travel: 20 mm);
+    export const p1rc = p1.roll_centre;
+}

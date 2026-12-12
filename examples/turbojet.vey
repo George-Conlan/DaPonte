@@ -1,0 +1,67 @@
+// A hobby-scale turbojet (roadmap item 100), from cycle to spool, in one file:
+// a centrifugal compressor sets the pressure ratio, the cycle gives thrust and fuel use, a one-stage axial
+// turbine is sized to drive the compressor, the nozzle is checked with 1D theory, a turbine blade is spun in
+// FEA for stress, creep and start-stop life, and the spool's critical speeds are kept clear of the running range.
+// Every model states its assumptions in its report; see the spec, roadmap items 95-99.
+
+module turbojet {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+
+        export const steel = mat.named("1018");
+        // one turbine blade, 12 mm tall, from 20 mm to 32 mm off the spin axis (a block stands in for the airfoil)
+        export const blade = mat.assign(cad.translate(cad.box(size: [12 mm, 8 mm, 2 mm]), x: 26 mm),
+                                        mat.named("inconel-718"));
+    }
+
+    export module engine {
+        import std.jet as jet;
+
+        const max_rpm = 120000 rpm;
+
+        export const compressor = jet.centrifugal(rpm: max_rpm, diameter: 66 mm, blades: 12,
+                                                  inlet_temp: 288.15 K, efficiency: 0.75);
+        export const compressor_ok = jet.stage_check(compressor);
+
+        export const core = jet.turbojet(name: "hobby turbojet", mass_flow: 0.25 [kg/s], compressor: compressor,
+                                         turbine_inlet: 1100 K, eta_turbine: 0.8);
+        export const ground = jet.run(core, mach: 0, altitude: 0 m);
+        export const thrust = ground.thrust;
+        export const fuel = ground.fuel_flow;
+
+        export const turbine = jet.axial(kind: "turbine", rpm: max_rpm, mean_radius: 26 mm,
+                                         axial_velocity: 180 [m/s], loading: 1.5, reaction: 0.4,
+                                         inlet_temp: 1100 K, efficiency: 0.8);
+        export const turbine_drives_compressor = jet.turbine_check(ground, turbine);
+
+        // the convergent nozzle chokes or not; 1D theory for a throat after the turbine (about 1.7 bar, 960 K)
+        export const nozzle = jet.nozzle(throat_area: 12 [cm^2], exit_area: 12 [cm^2], supply: 1.67 bar,
+                                         supply_temp: 960 K, back: 1.01325 bar, gamma: 1.333);
+    }
+
+    export @test module blade {
+        import std.fea as fea;
+
+        export const spin = fea.static(part: parts.blade, supports: ["-x"],
+                                       loads: [fea.spin(rpm: 120000 rpm, axis: [0, 0, 1])],
+                                       mesh: 1.5 mm, levels: 2, tolerance: 0.1);
+        export const strong = fea.check(spin, min_safety: 1.5);
+        export const creep = fea.creep(spin, temperature: 950 K, hours: 50 h, min_factor: 2);
+        export const starts = fea.lcf(spin, cycles: 2000, min_factor: 2);
+    }
+
+    export module spool {
+        import std.rotor as rot;
+
+        // compressor wheel overhung at the front, turbine wheel at the back, two ball bearings between them
+        export const shaft = rot.rotor(name: "spool", material: parts.steel,
+            shafts: [rot.shaft(length: 10 mm, diameter: 10 mm), rot.shaft(length: 70 mm, diameter: 10 mm),
+                     rot.shaft(length: 10 mm, diameter: 10 mm)],
+            discs: [rot.disc(at: 0 mm, mass: 0.12 kg, polar: 0.0000653 [kg*m^2], diametral: 0.0000327 [kg*m^2]),
+                    rot.disc(at: 90 mm, mass: 0.15 kg, polar: 0.0000675 [kg*m^2], diametral: 0.0000338 [kg*m^2])],
+            bearings: [rot.bearing(at: 10 mm, stiffness: 2e8 [N/m]), rot.bearing(at: 80 mm, stiffness: 2e8 [N/m])]);
+        export const diagram = rot.campbell(shaft, max_speed: 200000 rpm, orders: [1]);
+        export const clear = rot.critical_check(diagram, operating: [35000 rpm, 120000 rpm], margin: 0.15);
+    }
+}

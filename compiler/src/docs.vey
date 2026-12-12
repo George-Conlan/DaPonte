@@ -1,0 +1,310 @@
+/// `veyra docs` (spec 17.4): API documentation from signatures and /// doc comments, as docs.py writes it.
+///
+/// For every source file of a package (the entry file and the files it imports with `self`), one page lists its
+/// exported declarations: the signature as written, the doc comment, types with their units, the stage (does a
+/// function compile to C++ for a device, or stay on the host, and why), the provenance of constants, record fields
+/// and enum variants with their docs, and the capabilities (annotations) each module needs. The index names the
+/// package, its dependencies and targets, and what the docs were generated with.
+module docs {
+    import self.syntax as ast;
+    import self.types as types;
+    import self.units as units;
+    import self.values as values;
+    import self.checker as checker;
+    import self.device as device;
+    import self.manifest as manifest;
+
+    /// A type with its units: "Length (L; shown in m)".
+    export fn describe_type(t: types.Type) -> Text = match t {
+        types.Type.quantity(dim, kind, integer) =>
+            if integer || (types.same_dim(dim, units.dimless) && kind == "") { types.name(t) }
+            else { with_unit(types.name(t), types.describe_dim(dim), values.display_unit(dim, kind).text) },
+        _ => types.name(t),
+    };
+
+    fn with_unit(name: Text, si: Text, shown: Text) -> Text = if shown != "" { name + " (" + si + "; shown in " + shown + ")" } else { name + " (" + si + ")" };
+
+    /// A source file's text, and where it starts among the texts the checker read (its spans count from there).
+    export record Src { text: Text; base: Int; }
+
+    /// The text of a span of a source.
+    fn src(f: Src, s: ast.Span) -> Text = slice(f.text, s.start - f.base, s.end - f.base);
+
+    /// Runs of spaces, tabs and line breaks as one space, and none at the ends (" ".join(t.split())).
+    fn squashed(t: Text) -> Text = join([w for w in split_space(t) if w != ""], " ");
+
+    fn split_space(t: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var cur = "";
+        for i in 0..len(t) {
+            if t[i] == " " || t[i] == "\t" || t[i] == "\n" || t[i] == char(13) { out = out + [cur]; cur = ""; } else { cur = cur + t[i]; }
+        }
+        return out + [cur];
+    }
+
+    fn type_span(te: ast.Type) -> ast.Span = match te { ast.Type.named(span) => span };
+
+    /// A declaration's signature as written.
+    export fn signature(text: Src, s: checker.Sym, kind: Text, name: Text) -> Text = match s.decl {
+        ast.Decl.function(params, ret, tparams) =>
+            "fn " + name + (if len(tparams) > 0 { "<" + join([p.name + (if p.bound == "any" { "" } else { ": " + p.bound }) for p in tparams], ", ") + ">" } else { "" })
+            + "(" + join([p.name + ": " + src(text, type_span(p.type_expr)) + match p.default { some(d) => " = " + src(text, ast.span_of(d)), none => "" } for p in params], ", ")
+            + ") -> " + src(text, type_span(ret)),
+        ast.Decl.constant(span) => clipped(squashed(src(text, span))),
+        ast.Decl.record_decl(tparams) => "record " + name + (if len(tparams) > 0 { "<" + join([p.name for p in tparams], ", ") + ">" } else { "" }),
+        ast.Decl.enumeration(variants) => "enum " + name + " { " + join([variant(text, v) for v in variants], ", ") + " }",
+        _ => kind + " " + name,
+    };
+
+    fn clipped(t: Text) -> Text = if len(t) <= 160 { t } else { slice(t, 0, 157) + "..." };
+
+    fn variant(text: Src, v: ast.Variant) -> Text =
+        if len(v.fields) == 0 { v.name } else { v.name + "(" + join([f.name + ": " + squashed(src(text, type_span(f.type_expr))) for f in v.fields], ", ") + ")" };
+
+    fn doc_text(d: Option<Text>) -> Text = match d { some(t) => t, none => "" };
+
+    export fn decl_doc(d: ast.Decl) -> Text = match d {
+        ast.Decl.module_decl(doc) => doc_text(doc), ast.Decl.imported(doc) => doc_text(doc), ast.Decl.constant(doc) => doc_text(doc),
+        ast.Decl.function(doc) => doc_text(doc), ast.Decl.record_decl(doc) => doc_text(doc), ast.Decl.enumeration(doc) => doc_text(doc),
+        ast.Decl.frame(doc) => doc_text(doc),
+    };
+
+    /// Whether a function compiles to C++ for devices, or stays on the host and why (ir.lower of it alone).
+    fn stage(ck: checker.Ck, q: Text) -> Text {
+        const reason = device.skip_reason(ck, q);
+        return if reason == "" { "compiles to C++ for devices (`veyra compile`)" } else { "host only: " + reason };
+    }
+
+    /// Exported at every boundary from its file's root module (spec 5.2).
+    export fn is_public(ck: checker.Ck, s: checker.Sym) -> Bool {
+        var ok = s.exported;
+        var scope = checker.scope_of(ck, s.scope);
+        for j in 0..64 {
+            if ok && scope.parent != "" {
+                const up = checker.scope_of(ck, scope.parent);
+                const q = match get(up.members, scope.name) { some(x) => x, none => "" };
+                ok = match get(ck.symbols, q) { some(p) => p.exported, none => false };
+                scope = up;
+            }
+        }
+        return ok;
+    }
+
+    fn sym(ck: checker.Ck, q: Text) -> checker.Sym = match get(ck.symbols, q) {
+        some(s) => s,
+        none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: checker.scope_of(ck, "<root>").decl),
+    };
+
+    /// One source file's page: `key` is the scope of its root module ("<root>" for the source checked, else its
+    /// key), `text` its text and `rel` its path in the package.
+    export fn page(ck: checker.Ck, key: Text, text: Src, rel: Text) -> Text {
+        const top = checker.scope_of(ck, key);
+        const doc = decl_doc(top.decl);
+        const lines = ["# " + top.name, ""] + (if doc != "" { [doc, ""] } else { [] }) + ["Source: `" + rel + "`", ""] + walked(ck, text, key, [], top.name);
+        return trimmed_end(join(lines, "\n")) + "\n";
+    }
+
+    fn trimmed_end(t: Text) -> Text {
+        var n = len(t);
+        for k in 0..len(t) { if n == len(t) - k && n > 0 && (t[n - 1] == "\n" || t[n - 1] == " ") { n = n - 1; } }
+        return slice(t, 0, n);
+    }
+
+    fn decl_start(d: ast.Decl) -> Int = checker.decl_span(d).start;
+
+    fn walked(ck: checker.Ck, text: Src, key: Text, path: Array<Text>, root_name: Text) -> Array<Text> {
+        const sc = checker.scope_of(ck, key);
+        const listed = [sym(ck, q) for q in values_of(sc.members)];
+        const members = [s for s in listed if any([s.kind == k for k in ["const", "fn", "record", "enum", "frame", "clock"]]) && is_public(ck, s) && match find(s.name, ".") { some(_) => false, none => true }];
+        var out: Array<Text> = [];
+        if len(members) > 0 {
+            out = out + ["## Module `" + (if len(path) > 0 { join(path, ".") } else { root_name }) + "`", ""];
+            if len(sc.annotations) > 0 { out = out + ["Needs: " + join(["@" + a for a in sc.annotations], ", "), ""]; }
+            const node_doc = decl_doc(sc.decl);
+            if len(path) > 0 && node_doc != "" { out = out + [node_doc, ""]; }
+            for s in by_start(members) { out = out + entry(ck, text, s); }
+        }
+        for s in listed {
+            if s.kind == "module" && s.exported { out = out + walked(ck, text, s.qualified, path + [s.name], root_name); }
+        }
+        return out;
+    }
+
+    fn values_of(m: Map<Text, Text>) -> Array<Text> = [match get(m, k) { some(v) => v, none => "" } for k in keys(m)];
+
+    /// Declarations in the order they are written.
+    fn by_start(xs: Array<checker.Sym>) -> Array<checker.Sym> {
+        var out: Array<checker.Sym> = [];
+        var left = xs;
+        for step in 0..len(xs) {
+            var best = 0;
+            for k in 0..len(left) { if decl_start(left[k].decl) < decl_start(left[best].decl) { best = k; } }
+            out = out + [left[best]];
+            left = [left[k] for k in 0..len(left) if k != best];
+        }
+        return out;
+    }
+
+    fn entry(ck: checker.Ck, text: Src, s: checker.Sym) -> Array<Text> {
+        const doc = decl_doc(s.decl);
+        const head = ["### `" + s.name + "`", "", "```vey", signature(text, s, s.kind, s.name), "```", ""] + (if doc != "" { [doc, ""] } else { ["*(no doc comment)*", ""] });
+        return head + match s.decl {
+            ast.Decl.constant => match get(ck.types, s.qualified) {
+                some(t) => ["- Type: " + describe_type(t), "- Data: " + checker.data_summary(ck, s.qualified), ""],
+                none => [],
+            },
+            ast.Decl.function(params) => fn_lines(ck, s.qualified),
+            ast.Decl.record_decl(fields, members) => ["| Field | Type | Doc |", "|---|---|---|"] + field_rows(ck, s.qualified, fields)
+                + ["| `" + checker.decl_name(m) + "` | " + member_type(ck, s.qualified + "." + checker.decl_name(m)) + " | computed: " + decl_doc(m) + " |" for m in members] + [""],
+            ast.Decl.enumeration(variants) => ["- `" + v.name + "`" + (if doc_text(v.doc) != "" { ": " + doc_text(v.doc) } else { "" }) for v in variants] + [""],
+            _ => [],
+        };
+    }
+
+    fn fn_lines(ck: checker.Ck, q: Text) -> Array<Text> {
+        const sig = match get(ck.sigs, q) { some(x) => x, none => checker.Sig(params: [], ret: types.Type.error, generic: false) };
+        return (if len(sig.params) > 0 { ["| Parameter | Type |", "|---|---|"] + ["| `" + p.name + "` | " + describe_type(p.t) + " |" for p in sig.params] + [""] } else { [] })
+            + ["- Returns: " + describe_type(sig.ret), "- Stage: " + stage(ck, q), ""];
+    }
+
+    fn field_rows(ck: checker.Ck, q: Text, fields: Array<ast.Field>) -> Array<Text> {
+        const typed = match get(ck.records, q) { some(xs) => xs, none => [] };
+        return ["| `" + typed[k].name + "` | " + describe_type(typed[k].t) + " | " + doc_text(fields[k].doc) + " |" for k in 0..min(len(typed), len(fields))];
+    }
+
+    fn member_type(ck: checker.Ck, q: Text) -> Text = match get(ck.sigs, q) { some(x) => describe_type(x.ret), none => "?" };
+
+    /// The index: the package, its dependencies and targets, its pages, and what they were generated with.
+    export fn index(info: manifest.Package, name: Text, pages: Array<Text>, titles: Array<Text>, generated: Array<Text>) -> Text {
+        var lines = ["# " + name + " " + info.version, "", "A Veyra " + info.kind + " (edition " + info.edition + ").", ""];
+        const aliases = checker.sorted_texts(keys(info.deps));
+        if len(aliases) > 0 {
+            lines = lines + ["## Dependencies", ""] + ["- `" + a + "`: " + match get(info.sources, a) { some(x) => x, none => "" }
+                                                       + match get(info.reqs, a) { some(r) => " (requires " + r + ")", none => "" } for a in aliases] + [""];
+        }
+        if len(info.targets) > 0 {
+            lines = lines + ["## Targets", "", "| Target | Kind | Export |", "|---|---|---|"];
+            for n in checker.sorted_texts([t.name for t in info.targets]) {
+                for t in info.targets { if t.name == n { lines = lines + ["| `" + t.name + "` | " + t.kind + " | `" + t.export_path + "` |"]; } }
+            }
+            lines = lines + [""];
+        }
+        lines = lines + ["## Modules", ""];
+        for title in checker.sorted_texts(titles) {
+            for k in 0..len(pages) { if titles[k] == title { lines = lines + ["- [" + title + "](" + pages[k] + ")"]; } }
+        }
+        return join(lines + ["", "## Generated with", ""] + ["- " + g for g in generated], "\n") + "\n";
+    }
+
+    // ---------------------------------------------------------------- HTML
+
+    /// html.escape: & < > " ' written as entities.
+    fn escaped(t: Text) -> Text = join([if t[i] == "&" { "&amp;" } else if t[i] == "<" { "&lt;" } else if t[i] == ">" { "&gt;" }
+                                        else if t[i] == "\"" { "&quot;" } else if t[i] == "'" { "&#x27;" } else { t[i] } for i in 0..len(t)], "");
+
+    /// What a line says, escaped, with `code`, links to pages ([x](y.md) to y.html) and *(notes)* marked up.
+    fn inline(t0: Text) -> Text {
+        const t = escaped(t0);
+        var out = "";
+        var i = 0;
+        for step in 0..len(t) + 1 {
+            if i < len(t) {
+                const code_end = if t[i] == "`" { match find(slice(t, i + 1, len(t)), "`") { some(k) => if k > 0 { i + 1 + k } else { -1 }, none => -1 } } else { -1 };
+                const link_end = if t[i] == "[" { link_at(t, i) } else { -1 };
+                const em_end = if t[i] == "*" && i + 1 < len(t) && t[i + 1] == "(" { em_at(t, i) } else { -1 };
+                if code_end > 0 { out = out + "<code>" + slice(t, i + 1, code_end) + "</code>"; i = code_end + 1; }
+                else if link_end > 0 {
+                    const close = match find(slice(t, i, len(t)), "](") { some(k) => i + k, none => i };
+                    out = out + "<a href=\"" + slice(t, close + 2, link_end - 3) + ".html\">" + slice(t, i + 1, close) + "</a>";
+                    i = link_end + 1;
+                }
+                else if em_end > 0 { out = out + "<em>(" + slice(t, i + 2, em_end - 1) + ")</em>"; i = em_end + 1; }
+                else { out = out + t[i]; i = i + 1; }
+            }
+        }
+        return out;
+    }
+
+    /// Where a [text](page.md) starting at i ends (its closing parenthesis), or -1.
+    fn link_at(t: Text, i: Int) -> Int {
+        const rest = slice(t, i + 1, len(t));
+        const close = match find(rest, "]") { some(k) => k, none => -1 };
+        const text_ok = close > 0;
+        const open_at = i + 1 + close + 1;
+        const paren = text_ok && open_at < len(t) && t[open_at] == "(";
+        const end = if paren { match find(slice(t, open_at + 1, len(t)), ")") { some(k) => open_at + 1 + k, none => -1 } } else { -1 };
+        return if end > open_at + 1 && ends_with(slice(t, open_at + 1, end), ".md") && end - 3 > open_at + 1 { end } else { -1 };
+    }
+
+    /// Where a *(note)* starting at i ends (its last *), or -1.
+    fn em_at(t: Text, i: Int) -> Int {
+        const close = match find(slice(t, i + 2, len(t)), ")") { some(k) => i + 2 + k, none => -1 };
+        return if close > 0 && close + 1 < len(t) && t[close + 1] == "*" { close + 1 } else { -1 };
+    }
+
+    /// A small Markdown to HTML conversion for the pages (docs.to_html).
+    export fn to_html(md: Text, title: Text) -> Text {
+        var body: Array<Text> = [];
+        var in_code = false;
+        var in_list = false;
+        var in_table = false;
+        for line in split_lines(md) {
+            if starts_with(line, "```") {
+                body = body + [if in_code { "</code></pre>" } else { "<pre><code>" }];
+                in_code = !in_code;
+            } else if in_code {
+                body = body + [escaped(line)];
+            } else {
+                if in_list && !starts_with(line, "- ") { body = body + ["</ul>"]; in_list = false; }
+                if in_table && !starts_with(line, "|") { body = body + ["</table>"]; in_table = false; }
+                if starts_with(line, "#") {
+                    const n = hashes(line);
+                    body = body + ["<h" + text(n) + ">" + inline(trim(slice(line, n, len(line)))) + "</h" + text(n) + ">"];
+                } else if starts_with(line, "- ") {
+                    if !in_list { body = body + ["<ul>"]; in_list = true; }
+                    body = body + ["<li>" + inline(slice(line, 2, len(line))) + "</li>"];
+                } else if starts_with(line, "|") {
+                    const cells = [trim(c) for c in split(stripped_bars(line), "|")];
+                    if !all([all([c[i] == "-" for i in 0..len(c)]) for c in cells]) {
+                        if !in_table {
+                            body = body + ["<table>", "<tr>" + join(["<th>" + inline(c) + "</th>" for c in cells], "") + "</tr>"];
+                            in_table = true;
+                        } else {
+                            body = body + ["<tr>" + join(["<td>" + inline(c) + "</td>" for c in cells], "") + "</tr>"];
+                        }
+                    }
+                } else if trim(line) != "" {
+                    body = body + ["<p>" + inline(line) + "</p>"];
+                }
+            }
+        }
+        if in_list { body = body + ["</ul>"]; }
+        if in_table { body = body + ["</table>"]; }
+        const style = "body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;line-height:1.5}"
+            + "pre{background:#f4f4f4;padding:.6rem;overflow-x:auto}table{border-collapse:collapse}"
+            + "td,th{border:1px solid #ccc;padding:.25rem .5rem;text-align:left}";
+        return "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>" + escaped(title) + "</title><style>" + style + "</style></head><body>\n"
+            + join(body, "\n") + "\n</body></html>\n";
+    }
+
+    fn hashes(line: Text) -> Int {
+        var n = 0;
+        for i in 0..len(line) { if n == i && line[i] == "#" { n = n + 1; } }
+        return n;
+    }
+
+    /// A line without the |s at its ends (line.strip("|")).
+    fn stripped_bars(line: Text) -> Text {
+        var a = 0;
+        var b = len(line);
+        for i in 0..len(line) { if a == i && line[i] == "|" { a = i + 1; } }
+        for k in 0..len(line) { if b == len(line) - k && b > a && line[b - 1] == "|" { b = b - 1; } }
+        return slice(line, a, b);
+    }
+
+    /// The lines of a text as str.splitlines gives them (no empty last line after a final line break).
+    fn split_lines(t: Text) -> Array<Text> {
+        const parts = split(t, "\n");
+        return if len(parts) > 0 && parts[len(parts) - 1] == "" { [parts[k] for k in 0..len(parts) - 1] } else { parts };
+    }
+}

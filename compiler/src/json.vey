@@ -1,0 +1,330 @@
+/// JSON (RFC 8259) read into a value: what the compiler reads from the files Veyra writes as JSON (veyra.choices,
+/// and later the lock file and build records). A mistake gives none, with no position: these files are written
+/// by Veyra itself, and a broken one is read as if it were not there.
+///
+/// Each piece is read by a function that goes only as far as the piece does: space and numbers character by
+/// character, a string up to its closing quote, a list or an object item by item.
+module json {
+    /// A JSON value. An object keeps its keys in a map, and their order in `keys`.
+    export enum Value {
+        null_value,
+        boolean(b: Bool),
+        number(n: Scalar, whole: Bool),  // whole: written with no point or exponent (Python reads it as an int)
+        string(t: Text),
+        array(items: Array<Value>),
+        object(keys: Array<Text>, fields: Map<Text, Value>),
+    }
+
+    /// A value read, and the position after it; `ok` is false where the text is not JSON.
+    record Read { value: Value; at: Int; ok: Bool; }
+
+    fn failed() -> Read = Read(value: Value.null_value, at: 0, ok: false);
+
+    fn is_some(o: Option<Int>) -> Bool = match o { some(_) => true, none => false };
+
+    /// The position of the first character at or after `at` that is not space.
+    fn space(t: Text, at: Int) -> Int =
+        if at < len(t) && is_some(find(" \n\t" + char(13), t[at])) { space(t, at + 1) } else { at };  // char(13): Veyra text has no \r
+
+    /// The text of a JSON file as a value, or none if it is not JSON.
+    export fn parse(t: Text) -> Option<Value> {
+        const r = value(t, space(t, 0));
+        return if r.ok && space(t, r.at) == len(t) { some(r.value) } else { none };
+    }
+
+    fn value(t: Text, at: Int) -> Read {
+        const rest = slice(t, at, len(t));
+        return if at >= len(t) { failed() }
+            else if t[at] == "{" { object(t, space(t, at + 1)) }
+            else if t[at] == "[" { array(t, space(t, at + 1)) }
+            else if t[at] == "\"" { string_value(t, at) }
+            else if starts_with(rest, "true") { Read(value: Value.boolean(b: true), at: at + 4, ok: true) }
+            else if starts_with(rest, "false") { Read(value: Value.boolean(b: false), at: at + 5, ok: true) }
+            else if starts_with(rest, "null") { Read(value: Value.null_value, at: at + 4, ok: true) }
+            else { number(t, at) };
+    }
+
+    fn number_end(t: Text, at: Int) -> Int =
+        if at < len(t) && is_some(find("+-0123456789.eE", t[at])) { number_end(t, at + 1) } else { at };
+
+    fn number(t: Text, at: Int) -> Read {
+        const end = number_end(t, at);
+        return match parse_number(slice(t, at, end)) {
+            some(x) => Read(value: Value.number(n: x, whole: whole_lexeme(slice(t, at, end))), at: end, ok: true),
+            none => failed(),
+        };
+    }
+
+    // ---- strings
+
+    /// The position of the quote that closes the string whose text starts at `at` (-1 if none): the first quote
+    /// not escaped, that is, not after an odd number of backslashes.
+    fn closing_quote(t: Text, at: Int) -> Int = match find(t, "\"", at) {
+        some(q) => if backslashes_before(t, q, 0) % 2 == 1 { closing_quote(t, q + 1) } else { q },
+        none => -1,
+    };
+
+    fn backslashes_before(t: Text, at: Int, n: Int) -> Int =
+        if at - n - 1 >= 0 && t[at - n - 1] == "\\" { backslashes_before(t, at, n + 1) } else { n };
+
+    fn hex_digit(c: Text) -> Int = match find("0123456789abcdef0123456789ABCDEF", c) {
+        some(k) => k % 16, none => -1 };
+
+    fn hex4(t: Text, at: Int) -> Int {
+        var n = 0;
+        for j in 0..4 { n = if n < 0 || hex_digit(t[at + j]) < 0 { -1 } else { n * 16 + hex_digit(t[at + j]) }; }
+        return n;
+    }
+
+    /// The character an escape \" \\ \/ \b \f \n \r \t stands for, by its place in that list.
+    fn escaped(k: Option<Int>) -> Text = match k {
+        some(x) => ["\"", "\\", "/", char(8), char(12), "\n", char(13), "\t"][x],
+        none => "",
+    };
+
+    /// The text between a string's quotes, its escapes read; none where an escape is not JSON's.
+    fn unescaped(raw: Text) -> Option<Text> {
+        var pieces: Array<Text> = [];
+        var skip = 0;  // characters of an escape already read
+        var high = 0;  // the first half of a surrogate pair, waiting for the second
+        var ok = true;
+        for i in 0..len(raw) {
+            if skip > 0 { skip = skip - 1; }
+            else if raw[i] != "\\" { pieces = pieces + [raw[i]]; }
+            else if i + 1 >= len(raw) { ok = false; }
+            else if raw[i + 1] == "u" {
+                const n = if i + 5 < len(raw) { hex4(raw, i + 2) } else { -1 };
+                if n < 0 { ok = false; }
+                else if n >= 55296 && n <= 56319 { high = n; }
+                else if n >= 56320 && n <= 57343 && high > 0 { pieces = pieces + [char(65536 + (high - 55296) * 1024 + (n - 56320))]; high = 0; }
+                else { pieces = pieces + [char(n)]; }
+                skip = 5;
+            } else {
+                const k = find("\"\\/bfnrt", raw[i + 1]);
+                if is_some(k) { pieces = pieces + [escaped(k)]; } else { ok = false; }
+                skip = 1;
+            }
+        }
+        return if ok { some(join(pieces, "")) } else { none };
+    }
+
+    fn string_value(t: Text, at: Int) -> Read {
+        const end = closing_quote(t, at + 1);
+        return if end < 0 { failed() } else {
+            match unescaped(slice(t, at + 1, end)) {
+                some(s) => Read(value: Value.string(t: s), at: end + 1, ok: true),
+                none => failed(),
+            } };
+    }
+
+    // ---- lists and objects, item by item
+
+    fn array(t: Text, at: Int) -> Read =
+        if at < len(t) && t[at] == "]" { Read(value: Value.array(items: []), at: at + 1, ok: true) } else { items(t, at, []) };
+
+    fn items(t: Text, at: Int, got: Array<Value>) -> Read {
+        const r = value(t, at);
+        const after = space(t, r.at);
+        return if !r.ok || after >= len(t) { failed() }
+            else if t[after] == "," { items(t, space(t, after + 1), got + [r.value]) }
+            else if t[after] == "]" { Read(value: Value.array(items: got + [r.value]), at: after + 1, ok: true) }
+            else { failed() };
+    }
+
+    fn object(t: Text, at: Int) -> Read =
+        if at < len(t) && t[at] == "}" { Read(value: Value.object(keys: [], fields: [:]), at: at + 1, ok: true) }
+        else { members(t, at, [], [:]) };
+
+    fn members(t: Text, at: Int, keys: Array<Text>, fields: Map<Text, Value>) -> Read {
+        const name = if at < len(t) && t[at] == "\"" { string_value(t, at) } else { failed() };
+        const colon = space(t, name.at);
+        return if !name.ok || colon >= len(t) || t[colon] != ":" { failed() }
+            else { member(t, space(t, colon + 1), text_of(name.value), keys, fields) };
+    }
+
+    fn member(t: Text, at: Int, name: Text, keys: Array<Text>, fields: Map<Text, Value>) -> Read {
+        const r = value(t, at);
+        const after = space(t, r.at);
+        const ks = if has(fields, name) { keys } else { keys + [name] };
+        return if !r.ok || after >= len(t) { failed() }
+            else if t[after] == "," { members(t, space(t, after + 1), ks, put(fields, name, r.value)) }
+            else if t[after] == "}" { Read(value: Value.object(keys: ks, fields: put(fields, name, r.value)), at: after + 1, ok: true) }
+            else { failed() };
+    }
+
+    // ---- reading a value
+
+    /// A field of an object (none for anything else, or a field it lacks).
+    export fn field(v: Value, name: Text) -> Option<Value> = match v { Value.object(fields) => get(fields, name), _ => none };
+
+    /// An object's keys, in the order written ([] for anything else).
+    export fn keys_of(v: Value) -> Array<Text> = match v { Value.object(keys) => keys, _ => [] };
+
+    /// A list's items ([] for anything else).
+    export fn items_of(v: Value) -> Array<Value> = match v { Value.array(items) => items, _ => [] };
+
+    /// Whether a value is a string.
+    export fn is_text(v: Value) -> Bool = match v { Value.string => true, _ => false };
+
+    /// A string's text ("" for anything else).
+    export fn text_of(v: Value) -> Text = match v { Value.string(t) => t, _ => "" };
+
+    /// Whether a value is true.
+    export fn is_true(v: Value) -> Bool = match v { Value.boolean(b) => b, _ => false };
+
+    /// A field's field, and so on: none where any is missing.
+    export fn path(v: Value, names: Array<Text>) -> Option<Value> {
+        var here: Option<Value> = some(v);
+        for n in names { here = match here { some(x) => field(x, n), none => none }; }
+        return here;
+    }
+    // ---- writing
+
+    /// A text as a JSON string, as Python's json.dumps writes it with ensure_ascii off: a quote, a backslash and
+    /// the control characters escaped, everything else as it is.
+    export fn quoted(t: Text) -> Text = "\"" + join([escape(t[i]) for i in 0..len(t)], "") + "\"";
+
+    fn escape(c: Text) -> Text {
+        const n = code(c);
+        const hex = "0123456789abcdef";
+        const bs = "\\";
+        return if c == "\"" { bs + "\"" } else if c == bs { bs + bs } else if n == 10 { bs + "n" } else if n == 13 { bs + "r" }
+            else if n == 9 { bs + "t" } else if n == 8 { bs + "b" } else if n == 12 { bs + "f" }
+            else if n < 32 { bs + "u00" + hex[shift_right(n, 4)] + hex[bit_and(n, 15)] } else { c };
+    }
+
+    /// A value as Python's json.dumps(value, sort_keys=True) writes it: ", " between items, ": " after a key, keys
+    /// in code-point order, a whole number as an integer and any other as Python's float repr, and every character
+    /// outside printable ASCII escaped (\uXXXX, a surrogate pair past U+FFFF).
+    export fn canonical(v: Value) -> Text = match v {
+        Value.null_value => "null",
+        Value.boolean(b) => if b { "true" } else { "false" },
+        Value.number(n, whole) => if whole { text(floor(n)) } else { text(n, exact: true) },
+        Value.string(t) => ascii_quoted(t),
+        Value.array(items) => "[" + join([canonical(x) for x in items], ", ") + "]",
+        Value.object(keys, fields) => "{" + join([ascii_quoted(k) + ": " + (match get(fields, k) { some(x) => canonical(x), none => "null" }) for k in sorted_texts(keys)], ", ") + "}",
+    };
+
+    fn whole_lexeme(s: Text) -> Bool = !any([is_some(find(".eE", s[i])) for i in 0..len(s)]);
+
+    /// Text as Python's json.dumps writes it: quoted, every character outside printable ASCII escaped.
+    export fn ascii_quoted(t: Text) -> Text = "\"" + join([ascii_escape(t[i]) for i in 0..len(t)], "") + "\"";
+
+    fn ascii_escape(c: Text) -> Text {
+        const n = code(c);
+        return if n >= 32 && n < 127 || n == 8 || n == 9 || n == 10 || n == 12 || n == 13 { escape(c) }
+            else if n > 65535 { u4(55296 + shift_right(n - 65536, 10)) + u4(56320 + bit_and(n - 65536, 1023)) }
+            else { u4(n) };
+    }
+
+    fn u4(n: Int) -> Text {
+        const hex = "0123456789abcdef";
+        return "\\u" + join([hex[bit_and(shift_right(n, 12 - 4 * k), 15)] for k in 0..4], "");
+    }
+
+    /// A value as Python's json.dumps(value, indent=2, ensure_ascii=False) writes it: each item on a line of its
+    /// own, indented two spaces a level, keys in their order, "[]" and "{}" when empty.
+    export fn indented(v: Value, level: Int) -> Text {
+        const pad = join(["  " for k in 0..level + 1], "");
+        const end = join(["  " for k in 0..level], "");
+        return match v {
+            Value.array(items) => if len(items) == 0 { "[]" }
+                else { "[\n" + join([pad + indented(x, level + 1) for x in items], ",\n") + "\n" + end + "]" },
+            Value.object(keys, fields) => if len(keys) == 0 { "{}" }
+                else { "{\n" + join([pad + quoted(k) + ": " + (match get(fields, k) { some(x) => indented(x, level + 1), none => "null" }) for k in keys], ",\n") + "\n" + end + "}" },
+            Value.string(t) => quoted(t),
+            _ => canonical(v),
+        };
+    }
+
+    /// A value as Python's json.dumps(value, ensure_ascii=False) writes it: on one line, ", " between items and
+    /// ": " after a key, keys in their order, characters as they are.
+    export fn compact(v: Value) -> Text = match v {
+        Value.array(items) => "[" + join([compact(x) for x in items], ", ") + "]",
+        Value.object(keys, fields) => "{" + join([quoted(k) + ": " + (match get(fields, k) { some(x) => compact(x), none => "null" }) for k in keys], ", ") + "}",
+        Value.string(t) => quoted(t),
+        _ => canonical(v),
+    };
+
+    /// A value as Python's json.dumps(value, indent=2) writes it: as `indented`, every character outside
+    /// printable ASCII escaped.
+    export fn indented_ascii(v: Value, level: Int) -> Text {
+        const pad = join(["  " for k in 0..level + 1], "");
+        const end = join(["  " for k in 0..level], "");
+        return match v {
+            Value.array(items) => if len(items) == 0 { "[]" }
+                else { "[\n" + join([pad + indented_ascii(x, level + 1) for x in items], ",\n") + "\n" + end + "]" },
+            Value.object(keys, fields) => if len(keys) == 0 { "{}" }
+                else { "{\n" + join([pad + ascii_quoted(k) + ": " + (match get(fields, k) { some(x) => indented_ascii(x, level + 1), none => "null" }) for k in keys], ",\n") + "\n" + end + "}" },
+            _ => canonical(v),
+        };
+    }
+
+    /// A value as Python's json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) writes it.
+    export fn indented_sorted(v: Value, level: Int) -> Text {
+        const pad = join(["  " for k in 0..level + 1], "");
+        const end = join(["  " for k in 0..level], "");
+        return match v {
+            Value.array(items) => if len(items) == 0 { "[]" }
+                else { "[\n" + join([pad + indented_sorted(x, level + 1) for x in items], ",\n") + "\n" + end + "]" },
+            Value.object(keys, fields) => if len(keys) == 0 { "{}" }
+                else { "{\n" + join([pad + quoted(k) + ": " + (match get(fields, k) { some(x) => indented_sorted(x, level + 1), none => "null" }) for k in sorted_texts(keys)], ",\n") + "\n" + end + "}" },
+            Value.string(t) => quoted(t),
+            _ => canonical(v),
+        };
+    }
+
+    /// A value as Python's json.dumps(value, indent=2, sort_keys=True) writes it: as `indented_sorted`, every
+    /// character outside printable ASCII escaped.
+    export fn indented_sorted_ascii(v: Value, level: Int) -> Text {
+        const pad = join(["  " for k in 0..level + 1], "");
+        const end = join(["  " for k in 0..level], "");
+        return match v {
+            Value.array(items) => if len(items) == 0 { "[]" }
+                else { "[\n" + join([pad + indented_sorted_ascii(x, level + 1) for x in items], ",\n") + "\n" + end + "]" },
+            Value.object(keys, fields) => if len(keys) == 0 { "{}" }
+                else { "{\n" + join([pad + ascii_quoted(k) + ": " + (match get(fields, k) { some(x) => indented_sorted_ascii(x, level + 1), none => "null" }) for k in sorted_texts(keys)], ",\n") + "\n" + end + "}" },
+            _ => canonical(v),
+        };
+    }
+
+    /// An object with one field set (added after the others when it is new).
+    export fn with_field(v: Value, name: Text, x: Value) -> Value = match v {
+        Value.object(keys, fields) => Value.object(keys: if has(fields, name) { keys } else { keys + [name] }, fields: put(fields, name, x)),
+        _ => object_of([name], [x]),
+    };
+
+    /// An object of the fields given, in their order.
+    export fn object_of(names: Array<Text>, items: Array<Value>) -> Value {
+        var fields: Map<Text, Value> = [:];
+        for k in 0..len(names) { fields = put(fields, names[k], items[k]); }
+        return Value.object(keys: names, fields: fields);
+    }
+
+    /// An object with no fields.
+    export fn empty_object() -> Value {
+        const fields: Map<Text, Value> = [:];
+        return Value.object(keys: [], fields: fields);
+    }
+
+    export fn texts(xs: Array<Text>) -> Value =Value.array(items: [Value.string(t: x) for x in xs]);
+
+    export fn text_or_null(t: Text) -> Value = if t == "" { Value.null_value } else { Value.string(t: t) };
+
+
+    /// Texts in code-point order, as Python sorts them.
+    export fn sorted_texts(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const at = len([y for y in out if !text_before(x, y)]);
+            out = [out[k] for k in 0..at] + [x] + [out[k] for k in at..len(out)];
+        }
+        return out;
+    }
+
+    /// Whether a comes before b in code-point order.
+    export fn text_before(a: Text, b: Text) -> Bool {
+        const diff = [k for k in 0..min(len(a), len(b)) if a[k] != b[k]];
+        return if len(diff) > 0 { code(a[diff[0]]) < code(b[diff[0]]) } else { len(a) < len(b) };
+    }
+}

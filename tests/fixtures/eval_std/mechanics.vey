@@ -1,0 +1,32 @@
+@mechanics
+module arm {
+    import std.mechanics as mech;
+    frame base;
+    export const servo = mech.motor(continuous: 0.4 [N*m], peak: 1.2 [N*m], max_speed: 300 rpm);
+    export const gear = mech.transmission(ratio: 50, efficiency: 0.8, sign: -1);
+    export const robot = mech.chain(base: base, joints: [
+        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 50 mm], lower: -90 deg, upper: 90 deg, mass: 0.3 kg, com: [60 mm, 0 mm, 0 mm], motor: servo, transmission: gear),
+        mech.revolute("elbow", axis: "y", offset: [120 mm ± 0.2 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg, mass: 0.2 kg, com: [50 mm, 0 mm, 0 mm], motor: servo),
+        mech.fixed("wrist", offset: [100 mm, 0 mm, 0 mm], mass: 0.05 kg)],
+        tool: [20 mm, 0 mm, 0 mm]);
+    export const reach = mech.max_reach(robot);
+    export const tip = mech.fk(robot, [30 deg ± 0.5 deg, -45 deg]);
+    export const torques = mech.gravity_torques(robot, [30 deg, -45 deg], payload: 0.1 kg);
+    export const check = mech.torque_check(robot, [0 deg, 0 deg], payload: 0.1 kg);
+    export const peak_check = mech.torque_check(robot, [0 deg, 0 deg], duty: "peak", method: "rss");
+    export const q = mech.ik(robot, tip);
+    export const found = mech.ik_found(robot, point(x: 150 mm, y: 80 mm, z: 20 mm, frame: base));
+    export const far = mech.try_ik(robot, point(x: 900 mm, y: 0 mm, z: 0 mm, frame: base));
+    export const near = mech.try_ik(robot, point(x: 200 mm, y: 0 mm, z: 30 mm, frame: base), seed: [10 deg, 10 deg]);
+    export const axis = mech.tool_axis(robot, [30 deg, -45 deg]);
+    export const aimed = mech.aim(robot, point(x: 300 mm, y: 300 mm, z: 0 mm, frame: base));
+    export const peak = servo.peak;
+    export const lift = mech.chain(base: base, joints: [
+        mech.revolute("turn", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 0.1 kg),
+        mech.prismatic("slide", axis: "z", offset: [50 mm, 0 mm, 0 mm], lower: 0 mm, upper: 100 mm, mass: 0.2 kg)],
+        tool: [0 mm, 0 mm, 10 mm]);
+    export const lq = mech.q(lift, turn: 20 deg, slide: 30 mm);
+    export const slide_at = lq.slide;
+    export const ltip = mech.fk(lift, lq);
+    export const lt = mech.gravity_torques(lift, lq);
+}

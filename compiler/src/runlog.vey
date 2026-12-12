@@ -1,0 +1,94 @@
+/// Run logs (`veyra.run-log/1`, spec 9.10) that `veyra build` writes, worked out by the evaluator in Veyra (roadmap
+/// item 178i) as src/veyra/runlog.py writes them: JSON Lines, the header first (its keys sorted), then one record per
+/// value, {"s": stream, "seq": n, "t": seconds, "v": value}.
+module runlog {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.deploy as deploy;
+    import self.sha256 as sha;
+
+    fn hid(v: val.Value, name: Text) -> val.Value = val.member_of(v, "@" + name);
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn s(t: Text) -> Text = deploy.json_str(t);
+
+    fn texts(xs: Array<Text>) -> Text = "[" + join([s(x) for x in xs], ", ") + "]";
+
+    /// A header's object: its keys sorted, as json.dumps(sort_keys=True) writes them.
+    fn obj(ps: Array<deploy.Pair>) -> Text = deploy.obj(ps);
+
+    fn pair(k: Text, json: Text) -> deploy.Pair = deploy.Pair(key: k, json: json);
+
+    fn entry(stream: Text, seq: Int, t: Scalar, v: Text) -> Text =
+        "{\"s\": " + s(stream) + ", \"seq\": " + text(seq) + ", \"t\": " + deploy.jf(t) + ", \"v\": " + v + "}";
+
+    /// A teleop rehearsal (tp.rehearse) as a run log: the retargeted targets sent, each joint its own stream, and
+    /// whether each was projected onto the limits.
+    export fn teleop(run: val.Value) -> Text {
+        const m = hid(run, "map");
+        const gl = val.member_of(m, "glove");
+        const robot = mech.robot_of(val.member_of(m, "robot"));
+        const joints = [j.name for j in mech.movable(robot)];
+        const rev = slice(sha.hex(deploy.robot_key(robot)), 0, 12);
+        const chans = [t_of(c, "name") for c in val.items_of(val.member_of(gl, "channels"))];
+        const streams = [obj([pair("name", s("target_" + n)), pair("kind", s("commanded")), pair("unit", s("rad")), pair("clock", s("teleop"))]) for n in joints]
+            + [obj([pair("name", s("projected")), pair("kind", s("commanded")), pair("unit", s("1")), pair("clock", s("teleop"))])];
+        const header = obj([pair("run_id", s("teleop-" + rev)), pair("clocks", texts(["teleop"])), pair("streams", "[" + join(streams, ", ") + "]"),
+                            pair("revisions", obj([pair("model", s(rev)), pair("controller", s("teleop retarget (" + t_of(m, "policy") + ")")),
+                                                   pair("device", s(t_of(gl, "name"))), pair("calibration", s(t_of(gl, "calibration")))])),
+                            pair("assumptions", texts(["glove channels: " + join(chans, ", "), "rehearsal in simulation: no device was used"])),
+                            pair("schema", s("veyra.run-log/1"))]);
+        const times = [val.q_of(x).n for x in val.items_of(hid(run, "times"))];
+        const statuses = [val.text_value(x) for x in val.items_of(hid(run, "statuses"))];
+        const targets = [[val.q_of(x).n for x in val.items_of(q)] for q in val.items_of(hid(run, "targets"))];
+        const kept = [k for k in 0..len(times) if len(targets[k]) > 0];
+        var lines = [header];
+        for i in 0..len(kept) {
+            const k = kept[i];
+            lines = lines + [entry("target_" + joints[j], i, times[k], deploy.jf(targets[k][j])) for j in 0..len(joints) if j < len(targets[k])]
+                + [entry("projected", i, times[k], if statuses[k] == "projected" { "1" } else { "0" })];
+        }
+        return join(lines, "\n") + "\n";
+    }
+
+    fn trace_of(run: val.Value) -> Array<Array<Scalar>> = [[val.q_of(x).n for x in val.items_of(row)] for row in val.items_of(hid(run, "trace"))];
+
+    fn names_of(run: val.Value) -> Array<Text> = match first(val.items_of(hid(run, "robot"))) {
+        some(r) => [j.name for j in mech.movable(mech.robot_of(r))],
+        none => [],
+    };
+
+    /// A simulated run's trace (sim.run) as CSV: comment lines saying how it was simulated, then a row every 10 ms.
+    export fn sim_csv(run: val.Value) -> Text {
+        const names = names_of(run);
+        const head = ["t_s"] + ["q_" + n + "_rad" for n in names] + ["tool_x_m", "tool_y_m", "tool_z_m"] + ["effort_" + n + "_Nm" for n in names];
+        const lines = ["# veyra simulation trace; engine: " + t_of(run, "engine") + "; recorded every 10 ms"]
+            + ["# assumption: " + val.text_value(a) for a in val.items_of(hid(run, "approx"))]
+            + ["# contact: " + t_of(run, "contact"), join(head, ",")]
+            + [join([val.g_sig(x, 9) for x in row], ",") for row in trace_of(run)];
+        return join(lines, "\n") + "\n";
+    }
+
+    /// A simulated run as a run log: each joint's angle and effort and the tool point, every 10 ms.
+    export fn sim(run: val.Value) -> Text {
+        const names = names_of(run);
+        const robots = val.items_of(hid(run, "robot"));
+        const rev = match first(robots) { some(r) => slice(sha.hex(deploy.robot_key(mech.robot_of(r))), 0, 12), none => "unknown" };
+        const streams = [obj([pair("name", s("q_" + n)), pair("kind", s("simulated")), pair("unit", s("rad")), pair("clock", s("sim"))]) for n in names]
+            + [obj([pair("name", s("tool_" + a)), pair("kind", s("simulated")), pair("unit", s("m")), pair("clock", s("sim")), pair("frame", s("base"))]) for a in ["x", "y", "z"]]
+            + [obj([pair("name", s("effort_" + n)), pair("kind", s("simulated")), pair("unit", s("N*m")), pair("clock", s("sim"))]) for n in names];
+        const stream_names = ["q_" + n for n in names] + ["tool_" + a for a in ["x", "y", "z"]] + ["effort_" + n for n in names];
+        const header = obj([pair("run_id", s("sim-" + rev)), pair("revisions", obj([pair("model", s(rev)), pair("controller", s("position servos (sim.run)")),
+                                                                                  pair("device", s(t_of(run, "engine"))), pair("calibration", s("none (simulation)"))])),
+                            pair("clocks", texts(["sim"])), pair("streams", "[" + join(streams, ", ") + "]"),
+                            pair("assumptions", texts([val.text_value(a) for a in val.items_of(hid(run, "approx"))])), pair("contact", s(t_of(run, "contact"))),
+                            pair("schema", s("veyra.run-log/1"))]);
+        const rows = trace_of(run);
+        var lines = [header];
+        for seq in 0..len(rows) {
+            lines = lines + [entry(stream_names[k], seq, rows[seq][0], deploy.jf(rows[seq][k + 1])) for k in 0..len(stream_names) if k + 1 < len(rows[seq])];
+        }
+        return join(lines, "\n") + "\n";
+    }
+}

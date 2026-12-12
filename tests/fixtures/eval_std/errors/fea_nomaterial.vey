@@ -1,0 +1,10 @@
+module bar {
+    export @cad module parts {
+        import std.cad as cad;
+        export const bar = cad.translate(cad.box(size: [60 mm, 10 mm, 10 mm]), x: 30 mm);
+    }
+    export @test module check {
+        import std.fea as fea;
+        export const s = fea.static(part: parts.bar, supports: ["-x"], loads: [fea.force(on: "+x", force: [0 N, 0 N, -50 N])], mesh: 6 mm);
+    }
+}

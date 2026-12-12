@@ -1,0 +1,44 @@
+/// ZIP archives (PKWARE APPNOTE 6.3) as Python's zipfile writes a stored one: each file uncompressed, dated
+/// 1980-01-01 00:00, made on system 0 with version 2.0, read and write for its owner, no extra fields and no
+/// comment. The same files in the same order give the same bytes.
+module zip {
+    import self.sha256 as sha;
+
+    const mask = 4294967295;
+
+    /// The CRC-32 table (polynomial 0xEDB88320, reflected).
+    fn crc_step(c: Int, k: Int) -> Int = if k == 0 { c } else { crc_step(if bit_and(c, 1) == 1 { bit_xor(shift_right(c, 1), 3988292384) } else { shift_right(c, 1) }, k - 1) };
+
+    const table = [crc_step(n, 8) for n in 0..256];
+
+    /// CRC-32 of bytes, as zlib.crc32 gives it.
+    export fn crc32(bytes: Array<Int>) -> Int {
+        var c = mask;
+        for b in bytes { c = bit_xor(table[bit_and(bit_xor(c, b), 255)], shift_right(c, 8)); }
+        return bit_xor(c, mask);
+    }
+
+    fn le16(x: Int) -> Array<Int> = [bit_and(x, 255), bit_and(shift_right(x, 8), 255)];
+
+    fn le32(x: Int) -> Array<Int> = [bit_and(x, 255), bit_and(shift_right(x, 8), 255), bit_and(shift_right(x, 16), 255), bit_and(shift_right(x, 24), 255)];
+
+    const dos_date = 33;  // 1980-01-01: day 1, month 1, year 0
+
+    /// The archive of files given by name and bytes, in that order.
+    export fn stored(names: Array<Text>, datas: Array<Array<Int>>) -> Array<Int> = stored_mode(names, datas, 384);
+
+    /// The same, each file's permissions `mode` (384 is 0o600, read and write for its owner; 420 is 0o644).
+    export fn stored_mode(names: Array<Text>, datas: Array<Array<Int>>, mode: Int) -> Array<Int> {
+        var out: Array<Int> = [];
+        var central: Array<Int> = [];
+        for k in 0..len(names) {
+            const name = sha.utf8(names[k]);
+            const data = datas[k];
+            const crc = crc32(data);
+            const common = le16(0) + le16(0) + le16(0) + le16(dos_date) + le32(crc) + le32(len(data)) + le32(len(data)) + le16(len(name)) + le16(0);
+            central = central + [80, 75, 1, 2] + le16(20) + le16(20) + common + le16(0) + le16(0) + le16(0) + le32(mode * 65536) + le32(len(out)) + name;
+            out = out + [80, 75, 3, 4] + le16(20) + common + name + data;
+        }
+        return out + central + [80, 75, 5, 6] + le16(0) + le16(0) + le16(len(names)) + le16(len(names)) + le32(len(central)) + le32(len(out)) + le16(0);
+    }
+}

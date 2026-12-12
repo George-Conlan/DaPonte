@@ -1,0 +1,683 @@
+/// std.arm worked out by the evaluator in Veyra (roadmap item 178k), as src/veyra/std_arm.py works it out:
+/// precision gearboxes (their ratings, stiffness, backlash and life), redundant arms (inverse kinematics that spends
+/// the spare joints on staying away from limits, and the self-motion that holds the tool still) and two arms
+/// sharing a workspace (links as capsules). Nominal numbers.
+module arm {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.kinematics as kin;
+    import self.dynamics as dyn;
+
+    const pi = 3.141592653589793;
+    const arcmin = 3.141592653589793 / (180.0 * 60.0);
+    const rpm = 2.0 * 3.141592653589793 / 60.0;
+    const hour = 3600.0;
+    const w_rot = 0.3;
+    const huge = 1.0e308 * 10.0;
+    const length_dim = units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+    const torque_dim = units.Dim(m: 2, kg: 1, s: -2, a: 0, k: 0, mol: 0, cd: 0);
+
+    fn r_atan2(y: Scalar, x: Scalar) -> Scalar = radians(atan2(y, x));
+
+    fn length(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: length_dim));
+
+    fn angle(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), kind: "angle"));
+
+    fn torque(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: torque_dim, kind: "torque"));
+
+    fn speed(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: units.Dim(m: 0, kg: 0, s: -1, a: 0, k: 0, mol: 0, cd: 0), kind: "angular_velocity"));
+
+    fn ns(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn deg(x: Scalar) -> Scalar = mech.degrees_of(x);
+
+    /// One operation of std.arm, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const robot = mech.robot_of(mech.arg(a, "robot"));
+        const q = ns(mech.arg(a, "q"));
+        const count = len(mech.movable(robot));
+        return if op == "harmonic" || op == "cycloidal" || op == "planetary" { gearbox(op, a) }
+            else if op == "clearance" { tree_clearance(a) }
+            else if op == "clearance_check" { clearance_check(a) }
+            else if op == "drive_check" { drive_check(a) }
+            else if op == "move_loads" { move_loads(robot, a) }
+            else if (op == "gearbox_check" || op == "deflection" || op == "self_motion") && len(q) != count {
+                mech.fail("ARM_INVALID", "q has " + text(len(q)) + " values; the robot has " + text(count) + " joints") }
+            else if op == "gearbox_check" { gearbox_check(robot, mech.qs_arg(a, "q"), a) }
+            else if op == "deflection" { deflection(robot, mech.qs_arg(a, "q"), a) }
+            else if op == "self_motion" { self_motion_out(robot, q, a) }
+            else if op == "ik" { ik(robot, a) }
+            else { mech.fail("NOT_EVALUATED", "arm." + op + " is not worked out by the evaluator in Veyra yet") };
+    }
+
+    // ---------------------------------------------------------------- gearboxes
+
+    fn gearbox(kind: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const eff0 = if kind == "harmonic" { 0.75 } else if kind == "cycloidal" { 0.85 } else { 0.95 };
+        const k_per = if kind == "harmonic" { 800.0 } else if kind == "cycloidal" { 3000.0 } else { 600.0 };
+        const back0 = if kind == "harmonic" { 0.0 } else if kind == "cycloidal" { 1.0 * arcmin } else { 10.0 * arcmin };
+        const peak_x = if kind == "harmonic" { 2.0 } else if kind == "cycloidal" { 2.5 } else { 1.8 };
+        const life_hours = if kind == "harmonic" { 7000.0 } else if kind == "cycloidal" { 6000.0 } else { 20000.0 };
+        const life_speed = if kind == "harmonic" { 2000.0 * rpm } else if kind == "cycloidal" { 15.0 * rpm } else { 3000.0 * rpm };
+        const ratio = mech.q_arg(a, "ratio", val.zero_q).n;
+        const rated = mech.q_arg(a, "rated", val.zero_q).n;
+        const eff = mech.q_arg(a, "efficiency", val.scalar(eff0)).n;
+        const peak = mech.q_arg(a, "peak", val.scalar(rated * peak_x)).n;
+        const stiff = mech.q_arg(a, "stiffness", val.scalar(k_per * rated)).n;
+        const back = mech.q_arg(a, "backlash", val.scalar(back0)).n;
+        const given = [k for k in ["efficiency", "stiffness", "backlash", "life"] if mech.given(a, k)];
+        const life = if mech.given(a, "life") { val.q_of(mech.arg(a, "life")).n } else { life_hours * hour };
+        const rated_speed = if mech.given(a, "rated_speed") { val.q_of(mech.arg(a, "rated_speed")).n } else if kind == "cycloidal" { life_speed * ratio } else { life_speed };
+        return if ratio <= 0.0 || rated <= 0.0 || peak < rated || !(eff > 0.0 && eff <= 1.0) || stiff <= 0.0 || back < 0.0 {
+                mech.fail("ARM_INVALID", "a gearbox needs ratio > 0, rated torque > 0, peak >= rated, 0 < efficiency <= 1, stiffness > 0 and backlash >= 0") }
+            else if (mech.given(a, "life") && life <= 0.0) || (mech.given(a, "rated_speed") && rated_speed <= 0.0) {
+                mech.fail("ARM_INVALID", "a gearbox's rated life and rated speed must be positive") }
+            else { mech.gave(val.Value.gear(g: val.Gear(ratio: ratio, efficiency: eff, back: [], sign: 1, kind: kind, rated: rated, peak: peak, stiffness: stiff,
+                                                         backlash: back, given: given, life: life, rated_speed: rated_speed))) };
+    }
+
+    fn gearbox_of(j: val.Joint) -> Array<val.Gear> = [g for g in j.gear if g.kind != ""];
+
+    fn gearbox_check(robot: val.Robot, q: Array<val.Q>, a: Map<Text, val.Value>) -> mech.Out {
+        const lim = mech.limits(robot, q);
+        const duty = mech.text_arg(a, "duty", "continuous");
+        const need = [t.n for t in mech.gravity_torques(robot, q, [val.q_of(mech.arg(a, "payload")) for k in 0..1 if mech.given(a, "payload")])];
+        const ms = mech.movable(robot);
+        var lines: Array<Text> = [];
+        var statuses: Array<Text> = [];
+        for k in 0..len(ms) {
+            const tau = need[k];
+            const gs = gearbox_of(ms[k]);
+            if len(gs) == 0 { lines = lines + ["- " + ms[k].name + ": no gearbox rating (needs " + mech.g4(abs(tau)) + " N·m)"]; }
+            else {
+                const g = gs[0];
+                const limit = if duty == "continuous" { g.rated } else { g.peak };
+                const fine = abs(tau) <= limit;
+                statuses = statuses + [if fine { "pass" } else { "fail" }];
+                const margin = if abs(tau) > 0.000000001 { val.g_sig(limit / abs(tau), 3) + "x" } else { "no load in this pose" };
+                lines = lines + [(if fine { "✓" } else { "✗" }) + " " + ms[k].name + ": " + mech.g4(abs(tau)) + " N·m at the output, " + g.kind + " rated " + mech.g4(limit)
+                                 + " N·m (" + duty + "): " + margin];
+            }
+        }
+        const overall = if any([s == "fail" for s in statuses]) { "fail" } else { "pass" };
+        return if lim.code != "" { lim }
+            else if len(statuses) == 0 { mech.gave(val.Value.verdict(status: "unknown", message: "no joint has a gearbox with a rating (arm.harmonic, arm.cycloidal, arm.planetary): unknown, not a pass")) }
+            else { mech.gave(val.Value.verdict(status: overall, message: join(["gearbox ratings (" + duty + " duty, static gravity, rigid links): " + overall] + ["  " + x for x in lines], "\n"))) };
+    }
+
+    fn deflection(robot: val.Robot, q: Array<val.Q>, a: Map<Text, val.Value>) -> mech.Out {
+        const lim = mech.limits(robot, q);
+        const need = [t.n for t in mech.gravity_torques(robot, q, [val.q_of(mech.arg(a, "payload")) for k in 0..1 if mech.given(a, "payload")])];
+        const j = jacobian(robot, [x.n for x in q], false);
+        const ms = mech.movable(robot);
+        const twist = [match first(gearbox_of(ms[k])) { some(g) => need[k] / g.stiffness, none => 0.0 } for k in 0..len(ms)];
+        const play = [match first(gearbox_of(ms[k])) { some(g) => g.backlash / 2.0, none => 0.0 } for k in 0..len(ms)];
+        const comp = [sum_of([j[r][i] * twist[i] for i in 0..len(twist)]) for r in 0..3];
+        const compliance = sqrt(sum_of([c * c for c in comp]));
+        const backlash = sum_of([sqrt(sum_of([j[r][i] ^ 2.0 for r in 0..3])) * play[i] for i in 0..len(play)]);
+        const covered = len([m for m in ms if len(gearbox_of(m)) > 0]);
+        const shown = "Deflection(tool moves " + val.g_sig(compliance * 1000.0, 3) + " mm from gearbox stiffness and up to " + val.g_sig(backlash * 1000.0, 3)
+            + " mm in backlash; " + text(covered) + " of " + text(len(ms)) + " joints have gearbox data; links rigid)";
+        return if lim.code != "" { lim }
+            else { mech.gave(val.thing("Deflection", shown, put(put(put(put(val.no_values, "compliance", length(compliance)), "backlash", length(backlash)),
+                                                             "total", length(compliance + backlash)), "report", val.Value.words(t: shown)))) };
+    }
+
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    // ---------------------------------------------------------------- small linear algebra
+
+    record Solution { x: Array<Scalar>; singular: Bool; }
+
+    fn solve(a: Array<Array<Scalar>>, b: Array<Scalar>) -> Solution {
+        const n = len(a);
+        var m = [a[r] + [b[r]] for r in 0..n];
+        var singular = false;
+        for c in 0..n {
+            if !singular {
+                var p = c;
+                for r in c + 1..n { if abs(m[r][c]) > abs(m[p][c]) { p = r; } }
+                if abs(m[p][c]) < 1.0e-300 { singular = true; }
+                else {
+                    const top = m[p];
+                    m = [if r == c { top } else if r == p { m[c] } else { m[r] } for r in 0..n];
+                    const pr = m[c];
+                    m = [if r == c { m[r] } else { minus_row(m[r], pr, m[r][c] / pr[c]) } for r in 0..n];
+                }
+            }
+        }
+        return Solution(x: if singular { [0.0 for r in 0..n] } else { [m[i][n] / m[i][i] for i in 0..n] }, singular: singular);
+    }
+
+    fn minus_row(row: Array<Scalar>, pivot: Array<Scalar>, f: Scalar) -> Array<Scalar> = [row[k] - f * pivot[k] for k in 0..len(row)];
+
+    fn det(a: Array<Array<Scalar>>) -> Scalar {
+        const n = len(a);
+        var m = a;
+        var d = 1.0;
+        var zero = false;
+        for c in 0..n {
+            if !zero {
+                var p = c;
+                for r in c + 1..n { if abs(m[r][c]) > abs(m[p][c]) { p = r; } }
+                if abs(m[p][c]) < 1.0e-300 { zero = true; }
+                else {
+                    if p != c {
+                        const top = m[p];
+                        m = [if r == c { top } else if r == p { m[c] } else { m[r] } for r in 0..n];
+                        d = -d;
+                    }
+                    d = d * m[c][c];
+                    const pr = m[c];
+                    m = [if r > c { minus_row(m[r], pr, m[r][c] / pr[c]) } else { m[r] } for r in 0..n];
+                }
+            }
+        }
+        return if zero { 0.0 } else { d };
+    }
+
+    /// The rotation vector (axis × angle) of a rotation matrix (row by row), accurate at small angles and near 180°.
+    fn rotvec(r: Array<Scalar>) -> Array<Scalar> {
+        const v = [r[7] - r[5], r[2] - r[6], r[3] - r[1]];
+        const s2 = sqrt(mech.sum3(v[0] * v[0], v[1] * v[1], v[2] * v[2]));
+        const ang = r_atan2(s2 / 2.0, (r[0] + r[4] + r[8] - 1.0) / 2.0);
+        const i = if r[4] > r[0] && r[4] >= r[8] { 1 } else if r[8] > r[0] && r[8] > r[4] { 2 } else { 0 };
+        const ai0 = sqrt(max(0.0, (r[4 * i] + 1.0) / 2.0));
+        const ai = if ai0 == 0.0 { 1.0 } else { ai0 };
+        const axis0 = [if k == i { ai0 } else { (r[3 * i + k] + r[3 * k + i]) / (4.0 * ai) } for k in 0..3];
+        const axis = if mech.sum3(axis0[0] * v[0], axis0[1] * v[1], axis0[2] * v[2]) < 0.0 { [-x for x in axis0] } else { axis0 };
+        const k = if s2 < 0.000000000000001 { 0.5 } else { ang / s2 };
+        return if ang < pi - 0.001 { [k * c for c in v] } else { [ang * x for x in axis] };
+    }
+
+    /// a b^T for two rotations written row by row.
+    fn times_t(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for i in 0..3 {
+            for j in 0..3 { out = out + [mech.sum3(a[3 * i] * b[3 * j], a[3 * i + 1] * b[3 * j + 1], a[3 * i + 2] * b[3 * j + 2])]; }
+        }
+        return out;
+    }
+
+    fn error(robot: val.Robot, q: Array<Scalar>, target: Array<Scalar>, orient: Array<Scalar>) -> Array<Scalar> {
+        const p = mech.pose(robot, q);
+        const e = [target[k] - p.tip[k] for k in 0..3];
+        const rt = if len(orient) > 0 { times_t(orient, p.r) } else { [] };
+        return if len(orient) > 0 { e + rotvec(rt) } else { e };
+    }
+
+    /// Columns d(task)/d(q_i), by central differences: position, then with `orient` the small rotation.
+    fn jacobian(robot: val.Robot, q: Array<Scalar>, orient: Bool) -> Array<Array<Scalar>> {
+        const h = 0.0000001;
+        var cols: Array<Array<Scalar>> = [];
+        for i in 0..len(q) {
+            const pp = mech.pose(robot, [if k == i { q[k] + h } else { q[k] } for k in 0..len(q)]);
+            const pm = mech.pose(robot, [if k == i { q[k] - h } else { q[k] } for k in 0..len(q)]);
+            const col = [(pp.tip[k] - pm.tip[k]) / (2.0 * h) for k in 0..3];
+            const d = times_t(pp.r, pm.r);
+            cols = cols + [if orient { col + [x / (2.0 * h) for x in rotvec(d)] } else { col }];
+        }
+        return [[cols[i][r] for i in 0..len(q)] for r in 0..len(cols[0])];
+    }
+
+    /// J^T (J J^T + lam² I)^-1 e.
+    fn pinv_apply(j: Array<Array<Scalar>>, e: Array<Scalar>, lam: Scalar) -> Array<Scalar> {
+        const m = len(j);
+        const n = len(j[0]);
+        const a = [[sum_of([j[r][k] * j[c][k] for k in 0..n]) + (if r == c { lam * lam } else { 0.0 }) for c in 0..m] for r in 0..m];
+        const y = solve(a, e).x;
+        return [sum_of([j[r][i] * y[r] for r in 0..m]) for i in 0..n];
+    }
+
+    /// (I - J+ J) v.
+    fn null_project(j: Array<Array<Scalar>>, v: Array<Scalar>) -> Array<Scalar> {
+        const jv = [sum_of([j[r][i] * v[i] for i in 0..len(v)]) for r in 0..len(j)];
+        const back = pinv_apply(j, jv, 0.000001);
+        return [v[k] - back[k] for k in 0..len(v)];
+    }
+
+    fn manipulability(j: Array<Array<Scalar>>) -> Scalar {
+        const m = len(j);
+        return sqrt(max(0.0, det([[sum_of([j[r][k] * j[c][k] for k in 0..len(j[0])]) for c in 0..m] for r in 0..m])));
+    }
+
+    // ---------------------------------------------------------------- redundant IK and self-motion
+
+    record Range { lo: Scalar; hi: Scalar; }
+
+    fn limits_of(robot: val.Robot) -> Array<Range> = [Range(lo: j.lower.n, hi: j.upper.n) for j in mech.movable(robot)];
+
+    fn werr(robot: val.Robot, q: Array<Scalar>, target: Array<Scalar>, orient: Array<Scalar>) -> Array<Scalar> {
+        const e = error(robot, q, target, orient);
+        return [e[k] for k in 0..3] + [w_rot * e[k] for k in 3..len(e)];
+    }
+
+    fn wjac(robot: val.Robot, q: Array<Scalar>, orient: Array<Scalar>) -> Array<Array<Scalar>> {
+        const j = jacobian(robot, q, len(orient) > 0);
+        return [j[r] for r in 0..3] + [[w_rot * x for x in j[r]] for r in 3..len(j)];
+    }
+
+    record Task { q: Array<Scalar>; err: Scalar; }
+
+    /// Levenberg-Marquardt on the weighted task error: a step is kept only when the error falls.
+    fn solve_task(robot: val.Robot, target: Array<Scalar>, orient: Array<Scalar>, q0: Array<Scalar>, lim: Array<Range>, iters: Int) -> Task {
+        var lam = 0.01;
+        var q = q0;
+        var e = werr(robot, q, target, orient);
+        var cost = sum_of([x * x for x in e]);
+        var going = true;
+        for it in 0..iters {
+            if going && cost < 1.0e-22 { going = false; }
+            if going {
+                const step0 = pinv_apply(wjac(robot, q, orient), e, lam);
+                var big = 0.0;
+                for x in step0 { big = max(big, abs(x)); }
+                const step = if big > 0.3 { [x * 0.3 / big for x in step0] } else { step0 };
+                const qn = [min(max(q[k] + step[k], lim[k].lo), lim[k].hi) for k in 0..len(q)];
+                const en = werr(robot, qn, target, orient);
+                const cn = sum_of([x * x for x in en]);
+                if cn < cost {
+                    q = qn;
+                    e = en;
+                    cost = cn;
+                    lam = max(lam / 3.0, 0.000000001);
+                } else {
+                    lam = lam * 4.0;
+                    if lam > 1000.0 { going = false; }
+                }
+            }
+        }
+        return Task(q: q, err: sqrt(cost));
+    }
+
+    fn margin(q: Array<Scalar>, lim: Array<Range>) -> Scalar {
+        var m = huge;
+        for k in 0..len(q) { m = min(m, min(q[k] - lim[k].lo, lim[k].hi - q[k])); }
+        return m;
+    }
+
+    /// Spend the spare joints on moving away from limits, while the answer holds and the nearest limit recedes.
+    fn centre(robot: val.Robot, target: Array<Scalar>, orient: Array<Scalar>, q0: Array<Scalar>, lim: Array<Range>) -> Array<Scalar> {
+        var q = q0;
+        var going = true;
+        for round in 0..60 {
+            if going {
+                const grad = [(lim[k].lo + lim[k].hi) / 2.0 - q[k] for k in 0..len(q)];
+                const d0 = null_project(wjac(robot, q, orient), grad);
+                var big = 0.0;
+                for x in d0 { big = max(big, abs(x)); }
+                const b = if big == 0.0 { 1.0 } else { big };
+                const d = [x * min(1.0, 0.1 / b) for x in d0];
+                const t = solve_task(robot, target, orient, [q[k] + d[k] for k in 0..len(q)], lim, 40);
+                if t.err > 0.000000001 || margin(t.q, lim) <= margin(q, lim) + 0.000000001 { going = false; }
+                else { q = t.q; }
+            }
+        }
+        return q;
+    }
+
+    fn ik(robot: val.Robot, a: Map<Text, val.Value>) -> mech.Out {
+        const target = match mech.arg(a, "target") { val.Value.vec(xyz) => [c.n for c in xyz], _ => [0.0, 0.0, 0.0] };
+        const orient = match mech.arg(a, "orientation") { val.Value.rot(m) => [c.n for c in m], _ => [] };
+        const seed = ns(mech.arg(a, "seed"));
+        const lim = limits_of(robot);
+        const task = if len(orient) > 0 { 6 } else { 3 };
+        const n = len(lim);
+        const seeds = (if mech.given(a, "seed") { [seed] } else { [] }) + [[r.lo + f * (r.hi - r.lo) for r in lim] for f in [0.5, 0.35, 0.65, 0.2, 0.8]]
+            + [[(lim[i].lo + lim[i].hi) / 2.0 + (if (i + k) % 2 == 1 { 0.3 } else { -0.3 }) * (lim[i].hi - lim[i].lo) / 2.0 for i in 0..n] for k in 0..6];
+        var best_q: Array<Scalar> = [];
+        var best_ok = false;
+        var best_rank = 0;
+        var best_score = 0.0;
+        var done_ = false;
+        if !(mech.given(a, "seed") && len(seed) != n) {
+            for s0 in seeds {
+                if !done_ {
+                    const s = [min(max(s0[k], lim[k].lo), lim[k].hi) for k in 0..n];
+                    const t = solve_task(robot, target, orient, s, lim, 300);
+                    const ok = t.err < 0.00000001;
+                    const q = if ok && n > task { centre(robot, target, orient, t.q, lim) } else { t.q };
+                    const rank = if ok { 0 } else { 1 };
+                    const score = if ok { -margin(q, lim) } else { t.err };
+                    if len(best_q) == 0 || rank < best_rank || (rank == best_rank && score < best_score - 0.000000001) {
+                        best_q = q;
+                        best_ok = ok;
+                        best_rank = rank;
+                        best_score = score;
+                    }
+                    if ok && mech.given(a, "seed") { done_ = true; }
+                }
+            }
+        }
+        const e = if len(best_q) > 0 { error(robot, best_q, target, orient) } else { [0.0, 0.0, 0.0] };
+        const err_p = sqrt(mech.sum3(e[0] * e[0], e[1] * e[1], e[2] * e[2]));
+        const manip = if len(best_q) > 0 { manipulability(jacobian(robot, best_q, len(orient) > 0)) } else { 0.0 };
+        const marg = margin(best_q, lim);
+        const state = if best_ok { "reached" } else { "not reached (" + val.g_sig(err_p * 1000.0, 3) + " mm away)" };
+        const shown = "ArmIk([" + join([mech.g4(deg(v)) for v in best_q], ", ") + "] deg, " + state + "; nearest limit " + val.g_sig(deg(marg), 3) + " deg away, manipulability "
+            + val.g_sig(manip, 3) + ")";
+        return if mech.given(a, "seed") && len(seed) != n { mech.fail("ARM_INVALID", "seed has " + text(len(seed)) + " values; the robot has " + text(n) + " joints") }
+            else { mech.gave(val.thing("ArmIk", shown, put(put(put(put(put(put(val.no_values, "q", val.Value.seq(items: [angle(v) for v in best_q])), "reached", val.Value.flag(b: best_ok)),
+                "limit_margin", angle(marg)), "manipulability", val.number(val.scalar(manip))), "error", length(err_p)), "report", val.Value.words(t: shown)))) };
+    }
+
+    fn self_motion_out(robot: val.Robot, q: Array<Scalar>, a: Map<Text, val.Value>) -> mech.Out {
+        const step = mech.q_arg(a, "step", val.scalar(1.0 * pi / 180.0)).n;
+        const steps_max = if mech.given(a, "max_steps") { val.q_of(mech.arg(a, "max_steps")).i } else { 400 };
+        const j = jacobian(robot, q, true);
+        const names = [x.name for x in mech.movable(robot)];
+        return if len(q) <= len(j) { mech.fail("ARM_NOT_REDUNDANT", text(len(q)) + " joints for a " + text(len(j)) + "-coordinate task: there is no self-motion" + mech.help_mark + "a redundant arm has more joints than its task (seven for position and orientation)") }
+            else { swung(names, self_motion(robot, q, step, steps_max)) };
+    }
+
+    record Swing { swing: Array<Scalar>; drift: Scalar; steps: Int; }
+
+    fn swung(names: Array<Text>, s: Swing) -> mech.Out {
+        const shown = "SelfMotion(with the tool held still, the joints swing through [" + join([names[k] + " " + val.g_sig(deg(s.swing[k]), 3) for k in 0..len(names)], ", ")
+            + "] deg over " + text(s.steps) + " steps; the tool drifted at most " + val.g_sig(s.drift * 1000000.0, 3) + " µm)";
+        return mech.gave(val.thing("SelfMotion", shown, put(put(put(put(val.no_values, "swing", val.Value.seq(items: [angle(x) for x in s.swing])), "drift", length(s.drift)),
+                                                         "steps", val.number(val.int_q(s.steps))), "report", val.Value.words(t: shown))));
+    }
+
+    /// Walk the null space both ways from q0, holding the tool: each joint's swing and the tool's worst drift.
+    fn self_motion(robot: val.Robot, q0: Array<Scalar>, step: Scalar, max_steps: Int) -> Swing {
+        const lim = limits_of(robot);
+        const p0 = mech.pose(robot, q0);
+        const j0 = jacobian(robot, q0, true);
+        const n = len(q0);
+        var best: Array<Scalar> = [];
+        var best_size = -1.0;
+        for i in 0..n {
+            const v = null_project(j0, [if k == i { 1.0 } else { 0.0 } for k in 0..n]);
+            const size = sum_of([x * x for x in v]);
+            if size > best_size {
+                best = v;
+                best_size = size;
+            }
+        }
+        var lo = q0;
+        var hi = q0;
+        var drift = 0.0;
+        var steps = 0;
+        const free = [Range(lo: -1000000000.0, hi: 1000000000.0) for k in 0..n];
+        for sign in [1.0, -1.0] {
+            var q = q0;
+            var d = [sign * x for x in best];
+            var going = true;
+            for it in 0..max_steps {
+                if going {
+                    const dn = null_project(jacobian(robot, q, true), d);
+                    const norm = sqrt(sum_of([x * x for x in dn]));
+                    if norm < 0.000000001 { going = false; }
+                    else {
+                        d = [x / norm for x in dn];
+                        const nq0 = [q[k] + step * d[k] for k in 0..n];
+                        if any([nq0[k] < lim[k].lo || nq0[k] > lim[k].hi for k in 0..n]) { going = false; }
+                        else {
+                            const nq = solve_task(robot, p0.tip, p0.r, nq0, free, 50).q;
+                            if any([nq[k] < lim[k].lo || nq[k] > lim[k].hi for k in 0..n]) { going = false; }
+                            else {
+                                q = nq;
+                                steps = steps + 1;
+                                const e = error(robot, q, p0.tip, p0.r);
+                                drift = max(drift, sqrt(mech.sum3(e[0] * e[0], e[1] * e[1], e[2] * e[2])));
+                                lo = [min(lo[k], q[k]) for k in 0..n];
+                                hi = [max(hi[k], q[k]) for k in 0..n];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Swing(swing: [tidy(hi[k] - lo[k]) for k in 0..n], drift: if drift < 0.000000000001 { 0.0 } else { drift }, steps: steps);
+    }
+
+    // ---------------------------------------------------------------- a move's loads, gearbox life, motor duty
+
+    fn move_loads(robot: val.Robot, a: Map<Text, val.Value>) -> mech.Out {
+        const poses = [ns(p) for p in val.items_of(mech.arg(a, "poses"))];
+        const total = mech.q_arg(a, "time", val.zero_q).n;
+        const payload = mech.q_arg(a, "payload", val.zero_q).n;
+        const rate = mech.q_arg(a, "rate", val.scalar(500.0)).n;
+        const count = len(mech.movable(robot));
+        const bad_size = [p for p in poses if len(p) != count];
+        const bad_limit = [x for x in [mech.limits(robot, [val.scalar(v) for v in p]) for p in poses] if x.code != ""];
+        return if len(poses) < 2 || total <= 0.0 { mech.fail("ARM_INVALID", "a move needs at least two poses and a positive time") }
+            else if len(bad_size) > 0 { mech.fail("ARM_INVALID", "a pose has " + text(len(bad_size[0])) + " values; the robot has " + text(count) + " joints") }
+            else if len(bad_limit) > 0 { bad_limit[0] }
+            else { mech.gave(loads(robot, poses, total, payload, rate)) };
+    }
+
+    fn loads(robot: val.Robot, poses: Array<Array<Scalar>>, total: Scalar, payload: Scalar, rate: Scalar) -> val.Value {
+        const legs = len(poses) - 1;
+        const big_t = total / (0.0 + legs);
+        const n = max(20, ceil(big_t * rate));
+        const nj = len(mech.movable(robot));
+        var dts: Array<Scalar> = [];
+        var tqs: Array<Array<Scalar>> = [];
+        var vs: Array<Array<Scalar>> = [];
+        for k in 0..legs {
+            const a = poses[k];
+            const b = poses[k + 1];
+            for i in 0..n {
+                const t = ((0.0 + i) + 0.5) / (0.0 + n);
+                const s = 10.0 * t ^ 3.0 - 15.0 * t ^ 4.0 + 6.0 * t ^ 5.0;
+                const ds = 30.0 * t ^ 2.0 - 60.0 * t ^ 3.0 + 30.0 * t ^ 4.0;
+                const dds = 60.0 * t - 180.0 * t ^ 2.0 + 120.0 * t ^ 3.0;
+                const q = [a[j] + (b[j] - a[j]) * s for j in 0..nj];
+                const qd = [(b[j] - a[j]) * ds / big_t for j in 0..nj];
+                const qdd = [(b[j] - a[j]) * dds / big_t ^ 2.0 for j in 0..nj];
+                dts = dts + [big_t / (0.0 + n)];
+                tqs = tqs + [dyn.rnea(robot, q, qd, qdd, payload, true)];
+                vs = vs + [qd];
+            }
+        }
+        const t_all = sum_of(dts);
+        const nr = len(dts);
+        const peak = [tidy(top([abs(tqs[r][i]) for r in 0..nr])) for i in 0..nj];
+        const rms = [tidy(sqrt(sum_of([dts[r] * tqs[r][i] ^ 2.0 for r in 0..nr]) / t_all)) for i in 0..nj];
+        const max_speed = [top([abs(vs[r][i]) for r in 0..nr]) for i in 0..nj];
+        const mean_speed = [sum_of([dts[r] * abs(vs[r][i]) for r in 0..nr]) / t_all for i in 0..nj];
+        const cube = [tidy(cube_mean(dts, [tqs[r][i] for r in 0..nr], [vs[r][i] for r in 0..nr])) for i in 0..nj];
+        const names = [j.name for j in mech.movable(robot)];
+        const shown = "MoveLoads(over " + val.g_text(total) + " s, peak/RMS torque at each joint's output in N·m: "
+            + join([names[i] + " " + val.g_sig(peak[i], 3) + "/" + val.g_sig(rms[i], 3) for i in 0..nj], ", ") + "; rigid links, the arm's own inertia and the payload, no friction)";
+        return val.thing("MoveLoads", shown, put(put(put(put(put(put(put(val.no_values, "peak", val.Value.seq(items: [torque(x) for x in peak])),
+            "rms", val.Value.seq(items: [torque(x) for x in rms])), "cube_mean", val.Value.seq(items: [torque(x) for x in cube])),
+            "max_speed", val.Value.seq(items: [speed(x) for x in max_speed])), "report", val.Value.words(t: shown)),
+            "robot", val.Value.robot(r: robot)), "mean_speed", val.Value.seq(items: [val.number(val.scalar(x)) for x in mean_speed])));
+    }
+
+    fn tidy(x: Scalar) -> Scalar = if x < 0.000000001 { 0.0 } else { x };
+
+    fn top(xs: Array<Scalar>) -> Scalar {
+        var m = 0.0;
+        for k in 0..len(xs) { m = if k == 0 { xs[k] } else { max(m, xs[k]) }; }
+        return m;
+    }
+
+    /// The cube-mean torque, weighted by revolutions: what wears a gearbox.
+    fn cube_mean(dts: Array<Scalar>, tq: Array<Scalar>, v: Array<Scalar>) -> Scalar {
+        const w = sum_of([dts[r] * abs(v[r]) for r in 0..len(dts)]);
+        return if w > 0.0 { (sum_of([dts[r] * abs(v[r]) * abs(tq[r]) ^ 3.0 for r in 0..len(dts)]) / w) ^ (1.0 / 3.0) } else { 0.0 };
+    }
+
+    fn hours_text(x: Scalar) -> Text {
+        const s = val.fixed_text(x, 0);
+        var out = "";
+        for j in 0..len(s) { out = out + s[j] + (if (len(s) - 1 - j) % 3 == 0 && j < len(s) - 1 && s[j] != "-" { "," } else { "" }); }
+        return out;
+    }
+
+    fn drive_check(a: Map<Text, val.Value>) -> mech.Out {
+        const l = mech.arg(a, "loads");
+        const hours = mech.q_arg(a, "hours", val.zero_q).n;
+        const robot = mech.robot_of(val.member_of(l, "robot"));
+        const ms = mech.movable(robot);
+        const peak = ns(val.member_of(l, "peak"));
+        const rms = ns(val.member_of(l, "rms"));
+        const cube = ns(val.member_of(l, "cube_mean"));
+        const vmax = ns(val.member_of(l, "max_speed"));
+        const vmean = ns(val.member_of(l, "mean_speed"));
+        var lines: Array<Text> = [];
+        var statuses: Array<Text> = [];
+        for k in 0..len(ms) {
+            const j = ms[k];
+            const name = j.name;
+            const pk = peak[k];
+            for g in gearbox_of(j) {
+                const ok_peak = pk <= g.peak;
+                statuses = statuses + [if ok_peak { "pass" } else { "fail" }];
+                lines = lines + [if ok_peak { "✓ " + name + ": peak " + mech.g4(pk) + " N·m within the " + g.kind + "'s " + mech.g4(g.peak) + " N·m" }
+                                 else { "✗ " + name + ": peak " + mech.g4(pk) + " N·m over the " + g.kind + "'s " + mech.g4(g.peak) + " N·m peak rating" }];
+                const input_speed = vmean[k] * g.ratio;
+                const endless = cube[k] <= 0.000000001 || input_speed <= 0.0;
+                const life = if endless { huge } else { g.life * (g.rated / cube[k]) ^ 3.0 * (g.rated_speed / input_speed) };
+                const ok = life >= hours;
+                const shown = if endless { "unlimited (no load or no motion)" } else if life > 1000000.0 * hour { "over 1,000,000 h" } else { hours_text(life / hour) + " h" };
+                statuses = statuses + [if ok { "pass" } else { "fail" }];
+                lines = lines + [(if ok { "✓ " } else { "✗ " }) + name + ": " + g.kind + " life " + shown + " at " + val.g_sig(cube[k], 3) + " N·m cube-mean and "
+                                 + mech.g4(input_speed / rpm) + " rpm mean input (" + (if ok { "at least" } else { "below" }) + " " + hours_text(hours / hour) + " h)"];
+            }
+            const ratio = match first(j.gear) { some(g) => g.ratio, none => 1.0 };
+            const eff = match first(j.gear) { some(g) => g.efficiency, none => 1.0 };
+            if len(j.motor) == 0 {
+                if pk > 0.000000001 {
+                    statuses = statuses + ["unknown"];
+                    lines = lines + ["? " + name + ": no motor model (needs " + mech.g4(pk) + " N·m at the joint)"];
+                }
+            } else {
+                const m = j.motor[0];
+                const m_rms = rms[k] / (ratio * eff);
+                const m_pk = pk / (ratio * eff);
+                const ok1 = m_rms <= m.continuous.n;
+                statuses = statuses + [if ok1 { "pass" } else { "fail" }];
+                lines = lines + [(if ok1 { "✓ " } else { "✗ " }) + name + ": motor RMS " + val.g_sig(m_rms, 3) + " N·m against " + val.g_sig(m.continuous.n, 3) + " N·m continuous"];
+                for p in m.peak {
+                    const ok2 = m_pk <= p.n;
+                    statuses = statuses + [if ok2 { "pass" } else { "fail" }];
+                    lines = lines + [(if ok2 { "✓ " } else { "✗ " }) + name + ": motor peak " + val.g_sig(m_pk, 3) + " N·m against " + val.g_sig(p.n, 3) + " N·m"];
+                }
+                for top_speed in m.max_speed {
+                    const sp = vmax[k] * ratio;
+                    const ok3 = sp <= top_speed.n;
+                    statuses = statuses + [if ok3 { "pass" } else { "fail" }];
+                    lines = lines + [(if ok3 { "✓ " } else { "✗ " }) + name + ": motor speed " + mech.g4(sp / rpm) + " rpm against " + mech.g4(top_speed.n / rpm) + " rpm"];
+                }
+            }
+        }
+        const overall = if any([s == "fail" for s in statuses]) { "fail" } else if any([s == "unknown" for s in statuses]) { "unknown" } else { "pass" };
+        const head = "drives over the move, repeated for " + hours_text(hours / hour) + " h: " + overall
+            + " (rigid links, no friction; motor heating judged by RMS torque; gearbox life by the catalogue cube-mean rule)";
+        return if hours <= 0.0 { mech.fail("ARM_INVALID", "hours must be positive") }
+            else if len(statuses) == 0 { mech.gave(val.Value.verdict(status: "unknown", message: "no joint has a gearbox or motor model: unknown, not a pass")) }
+            else { mech.gave(val.Value.verdict(status: overall, message: join([head] + ["  " + x for x in lines], "\n"))) };
+    }
+
+    // ---------------------------------------------------------------- two arms: capsule clearance
+
+    fn seg_dist(p1: Array<Scalar>, q1: Array<Scalar>, p2: Array<Scalar>, q2: Array<Scalar>) -> Scalar {
+        const d1 = mech.minus3(q1, p1);
+        const d2 = mech.minus3(q2, p2);
+        const r = mech.minus3(p1, p2);
+        const a = mech.sum3(d1[0] * d1[0], d1[1] * d1[1], d1[2] * d1[2]);
+        const e = mech.sum3(d2[0] * d2[0], d2[1] * d2[1], d2[2] * d2[2]);
+        const f = mech.sum3(d2[0] * r[0], d2[1] * r[1], d2[2] * r[2]);
+        const c = mech.sum3(d1[0] * r[0], d1[1] * r[1], d1[2] * r[2]);
+        const b = mech.sum3(d1[0] * d2[0], d1[1] * d2[1], d1[2] * d2[2]);
+        const den = a * e - b * b;
+        const s0 = if den > 0.000000000000000001 { min(max((b * f - c * e) / den, 0.0), 1.0) } else { 0.0 };
+        const t0 = if e > 0.0 { (b * s0 + f) / e } else { 0.0 };
+        const s = if a < 0.000000000000000001 { 0.0 } else if e < 0.000000000000000001 { min(max(-c / a, 0.0), 1.0) } else if t0 < 0.0 { min(max(-c / a, 0.0), 1.0) }
+            else if t0 > 1.0 { min(max((b - c) / a, 0.0), 1.0) } else { s0 };
+        const t = if a < 0.000000000000000001 { if e > 0.0 { min(max(f / e, 0.0), 1.0) } else { 0.0 } } else if e < 0.000000000000000001 { 0.0 } else if t0 < 0.0 { 0.0 }
+            else if t0 > 1.0 { 1.0 } else { t0 };
+        return if a < 0.000000000000000001 && e < 0.000000000000000001 { mech.distance_n(p1, p2) }
+            else { mech.distance_n([p1[k] + s * d1[k] for k in 0..3], [p2[k] + t * d2[k] for k in 0..3]) };
+    }
+
+    record Capsule { a: Array<Scalar>; b: Array<Scalar>; radius: Scalar; }
+
+    fn capsules(t: val.Tree, q: Array<Scalar>, branch: Text) -> Array<Capsule> {
+        const p = kin.place_of(kin.frames(t, q), branch);
+        const pts = [p.mount_origin] + [s.origin for s in p.steps] + [p.tip];
+        const radii = [s.joint.radius for s in p.steps] + [if len(p.steps) > 0 { p.steps[len(p.steps) - 1].joint.radius } else { 0.0 }];
+        return [Capsule(a: pts[k], b: pts[k + 1], radius: radii[k]) for k in 0..len(pts) - 1 if mech.distance_n(pts[k], pts[k + 1]) > 0.000000000001];
+    }
+
+    record Gap { d: Scalar; where: Text; code: Text; message: Text; }
+
+    fn clearance(t: val.Tree, q: Array<Scalar>, a: Text, b: Text) -> Gap {
+        const names = [x.name for x in t.branches];
+        const missing = [n for n in [a, b] if !any([x == n for x in names])];
+        var best = huge;
+        var where = "";
+        if a != b && len(missing) == 0 {
+            const ca = capsules(t, q, a);
+            const cb = capsules(t, q, b);
+            for i in 0..len(ca) {
+                for k in 0..len(cb) {
+                    const d = seg_dist(ca[i].a, ca[i].b, cb[k].a, cb[k].b) - ca[i].radius - cb[k].radius;
+                    if d < best {
+                        best = d;
+                        where = a + " link " + text(i + 1) + " and " + b + " link " + text(k + 1);
+                    }
+                }
+            }
+        }
+        return if a == b { Gap(d: 0.0, where: "", code: "ARM_INVALID", message: "a and b must be two different branches") }
+            else if len(missing) > 0 { Gap(d: 0.0, where: "", code: "ARM_INVALID", message: "no branch '" + missing[0] + "'" + mech.help_mark + "branches: " + join(names, ", ")) }
+            else { Gap(d: best, where: where, code: "", message: "") };
+    }
+
+    fn tree_of(v: val.Value) -> val.Tree = match v { val.Value.tree(t) => t, _ => val.Tree(base: "", base_name: "", branches: [], body_mass: 0.0, body_com: [0.0, 0.0, 0.0], body_inertia: [], foot: []) };
+
+    fn tree_clearance(a: Map<Text, val.Value>) -> mech.Out {
+        const g = clearance(tree_of(mech.arg(a, "robot")), ns(mech.arg(a, "q")), mech.text_arg(a, "a", ""), mech.text_arg(a, "b", ""));
+        return if g.code != "" { mech.fail(g.code, g.message) } else { mech.gave(length(g.d)) };
+    }
+
+    fn clearance_check(a: Map<Text, val.Value>) -> mech.Out {
+        const t = tree_of(mech.arg(a, "robot"));
+        const qs = [ns(p) for p in val.items_of(mech.arg(a, "poses"))];
+        const an = mech.text_arg(a, "a", "");
+        const bn = mech.text_arg(a, "b", "");
+        const one_deg = 1.0 * pi / 180.0;
+        var worst = huge;
+        var where = "";
+        var at = [0, 0, 0];
+        var checked = 0;
+        var problem = mech.gave(val.Value.empty);
+        for k in 0..len(qs) {
+            var big = 0.0;
+            if k + 1 < len(qs) { for i in 0..len(qs[k]) { big = max(big, abs(qs[k][i] - qs[k + 1][i])); } }
+            const n = if k + 1 < len(qs) { max(1, ceil(big / one_deg)) } else { 1 };
+            const seg = if k + 1 < len(qs) { [[qs[k][j] + (qs[k + 1][j] - qs[k][j]) * (0.0 + i) / (0.0 + n) for j in 0..len(qs[k])] for i in 0..n] } else { [qs[k]] };
+            for i in 0..len(seg) {
+                if problem.code == "" {
+                    const g = clearance(t, seg[i], an, bn);
+                    checked = checked + 1;
+                    if g.code != "" { problem = mech.fail(g.code, g.message); }
+                    else if g.d < worst {
+                        worst = g.d;
+                        where = g.where;
+                        at = [k, i, len(seg)];
+                    }
+                }
+            }
+        }
+        const need = mech.q_arg(a, "min", val.zero_q).n;
+        const ok = worst >= need;
+        const place = if at[1] == 0 { "pose " + text(at[0] + 1) + " of " + text(len(qs)) } else { text(at[1]) + "/" + text(at[2]) + " of the way from pose " + text(at[0] + 1) + " to " + text(at[0] + 2) };
+        return if len(qs) == 0 { mech.fail("ARM_INVALID", "poses is a list of joint vectors, at least one") }
+            else if problem.code != "" { problem }
+            else { mech.gave(val.Value.verdict(status: if ok { "pass" } else { "fail" }, message: "closest approach " + mech.g4(worst * 1000.0) + " mm (" + where + ", " + place + "); "
+                + (if ok { "at least" } else { "below" }) + " " + mech.g4(need * 1000.0) + " mm (links as capsules; " + text(checked)
+                + " configurations: the poses, and straight joint-space moves between them every 1 deg or less)")) };
+    }
+}

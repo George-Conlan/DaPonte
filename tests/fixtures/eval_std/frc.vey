@@ -1,0 +1,18 @@
+@mechanics module f {
+    import std.frc as frc;
+    const kraken = frc.motor("kraken_x60");
+    export const neo = frc.motor("neo");
+    export const arm = frc.arm(kraken, count: 2, ratio: 100, mass: 6 kg, com: 0.45 m, current_limit: 40 A);
+    export const arm2 = frc.arm(frc.motor("falcon_500"), ratio: 60, efficiency: 0.9, mass: 3 kg, com: 0.3 m, inertia: 0.5 [kg*m^2], name: "wrist");
+    export const lift = frc.elevator(frc.motor("neo"), count: 2, ratio: 12, drum: 22 mm, mass: 8 kg);
+    export const drive = frc.drivetrain(kraken, count: 4, ratio: 6.75, wheel: 2 inch, mass: 60 kg, current_limit: 80 A);
+    export const drive2 = frc.drivetrain(frc.motor("cim"), count: 4, ratio: 10.71, wheel: 3 inch, mass: 55 kg, name: "tank");
+    export const sprint = frc.sprint_check(drive, distance: 5 m, within: 1.6 s);
+    export const sprint2 = frc.sprint_check(drive2, distance: 3 m, within: 1 s, battery: 12 V, battery_resistance: 30 mohm, brownout: 7 V);
+    export const code = frc.constants(name: "Constants", arms: [arm, arm2], elevators: [lift], drives: [drive, drive2]);
+    export const k_g = arm.kG;
+    export const k_v = lift.kV;
+    export const k_a = arm2.kA;
+    export const top = drive.top_speed;
+    export const acc = drive2.max_acceleration;
+}

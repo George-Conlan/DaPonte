@@ -1,0 +1,36 @@
+module link_test {
+    frame base;
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        const bar = cad.translate(cad.extrude(cad.rect(240 mm, 30 mm), 6 mm), x: 100 mm);
+        const one = cad.hole(bar, x: 0 mm, y: 0 mm, diameter: 8 mm, name: "shoulder");
+        export const upper = mat.assign(cad.hole(one, x: 200 mm, y: 0 mm, diameter: 8 mm, name: "elbow"),
+                                        mat.named("6061-t6"));
+        export const fore = mat.assign(cad.hole(bar, x: 0 mm, y: 0 mm, diameter: 8 mm, name: "elbow"),
+                                       mat.named("pla"));
+        const block = cad.translate(cad.box(size: [100 mm, 20 mm, 10 mm]), x: 50 mm, y: 10 mm, z: 5 mm);
+        export const props = mat.properties(mat.assign(block, mat.named("6061-t6")));
+    }
+    export @mechanics module m {
+        import std.mechanics as mech;
+        import std.dynamics as dyn;
+        const l1 = mech.link_from(parts.upper, joint: parts.upper.features.shoulder,
+                                  next: parts.upper.features.elbow);
+        const l2 = mech.link_from(parts.fore, joint: parts.fore.features.elbow);
+        export const step = l1.to_next;
+        export const point = l1.joint_point;
+        export const mass1 = l1.props.mass;
+        export const mass2 = l2.props.mass;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, link: l1),
+            mech.revolute("elbow", axis: "y", offset: l1.to_next, lower: -150 deg, upper: 150 deg, link: l2),
+            mech.revolute("wrist", axis: "x", offset: [150 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, link: parts.props)
+        ], tool: [50 mm, 0 mm, 0 mm]);
+        export const tip = mech.fk(arm, [30 deg, -20 deg, 10 deg]);
+        export const hold = mech.gravity_torques(arm, [30 deg, -20 deg, 10 deg]);
+        export const moving = dyn.inverse(arm, [30 deg, -20 deg, 10 deg], [1 [rad/s], -0.5 [rad/s], 2 [rad/s]],
+                                          [2 [rad/s^2], 1 [rad/s^2], -1 [rad/s^2]]);
+        export const inertia = dyn.mass_matrix(arm, [30 deg, -20 deg, 10 deg]);
+    }
+}

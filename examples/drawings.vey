@@ -1,0 +1,33 @@
+/// A motor plate drawn for the shop, with GD&T: three views, datums on three faces, the mounting holes located by
+/// position at MMC, and a check that the M3 screws will go through when both plates are made to their limits.
+module drawings {
+    export @cad module parts {
+        import std.cad as cad;
+
+        const blank = cad.box([80 mm, 60 mm, 8 mm]);
+        // Hole positions are basic (exact): the position tolerance on the drawing says how far they may wander.
+        const m3_a = cad.hole(blank, x: -30 mm, y: -20 mm, diameter: 3.4 mm + 0.1 mm - 0 mm tol, name: "m3_a");
+        const m3_b = cad.hole(m3_a, x: 30 mm, y: -20 mm, diameter: 3.4 mm + 0.1 mm - 0 mm tol, name: "m3_b");
+        export const plate = cad.hole(m3_b, x: 0 mm, y: 10 mm, diameter: 22 mm ± 0.02 mm, name: "bearing");
+    }
+
+    export @cad module sheet {
+        import std.drawing as drw;
+
+        export const motor_plate = drw.drawing(parts.plate, name: "motor_plate", title: "Motor plate",
+            material: "6061-T6 aluminium", general: 0.1 mm,
+            datums: [drw.datum("A", face: "bottom"), drw.datum("B", face: "left"), drw.datum("C", face: "front")],
+            controls: [
+                drw.flatness(face: "bottom", tolerance: 0.05 mm),
+                drw.position(parts.plate.features.m3_a, tolerance: 0.2 mm, at: "mmc", datums: ["A", "B", "C"]),
+                drw.position(parts.plate.features.m3_b, tolerance: 0.2 mm, at: "mmc", datums: ["A", "B", "C"]),
+                drw.position(parts.plate.features.bearing, tolerance: 0.05 mm, datums: ["A", "B", "C"]),
+                drw.perpendicularity(parts.plate.features.bearing, tolerance: 0.02 mm, datums: ["A"])]);
+
+        /// Y14.5's rules: datums, modifiers, basic locations, refinements.
+        export const rules = drw.check(motor_plate);
+        /// M3 screws (3 mm at most) through clearance holes in both plates: a floating fastener.
+        export const screws = drw.fastener_check(motor_plate, parts.plate.features.m3_a, fastener: 3 mm,
+                                                 mount: "floating");
+    }
+}

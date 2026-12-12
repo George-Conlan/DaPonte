@@ -1,0 +1,61 @@
+module t {
+export @mechanics module air_m {
+    import std.aerial as air;
+    const rotor = air.rotor(diameter: 127 mm, ct: 0.11, cp: 0.045, max_speed: 30000 rpm);
+    export const quad = air.multirotor(name: "5-inch quad", mass: 650 g, layout: "quad_x", arm: 110 mm, rotor: rotor);
+    export const hop = air.fly_with(quad, controller: flight.artifact, climb: 1 m, duration: 6 s);
+    export const short = air.fly_with(quad, controller: flight.artifact, climb: 2 m, duration: 1 s, disturb: 10 deg);
+    export const tipped = air.fly_with(quad, controller: flight.artifact, climb: 1 m, duration: 3 s, disturb: 70 deg);
+    export const hex = air.fly_with(air.multirotor(name: "hex", mass: 1.2 kg, layout: "hex", arm: 200 mm, rotor: rotor), controller: slow.artifact, climb: 0.5 m, duration: 4 s);
+    export const fall = air.fly_with(quad, controller: flight.artifact, climb: 1 m, duration: 3 s, disturb: 89 deg);
+    export const crashed = fall.crashed;
+    export const reached = hop.reached;
+    export const settled = hop.settled;
+}
+export @teleop module radio {
+    import std.teleop as tp;
+    export const sticks = tp.glove(name: "transmitter", calibration: "bench", channels: [
+        tp.channel("thr", raw: [0, 4095], value: [0, 1]),
+        tp.channel("ail", raw: [0, 4095], value: [-20 deg, 20 deg]),
+        tp.channel("ele", raw: [0, 4095], value: [-20 deg, 20 deg]),
+        tp.channel("arm", raw: [0, 4095], value: [0, 1])]);
+}
+export @control(rate: 150 Hz) module slow {
+    import std.control as control;
+    export record Motors { m1: Scalar; m2: Scalar; m3: Scalar; m4: Scalar; m5: Scalar; }
+    export record State { ticks: Int; }
+    export record Input { altitude: Length; climb_rate: LinearSpeed; target_altitude: Length; roll: Angle; roll_rate: AngularVelocity; age: Time; }
+    export record Step { state: State; command: Motors; }
+    export const initial = State(ticks: 0);
+    export fn tick(state: State, input: Input) -> Step {
+        const up = 0.35 + 0.3 * ((input.target_altitude - input.altitude) / 1 m) - 0.2 * (input.climb_rate / 1 [m/s]);
+        const r = -(0.4 * (input.roll / 1 rad) + 0.05 * (input.roll_rate / 1 [rad/s]));
+        return Step(state: State(ticks: state.ticks + 1), command: Motors(m1: up + r, m2: up + r, m3: up, m4: up - r, m5: up - r));
+    }
+    export const artifact = control.controller();
+}
+export @control(rate: 400 Hz, max_input_age: 100 ms) module flight {
+    import std.control as control;
+    export record Motors { m1: Scalar; m2: Scalar; m3: Scalar; m4: Scalar; }
+    export record State { ticks: Int; }
+    export record Input { roll: Angle; pitch: Angle; roll_rate: AngularVelocity; pitch_rate: AngularVelocity;
+                          yaw_rate: AngularVelocity; throttle: Scalar; target_roll: Angle; target_pitch: Angle;
+                          age: Time; altitude: Length; }
+    export record Step { state: State; command: Motors; stale: Bool; }
+    fn clip(x: Scalar) -> Scalar = if x < 0.0 { 0.0 } else { if x > 1.0 { 1.0 } else { x } };
+    export const initial = State(ticks: 0);
+    export fn tick(state: State, input: Input) -> Step {
+        const lift = input.throttle;
+        const r = -(0.6 * ((input.roll - input.target_roll) / 1 rad) + 0.1 * (input.roll_rate / 1 [rad/s]));
+        const p = -(0.6 * ((input.pitch - input.target_pitch) / 1 rad) + 0.1 * (input.pitch_rate / 1 [rad/s]));
+        const y = -0.05 * (input.yaw_rate / 1 [rad/s]);
+        return Step(state: State(ticks: state.ticks + 1), stale: false,
+                    command: Motors(m1: clip(lift + r - p + y), m2: clip(lift + r + p - y),
+                                    m3: clip(lift - r + p + y), m4: clip(lift - r - p - y)));
+    }
+    /// Sticks gone stale: level out, a little under hover, and sink slowly.
+    export fn on_stale(state: State) -> Step = Step(state: state, stale: true,
+        command: Motors(m1: 0.3, m2: 0.3, m3: 0.3, m4: 0.3));
+    export const artifact = control.controller();
+}
+}

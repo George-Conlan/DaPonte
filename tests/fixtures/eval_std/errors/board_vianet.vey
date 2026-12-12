@@ -1,0 +1,6 @@
+module t {
+@electrical module m {
+    import std.board as brd;
+export const b = brd.board(name: "x", outline: [[0 mm, 0 mm], [50 mm, 0 mm], [50 mm, 30 mm], [0 mm, 30 mm]], nets: [brd.net("A")], parts: [brd.place("J1", brd.header(pins: 2), at: [5 mm, 5 mm], nets: ["A", "A"])], vias: [brd.via("Z", at: [3 mm, 3 mm])]);
+}
+}

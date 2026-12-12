@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "veyra"
+dynamic = ["version"]
+description = "Veyra: a typed, unit-checked engineering language: one source for CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and robots"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["robotics", "programming language", "units", "cad", "cnc", "simulation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Compilers",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+[project.optional-dependencies]
+# Optional backends: without them @cad / @sim report ANNOTATION_NOT_YET_SUPPORTED with the install hint.
+cad = ["cadquery>=2.4"]
+sim = ["mujoco>=3.0"]
+# analysis: meshing for std.fea, real-gas properties for std.jet (the solvers themselves are separate installs)
+analysis = ["gmsh>=4.11", "cantera>=3.0"]
+all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11", "cantera>=3.0"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+veyra = "veyra.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "veyra.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+veyra = ["stdlib/*.vey", "stdlib/*/*", "runtime/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

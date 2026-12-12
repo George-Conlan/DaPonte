@@ -1,0 +1,25 @@
+// A lug held by its bore: loads on faces chosen by feature, by an end band and by side; a heated plate
+module lug {
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+        const plate = cad.translate(cad.box(size: [60 mm, 20 mm, 6 mm]), x: 30 mm);
+        export const lug = mat.assign(cad.hole(plate, x: 12 mm, y: 0 mm, diameter: 8 mm, name: "bore"), mat.named("7075-t6"));
+        export const fin = mat.assign(cad.box(size: [40 mm, 10 mm, 4 mm]), mat.named("6061-t6"));
+    }
+    export @test module check {
+        import std.fea as fea;
+        export const pull = fea.static(part: parts.lug, supports: ["bore"],
+            loads: [fea.force(on: "+x 4 mm", force: [400 N, 0 N, 0 N]), fea.moment(on: "+x", moment: [0 [N*m], 0 [N*m], 0.5 [N*m]]),
+                    fea.pressure(on: "top", pressure: 0.2 MPa), fea.gravity([0 [m/s^2], 0 [m/s^2], -9.81 [m/s^2]])],
+            mesh: 5 mm, levels: 2);
+        export const spun = fea.static(part: parts.lug, supports: ["bore"], loads: [fea.spin(rpm: 6000 rpm, center: [12 mm, 0 mm, 0 mm])], mesh: 5 mm, levels: 2);
+        export const heated = fea.thermal(part: parts.fin, temperatures: [fea.temperature(on: "-x", value: 80 degC), fea.temperature(on: "+x", value: 20 degC)],
+            mesh: 4 mm, levels: 2);
+        export const hot_side = heated.max_temperature;
+        export const strained = fea.thermal(part: parts.fin, temperatures: [fea.temperature(on: "-x", value: 120 degC)], supports: ["+x"],
+            loads: [fea.heat(5 W)], mesh: 4 mm, levels: 2);
+        export const ok = fea.check(strained, min_safety: 1.2);
+        export const cool = fea.check(heated, min_safety: 1.2);
+    }
+}
