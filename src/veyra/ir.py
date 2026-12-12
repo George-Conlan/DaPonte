@@ -332,7 +332,11 @@ class Lowerer:
         raise Unsupported(f"{t} values exist only on the host and cannot be used in device code", span)
 
     def type_of(self, e: Expr, want: IRType | None = None) -> IRType:
-        t = self.ck.node_types[id(e)]
+        t = self.ck.node_types.get(id(e))
+        if t is None:  # an empty [] or [:] takes its type from where it is used (item 179g-6)
+            if want is not None:
+                return want
+            raise Unsupported(f"{type(e).__name__} is not available in device code", e.span)
         if want is not None and _partial(t):
             return want  # a bare none/ok/err takes its full type from where it is used
         return self.irtype(t, e.span)
@@ -489,6 +493,8 @@ class Lowerer:
         if isinstance(e, Unary):
             if e.op == "-" and isinstance(e.operand, QuantityLit):  # a negative literal, offset units included
                 return Lit(t, units.to_si(-e.operand.value, e.operand.unit))
+            if e.op == "-" and isinstance(e.operand, NumberLit) and e.operand.is_int and e.operand.value == 2 ** 63:
+                return Lit(t, -(2 ** 63))  # Int's least value, written down
             return UnOp(t, e.op, self.expr(e.operand, local_names))
         if isinstance(e, Binary) and e.op == "+" and t.kind == "msg":
             raise Unsupported("joining text runs on the host; on the device a text is the number of a message the "
@@ -573,6 +579,12 @@ class Lowerer:
                                   "the number itself, or a fixed message", e.span)
             if name in ("put", "remove"):
                 raise Unsupported(f"{name}() on a map runs on the host; device code has no maps", e.span)
+            values = [a.value for a in e.args if a.name is None]
+            if name in ("min", "max") and len(values) >= 2:  # of values, not of a list: taken a pair at a time
+                out = self.expr(values[0], local_names)
+                for v in values[1:]:
+                    out = Builtin(t, name, [out, self.expr(v, local_names)])
+                return out
             if name in ("sum", "min", "max", "any", "all", "first", "get"):
                 raise Unsupported(f"{name}() over a list runs on the host in this build; device code loops over "
                                   "its fixed-size arrays", e.span)

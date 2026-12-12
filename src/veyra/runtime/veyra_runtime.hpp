@@ -124,4 +124,63 @@ inline double div(double a, double b) {
     return a / b;
 }
 
+// max(a, b) and min(a, b) of two values, in the type of the result
+template <typename T>
+inline T vmax(T a, T b) { return a > b ? a : b; }
+template <typename T>
+inline T vmin(T a, T b) { return a < b ? a : b; }
+
+// The functions of numbers, faulting where the host stops (an argument outside the domain, a result that is not
+// finite) and giving 0 rather than handing a NaN or an infinity to the controller's output.
+inline double finite_or_fault(double r, const char* what) {
+    if (!isfinite(r)) {
+        fault(what);
+        return 0.0;
+    }
+    return r;
+}
+inline double fsqrt(double x) {
+    if (x < 0.0) {
+        fault("sqrt of a negative value");
+        return 0.0;
+    }
+    return sqrt(x);
+}
+inline double fpow(double x, double k) {
+    if ((x == 0.0 && k < 0.0) || (x < 0.0 && k != floor(k))) {
+        fault("power with no finite real result");
+        return 0.0;
+    }
+    return finite_or_fault(pow(x, k), "power produced a non-finite result");
+}
+inline double ftan(double x) {
+    if (fabs(cos(x)) < 1e-12) {
+        fault("tan of an odd multiple of 90 deg is infinite");
+        return 0.0;
+    }
+    return tan(x);
+}
+inline double fasin(double x) {
+    if (fabs(x) > 1.0) {
+        fault("asin: the argument must be between -1 and 1");
+        return 0.0;
+    }
+    return asin(x);
+}
+inline double facos(double x) {
+    if (fabs(x) > 1.0) {
+        fault("acos: the argument must be between -1 and 1");
+        return 0.0;
+    }
+    return acos(x);
+}
+inline double fexp(double x) { return finite_or_fault(exp(x), "exp produced a non-finite result"); }
+inline double fln(double x) {
+    if (x <= 0.0) {
+        fault("ln: the argument must be positive");
+        return 0.0;
+    }
+    return log(x);
+}
+
 }  // namespace veyra

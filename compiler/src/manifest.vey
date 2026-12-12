@@ -34,7 +34,7 @@ module manifest {
         extension: Bool; namespaces: Array<Text>;
         /// the [targets] declared without a mistake, in the order written
         targets: Array<Target>;
-        /// the [limits] given without a mistake (spec 20.4): loop_steps, call_depth, choose_budget
+        /// the [limits] given without a mistake (spec 20.4): loop_steps, call_depth, choose_budget, ieee_floats
         limits: Map<Text, Int>;
         reports: Array<Report>;
     }
@@ -613,7 +613,7 @@ module manifest {
         return p;
     }
 
-    fn limit_range(k: Text) -> Array<Int> = if k == "loop_steps" { [1, 1000000000] } else if k == "call_depth" { [1, 100000] } else { [1, 10000000] };
+    fn limit_range(k: Text) -> Array<Int> = if k == "loop_steps" { [1, 1000000000] } else if k == "call_depth" { [1, 100000] } else if k == "ieee_floats" { [0, 1] } else { [1, 10000000] };
 
     fn limits(p0: Package, section: Option<json.Value>) -> Package {
         const s = match section { some(x) => x, none => json.Value.object(keys: [], fields: [:]) };
@@ -622,7 +622,7 @@ module manifest {
         for k in json.keys_of(s) {
             const r = limit_range(k);
             const ok_value = match table_at(s, k) { json.Value.number(n, whole) => whole && n >= r[0] && n <= r[1], _ => false };
-            if !among(["call_depth", "choose_budget", "loop_steps"], k) { p = report(p, "MANIFEST_INVALID", k, "unknown limit '" + k + "' (known: call_depth, choose_budget, loop_steps)"); }
+            if !among(["call_depth", "choose_budget", "ieee_floats", "loop_steps"], k) { p = report(p, "MANIFEST_INVALID", k, "unknown limit '" + k + "' (known: call_depth, choose_budget, ieee_floats, loop_steps)"); }
             else if !ok_value { p = report(p, "MANIFEST_INVALID", k, k + " must be a whole number from " + text(r[0]) + " to " + thousands(r[1])); }
             else { p = Package(p, limits: put(p.limits, k, match table_at(s, k) { json.Value.number(n) => whole(text(floor(n))), _ => 0 })); }
         }

@@ -98,7 +98,7 @@ module material {
         const opt = fn_opt(a);
         return if density.n <= 0.0 { mech.fail("CAD_INVALID", "a material's density must be positive") }
             else if has_poisson && !(0.0 <= p.n && p.n < 0.5) { mech.fail("CAD_INVALID", "Poisson's ratio of a solid is between 0 and 0.5") }
-            else if mech.given(a, "conductivity") && !val.dim_eq(k.dim, val.dm(1, 1, -3, 0, -1)) { mech.fail("TYPE_UNIT_MISMATCH", "conductivity is in W/(m K), e.g. 167 [W/(m*K)]") }
+            else if mech.given(a, "conductivity") && !val.dim_eq(k.dim, val.dm(1, 1, -3, 0, -1)) { mech.fail("TYPE_UNIT_MISMATCH", "conductivity is in W/(m K), e.g. 167 [W/m/K]") }
             else if mech.given(a, "expansion") && !val.dim_eq(alpha.dim, val.dm(0, 0, 0, 0, -1)) { mech.fail("TYPE_UNIT_MISMATCH", "expansion is in 1/K, e.g. 23.6e-6 [1/K]") }
             else if mech.given(a, "colour") && !hex(colour) { mech.fail("CAD_INVALID", "'" + colour + "' is not a colour: write it as #RRGGBB, e.g. \"#08225A\"") }
             else if mech.given(a, "finish") && !any([f == finish for f in finishes]) { mech.fail("CAD_INVALID", "'" + finish + "' is not a finish: one of " + join(finishes, ", ")) }

@@ -568,6 +568,8 @@ def call(ev, fn: str, e, env, owner):
             if not 0 < eff <= 1:
                 raise el.ElecError("ELEC_PIN_INVALID", f"converter '{a['name']}': efficiency must be between 0 and 1 "
                                    f"(e.g. 0.9 for 90%), not {eff:g}")
+            if a["output"].n <= 0:  # type: ignore[union-attr]
+                raise el.ElecError("ELEC_PIN_INVALID", f"converter '{a['name']}': its output voltage must be positive")
             pins = {
                 "vin": el.PinDef("vin", "power_in", {"min": a["input_min"], "max": a["input_max"],
                                                      "draw": Q(0.0, units.dim(I=1))}),

@@ -143,6 +143,16 @@ _add("yr", 3.15576e7, dim(T=1))
 # battery charge in amp-hours, resistance in ohms (written "ohm": the Greek letter is hard to type)
 _add("Ah", 3600.0, dim(I=1, T=1))
 _add("mAh", 3.6, dim(I=1, T=1))
+# US and everyday units (item 179i-3): exact by their definitions (the pound 0.45359237 kg, standard gravity
+# 9.80665 m/s^2, the inch 25.4 mm, the thermochemical calorie 4.184 J, the standard atmosphere 101325 Pa)
+_add("lb", 0.45359237, dim(M=1))
+_add("oz", 0.45359237 / 16.0, dim(M=1))
+_add("lbf", 0.45359237 * 9.80665, dim(M=1, L=1, T=-2))
+_add("psi", 0.45359237 * 9.80665 / (0.0254 * 0.0254), dim(M=1, L=-1, T=-2))
+_add("atm", 101325.0, dim(M=1, L=-1, T=-2))
+_add("cal", 4.184, dim(M=1, L=2, T=-2), ENERGY)
+_add("kcal", 4184.0, dim(M=1, L=2, T=-2), ENERGY)
+_add("day", 86400.0, dim(T=1))
 for _p, _f in (("", 1.0), ("m", 1e-3), ("u", 1e-6), ("k", 1e3), ("M", 1e6)):
     _add(_p + "ohm", _f, dim(M=1, L=2, T=-3, I=-2))
 # inductance in henries and magnetic flux in webers (motors)
@@ -218,16 +228,21 @@ def compose(parts: list[tuple[Unit, int]]) -> Unit:
     """Build a composite unit from (unit, exponent) factors, e.g. N*m or m/s^2."""
     scale = 1.0
     d = DIMLESS
-    num: list[str] = []
-    den: list[str] = []
+    merged: list[list] = []  # [text, exponent]: a factor repeated on one side is written once, with its power
     for u, e in parts:
         scale *= u.scale**e
         d = dim_mul(d, dim_pow(u.dim, e))
-        side = num if e > 0 else den
-        side.append(u.text if abs(e) == 1 else f"{u.text}^{abs(e)}")
+        same = next((m for m in merged if m[0] == u.text and (m[1] > 0) == (e > 0)), None)
+        if same is not None:
+            same[1] += e
+        else:
+            merged.append([u.text, e])
+    num = [t if e == 1 else f"{t}^{e}" for t, e in merged if e > 0]
+    den = [t if e == -1 else f"{t}^{-e}" for t, e in merged if e < 0]
+    # written as it is read: W/m/K, m/s^2 (item 179h-1: m/s·s read as m·s/s)
     text = "·".join(num) or "1"
     if den:
-        text += "/" + "·".join(den)
+        text += "/" + "/".join(den)
     kind = parts[0][0].kind if len(parts) == 1 and parts[0][1] == 1 else None
     # Angle per time is an angular velocity, not a frequency.
     if (
@@ -299,6 +314,13 @@ _disp(dim(M=1, L=2, T=-3), None, "W")
 _disp(dim(I=1), None, "A")
 _disp(dim(M=1, L=2, T=-3, I=-1), None, "V")
 _disp(dim(M=1, L=-1, T=-2), None, "Pa")
+# named where a named unit exists, not in base units (item 179h-3)
+_disp(dim(M=1, L=2, T=-3, I=-2), None, "ohm")
+_disp(dim(M=-1, L=-2, T=4, I=2), None, "F")
+_disp(dim(M=1, L=2, T=-2, I=-1), None, "Wb")
+_disp(dim(M=1, T=-2, I=-1), None, "T")
+_disp(dim(M=1, L=2, T=-2, I=-2), None, "H")
+_DISPLAY[(dim(M=1, T=-2), None)] = compose([(lookup("N"), 1), (lookup("m"), -1)])  # type: ignore[list-item]
 _DISPLAY[(dim(M=1, L=2, T=-2), TORQUE)] = compose([(lookup("N"), 1), (lookup("m"), 1)])  # type: ignore[list-item]
 _DISPLAY[(dim(M=1, L=2, T=-2), None)] = compose([(lookup("N"), 1), (lookup("m"), 1)])  # type: ignore[list-item]
 _DISPLAY[(dim(L=1, T=-1), None)] = compose([(lookup("m"), 1), (lookup("s"), -1)])  # type: ignore[list-item]

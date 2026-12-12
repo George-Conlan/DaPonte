@@ -372,7 +372,11 @@ module nav {
     fn no_route(why: Text) -> Planned =
         Planned(found: false, route: Route(pts: [], length: 0.0, clearance: 0.0, open: true, revision: "", footprint: 0.0, localization: ""), why: why);
 
-    export fn plan(g: Grid, base: Base, start: Array<Scalar>, goal: Array<Scalar>) -> Planned {
+    /// A footprint that reaches the map edge from every cell is refused before the map is inflated by it (item 179b).
+    export fn plan(g: Grid, base: Base, start: Array<Scalar>, goal: Array<Scalar>) -> Planned =
+        if base.footprint * 2.0 >= (0.0 + min(g.nx, g.ny)) * g.res { no_route("the base's footprint reaches the map edge from every cell, so the base cannot stand anywhere on this map") } else { plan_grid(g, base, start, goal) };
+
+    fn plan_grid(g: Grid, base: Base, start: Array<Scalar>, goal: Array<Scalar>) -> Planned {
         const k = Keys(off: ceil_int(base.footprint / g.res) + 2, w: g.ny + 2 * (ceil_int(base.footprint / g.res) + 2));
         const b = inflated(g, base.footprint, k);
         const s = cell_of(g, start);

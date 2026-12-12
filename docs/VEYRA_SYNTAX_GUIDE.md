@@ -163,11 +163,14 @@ export const stiffness = 25 [N/mm];
 - **Dimensions.** `180 mm + 2 s` is `TYPE_UNIT_MISMATCH`.
 - **Kinds.** Some quantities share dimensions but mean different things, and they do not mix silently:
   - torque is not energy;
-  - an angle (`deg`, `rad`) is not a plain number;
+  - an angle (`deg`, `rad`) is not a plain number; `radians(a)` makes one a number. An angle times an angle, or
+    the square root of one, is a plain number in radians, as in SI (`1 deg * 1 deg` is 0.000304617);
   - an angular velocity (`rpm`, `[deg/s]`) is not a frequency (`Hz`).
 - **Temperatures.** An absolute temperature (`K`, `degC`, `degF`) is not a temperature difference (`delta_K`,
   `delta_degC`). Subtracting two absolute temperatures gives a difference. A negative temperature written down is
   fine (`-20 degC` is 253.15 K), but negating a temperature value (`-t`) is an error: it has no physical meaning.
+  An absolute temperature is scaled on the kelvin scale, the one where scaling has a meaning: `2 * 20 degC` is
+  586.3 K, shown as 313.15 degC, and `1 [W/K] * 20 degC` is 293.15 W.
 
 Named quantity types for declarations include `Length`, `Mass`, `Time`, `Angle`, `Force`, `Torque`, `Energy`,
 `Power`, `Voltage`, `Current`, `Resistance`, `Frequency`, `LinearSpeed`, `AngularVelocity`, `Acceleration`,
@@ -196,8 +199,8 @@ It must be written exactly that way; to compute with it, put it in a constant or
 `veyra eval` reports a toleranced result three ways: worst case, root-sum-square, and a guaranteed interval. It also
 lists which inputs contribute most.
 
-A comparison involving a tolerance has no single answer, so the checker refuses it (`TOLERANCE_DROPPED`). Say which
-end you mean:
+A comparison involving a tolerance has no single answer, so the checker refuses it (`TOLERANCE_DROPPED`); so are
+`max()` and `min()` of a toleranced value, and `round()`. Say which end you mean:
 
 ```veyra
 export const fits = upper(two_rods) < 241 mm;    // also lower(x) and nominal(x)
@@ -591,6 +594,11 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
 - **Real-time rules.** Code reachable from `tick` must have a bounded running time: loops need constant bounds, and
   recursion and host-only operations (CAD, files, text) are rejected.
 - **Stale input.** You must say what happens when input goes stale (`on_stale`). There is no silent default.
+- **Faults on the board.** Where the host stops with an error, the board calls `veyra::fault` (define
+  `VEYRA_FAULT_HANDLER` to stop the motors) and carries on with 0: an Int overflow, a division by zero, an index out of
+  range, and a function of a number outside its domain (`sqrt` or `ln` of a negative, `asin(2)`, `tan(90 deg)`, a
+  power or `exp` that is not finite). `sin` and `cos` come from the board's own maths library, so for angles of
+  millions of turns they can differ from the host's in the last few digits.
 - **Compiling.** `veyra compile` turns the controller into C++. A number computed on the host, such as a gain from
   `bal.lqr(...)`, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by
   the compiler written in Veyra; `--python` uses the Python back end instead (it is also used, by itself, for such a
@@ -802,7 +810,7 @@ module count_lines {
 
 - `io.read_text`, `io.write_text`, `io.write_bytes` (a list of Ints, each 0 to 255), `io.read_bytes` (a file's bytes, the same), `io.list`, `io.rename` (a file or folder moved to `to:`), `io.remove_tree` (a folder and everything in it, read-only files too), `io.copy` (a file copied to `to:`), `io.link` (a second name for a file at `to:`, a hard link; an `err` where the system cannot make one), `io.size` (a file's size in bytes), `io.make_dir` (a folder
   and any missing parents) and `io.remove` (a file; one not there is fine) give a `Result`: a missing file is an `err` you handle. `io.exists(path)` is a Bool; `io.print(line)` and `io.print_error(line)` write a line; `io.utc_now()` is the time now in UTC as
-  Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.env(name)` is an environment variable as Text, `""` when it is not set.
+  Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.working_folder()` is the folder the program was started in, as a whole path; `io.env(name)` is an environment variable as Text, `""` when it is not set.
 - The standard input and output as a stream, for a program that talks to another (a language server):
   `io.read_line()` is the next line of the input without its line end, and `io.read_input(count)` that many bytes
   of it as UTF-8 text, each a `Result` that is an `err` at the end of the input; `io.write(text)` writes text as it
@@ -820,7 +828,10 @@ module count_lines {
   `Result` cannot be dropped that way, because it may say something failed.
 - `std.io` in a constant is an error, and so is reaching it while a design is built or tested.
 - `veyra compile tool.vey --program` builds the same program into a native executable, which runs much faster
-  and behaves the same. It is built by the compiler written in Veyra, which compiled itself.
+  and behaves the same. It is built by the compiler written in Veyra, which compiled itself. It stops where
+  `veyra run` stops, with the same error: a number that is not finite, `sqrt` of a negative, recursion too deep.
+  A program ported from code that relies on IEEE numbers (an infinity or a NaN handed on and tested for) can say
+  `ieee_floats = 1` under `[limits]` in its `veyra.toml`; the compiler written in Veyra does.
 
 ## 15c. Outside tools from a design: `std.tool` and `File`
 

@@ -20,12 +20,14 @@ class SourceFile:
     def line_col(self, offset: int) -> tuple[int, int]:
         """Return the 1-based (line, column) of an offset."""
         line_index = bisect.bisect_right(self._line_starts, offset) - 1
-        return line_index + 1, offset - self._line_starts[line_index] + 1
+        bom = 1 if line_index == 0 and offset > 0 and self.text.startswith("\ufeff") else 0  # not a character (179h-7)
+        return line_index + 1, offset - self._line_starts[line_index] + 1 - bom
 
     def line_text(self, line: int) -> str:
         start = self._line_starts[line - 1]
         end = self._line_starts[line] - 1 if line < len(self._line_starts) else len(self.text)
-        return self.text[start:end].rstrip("\r")
+        text = self.text[start:end].rstrip("\r")
+        return text[1:] if line == 1 and text.startswith("\ufeff") else text
 
     def __repr__(self) -> str:
         return f"SourceFile({self.name!r})"

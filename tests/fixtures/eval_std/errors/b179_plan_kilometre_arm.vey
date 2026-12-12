@@ -1,0 +1,14 @@
+module t {
+frame base;
+export @mechanics module m {
+    import std.mechanics as mech;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg),
+        mech.revolute("b", axis: "z", offset: [200 mm, 0 mm, 0 mm], lower: -160 deg, upper: 160 deg)], tool: [1000000 mm, 0 mm, 150 mm]);
+}
+export @motion module mo {
+    import std.motion as motion;
+    export const wall = motion.keepout(center: point(300 mm, 0 mm, 0 mm, frame: base), size: [100 mm, 40 mm, 100 mm]);
+    export const p = motion.plan(m.arm, start: [-60 deg, 0 deg], goal: [-20 deg, 30 deg], duration: 3 s, zones: [wall]);
+}
+}

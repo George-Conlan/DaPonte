@@ -354,19 +354,35 @@ def _rng(l0, c0, l1, c1) -> dict:
 
 
 def _span_range(span) -> dict:
-    l0, c0 = span.source.line_col(span.start)
-    l1, c1 = span.source.line_col(span.end)
-    return _rng(l0 - 1, c0 - 1, l1 - 1, c1 - 1)
+    l0, c0 = _place(span.source, span.start)
+    l1, c1 = _place(span.source, span.end)
+    return _rng(l0, c0, l1, c1)
+
+
+def _place(src, offset: int) -> tuple[int, int]:
+    """A place as an editor counts it: the line from 0, and the column in UTF-16 units (a character past U+FFFF,
+    such as an emoji, is two)."""
+    line, col = src.line_col(offset)
+    return line - 1, _wide(src.text[offset - (col - 1):offset], col - 1)
+
+
+def _wide(before: str, col: int) -> int:
+    return col + sum(1 for ch in before if ord(ch) > 0xFFFF)
 
 
 def _offset(text: str, line: int, character: int) -> int:
+    """The offset of an editor's position: a line from 0 and a column in UTF-16 units."""
     starts = [0]
     for i, ch in enumerate(text):
         if ch == "\n":
             starts.append(i + 1)
     if line >= len(starts):
         return len(text)
-    return min(starts[line] + character, len(text))
+    i, units = starts[line], 0
+    while i < len(text) and units < character and text[i] != "\n":
+        units += 2 if ord(text[i]) > 0xFFFF else 1
+        i += 1
+    return i
 
 
 def _md(text: str) -> dict:

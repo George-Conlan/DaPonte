@@ -1,0 +1,7 @@
+@sensor module t {
+    frame cam;
+    import std.vision as vision;
+    export const plain = vision.camera(name: "plain", width: 640, height: 480, fx: 500, fy: 520, cx: 330, cy: 250, frame: cam);
+    // corners that repeat: no pose fits them (item 179b: once a raw exception about a mass matrix)
+    export const flat = vision.marker_pose(plain, corners: [[100, 100], [200, 100], [200, 100], [100, 100]], size: 50 mm);
+}

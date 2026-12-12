@@ -1,0 +1,4 @@
+@cad module t {
+    import std.cad as cad;
+    export const slab = cad.box(size: [1e15 mm, 10 mm, 10 mm]);
+}

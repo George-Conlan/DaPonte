@@ -825,7 +825,7 @@ def study(kind: str, part, supports: list, loads: list, size: float, levels: int
     if kind == "thermal" and (mat.conductivity is None or (supports and mat.expansion is None)):
         raise FeaError("FEA_MATERIAL_INCOMPLETE", f"material '{mat.name}' has no thermal conductivity"
                        + (" or expansion" if supports else "") + " value",
-                       help="describe it: mat.material(..., conductivity: 167 [W/(m*K)], expansion: 23.6e-6 [1/K])")
+                       help="describe it: mat.material(..., conductivity: 167 [W/m/K], expansion: 23.6e-6 [1/K])")
     key = (kind, revision(part), tuple(supports), tuple(l.veyra_key() for l in loads), size, levels, refine,
            tolerance, modes, mat.stiffness.n, mat.poisson.n, mat.density.n,
            tuple(t.veyra_key() for t in temperatures or []), reference, converge)

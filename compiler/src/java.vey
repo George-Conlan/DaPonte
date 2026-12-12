@@ -140,9 +140,9 @@ module java {
     }
 
     fn builtin_code(l: device.Low, j: J, t: types.Type, name: Text, args: Array<device.Ir>) -> JE {
-        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right"];
+        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right", "min", "max"];
         const java_names = ["Math.sqrt", "Math.abs", "Math.sin", "Math.cos", "Math.pow", "Math.tan", "Math.asin", "Math.acos", "Math.atan", "Math.atan2",
-                            "Math.exp", "Math.log", "Veyra.ipow", "Veyra.iround", "Veyra.ifloor", "Veyra.iceil", "Veyra.ishl", "Veyra.ishr"];
+                            "Math.exp", "Math.log", "Veyra.ipow", "Veyra.iround", "Veyra.ifloor", "Veyra.iceil", "Veyra.ishl", "Veyra.ishr", "Math.min", "Math.max"];
         const found = first([java_names[i] for i in 0..len(table) if table[i] == name]);
         return if name == "bit_and" || name == "bit_or" || name == "bit_xor" {
                 joined_by(l, j, args, "(", ")", [if name == "bit_and" { " & " } else if name == "bit_or" { " | " } else { " ^ " }]) }

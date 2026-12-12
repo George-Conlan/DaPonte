@@ -327,8 +327,12 @@ module mechanics {
     /// The farthest the tool can be from the base origin (m): every link offset and the tool offset end to end.
     export fn max_reach(robot: val.Robot) -> Scalar {
         var total = 0.0;
-        for j in robot.joints { total = total + norm_n(j.offset); }
-        return total + norm_n(robot.tool);
+        var slide = 0.0;
+        for j in robot.joints {
+            total = total + norm_n(j.offset);
+            if j.kind == "prismatic" { slide = slide + max(abs(j.lower.n), abs(j.upper.n)); }
+        }
+        return total + norm_n(robot.tool) + slide;
     }
 
     fn norm_n(v: Array<val.Q>) -> Scalar {

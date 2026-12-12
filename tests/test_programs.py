@@ -108,6 +108,29 @@ class Programs(unittest.TestCase):
                 self.assertLess(abs((datetime.datetime.now(datetime.timezone.utc) - when).total_seconds()), 600, extra)
         self.assertEqual(codes('module t { import std.io as io; export const t = io.utc_now(); }'), ["IO_OUTSIDE_PROGRAM"])
 
+    @unittest.skipUnless(__import__("shutil").which("g++"), "needs g++")
+    def test_the_working_folder(self):
+        """io.working_folder() is the folder the program was started in, in the native program and in Python."""
+        import subprocess
+        import sys
+
+        src = '''module p {
+    import std.io as io;
+    export fn main(args: Array<Text>) -> Int {
+        io.print(io.working_folder());
+        return 0;
+    }
+}'''
+        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "here.vey"
+            f.write_text(src, encoding="utf-8")
+            for extra in ([], ["--python"]):
+                p = subprocess.run([sys.executable, "-m", "veyra", "run", *extra, "here.vey"], capture_output=True,
+                                   text=True, env=env, cwd=tmp)
+                self.assertEqual(Path(p.stdout.strip()).resolve(), Path(tmp).resolve(), (extra, p.stderr))
+
     def test_the_standard_input_and_output_as_a_stream(self):
         """io.read_line, io.read_input and io.write: a header line, then a counted UTF-8 body, echoed back framed as it
         came (CR LF kept, no line end added), natively and in Python; err at the end of the input."""

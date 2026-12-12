@@ -153,7 +153,7 @@ module emit {
         ast.Expr.array(items) => list_literal(ck, type_of(ck, e), items),
         ast.Expr.map(entries) => map_literal(ck, type_of(ck, e), entries),
         ast.Expr.comprehension(span, elem, variable, low, high, items, cond) => comprehension(ck, e, span, elem, variable, low, high, items, cond),
-        ast.Expr.unary(op, operand) => if op == "-" && is_int(type_of(ck, operand)) { "vy::ineg(" + expr(ck, operand) + ")" } else { "(" + op + expr(ck, operand) + ")" },
+        ast.Expr.unary(op, operand) => if op == "-" && checker.least_int(operand) { int_literal("9223372036854775808") } else if op == "-" && is_int(type_of(ck, operand)) { "vy::ineg(" + expr(ck, operand) + ")" } else { "(" + op + expr(ck, operand) + ")" },
         ast.Expr.binary(op, left, right) => binary(ck, type_of(ck, e), op, left, right),
         ast.Expr.nothing => ctype(ck, type_of(ck, e)) + "()",
         ast.Expr.matching(span, subject, arms) => match_expr(ck, type_of(ck, e), span, subject, arms),
@@ -204,20 +204,27 @@ module emit {
         _ => not_compiled + "a map of unknown type*/0",
     };
 
+    /// Two operands that may both act (call a function of the program or std.io) are worked out left to right, as the
+    /// evaluator does, each into a temporary first: C++ leaves the order of a call's arguments to the compiler.
     fn binary(ck: checker.Ck, t: types.Type, op: Text, left: ast.Expr, right: ast.Expr) -> Text {
+        const ordered = op != "&&" && op != "||" && checker.may_act(left) && checker.may_act(right);
         const lt = type_of(ck, left);
         const rt = type_of(ck, right);
-        const l = expr(ck, left);
-        const r = expr(ck, right);
+        const l = if ordered { "vy_a" } else { expr(ck, left) };
+        const r = if ordered { "vy_b" } else { expr(ck, right) };
+        const ln = if is_int(lt) { "(double)(" + l + ")" } else { l };
+        const rn = if is_int(rt) { "(double)(" + r + ")" } else { r };
         const mixed = (is_int(lt) && is_num(rt)) || (is_num(lt) && is_int(rt));
-        return if op == "+" && match t { types.Type.text => true, _ => false } { "vy::Text(" + l + " + " + r + ")" }
+        const body = if op == "+" && match t { types.Type.text => true, _ => false } { "vy::Text(" + l + " + " + r + ")" }
             else if op == "+" && match t { types.Type.array => true, _ => false } { "vy::concat(" + l + ", " + r + ")" }
-            else if op == "/" { "vy::div(" + num(ck, left) + ", " + num(ck, right) + ")" }
-            else if op == "%" { if is_int(t) { "vy::imod(" + l + ", " + r + ")" } else { "vy::mod(" + num(ck, left) + ", " + num(ck, right) + ")" } }
-            else if op == "^" { if is_int(t) { "vy::ipow(" + l + ", " + r + ")" } else { "vy::m::pow(" + num(ck, left) + ", " + num(ck, right) + ")" } }
+            else if op == "/" { "vy::div(" + ln + ", " + rn + ")" }
+            else if op == "%" { if is_int(t) { "vy::imod(" + l + ", " + r + ")" } else { "vy::mod(" + ln + ", " + rn + ")" } }
+            else if op == "^" { if is_int(t) { "vy::ipow(" + l + ", " + r + ")" } else { "vy::fpow(" + ln + ", " + rn + ")" } }
             else if is_int(t) && (op == "+" || op == "-" || op == "*") { "vy::" + (if op == "+" { "iadd" } else if op == "-" { "isub" } else { "imul" }) + "(" + l + ", " + r + ")" }
-            else if op == "+" || op == "-" || op == "*" || mixed { "(" + num(ck, left) + " " + op + " " + num(ck, right) + ")" }
+            else if op == "+" || op == "-" || op == "*" { "vy::" + (if op == "+" { "fadd" } else if op == "-" { "fsub" } else { "fmul" }) + "(" + ln + ", " + rn + ")" }
+            else if mixed { "(" + ln + " " + op + " " + rn + ")" }
             else { "(" + l + " " + op + " " + r + ")" };
+        return if ordered { "[&]() { auto vy_a = " + expr(ck, left) + "; auto vy_b = " + expr(ck, right) + "; return " + body + "; }()" } else { body };
     }
 
     fn comprehension(ck: checker.Ck, e: ast.Expr, span: ast.Span, elem: ast.Expr, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>,
@@ -330,13 +337,14 @@ module emit {
         const t = type_of(ck, e);
         const exact = any([arg_name(a) == "exact" for a in args]);
         const math = ["sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp"];
+        const checked = ["sqrt", "tan", "asin", "acos", "exp"];  // refused where the evaluator refuses (vy::fsqrt ...)
         const sig = [a.value for a in args if arg_name(a) == "significant" || arg_name(a) == "digits"];
         const fixed = any([arg_name(a) == "digits" for a in args]);
         return if n == "text" && len(sig) > 0 && !(is_int(type_of(ck, vals[0])) && !fixed) {
                 "vy::text_" + (if fixed { "fixed" } else { "sig" }) + "(" + num(ck, vals[0]) + ", " + expr(ck, sig[0]) + ")" }
             else if n == "text" { text_of(ck, vals[0], s[0], exact) }
-            else if any([m == n for m in math]) { (if n == "sqrt" { "std::" } else { "vy::m::" }) + n + "(" + join([num(ck, v) for v in vals], ", ") + ")" }
-            else if n == "ln" { "vy::m::log(" + num(ck, vals[0]) + ")" }
+            else if any([m == n for m in math]) { (if any([c == n for c in checked]) { "vy::f" } else { "vy::m::" }) + n + "(" + join([num(ck, v) for v in vals], ", ") + ")" }
+            else if n == "ln" { "vy::fln(" + num(ck, vals[0]) + ")" }
             else if n == "abs" { if is_int(t) { "vy::iabs(" + s[0] + ")" } else { "std::fabs(" + num(ck, vals[0]) + ")" } }
             else if n == "round" || n == "floor" || n == "ceil" { "vy::i" + n + "(" + num(ck, vals[0]) + ")" }
             else if n == "bit_and" || n == "bit_or" || n == "bit_xor" { "(" + s[0] + (if n == "bit_and" { " & " } else if n == "bit_or" { " | " } else { " ^ " }) + s[1] + ")" }
@@ -706,8 +714,8 @@ module emit {
         var natives: Array<Text> = [];
         for m in native_modules(ck, funcs) { natives = natives + native_decls(ck, m, funcs); }
         if len(natives) > 0 { natives = natives + ["#include \"vy_ffi.hpp\""]; }
-        var out = ["// Generated by Veyra (its own host back end) from the .vey source. Edit the source, not this file.",
-                   "#include \"vy_host.hpp\""] + natives + [""] + type_decls(ck, uses_run) + [""];
+        var out = ["// Generated by Veyra (its own host back end) from the .vey source. Edit the source, not this file."]
+                   + (if match get(ck.limits, "ieee_floats") { some(v) => v == 1, none => false } { ["#define VY_IEEE_FLOATS"] } else { [] }) + ["#include \"vy_host.hpp\""] + natives + [""] + type_decls(ck, uses_run) + [""];
         out = out + ["inline const " + ctype(ck, const_type(ck, q)) + "& " + cname("vc_", q) + "();" for q in consts];
         out = out + [fn_head(ck, q) for q in funcs] + [""];
         out = out + ["inline const " + ctype(ck, const_type(ck, q)) + "& " + cname("vc_", q) + "() { static const " + ctype(ck, const_type(ck, q))

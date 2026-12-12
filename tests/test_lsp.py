@@ -75,6 +75,18 @@ class Lsp(unittest.TestCase):
         self.assertEqual(diags[0]["range"]["start"]["line"], 4)
         self.assertEqual(self.open(MAIN)[0]["params"]["diagnostics"], [])
 
+    def test_positions_are_in_utf16_units(self):
+        # item 179h-8: an editor counts a column in UTF-16 units, so each emoji before a place is two
+        line = '    const s = "\U0001F44D\U0001F44D"; const z = 2 mm; const w = z + 2 s;'
+        msgs = self.open("module main {\n" + line + "\n}\n")
+        diag = msgs[0]["params"]["diagnostics"][0]
+        self.assertEqual(diag["range"]["start"], {"line": 1, "character": line.index("2 s;") + 2})
+        self.open("module main {\n" + line.replace("z + 2 s", "z * 2") + "\n}\n")
+        at = line.rindex("z") + 2
+        h = self.ask("textDocument/hover", 1, at)
+        self.assertEqual(h["range"]["start"], {"line": 1, "character": at})
+        self.assertIn("Length", h["contents"]["value"])
+
     def test_hover_on_a_constant_from_another_file(self):
         h = self.ask("textDocument/hover", 4, 26)  # on `forearm` in parts.forearm
         text = h["contents"]["value"]

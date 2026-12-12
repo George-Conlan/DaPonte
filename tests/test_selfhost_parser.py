@@ -87,6 +87,8 @@ CASES = {
     "local_fn_no_body.vey": "module m { fn f() -> Int { fn g() -> Int } }\n",
     "export_inside.vey": "module m { fn f() -> Int { export fn g() -> Int = 1; return 0; } }\n",
     "chained.vey": "module m { const a = 1 < 2 < 3; }\n",
+    # item 179g-2: the outer pattern of some(some(x)) keeps the inner name's place, as Python's parser gives it
+    "nested_pattern.vey": "module m { fn f(o: Option<Option<Int>>) -> Int = match o { some(some(x)) => x, some(none) => 1, none => 0 }; }\n",
     "two_pm.vey": "module m { const a = 1 ± 2 ± 3; }\n",
     "unknown_unit.vey": "module m { const a = 3 furlongs; }\n",
     "var_module.vey": "module m { var a = 1; }\n",

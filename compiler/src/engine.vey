@@ -366,7 +366,8 @@ module engine {
         const distinct = len(keys(counted(nums)));
         const bad_bank = [c for c in cyls if c.bank < 0 || c.bank >= len(banks)];
         const order = if mech.given(a, "firing_order") { [val.q_of(x).i for x in val.items_of(mech.arg(a, "firing_order"))] } else { [] };
-        return if n_of(mech.arg(a, "rod")) <= n_of(mech.arg(a, "stroke")) / 2.0 { mech.fail("ENGINE_INVALID", "the rod must be longer than the crank radius (half the stroke)") }
+        return if n_of(mech.arg(a, "bore")) <= 0.0 || n_of(mech.arg(a, "stroke")) <= 0.0 { mech.fail("ENGINE_INVALID", "the bore and the stroke must be positive") }
+            else if n_of(mech.arg(a, "rod")) <= n_of(mech.arg(a, "stroke")) / 2.0 { mech.fail("ENGINE_INVALID", "the rod must be longer than the crank radius (half the stroke)") }
             else if distinct != len(nums) { mech.fail("ENGINE_INVALID", "cylinder numbers must be unique") }
             else if len(bad_bank) > 0 { mech.fail("ENGINE_INVALID", "cylinder " + text(bad_bank[0].number) + " is on bank " + text(bad_bank[0].bank) + ", but there are "
                                                   + text(len(banks)) + " banks") }

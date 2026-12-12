@@ -228,6 +228,7 @@ module catalog {
         "call_library": [StdParam(name: "library", kind: "text", required: true), StdParam(name: "function", kind: "text", required: true), StdParam(name: "input", kind: "text", required: true), StdParam(name: "folders", kind: "any", required: true)],
         "exists": [StdParam(name: "path", kind: "text", required: true)],
         "utc_now": no_params,
+        "working_folder": no_params,
         "env": [StdParam(name: "name", kind: "text", required: true)],
         "read_line": no_params,
         "read_input": [StdParam(name: "count", kind: "count", required: true)],

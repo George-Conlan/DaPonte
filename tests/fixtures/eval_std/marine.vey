@@ -5,8 +5,8 @@ export @cad module parts {
     import std.cad as cad;
     export const hull = cad.box(size: [300 mm, 200 mm, 150 mm]);
 }
-// not printed: a curved part's size as Python shows it grows once it has been triangulated (a known issue)
-@cad module round {
+// printed: a curved part's size is the exact geometry's, before and after anything triangulates it (item 179c-10)
+export @cad module round {
     import std.cad as cad;
     export const pod = cad.sphere(radius: 90 mm);
     export const can = cad.translate(cad.cylinder(radius: 60 mm, height: 250 mm), x: 15 mm, z: 20 mm);

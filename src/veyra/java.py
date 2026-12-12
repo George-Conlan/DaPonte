@@ -108,7 +108,7 @@ class JavaGen:
                   "tan": "Math.tan", "asin": "Math.asin", "acos": "Math.acos", "atan": "Math.atan",
                   "atan2": "Math.atan2", "exp": "Math.exp", "ln": "Math.log",
                   "ipow": "Veyra.ipow", "round": "Veyra.iround", "floor": "Veyra.ifloor", "ceil": "Veyra.iceil",
-                  "shift_left": "Veyra.ishl", "shift_right": "Veyra.ishr"}.get(x.name)
+                  "shift_left": "Veyra.ishl", "shift_right": "Veyra.ishr", "min": "Math.min", "max": "Math.max"}.get(x.name)
             if x.name in ("bit_and", "bit_or", "bit_xor"):
                 op = {"bit_and": "&", "bit_or": "|", "bit_xor": "^"}[x.name]
                 return f"({self.e(x.args[0])} {op} {self.e(x.args[1])})"

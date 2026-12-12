@@ -26,7 +26,7 @@ module codes {
         "LOCAL_FN_CAPTURES_VAR": "A function declared inside another reads that function's parameters and constants, not its vars.",
         "LOCAL_FN_GENERIC": "A function declared inside another cannot be generic; declare it at module level.",
         "CONST_CYCLE": "Constants depend on each other in a circle, so none of them can be computed.",
-        "RECORD_RECURSIVE": "A record contains itself, which would make its values infinitely large.",
+        "RECORD_RECURSIVE": "A record holds itself, directly or through an Option or a list; an enum with data may.",
         "ENUM_NO_BASE": "Every variant of an enum contains the enum itself, so no value of it can ever be built.",
         "NOT_CALLABLE": "Something that is not a function was called.",
         "METHOD_NOT_CALLED": "A method was named without calling it; add `(...)`.",

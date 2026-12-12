@@ -956,7 +956,8 @@ module parser {
         const n = if powered { expect_kind(ts, if neg { advance(ts, a2) } else { a2 }, "NUMBER", "number") } else { PTok(t: t.t, at: a2) };
         const x = number_of(n.t);
         const a3 = if powered && !failed(n.at) && abs(x) > 12.0 { fail_at(n.at, n.t, "a unit exponent must be between -12 and 12", "SYNTAX_ERROR") }
-            else if powered && !failed(n.at) && x != floor(x) { fail_at(n.at, n.t, "unit exponents must be integers", "SYNTAX_ERROR") } else { n.at };
+            else if powered && !failed(n.at) && x != floor(x) { fail_at(n.at, n.t, "unit exponents must be integers", "SYNTAX_ERROR") }
+            else if powered && !failed(n.at) && x == 0.0 { fail_at(n.at, n.t, "a unit exponent of 0 cancels the unit: write the number alone", "SYNTAX_ERROR") } else { n.at };
         const exp = if powered && !failed(a3) { floor(x) * (if neg { -1 } else { 1 }) } else { 1 };
         const f = units.Factor(unit: unit_named(t.t.text), power: exp * sign);
         return if failed(a3) { PFactors(fs: sofar + [f], at: a3) }
@@ -1023,7 +1024,7 @@ module parser {
     fn wrapped_pattern(ts: Array<lexer.Token>, t: lexer.Token, sub: PPattern) -> PPattern {
         const a = expect_p(ts, sub.at, ")");
         const bind = match sub.p { ast.Pattern.pattern(kind, bind, bind_span) => if kind == "bind" { bind } else { none_text } };
-        const bind_span = match sub.p { ast.Pattern.pattern(kind, bind_span) => if kind == "bind" { bind_span } else { none_span } };
+        const bind_span = match sub.p { ast.Pattern.pattern(bind_span) => bind_span };
         return PPattern(p: ast.Pattern.pattern(span: span_from(ts, a, tspan(t)), kind: t.text, bind: bind, bind_span: bind_span,
                                                variant: none, sub: some(sub.p), fields: none), at: a);
     }

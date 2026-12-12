@@ -426,6 +426,9 @@ def _turbo_call(fn: str, a: dict, e):
             st.pressure_ratio()
         except ValueError as err:
             raise _fail("JET_INVALID", str(err), e.span) from None
+        if st.inlet_static_temp() <= 0:
+            raise _fail("JET_INVALID", "the gas at the rotor inlet would be colder than 0 K: inlet_temp is too low for "
+                        "these velocities", e.span)
         return StageVal(st)
     if fn == "centrifugal":
         eta = a["efficiency"].n if "efficiency" in a else 0.78
@@ -434,8 +437,15 @@ def _turbo_call(fn: str, a: dict, e):
         if not (0 < eta <= 1 and pif >= 1 and z >= 4 and a["diameter"].n > 0 and a["rpm"].n > 0):
             raise _fail("JET_INVALID", "efficiency in (0, 1], power input factor >= 1, at least 4 blades, positive "
                         "speed and diameter", e.span)
-        return StageVal(turbo.Centrifugal(a["rpm"].n * 60 / (2 * math.pi), a["diameter"].n, z, a["inlet_temp"].n,
-                                          eta, pif))
+        cf = turbo.Centrifugal(a["rpm"].n * 60 / (2 * math.pi), a["diameter"].n, z, a["inlet_temp"].n, eta, pif)
+        try:
+            ok = cf.pressure_ratio() < 1e300
+        except OverflowError:
+            ok = False
+        if not ok:
+            raise _fail("JET_INVALID", "the pressure ratio is too large to work out: inlet_temp is too low for this speed",
+                        e.span)
+        return StageVal(cf)
     if fn == "stage_check":
         st = a["stage"].stage
         probs = st.problems()

@@ -131,6 +131,13 @@ class NativeLsp(unittest.TestCase):
             msgs.append(req("veyra/impact", at(uri, 0, 0)))
             msgs.append(changed(uri, MAIN.replace("parts.forearm * 2", "parts.forearm + 2 s")))
             msgs.append(req("veyra/impact", {"textDocument": {"uri": uri}, "name": "y"}))
+            # positions in UTF-16 units: each emoji before a place is two (item 179h-8)
+            wide = 'module main {\n    const s = "\U0001F44D\U0001F44D"; const z = 2 mm; const w = z + 2 s;\n}\n'
+            msgs.append(changed(uri, wide))
+            msgs.append(changed(uri, wide.replace("z + 2 s", "z * 2")))
+            for ch in (52, 53, 54, 60, 64):
+                msgs.append(req("textDocument/hover", at(uri, 1, ch)))
+                msgs.append(req("textDocument/definition", at(uri, 1, ch)))
             msgs.append(changed(uri, "module m { const a = ; }"))
             msgs.append(note("textDocument/didOpen", {"textDocument": {"uri": ub, "text": USES_BAD}}))
             msgs.append(note("textDocument/didOpen", {"textDocument": {"uri": ev, "text": EVALS}}))

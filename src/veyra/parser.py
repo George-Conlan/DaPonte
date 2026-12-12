@@ -768,6 +768,8 @@ class Parser:
                     raise self.error("a unit exponent must be between -12 and 12", n)
                 if float(n.value) != int(float(n.value)):  # type: ignore[arg-type]
                     raise self.error("unit exponents must be integers", n)
+                if float(n.value) == 0:  # type: ignore[arg-type]
+                    raise self.error("a unit exponent of 0 cancels the unit: write the number alone", n)  # 179h-3
                 exp = int(float(n.value)) * (-1 if neg else 1)  # type: ignore[arg-type]
             parts.append((u, exp * sign))
             if self.accept_p("*"):

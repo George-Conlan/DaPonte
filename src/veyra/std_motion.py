@@ -770,6 +770,22 @@ def ret_type(ck, fn: str, bound: dict, e):
     return path  # verify
 
 
+def budget(fn: str, a: dict, step: float) -> None:
+    """Work a check cannot finish (item 179b): a path sampled more than a million times, or a robot reaching more
+    than 100 m whose bodies are sampled every 5 mm against keep-out zones."""
+    from .std_mechanics import max_reach
+
+    paths = (list(a["paths"]) if fn == "conflict"
+             else [a["path"]] if fn in ("collision_check", "min_clearance", "clear_of", "verify") else [])
+    zoned = (fn in ("min_clearance", "clear_of", "keepout_reach")
+             or (fn in ("plan", "collision_check", "verify") and len(list(a.get("zones") or [])) > 0))
+    robots = [a["robot"]] if fn in ("plan", "keepout_reach") else [p.robot for p in paths]
+    if any(p.duration / step > 1e6 for p in paths):
+        raise MechError("EVAL_BUDGET_EXCEEDED", "this path would be sampled more than 1000000 times (its duration over the step); give a larger step:")
+    if zoned and any(max_reach(r) > 100.0 for r in robots):
+        raise MechError("EVAL_BUDGET_EXCEEDED", "this robot reaches more than 100 m, and its bodies are sampled every 5 mm against the keep-out zones: too many points to check")
+
+
 def call(ev, fn: str, e, env, owner):
     from . import std_mechanics as mech
     from .evaluator import (MECH_OPS, Q, Vec3, _fail, qadd, qmul)  # noqa: F401
@@ -780,6 +796,7 @@ def call(ev, fn: str, e, env, owner):
     a = ev._bind_std(mo.SIGNATURES[fn], e, env, owner)
     step = a["step"].n if "step" in a else mo.DEFAULT_STEP_S  # type: ignore[union-attr]
     try:
+        budget(fn, a, step)
         if fn == "keepout_of":
             margin = a["margin"].n if "margin" in a else 0.0  # type: ignore[union-attr]
             label = owner.qualified if owner is not None else "zone"

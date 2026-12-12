@@ -33,13 +33,32 @@ SUPPORTED_EDITIONS = {"robotics-1"}
 PACKAGE_KEYS = {"name", "version", "edition", "entry", "license", "source_root", "description", "kind"}
 PACKAGE_NAME = re.compile(r"^[a-z][a-z0-9_-]*$")
 TOP_KEYS = {"package", "dependencies", "assets", "targets", "provenance", "limits", "extension"}
-LIMIT_KEYS = {"loop_steps": (1, 10**9), "call_depth": (1, 10**5), "choose_budget": (1, 10**7)}
+LIMIT_KEYS = {"loop_steps": (1, 10**9), "call_depth": (1, 10**5), "choose_budget": (1, 10**7),
+              # 1: a native program's numbers follow IEEE (an inf or a nan is handed on) rather than stopping where the
+              # evaluator stops; for a program ported from code that relies on them (the compiler written in Veyra)
+              "ieee_floats": (0, 1)}
 POLICY_KEYS = {"forbid", "require", "waiver"}
 TARGET_KEYS = {"kind", "entry", "export", "formats", "provenance"}
 TARGET_KINDS = {"cad": "a Part", "simulation": "a robot", "manufacturing": "a CNC job", "firmware": "a module"}
 CAD_FORMATS = {"stl", "step", "3mf", "solidworks"}  # solidworks: native files, saved by SolidWorks
 PROVENANCE_PATTERNS = {"authored", "synthetic", "catalog", "measured", "fitted", "fitted:sim", "fitted:bench",
                        "fitted:hardware", "inferred"}
+
+
+def _exact_case(root, names: list) -> bool:
+    """Each folder and the file named exactly as written (item 179d-4): Windows and macOS find `e.vey` for
+    `import self.E`, and the same package then fails on Linux."""
+    import os
+
+    here = root
+    for name in names:
+        try:
+            if name not in os.listdir(here):
+                return False
+        except OSError:
+            return False
+        here = here / name
+    return True
 
 
 @dataclass(eq=False)
@@ -425,7 +444,7 @@ class Loader:
                                  node.span)
                 return
             path = pkg.source_root.joinpath(*rest[:-1], rest[-1] + ".vey")
-            if not path.is_file():
+            if not path.is_file() or not _exact_case(pkg.source_root, [*rest[:-1], rest[-1] + ".vey"]):
                 self.diags.error(
                     "MODULE_NOT_FOUND", f"no file for 'self.{'.'.join(rest)}'", node.span,
                     notes=[f"looked for {path}"],

@@ -189,6 +189,7 @@ module electrical {
                           vals: [val.q_of(mech.arg(a, "output")), val.q_of(mech.arg(a, "max_current"))]),
                       Pin(id: id + ".gnd", name: "gnd", kind: "ground", keys: [], vals: [])];
         return if !(eff > 0.0 && eff <= 1.0) { mech.fail("ELEC_PIN_INVALID", "converter '" + name + "': efficiency must be between 0 and 1 (e.g. 0.9 for 90%), not " + val.g_text(eff)) }
+            else if val.q_of(mech.arg(a, "output")).n <= 0.0 { mech.fail("ELEC_PIN_INVALID", "converter '" + name + "': its output voltage must be positive") }
             else { mech.gave(part_value(Part(id: id, name: name, pins: pins, eff: [eff], cap: [], usable: 0.8))) };
     }
 

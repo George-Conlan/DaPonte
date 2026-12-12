@@ -17,10 +17,11 @@ Python stage 0.
   estimation, `@control`, `@device` drivers, firmware generation, `@teleop`, and whole-robot systems.
 - Self-hosting: the compiler, checker, evaluator and back ends written in Veyra, compiling to native code and
   calling C libraries directly.
+- The post-self-hosting audit: every crash, silent mistake and disagreement it found between the two compilers,
+  the native back ends and device code is fixed, or decided and documented.
 
 ## Next
 
-- Fixing the bugs found by the post-self-hosting audit (crashes and silent mistakes in both compilers).
 - Publishing to PyPI and the VS Code Marketplace.
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.

@@ -276,6 +276,9 @@ class HostLowerer(Lowerer):
                 named = {a.name: a.value for a in e.args if a.name is not None}
                 value = next(a.value for a in e.args if a.name is None)
                 arg = self.expr(value, local_names)
+                static = self.type_of(value)  # radians(a) is a plain number though its IR is the angle's
+                if static.kind == "num" and static.dim == units.DIMLESS and not static.qkind:
+                    arg.type = static
                 if "exact" in named:
                     return Builtin(t, "text_exact", [arg])
                 plain = arg.type.kind == "int" or (arg.type.kind == "num" and arg.type.dim == units.DIMLESS

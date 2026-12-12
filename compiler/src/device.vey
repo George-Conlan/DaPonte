@@ -607,10 +607,10 @@ module device {
 
     fn field_of(o: LE, t: types.Type, attr: Text) -> LE = LE(ir: Ir.get_field(t: t, obj: o.ir, field: attr), low: o.low);
 
-    fn unary(l: Low, t: types.Type, op: Text, operand: ast.Expr) -> LE = match operand {
+    fn unary(l: Low, t: types.Type, op: Text, operand: ast.Expr) -> LE = if op == "-" && checker.least_int(operand) { LE(ir: Ir.lit_int(t: t, n: -9223372036854775807 - 1), low: l) } else { match operand {
         ast.Expr.quantity(value, unit) => if op == "-" { LE(ir: Ir.lit_num(t: t, x: (0.0 - value) * unit.scale + unit.offset), low: l) } else { un(expr(l, operand, none_type), t, op) },
         _ => un(expr(l, operand, none_type), t, op),
-    };
+    } };
 
     fn un(o: LE, t: types.Type, op: Text) -> LE = LE(ir: Ir.unop(t: t, op: op, operand: o.ir), low: o.low);
 
@@ -777,11 +777,22 @@ module device {
             else if n == "len" { le_fail(l, "len() runs on the host in this build; device arrays have a fixed size", span) }
             else if n == "text" { le_fail(l, "text(...) writes a number out as words, which runs on the host; a device sends the number itself, or a fixed message", span) }
             else if n == "put" || n == "remove" { le_fail(l, n + "() on a map runs on the host; device code has no maps", span) }
+            else if (n == "min" || n == "max") && len([a for a in args if arg_name(a) == ""]) >= 2 { pairwise(l, t, n, [a.value for a in args if arg_name(a) == ""]) }
             else if any([x == n for x in lists]) { le_fail(l, n + "() over a list runs on the host in this build; device code loops over its fixed-size arrays", span) }
             else if n == "verdict" { le_fail(l, "verdict() makes a test result, which exists only on the host", span) }
             else if any([x == n for x in host_text]) { le_fail(l, n + "() works on text, which exists only on the host", span) }
             else if n == "bit_and" || n == "bit_or" || n == "bit_xor" || n == "shift_left" || n == "shift_right" || n == "atan2" { two(l, t, n, args) }
             else { one(expr(l, args[0].value, none_type), t, n, args) };
+    }
+
+    /// max(a, b, ...) or min(...) of values (not of a list), taken a pair at a time.
+    fn pairwise(l: Low, t: types.Type, n: Text, vals: Array<ast.Expr>) -> LE {
+        var out = expr(l, vals[0], none_type);
+        for k in 1..len(vals) {
+            const next = expr(out.low, vals[k], none_type);
+            out = LE(ir: Ir.builtin(t: t, name: n, args: [out.ir, next.ir]), low: next.low);
+        }
+        return out;
     }
 
     fn wrapped(l: Low, t: types.Type, n: Text, args: Array<ast.Arg>) -> LE {
@@ -859,7 +870,7 @@ module device {
     fn ex(l: Low, w: W, x: Ir) -> WE = match x {
         Ir.lit_bool(b) => WE(code: if b { "true" } else { "false" }, w: w),
         Ir.lit_msg(n) => WE(code: "UINT16_C(" + text(n) + ") /* " + comment_safe(l.messages[n - 1]) + " */", w: w),
-        Ir.lit_int(n) => WE(code: "INT64_C(" + text(n) + ")", w: w),
+        Ir.lit_int(n) => WE(code: if n == -9223372036854775807 - 1 { "(-INT64_C(9223372036854775807) - 1)" } else { "INT64_C(" + text(n) + ")" }, w: w),
         Ir.lit_num(t, x: v) => WE(code: if is_int(t) { "INT64_C(" + text(round(v)) + ")" } else { float_text(v) }, w: w),
         Ir.local(name) => WE(code: name, w: w),
         Ir.global(q) => WE(code: cname(q), w: w),
@@ -903,9 +914,9 @@ module device {
 
     fn builtin_code(l: Low, w: W, t: types.Type, name: Text, args: Array<Ir>) -> WE {
         const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right"];
-        const c_names = ["sqrt", "fabs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "veyra::ipow", "veyra::iround", "veyra::ifloor",
+        const c_names = ["veyra::fsqrt", "fabs", "sin", "cos", "veyra::fpow", "veyra::ftan", "veyra::fasin", "veyra::facos", "atan", "atan2", "veyra::fexp", "veyra::fln", "veyra::ipow", "veyra::iround", "veyra::ifloor",
                          "veyra::iceil", "veyra::ishl", "veyra::ishr"];
-        const fn_name = if name == "abs" && is_int(t) { "veyra::iabs" } else { match first([c_names[i] for i in 0..len(table) if table[i] == name]) { some(c) => c, none => "None" } };
+        const fn_name = if name == "abs" && is_int(t) { "veyra::iabs" } else if name == "min" || name == "max" { "veyra::v" + name + "<" + ctype(t) + ">" } else { match first([c_names[i] for i in 0..len(table) if table[i] == name]) { some(c) => c, none => "None" } };
         return if name == "bit_and" || name == "bit_or" || name == "bit_xor" {
                 bit_code(ex(l, w, args[0]), l, args[1], if name == "bit_and" { "&" } else if name == "bit_or" { "|" } else { "^" }) }
             else { joined(l, w, args, fn_name + "(", ")") };
@@ -1167,7 +1178,7 @@ module device {
         var line = 1;
         var col = 1;
         for i in 0..min(at, len(t)) {
-            if t[i] == "\n" { line = line + 1; col = 1; } else { col = col + 1; }
+            if t[i] == "\n" { line = line + 1; col = 1; } else if !(i == 0 && t[i] == char(65279)) { col = col + 1; }  // a byte-order mark is not a character (179h-7)
         }
         return text(line) + ":" + text(col);
     }

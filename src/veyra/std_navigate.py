@@ -150,6 +150,8 @@ def _inflated(m: MapVal, radius: float) -> set:
 
 
 def route(m: MapVal, base: BaseVal, start, goal):
+    if base.footprint * 2 >= min(m.nx, m.ny) * m.resolution:  # refused before the map is inflated by it (179b)
+        return None, "the base's footprint reaches the map edge from every cell, so the base cannot stand anywhere on this map"
     blocked = _inflated(m, base.footprint)
     s, g = m.cell(*start), m.cell(*goal)
     for name, c, p in (("start", s, start), ("goal", g, goal)):

@@ -1,0 +1,5 @@
+module t {
+    import std.aircraft as ac;
+    export const wing = ac.surface(name: "wing", airfoil: ac.naca("2412"), span: 10 m, root_chord: 1e9 m, tip_chord: 1.0 m,
+                                   at: [0 m, 0 m, 0 m]);
+}

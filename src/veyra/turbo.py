@@ -99,12 +99,15 @@ class AxialStage:
         c1, c2 = self.swirls()
         return 1 - w2 / w1 + abs(c2 - c1) / (2 * self.solidity * w1)
 
-    def inlet_relative_mach(self) -> float:
-        cp, g = self.gas()
+    def inlet_static_temp(self) -> float:
+        cp, _ = self.gas()
         c1, _ = self.swirls()
+        return self.t_in - (self.ca ** 2 + c1 ** 2) / (2 * cp)
+
+    def inlet_relative_mach(self) -> float:
+        _, g = self.gas()
         w1, _ = self.relative_speeds()
-        t_static = self.t_in - (self.ca ** 2 + c1 ** 2) / (2 * cp)
-        return w1 / math.sqrt(g * R_GAS * t_static)
+        return w1 / math.sqrt(g * R_GAS * self.inlet_static_temp())
 
     def problems(self) -> list[str]:
         out = []

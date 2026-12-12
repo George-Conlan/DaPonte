@@ -120,7 +120,7 @@ module vision {
         }
         const s = solve(a, b);
         return if len(outside) > 0 { no_pose("VISION_PIXEL_OUTSIDE", outside[0].why) }
-            else if s.singular { no_pose("DYNAMICS_SINGULAR", "the mass matrix is singular here: a joint drives no mass or inertia, so its acceleration is undefined") }
+            else if s.singular { no_pose("VISION_CAMERA_INVALID", "the marker's corners are degenerate (three in a line, or two the same): no pose fits them") }
             else { posed(c, corners, obj, s.x + [1.0]) };
     }
 

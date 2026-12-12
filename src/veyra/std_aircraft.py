@@ -326,6 +326,8 @@ def call(ev, fn: str, e, env, owner):
                         bool(a.get("vertical", False)), n, m)
         if s.span <= 0 or s.root_chord <= 0 or s.tip_chord <= 0 or n < 2 or m < 1 or abs(s.sweep) >= math.radians(70):
             raise fail("positive span and chords, at least 2 spanwise panels and 1 chordwise, sweep below 70 deg")
+        if not all(1e-3 <= x <= 1e4 for x in (s.span, s.root_chord, s.tip_chord)) or s.span < s.root_chord / 100:
+            raise fail("span and chords between 1 mm and 10 km, and the span at least a hundredth of the root chord")
         return SurfaceVal(s)
     if fn == "fuselage":
         from .aircraft_cad import Fuselage

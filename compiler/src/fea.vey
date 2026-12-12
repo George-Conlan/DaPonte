@@ -1010,7 +1010,7 @@ module fea {
             else if len(cmd) == 0 { mech.fail("BACKEND_MISSING", "structural FEA needs its tools: CalculiX (ccx) was not found (apt install calculix-ccx; on Windows inside WSL)") }
             else if !has_mat { mech.fail("FEA_MATERIAL_INCOMPLETE", "the part has no material" + mech.help_mark + "mat.assign(part, mat.named(...))") }
             else if len(missing) > 0 { mech.fail("FEA_MATERIAL_INCOMPLETE", "material '" + mat.name + "' has no " + join(missing, " or ") + " value" + mech.help_mark + "describe it: mat.material(..., stiffness: 70 GPa, poisson: 0.33)") }
-            else if no_heat { mech.fail("FEA_MATERIAL_INCOMPLETE", "material '" + mat.name + "' has no thermal conductivity" + (if len(supports) > 0 { " or expansion" } else { "" }) + " value" + mech.help_mark + "describe it: mat.material(..., conductivity: 167 [W/(m*K)], expansion: 23.6e-6 [1/K])") }
+            else if no_heat { mech.fail("FEA_MATERIAL_INCOMPLETE", "material '" + mat.name + "' has no thermal conductivity" + (if len(supports) > 0 { " or expansion" } else { "" }) + " value" + mech.help_mark + "describe it: mat.material(..., conductivity: 167 [W/m/K], expansion: 23.6e-6 [1/K])") }
             else { studied(kind, Ask(kind: kind, part: p, supports: supports, loads: loads, temps: temps, mat: mat, modes: modes, reference: reference, worker: worker,
                                      step_file: work + "/fea-part.step", cmd: cmd), pv, size, levels, refine, tolerance, converge) };
     }

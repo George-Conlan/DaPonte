@@ -1,0 +1,7 @@
+@mechanics module t {
+    import std.mechanics as mech;
+    frame base;
+    export const arm = mech.chain(base: base, joints: [
+        mech.revolute("a", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg),
+        mech.revolute("b", axis: "z", offset: [200 mm, 0 mm, 0 mm], lower: -160 deg, upper: 160 deg)], tool: [1e300 mm, 0 mm, -30 mm]);
+}

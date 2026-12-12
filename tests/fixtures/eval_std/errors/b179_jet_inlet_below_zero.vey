@@ -1,0 +1,4 @@
+module t {
+    import std.jet as jet;
+    export const comp = jet.axial(kind: "compressor", rpm: 30000 rpm, mean_radius: 60 mm, axial_velocity: 150 [m/s], loading: 0.4, inlet_temp: 3 K, stages: 3);
+}

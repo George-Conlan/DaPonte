@@ -282,6 +282,8 @@ def call(ev, fn: str, e, env, owner):
     if fn == "engine":
         cyls = list(a["cylinders"])
         banks = [b.n for b in (a["banks"].values if hasattr(a["banks"], "values") else a["banks"])]
+        if a["bore"].n <= 0 or a["stroke"].n <= 0:
+            raise _fail("ENGINE_INVALID", "the bore and the stroke must be positive", e.span)
         if a["rod"].n <= a["stroke"].n / 2:
             raise _fail("ENGINE_INVALID", "the rod must be longer than the crank radius (half the stroke)", e.span)
         nums = [c.number for c in cyls]

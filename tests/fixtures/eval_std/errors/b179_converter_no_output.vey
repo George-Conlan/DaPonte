@@ -1,0 +1,4 @@
+@electrical module t {
+    import std.electrical as elec;
+    export const buck = elec.converter(name: "dead", input_min: 7 V, input_max: 26 V, output: 0 V, max_current: 3 A);
+}

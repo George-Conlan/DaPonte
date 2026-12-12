@@ -90,7 +90,8 @@ class CppGen:
                 words = next((t for t, n in self.p.messages.items() if n == int(x.value)), "")
                 return f"UINT16_C({int(x.value)}) /* {_comment_safe(words)} */"
             if x.type.kind == "int":
-                return f"INT64_C({int(x.value)})"
+                n = int(x.value)  # Int's least value has no literal of its own in C++
+                return "(-INT64_C(9223372036854775807) - 1)" if n == -(2 ** 63) else f"INT64_C({n})"
             v = repr(float(x.value))
             return v if ("." in v or "e" in v or "inf" in v) else v + ".0"
         if isinstance(x, ir.Local):
@@ -101,8 +102,9 @@ class CppGen:
             ta = f"<{', '.join(self.ctype(a) for a in x.targs)}>" if x.targs else ""
             return f"{cname(x.qualified)}{ta}(" + ", ".join(self.e(a) for a in x.args) + ")"
         if isinstance(x, ir.Builtin):
-            fn = {"sqrt": "sqrt", "abs": "fabs", "sin": "sin", "cos": "cos", "pow": "pow", "tan": "tan",
-                  "asin": "asin", "acos": "acos", "atan": "atan", "atan2": "atan2", "exp": "exp", "ln": "log",
+            fn = {"sqrt": "veyra::fsqrt", "abs": "fabs", "sin": "sin", "cos": "cos", "pow": "veyra::fpow",
+                  "tan": "veyra::ftan", "asin": "veyra::fasin", "acos": "veyra::facos", "atan": "atan", "atan2": "atan2",
+                  "exp": "veyra::fexp", "ln": "veyra::fln",
                   "ipow": "veyra::ipow", "round": "veyra::iround", "floor": "veyra::ifloor",
                   "ceil": "veyra::iceil", "shift_left": "veyra::ishl", "shift_right": "veyra::ishr"}.get(x.name)
             if x.name in ("bit_and", "bit_or", "bit_xor"):
@@ -110,6 +112,8 @@ class CppGen:
                 return f"({self.e(x.args[0])} {op} {self.e(x.args[1])})"
             if x.name == "abs" and x.type.kind == "int":
                 fn = "veyra::iabs"
+            if x.name in ("min", "max"):  # in the result's type, so an Int and a number compare as numbers
+                fn = f"veyra::v{x.name}<{self.ctype(x.type)}>"
             return f"{fn}(" + ", ".join(self.e(a) for a in x.args) + ")"
         if isinstance(x, ir.BinOp):
             if x.op == "/":

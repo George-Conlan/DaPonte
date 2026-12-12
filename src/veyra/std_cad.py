@@ -149,7 +149,7 @@ class PartVal:
         # Measured once, before any meshing: exporting an STL attaches a triangulation that
         # makes later bounding boxes slightly loose.
         if self._bbox is None:
-            bb = self.shape.val().BoundingBox()  # type: ignore[attr-defined]
+            bb = exact_box(self.shape.val())  # type: ignore[attr-defined]
             self._bbox = (bb.xlen, bb.ylen, bb.zlen)
         return self._bbox
 
@@ -166,6 +166,20 @@ class ViewVal:
     shape: object  # cadquery Workplane (collision) or the nominal shape (measured)
     features: dict = field(default_factory=dict)
     measured_from: str = ""  # measured views: the measurement source
+
+
+class _Box:
+    def __init__(self, xmin, ymin, zmin, xmax, ymax, zmax):
+        self.xmin, self.ymin, self.zmin, self.xmax, self.ymax, self.zmax = xmin, ymin, zmin, xmax, ymax, zmax
+        self.xlen, self.ylen, self.zlen = xmax - xmin, ymax - ymin, zmax - zmin
+        import cadquery as cq
+        self.center = cq.Vector((xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2)
+
+
+def exact_box(solid) -> _Box:
+    """BoundingBox() from the exact geometry (item 179c-10): CadQuery's uses a triangulation when the shape has one,
+    so a sphere of radius 90 mm printed 180 mm across before anything meshed it and 181.6 mm after."""
+    return _Box(*exact_bbox(solid))
 
 
 def exact_bbox(solid):
@@ -430,7 +444,7 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                                f"hole '{a['name']}' at ({x:g} mm, {y:g} mm) does not cut the part",
                                help=_extent_hint(p))
             feats = dict(p.features)
-            bb = p.shape.val().BoundingBox()  # type: ignore[attr-defined]
+            bb = exact_box(p.shape.val())  # type: ignore[attr-defined]
             if tool is None:
                 tool = cq.Solid.makeCylinder(d / 2, bb.zlen + 2, cq.Vector(x, y, bb.zmin - 1))
             feats[a["name"]] = FeatureVal(a["name"], "bore", a["x"], a["y"], a["diameter"], tool=tool,
@@ -499,7 +513,7 @@ def _find_bore(p: PartVal, near: list, name: str, near_q: list, cq) -> PartVal:
     dist, r, at, u, _ = min(holes, key=lambda h: (round(h[4], 6), h[0], h[1]))
     L = units.dim(L=1)
     mm = units.lookup("mm")
-    bb = p.shape.val().BoundingBox()
+    bb = exact_box(p.shape.val())
     span = math.dist((bb.xmin, bb.ymin, bb.zmin), (bb.xmax, bb.ymax, bb.zmax)) + 2
     start = cq.Vector(*(a - k * span / 2 for a, k in zip(at, u)))
     tool = cq.Solid.makeCylinder(r, span, start, cq.Vector(*u))
@@ -615,7 +629,7 @@ def _cut_feature(op: str, a: dict, cq) -> PartVal:
 
     p: PartVal = a["part"]
     name = a["name"]
-    bb = p.shape.val().BoundingBox()  # type: ignore[attr-defined]
+    bb = exact_box(p.shape.val())  # type: ignore[attr-defined]
     through = a.get("depth") is None
     depth = bb.zlen if through else _mm(a["depth"])
     if depth <= 0:
@@ -724,7 +738,7 @@ def own_feature(part: PartVal, f: FeatureVal, what: str) -> None:
 def _select_edges(p: PartVal, sel, cq) -> list:
     solid = p.shape.val()
     edges = solid.Edges()
-    bb = solid.BoundingBox()
+    bb = exact_box(solid)
     if isinstance(sel, FeatureVal):
         own_feature(p, sel, "edges")
         if sel.tool is None:
@@ -771,7 +785,7 @@ def _along(e, k: int) -> bool:
 
 
 def _extent_hint(p: PartVal) -> str:
-    bb = p.shape.val().BoundingBox()  # type: ignore[attr-defined]
+    bb = exact_box(p.shape.val())  # type: ignore[attr-defined]
     return (f"this part spans x {bb.xmin:g} to {bb.xmax:g} mm and y {bb.ymin:g} to {bb.ymax:g} mm. "
             "cad.box is centered on the origin; to measure from a corner, translate it "
             "(e.g. cad.translate(box, x: length / 2, y: width / 2))")
@@ -831,7 +845,7 @@ def _hole_tool(p: PartVal, a: dict, x: float, y: float, d: float, cq) -> tuple:
     """The volume a blind, counterbored or countersunk hole cuts, down from the part's top, and the widest
     diameter it has at the face."""
     name = a["name"]
-    bb = p.shape.val().BoundingBox()  # type: ignore[attr-defined]
+    bb = exact_box(p.shape.val())  # type: ignore[attr-defined]
     top = bb.zmax
     depth = None if a.get("depth") is None else _mm(a["depth"])
     if depth is not None:
@@ -893,7 +907,7 @@ def _check_hole_inside(p: PartVal, name: str, x: float, y: float, d: float) -> N
     import cadquery as cq
 
     solid = p.shape.val()
-    bb = solid.BoundingBox()  # type: ignore[attr-defined]
+    bb = exact_box(solid)  # type: ignore[attr-defined]
     zmid = (bb.zmin + bb.zmax) / 2
     if not solid.isInside(cq.Vector(x, y, zmid)):  # type: ignore[attr-defined]
         raise CadError("FEATURE_INVALID", f"hole '{name}' at ({x:g} mm, {y:g} mm) is not inside the part",
@@ -1110,6 +1124,8 @@ def call(ev, fn: str, e, env, owner):
         if a.name is None:
             pos += 1
         args[key] = ev.eval(a.value, env, owner)
+    from .evaluator import std_extremes
+    std_extremes(args, e.span, cad=True)
     zero = Q(0.0, units.dim(L=1))
     if fn == "import_step":
         args["path"] = str((Path(e.span.source.name).resolve().parent / args["path"]).resolve())  # type: ignore[operator]

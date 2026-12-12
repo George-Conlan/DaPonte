@@ -58,9 +58,10 @@ def text_literal(s: str) -> str:
 from .std_io import DEFAULT_LIMIT_S as DEFAULT_RUN_LIMIT  # noqa: E402  (io.run's limit when none is given)
 
 # the functions of numbers are the runtime's (vy::m), the same to the last bit as the evaluator's (vy_host.hpp)
-BUILTIN_MATH = {"sqrt": "std::sqrt", "abs": "std::fabs", "sin": "vy::m::sin", "cos": "vy::m::cos", "pow": "vy::m::pow",
-                "tan": "vy::m::tan", "asin": "vy::m::asin", "acos": "vy::m::acos", "atan": "vy::m::atan",
-                "atan2": "vy::m::atan2", "exp": "vy::m::exp", "ln": "vy::m::log", "ipow": "vy::ipow",
+# (checked where the evaluator refuses: vy::fpow, vy::fsqrt ... fail with its code rather than give an inf or a nan)
+BUILTIN_MATH = {"sqrt": "vy::fsqrt", "abs": "std::fabs", "sin": "vy::m::sin", "cos": "vy::m::cos", "pow": "vy::fpow",
+                "tan": "vy::ftan", "asin": "vy::fasin", "acos": "vy::facos", "atan": "vy::m::atan",
+                "atan2": "vy::m::atan2", "exp": "vy::fexp", "ln": "vy::fln", "ipow": "vy::ipow",
                 "round": "vy::iround", "floor": "vy::ifloor", "ceil": "vy::iceil"}
 
 
@@ -203,23 +204,32 @@ class HostGen:
         raise NotCompiled(f"{type(x).__name__} is not compiled for the host yet")
 
     def binop(self, x: ir.BinOp) -> str:
+        """Two operands that may both act (call a function of the program or std.io) are worked out left to right, as
+        the evaluator does, each into a temporary first: C++ leaves the order of a call's arguments to the compiler."""
         lt, rt = x.left.type.kind, x.right.type.kind
+        ordered = x.op not in ("&&", "||") and _may_act(x.left) and _may_act(x.right)
+        l, r = ("vy_a", "vy_b") if ordered else (self.e(x.left), self.e(x.right))
+        ln = f"(double)({l})" if lt == "int" else l
+        rn = f"(double)({r})" if rt == "int" else r
         if x.op == "+" and x.type.kind == "text":
-            return f"vy::Text({self.e(x.left)} + {self.e(x.right)})"
-        if x.op == "+" and x.type.kind == "array":
-            return f"vy::concat({self.e(x.left)}, {self.e(x.right)})"
-        if x.op == "/":
-            return f"vy::div({self.num(x.left)}, {self.num(x.right)})"
-        if x.op == "%":
-            if x.type.kind == "int":
-                return f"vy::imod({self.e(x.left)}, {self.e(x.right)})"
-            return f"vy::mod({self.num(x.left)}, {self.num(x.right)})"
-        if x.type.kind == "int" and x.op in ("+", "-", "*"):
-            fn = {"+": "iadd", "-": "isub", "*": "imul"}[x.op]
-            return f"vy::{fn}({self.e(x.left)}, {self.e(x.right)})"
-        if x.op in ("+", "-", "*") or ("int" in (lt, rt) and "num" in (lt, rt)):
-            return f"({self.num(x.left)} {x.op} {self.num(x.right)})"
-        return f"({self.e(x.left)} {x.op} {self.e(x.right)})"
+            body = f"vy::Text({l} + {r})"
+        elif x.op == "+" and x.type.kind == "array":
+            body = f"vy::concat({l}, {r})"
+        elif x.op == "/":
+            body = f"vy::div({ln}, {rn})"
+        elif x.op == "%":
+            body = f"vy::imod({l}, {r})" if x.type.kind == "int" else f"vy::mod({ln}, {rn})"
+        elif x.type.kind == "int" and x.op in ("+", "-", "*"):
+            body = f"vy::{dict(zip('+-*', ('iadd', 'isub', 'imul')))[x.op]}({l}, {r})"
+        elif x.op in ("+", "-", "*"):
+            body = f"vy::{dict(zip('+-*', ('fadd', 'fsub', 'fmul')))[x.op]}({ln}, {rn})"
+        elif "int" in (lt, rt) and "num" in (lt, rt):
+            body = f"({ln} {x.op} {rn})"
+        else:
+            body = f"({l} {x.op} {r})"
+        if ordered:
+            return f"[&]() {{ auto vy_a = {self.e(x.left)}; auto vy_b = {self.e(x.right)}; return {body}; }}()"
+        return body
 
     def builtin(self, x: ir.Builtin) -> str:
         n, a = x.name, x.args
@@ -526,6 +536,17 @@ class HostGen:
         return "\n".join(out) + "\n"
 
 
+def _may_act(x) -> bool:
+    """Whether an expression calls a function that may act: one of the program's, or of std.io."""
+    if isinstance(x, (ir.CallFn, StdCall)):
+        return True
+    if isinstance(x, (list, tuple)):
+        return any(_may_act(v) for v in x)
+    if hasattr(x, "__dataclass_fields__"):
+        return any(_may_act(getattr(x, f)) for f in x.__dataclass_fields__ if f != "type")
+    return False
+
+
 def _lasting(x) -> bool:
     """Whether an expression names something that outlives it (a local, a constant, or a field of one), so a reference
     to it can be kept; anything else is copied (a call's result is not copied: C++ builds it in place)."""
@@ -597,7 +618,10 @@ def compile_program(result, entry: str = "main"):
         raise NotCompiled(f"{', '.join(sorted(missing))} cannot be compiled for the host")
     prog.functions = {q: f for q, f in prog.functions.items() if q in need}
     prog.constants = {q: c for q, c in prog.constants.items() if q in need}
-    return HostGen(prog).program(sym.qualified), RUNTIME
+    source = HostGen(prog).program(sym.qualified)
+    if result.checker.limits.get("ieee_floats") == 1:  # [limits] ieee_floats = 1: numbers follow IEEE
+        source = source.replace('#include "vy_host.hpp"', '#define VY_IEEE_FLOATS\n#include "vy_host.hpp"', 1)
+    return source, RUNTIME
 
 
 def compile_constants(result):

@@ -72,6 +72,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "call_library": (("library", "text", True), ("function", "text", True), ("input", "text", True),
                      ("folders", "any", True)),
     "utc_now": (),  # the time now in UTC, ISO 8601 to the second: 2026-12-10T18:04:05+00:00
+    "working_folder": (),  # the folder the program was started in, as a whole path
     "env": (("name", "text", True),),  # an environment variable, "" when it is not set
     "read_line": (),  # a line of the standard input, without its line end; err at its end
     "read_input": (("count", "count", True),),  # that many bytes of the standard input, as UTF-8 text
@@ -123,6 +124,7 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         "size": T.ResultType(T.INT, T.TEXT),
         "call_library": T.ResultType(T.TEXT, T.TEXT),
         "utc_now": T.TEXT,
+        "working_folder": T.TEXT,
         "env": T.TEXT,
         "read_line": T.ResultType(T.TEXT, T.TEXT),
         "read_input": T.ResultType(T.TEXT, T.TEXT),
@@ -421,6 +423,8 @@ def call(ev, fn: str, e, env, owner):
         return Q(0, units.DIMLESS)
     if fn == "env":
         return os.environ.get(a["name"], "")
+    if fn == "working_folder":
+        return os.getcwd()
     if fn == "utc_now":
         import datetime
 

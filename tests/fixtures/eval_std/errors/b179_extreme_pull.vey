@@ -1,0 +1,10 @@
+module t {
+@cad module parts {
+    import std.cad as cad;
+    export const block = cad.box(size: [40 mm, 30 mm, 20 mm]);
+}
+export @test module checks {
+    import std.product as prod;
+    export const block = prod.mold_check(parts.block, pull: [0, 0, 1e-300]);
+}
+}

@@ -171,6 +171,7 @@ module actuators {
         const shown = "Binding(" + joint + " -> " + t_of(act, "name") + " channel " + text(channel) + ", direction " + (if direction >= 0 { "+" } else { "" }) + text(direction)
             + through + ", zero " + deg_g(zero) + " deg)";
         return if ratio <= 0.0 { mech.fail("DEVICE_BINDING_INVALID", joint + ": the ratio must be positive" + mech.help_mark + "use direction: -1 for a transmission that reverses") }
+            else if channel < 0 { mech.fail("DEVICE_BINDING_INVALID", joint + ": the channel must be 0 or more") }
             else { mech.gave(val.thing("DeviceBinding", shown, put(put(put(put(put(put(put(val.no_values, "joint", val.Value.words(t: joint)), "actuator", act),
                 "channel", val.number(val.int_q(channel))), "direction", num(0.0 + direction)), "zero", num(zero)), "ratio", num(ratio)),
                 "bus", val.Value.words(t: mech.text_arg(a, "bus", ""))))) };

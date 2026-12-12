@@ -278,6 +278,8 @@ def call(ev, fn: str, e, env, owner):
         if a.name is None:
             pos += 1
         args[key] = ev.eval(a.value, env, owner)
+    from .evaluator import std_extremes
+    std_extremes(args, e.span)
     if fn == "named":
         return named(args["name"], ev, e.span)
     if fn == "material":
@@ -286,7 +288,7 @@ def call(ev, fn: str, e, env, owner):
         if "poisson" in args and not 0 <= args["poisson"].n < 0.5:
             raise _fail("CAD_INVALID", "Poisson's ratio of a solid is between 0 and 0.5", e.span)
         extra = {}
-        for key, want, text in (("conductivity", units.dim(M=1, L=1, T=-3, Th=-1), "W/(m K), e.g. 167 [W/(m*K)]"),
+        for key, want, text in (("conductivity", units.dim(M=1, L=1, T=-3, Th=-1), "W/(m K), e.g. 167 [W/m/K]"),
                                 ("expansion", units.dim(Th=-1), "1/K, e.g. 23.6e-6 [1/K]")):
             if key in args:
                 if args[key].dim != want:

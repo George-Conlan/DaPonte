@@ -453,7 +453,7 @@ module eval {
     fn unary(cx: Cx, ev: Ev, span: ast.Span, op: Text, operand: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R = match operand {
         // a negative literal: -20 degC is 253.15 K, not -293.15 K
         ast.Expr.quantity(value, unit) => if op == "-" { checked_q(ev, written(-value, unit), span) } else { negated(cx, ev, span, op, operand, env, owner) },
-        ast.Expr.number(digits, whole) => if op == "-" && whole && digits == "9223372036854775808" { done(ev, val.number(val.int_q(val.int_min))) } else { negated(cx, ev, span, op, operand, env, owner) },
+        ast.Expr.number(digits, whole) => if op == "-" && checker.least_int(operand) { done(ev, val.number(val.int_q(val.int_min))) } else { negated(cx, ev, span, op, operand, env, owner) },
         _ => negated(cx, ev, span, op, operand, env, owner),
     };
 
@@ -518,8 +518,16 @@ module eval {
             else if x.n == 0.0 && e.n < 1.0 && len(x.c) > 0 { failure(k.ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "cannot propagate a tolerance through x^k at x = 0") }
             else if x.n == 0.0 && e.n < 0.0 { failure(k.ev, "NUMERIC_NONFINITE", span, "power produced a non-finite result") }
             else if x.n < 0.0 && !val.is_whole(e.n) && val.finite(e.n) { failure(k.ev, "NUMERIC_NONFINITE", span, "power of a negative value has no real result") }
-            else { checked_q(k.ev, powered(x, e), span) };
+            else { checked_q(k.ev, powered(x, e, literal_exponent(right)), span) };
     }
+
+    /// Whether an exponent is written as a number (perhaps negated): only then can Int ^ Int be an Int, as the
+    /// checker types it; a computed exponent gives a Number (2 ^ 3 ^ 2 is 512.0).
+    fn literal_exponent(right: ast.Expr) -> Bool = match right {
+        ast.Expr.number => true,
+        ast.Expr.unary(op, operand) => op == "-" && match operand { ast.Expr.number => true, _ => false },
+        _ => false,
+    };
 
     fn int_power(a: Int, k: Int) -> val.Q {
         var r = 1;
@@ -534,9 +542,9 @@ module eval {
         return if a == -1 && k % 2 == 1 { val.int_q(-1) } else if fits { val.int_q(r) } else { val.over_q(approx, val.exact_power(a, k, approx)) };
     }
 
-    fn powered(x: val.Q, e: val.Q) -> val.Q {
+    fn powered(x: val.Q, e: val.Q, literal: Bool) -> val.Q {
         const k = e.n;
-        const n = if x.whole && e.whole && e.i >= 0 { int_power(x.i, e.i) } else { val.scalar(x.n ^ k) };
+        const n = if literal && x.whole && e.whole && e.i >= 0 { int_power(x.i, e.i) } else { val.scalar(x.n ^ k) };
         const d = if val.dim_eq(x.dim, units.dimless) { units.dimless } else { units.dim_pow(x.dim, val.whole_part(k)) };
         const deriv = if len(x.c) > 0 { k * x.n ^ (k - 1.0) } else { 0.0 };
         const iv = if !val.touched(x) { val.no_band } else { match val.ivq(x) { some(i) => val.pow_band(i, k), none => val.no_band } };
@@ -591,7 +599,8 @@ module eval {
         for j in 0..off {
             if src[j] == "\n" { line = line + 1; start = j + 1; }
         }
-        return text(line) + ":" + text(off - start + 1);
+        const bom = if line == 1 && off > 0 && len(src) > 0 && src[0] == char(65279) { 1 } else { 0 };  // not a character (179h-7)
+        return text(line) + ":" + text(off - start + 1 - bom);
     }
 
     // ---- matches
@@ -715,7 +724,9 @@ module eval {
                 bound = put(bound, names[j], r.v);
             }
         }
+        const extreme = if failed(ev) { "" } else { extreme_arg(ns, names, args, bound) };
         const out = if failed(ev) || op == "std.control.run" || op == "std.control.controller" || op == "std.control.stability" || op == "std.aerial.fly_with" { mechanics.Out(v: val.Value.empty, code: "", message: "") }
+            else if extreme != "" { mechanics.Out(v: val.Value.empty, code: "NUMERIC_DOMAIN", message: extreme) }
             else if op == "std.mechanics.link_from" { material.link_from(bound, cx.cad) }
             else if op == "std.mechanics.from_urdf" {
                 mechanics.from_urdf(bound, urdf.read(checker.file_text(cx.ck, file_arg(bound)), val.text_value(match get(bound, "tip") { some(v) => v, none => val.Value.empty }))) }
@@ -808,6 +819,40 @@ module eval {
             else if out.code != "" { failure_helped(ev, out.code, span, out.message) }
             else if op == "std.material.named" { done(with_sources(ev, material.named_source(bound)), out.v) }
             else { done(Ev(ev, made: ev.made + 1), out.v) };
+    }
+
+    /// An argument no standard operation can work with (item 179b): a magnitude past 1e100 or below 1e-100 in SI
+    /// units, which overflows or underflows in the module's arithmetic. Named in the order the arguments are written.
+    /// In std.cad a length is at most 1000 km: past that the CAD kernel's tolerance (1e-7 of a model unit) is lost.
+    fn extreme_arg(ns: Text, names: Array<Text>, args: Array<ast.Arg>, bound: Map<Text, val.Value>) -> Text =
+        first_said([extreme_said(ns, names[j], match get(bound, names[j]) { some(x) => x, none => val.Value.empty }) for j in 0..len(args)]);
+
+    fn extreme_said(ns: Text, name: Text, v: val.Value) -> Text {
+        const how = extreme_of(v);
+        return if how != "" { "the argument " + name + " is too " + how + " to work with: a standard operation takes magnitudes from 1e-100 to 1e100 (in SI units), or zero" }
+            else if ns == "std.cad" && cad_too_long(v) { "the argument " + name + " is too large for the CAD kernel: a length is at most 1000 km" }
+            else { "" };
+    }
+
+    fn cad_too_long(v: val.Value) -> Bool = match v {
+        val.Value.number(q) => q.dim.m == 1 && q.dim.kg == 0 && q.dim.s == 0 && q.dim.a == 0 && q.dim.k == 0 && q.dim.mol == 0 && q.dim.cd == 0 && abs(q.n) > 1e6,
+        val.Value.seq(items) => any([cad_too_long(x) for x in items]),
+        val.Value.vec(geo, frame, fname, xyz) => any([abs(q.n) > 1e6 for q in xyz]),
+        _ => false,
+    };
+
+    fn extreme_of(v: val.Value) -> Text = match v {
+        val.Value.number(q) => extreme_n(q.n),
+        val.Value.seq(items) => first_said([extreme_of(x) for x in items]),
+        val.Value.vec(geo, frame, fname, xyz) => first_said([extreme_n(q.n) for q in xyz]),
+        _ => "",
+    };
+
+    fn extreme_n(n: Scalar) -> Text = if n == 0.0 || !val.finite(n) { "" } else if abs(n) > 1e100 { "large" } else if abs(n) < 1e-100 { "small" } else { "" };
+
+    fn first_said(xs: Array<Text>) -> Text {
+        const said = [x for x in xs if x != ""];
+        return if len(said) > 0 { said[0] } else { "" };
     }
 
     /// The tolerance sources a standard operation brings, registered so reports list them.
@@ -1546,9 +1591,19 @@ module eval {
             else if n == "direction" { directed(ev, span, fq, fname, xyz) }
             else if n == "rot_x" || n == "rot_y" || n == "rot_z" { done(ev, val.Value.rot(m: val.rot_axis(slice(n, 4, 5), val.q_of(arg_of(b, "angle"))))) }
             else if n == "transform" { transformed(ev, arg_of(b, "from"), arg_of(b, "to"), val.rot_of(arg_of(b, "rotation")), val.vec_of(arg_of(b, "translation"))) }
-            else if n == "norm" { with_unit(sqrt_problem(ev, val.q_sum([val.qmul(c, c) for c in v]), span), v[0].unit) }
-            else if n == "distance" { with_unit(sqrt_problem(ev, val.q_sum([val.qmul(c, c) for c in [val.qsub(va[j], vb[j]) for j in 0..3]]), span), val.either_unit(va[0], vb[0])) }
+            else if n == "norm" { with_unit(length_of(ev, v, span), v[0].unit) }
+            else if n == "distance" { with_unit(length_of(ev, [val.qsub(va[j], vb[j]) for j in 0..3], span), val.either_unit(va[0], vb[0])) }
             else { done(ev, val.number(val.q_sum([val.qmul(va[j], vb[j]) for j in 0..3]))) };
+    }
+
+    /// sqrt(x² + y² + z²), its components scaled by a power of two first when they are huge or tiny, so the squares
+    /// neither overflow nor underflow (item 179c-6). The scaling is exact: other results are unchanged.
+    fn length_of(ev: Ev, cs: Array<val.Q>, span: ast.Span) -> R {
+        var m = 0.0;
+        for c in cs { m = max(m, abs(c.n)); }
+        const s = if val.finite(m) && m > 0.0 && !(m > 1e-150 && m < 1e150) { 2.0 ^ round(ln(m) / ln(2.0)) } else { 1.0 };
+        const r = sqrt_problem(ev, val.q_sum([val.qmul(c, c) for c in [val.qmul(x, val.scalar(1.0 / s)) for x in cs]]), span);
+        return if s == 1.0 || bad(r) { r } else { done(r.ev, val.number(val.qmul(val.q_of(r.v), val.scalar(s)))) };
     }
 
     fn with_unit(r: R, u: Option<units.Unit>) -> R = if bad(r) { r } else { done(r.ev, val.number(val.Q(val.q_of(r.v), unit: u))) };

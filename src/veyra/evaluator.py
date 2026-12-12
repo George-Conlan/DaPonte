@@ -355,6 +355,53 @@ def rot_axis(axis: str, angle: Q) -> Rot:
     return Rot(m)
 
 
+def _extreme(v) -> str:
+    if isinstance(v, Q):
+        n = v.n
+        if isinstance(n, bool) or not isinstance(n, float) or n == 0.0 or not math.isfinite(n):
+            return ""
+        return "large" if abs(n) > 1e100 else "small" if abs(n) < 1e-100 else ""
+    if isinstance(v, Vec3):
+        return next((h for h in map(_extreme, v.xyz) if h), "")
+    if isinstance(v, (list, tuple)):
+        return next((h for h in map(_extreme, v) if h), "")
+    return ""
+
+
+def _too_long(v) -> bool:
+    if isinstance(v, Q):
+        return v.dim == units.dim(L=1) and abs(v.n) > 1e6
+    if isinstance(v, Vec3):
+        return any(abs(c.n) > 1e6 for c in v.xyz)
+    if isinstance(v, (list, tuple)):
+        return any(_too_long(x) for x in v)
+    return False
+
+
+def _length(cs: list, span) -> Q:
+    """sqrt(x² + y² + z²), its components scaled by a power of two first when they are huge or tiny, so the squares
+    neither overflow nor underflow (item 179c-6). The scaling is exact: other results are unchanged."""
+    m = max(abs(c.n) for c in cs)
+    s = 2.0 ** math.frexp(m)[1] if math.isfinite(m) and m > 0 and not 1e-150 < m < 1e150 else 1.0
+    if s == 1.0:
+        return qsqrt(_sum([qmul(c, c) for c in cs]), span)
+    scaled = [qmul(c, Q(1.0 / s, units.DIMLESS)) for c in cs]
+    return qmul(qsqrt(_sum([qmul(c, c) for c in scaled]), span), Q(s, units.DIMLESS))
+
+
+def std_extremes(args: dict, span, cad: bool = False) -> None:
+    """An argument no standard operation can work with (item 179b): a magnitude past 1e100 or below 1e-100 in SI
+    units, which overflows or underflows in the module's arithmetic. Named in the order the arguments are written."""
+    for name, v in args.items():
+        how = _extreme(v)
+        if how:
+            raise _fail("NUMERIC_DOMAIN", f"the argument {name} is too {how} to work with: a standard operation takes "
+                        "magnitudes from 1e-100 to 1e100 (in SI units), or zero", span)
+        if cad and _too_long(v):  # past this the CAD kernel's tolerance (1e-7 of a model unit) is lost
+            raise _fail("NUMERIC_DOMAIN", f"the argument {name} is too large for the CAD kernel: a length is at most "
+                        "1000 km", span)
+
+
 class DependencyFailed(Exception):
     """A constant could not be evaluated because one it depends on failed."""
 
@@ -921,13 +968,18 @@ class Evaluator:
         exp = self.eval(e.right, env, owner)
         assert isinstance(exp, Q)
         k = exp.n
+        lit = e.right.operand if isinstance(e.right, Unary) and e.right.op == "-" else e.right
+        base = a.n
+        if not isinstance(lit, NumberLit) and isinstance(base, int):
+            # a computed exponent gives a Number, as the checker types it (2 ^ 3 ^ 2 is 512.0, not the Int 512)
+            base, k = float(base), float(k)
         if exp.c:  # a computed exponent (on a plain number) carrying a tolerance of its own
             raise _fail("TOLERANCE_PROPAGATION_UNSUPPORTED", "cannot propagate a tolerance through the exponent of "
                         "x^k", e.span, help="give the exponent without a tolerance, or bound the result by hand")
         if a.n == 0 and k < 1 and a.c:
             raise _fail("TOLERANCE_PROPAGATION_UNSUPPORTED", "cannot propagate a tolerance through x^k at x = 0",
                         e.span)
-        if isinstance(a.n, int) and isinstance(k, int) and k > 4096 and abs(a.n) > 1:
+        if isinstance(base, int) and isinstance(k, int) and k > 4096 and abs(a.n) > 1:
             # too large to work out (or to write) exactly: an Int overflow, its size given as the Veyra compiler gives it
             ten = math.log(10.0)
             digits = math.floor(math.log(1.0) / ten + float(k) * math.log(abs(float(a.n))) / ten) + 1
@@ -935,7 +987,7 @@ class Evaluator:
             raise _fail("INT_OVERFLOW", "Int arithmetic overflowed: the result does not fit in a signed 64-bit integer",
                         e.span, notes=[f"the exact result would be a {'negative ' if negative else ''}number of {digits} digits"])
         try:
-            n = a.n**k
+            n = base**k
         except (ZeroDivisionError, OverflowError):
             raise _fail("NUMERIC_NONFINITE", "power produced a non-finite result", e.span) from None
         if isinstance(n, complex):
@@ -1187,6 +1239,7 @@ class Evaluator:
             if a.name is None:
                 pos += 1
             args[key] = self.eval(a.value, env, owner)
+        std_extremes(args, e.span)
         return args
 
     def _geom_builtin(self, name: str, b: dict[str, Value], e: Call) -> Value:
@@ -1209,13 +1262,13 @@ class Evaluator:
         if name == "norm":
             v = b["v"]
             assert isinstance(v, Vec3)
-            n = qsqrt(_sum([qmul(c, c) for c in v.xyz]), e.span)
+            n = _length(list(v.xyz), e.span)
             return replace(n, unit=v.xyz[0].unit)  # display in the components' unit
         va, vb = b["a"], b["b"]
         assert isinstance(va, Vec3) and isinstance(vb, Vec3)
         if name == "distance":
             d = [qsub(x, y) for x, y in zip(va.xyz, vb.xyz)]
-            n = qsqrt(_sum([qmul(c, c) for c in d]), e.span)
+            n = _length(d, e.span)
             return replace(n, unit=va.xyz[0].unit or vb.xyz[0].unit)
         return _sum([qmul(x, y) for x, y in zip(va.xyz, vb.xyz)])  # dot
 
@@ -1372,6 +1425,12 @@ def unit_for(q: Q) -> units.Unit:
     return units.display_unit(q.dim, q.kind)
 
 
+def _noise(n: float, r) -> bool:
+    """A band no wider than 1e-12 of a nominal that is not zero is rounding, not a tolerance (item 179h-4: p / p
+    printed 1 ± 5.55e-17)."""
+    return n != 0 and max(r.wc_upper, -r.wc_lower) <= 1e-12 * abs(n)
+
+
 def fmt_quantity(q: Q, with_tol: bool = True) -> str:
     u = unit_for(q)
     text = fmt_num(q.n if isinstance(q.n, int) and u.scale == 1 else units.from_si(q.n, u))  # Ints print exactly
@@ -1379,6 +1438,8 @@ def fmt_quantity(q: Q, with_tol: bool = True) -> str:
     if not (with_tol and q.c):
         return text + suffix
     r = tol.analyze(q.n, q.c)
+    if _noise(q.n, r):
+        return text + suffix
     up, lo = r.wc_upper / u.scale, -r.wc_lower / u.scale
     if math.isclose(up, lo, rel_tol=1e-9, abs_tol=1e-15):
         return f"{text}{suffix} ± {fmt_num(up, 3)}{suffix}"
@@ -1414,6 +1475,8 @@ def text_of(v: Value, unit: units.Unit | None = None, digits: int | None = None,
     if not v.c:
         return text + sfx
     r = tol.analyze(v.n, v.c)
+    if _noise(v.n, r):
+        return text + sfx
     up, lo = r.wc_upper / u.scale, -r.wc_lower / u.scale
     if math.isclose(up, lo, rel_tol=1e-9, abs_tol=1e-15):
         return f"{text}{sfx} ± {num(up, 3)}{sfx}"

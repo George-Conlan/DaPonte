@@ -128,8 +128,12 @@ module aircraft {
                        incidence: n_arg(a, "incidence", 0.0), at: at, vertical: val.bool_of(mech.arg(a, "vertical")), spanwise: n, chordwise: m);
         return if s.span <= 0.0 || s.root <= 0.0 || s.tip <= 0.0 || n < 2 || m < 1 || abs(s.sweep) >= rad(70.0) {
                 fail("positive span and chords, at least 2 spanwise panels and 1 chordwise, sweep below 70 deg") }
+            else if !(sized(s.span) && sized(s.root) && sized(s.tip)) || s.span < s.root / 100.0 {
+                fail("span and chords between 1 mm and 10 km, and the span at least a hundredth of the root chord") }
             else { mech.gave(surface_value(s, mech.arg(a, "airfoil"))) };
     }
+
+    fn sized(x: Scalar) -> Bool = x >= 1e-3 && x <= 1e4;
 
     fn surface_value(s: Surf, foil: val.Value) -> val.Value =
         val.thing("LiftingSurface", "Surface(" + s.name + ": " + s.foil.name + ", span " + val.g_text(s.span) + " m, chords " + val.g_text(s.root) + "/" + val.g_text(s.tip)

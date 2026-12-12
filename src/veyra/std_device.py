@@ -388,6 +388,8 @@ class device_module:
                 if ratio <= 0:
                     raise DeviceError("DEVICE_BINDING_INVALID", f"{a['joint']}: the ratio must be positive",
                                       help="use direction: -1 for a transmission that reverses")
+                if a["channel"].n < 0:
+                    raise DeviceError("DEVICE_BINDING_INVALID", f"{a['joint']}: the channel must be 0 or more")
                 return BindingVal(a["joint"], a["actuator"], int(a["channel"].n), direction, a["zero"].n, ratio,
                                   a.get("bus"))
             if fn == "fault_policy":

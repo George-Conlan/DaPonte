@@ -1,0 +1,4 @@
+@fabricate(process: cnc) module t {
+    import std.cnc as cnc;
+    export const mill = cnc.end_mill(number: 1, diameter: 1e-320 mm, flutes: 2, spindle: 18000 rpm, feed: 20 [inch/min]);
+}

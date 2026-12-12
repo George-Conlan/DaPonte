@@ -196,6 +196,44 @@ template <typename T, typename X> T from_c(const X& x) {
     std::fflush(stderr);
     std::exit(1);
 }
+// A program that runs out of stack (recursion too deep) stops with the diagnostic `veyra run` gives at its call
+// budget, not with the system's crash: a handler with stack of its own to run on, set up before main.
+#define VY_STACK_MESSAGE "error[EVAL_BUDGET_EXCEEDED]: the call depth ran out of stack (unbounded recursion?)\n"
+#ifdef _WIN32
+inline LONG CALLBACK stack_overflow(PEXCEPTION_POINTERS info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    std::fflush(stdout);
+    DWORD n = 0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), VY_STACK_MESSAGE, (DWORD)(sizeof VY_STACK_MESSAGE - 1), &n, nullptr);
+    TerminateProcess(GetCurrentProcess(), 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+inline bool watch_stack() {
+    ULONG keep = 64 * 1024;  // what the handler runs on once the stack is spent
+    SetThreadStackGuarantee(&keep);
+    AddVectoredExceptionHandler(1, stack_overflow);
+    return true;
+}
+#else
+inline void stack_overflow(int) {
+    ssize_t n = ::write(2, VY_STACK_MESSAGE, sizeof VY_STACK_MESSAGE - 1);
+    (void)n;
+    _exit(1);
+}
+inline bool watch_stack() {
+    static char spare[64 * 1024];
+    stack_t s{};
+    s.ss_sp = spare;
+    s.ss_size = sizeof spare;
+    sigaltstack(&s, nullptr);
+    struct sigaction a{};
+    a.sa_handler = stack_overflow;
+    a.sa_flags = SA_ONSTACK;
+    sigaction(SIGSEGV, &a, nullptr);
+    return true;
+}
+#endif
+inline const bool stack_watched = watch_stack();
 [[noreturn]] inline void unreachable() { fail("INTERNAL_ERROR", "a match fell through (the checker proved it could not)"); }
 inline std::string num_g(double x) { char b[64]; std::snprintf(b, sizeof b, "%g", x); return b; }
 
@@ -225,10 +263,66 @@ inline double mod(double a, double b) {
     double r = std::fmod(a, b);
     return (r != 0.0 && ((r < 0) != (b < 0))) ? r + b : r;
 }
+// ---- numbers: what the evaluator refuses, refused with its code (a result that is not finite, an argument
+// outside a function's domain), never an inf or a nan handed on
+// ([limits] ieee_floats = 1 defines VY_IEEE_FLOATS: then numbers follow IEEE, an inf or a nan handed on, for a
+// program ported from code that relies on them)
+#ifdef VY_IEEE_FLOATS
+inline double fin(double x) { return x; }
+#else
+inline double fin(double x) {
+    if (!std::isfinite(x)) fail("NUMERIC_NONFINITE", "result is not a finite number");
+    return x;
+}
+#endif
 inline double div(double a, double b) {
     if (b == 0.0) fail("NUMERIC_DIVISION_BY_ZERO", "division by zero");
-    return a / b;
+    return fin(a / b);
 }
+#ifdef VY_IEEE_FLOATS
+inline double fadd(double a, double b) { return a + b; }
+inline double fsub(double a, double b) { return a - b; }
+inline double fmul(double a, double b) { return a * b; }
+inline double fpow(double x, double k) { return m::pow(x, k); }
+inline double fsqrt(double x) { return std::sqrt(x); }
+inline double ftan(double x) { return m::tan(x); }
+inline double fasin(double x) { return m::asin(x); }
+inline double facos(double x) { return m::acos(x); }
+inline double fexp(double x) { return m::exp(x); }
+inline double fln(double x) { return m::log(x); }
+#else
+inline double fadd(double a, double b) { return fin(a + b); }
+inline double fsub(double a, double b) { return fin(a - b); }
+inline double fmul(double a, double b) { return fin(a * b); }
+inline double fpow(double x, double k) {
+    if (x == 0.0 && k < 0.0) fail("NUMERIC_NONFINITE", "power produced a non-finite result");
+    if (x < 0.0 && k != std::floor(k)) fail("NUMERIC_NONFINITE", "power of a negative value has no real result");
+    double r = m::pow(x, k);
+    if (!std::isfinite(r)) fail("NUMERIC_NONFINITE", "power produced a non-finite result");
+    return r;
+}
+inline double fsqrt(double x) {
+    if (x < 0.0) fail("NUMERIC_NONFINITE", "sqrt of a negative value");
+    return std::sqrt(x);
+}
+inline double ftan(double x) {
+    if (std::fabs(m::cos(x)) < 1e-12) fail("NUMERIC_DOMAIN", "tan of " + num_g(x * 180.0 / 3.141592653589793) + " deg is infinite");
+    return fin(m::tan(x));
+}
+inline double fasin(double x) {
+    if (std::fabs(x) > 1.0) fail("NUMERIC_DOMAIN", "asin(" + num_g(x) + "): the argument must be between -1 and 1");
+    return m::asin(x);
+}
+inline double facos(double x) {
+    if (std::fabs(x) > 1.0) fail("NUMERIC_DOMAIN", "acos(" + num_g(x) + "): the argument must be between -1 and 1");
+    return m::acos(x);
+}
+inline double fexp(double x) { return fin(m::exp(x)); }
+inline double fln(double x) {
+    if (x <= 0.0) fail("NUMERIC_DOMAIN", "ln(" + num_g(x) + "): the argument must be positive");
+    return m::log(x);
+}
+#endif
 
 // ---- Result
 template <typename T, typename E> struct Res {
@@ -760,6 +854,12 @@ inline Text utc_now() {
     char buf[40];
     std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%S+00:00", &g);
     return ascii(buf);
+}
+// the folder the program was started in, as a whole path
+inline Text working_folder() {
+    std::error_code ec;
+    auto p = std::filesystem::current_path(ec);
+    return ec ? Text() : text_of_utf8(p.u8string());
 }
 // the environment variable `name`, "" when it is not set (read as UTF-16 on Windows, UTF-8 elsewhere)
 inline Text env(const Text& name) {

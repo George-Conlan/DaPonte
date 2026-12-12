@@ -1,0 +1,5 @@
+module t {
+    import std.engine as eng;
+    export const one = eng.engine(name: "single", bore: 50 mm, stroke: 0 mm, rod: 90 mm, reciprocating: 200 g,
+        banks: [0 deg], spacing: 60 mm, cylinders: [eng.cylinder(1, bank: 0, pin: 0 deg)], firing_order: [1]);
+}

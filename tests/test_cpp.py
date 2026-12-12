@@ -52,6 +52,50 @@ class Cpp(unittest.TestCase):
                             "export const d = cos(60 deg) + abs(-2);\n"
                             "export const e = 1 / 8;\n}", 5)
 
+    def test_least_int_can_be_written(self):
+        # item 179i-4: -9223372036854775808 is Int's least value, in device code too
+        self.assert_matches("module p {\nexport const a = -9223372036854775808;\n"
+                            "export fn f(x: Int) -> Int = if x > 0 { x } else { -9223372036854775808 };\n"
+                            "export const b = f(-1);\n}", 2)
+
+    def test_max_and_min_of_values(self):
+        # item 179f-2: max(a, b) and min(a, b) of values compile for a device (of a list they stay on the host)
+        self.assert_matches("module p {\n"
+                            "export const a = max(2 m, 3 m, 1 m);\n"
+                            "export const b = min(1, 2.5);\n"
+                            "export const c = max(3, 7);\n"
+                            "export const d = min(4 deg, 90 deg) + max(-1 deg, 0 deg);\n}", 4)
+
+    def test_functions_of_numbers_fault_outside_their_domain(self):
+        # item 179f-1: where the host stops, device code calls veyra::fault and hands on 0, not a NaN or an infinity
+        import subprocess
+
+        from veyra import cpp
+
+        src = ("module p {\n"
+               "export fn f(x: Scalar) -> Scalar = sqrt(x) + ln(x + 2.0) + x ^ 0.5 + exp(x) + radians(asin(x / 9.0)) + tan(x * 1 rad);\n}")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "prog.vey"
+            f.write_text(src, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = main(["compile", str(f), "--out", tmp])
+            self.assertEqual(rc, 0)
+            header = (Path(tmp) / "prog.hpp").read_text(encoding="utf-8")
+            for fn in ("veyra::fsqrt(", "veyra::fln(", "veyra::fpow(", "veyra::fexp(", "veyra::fasin(", "veyra::ftan("):
+                self.assertIn(fn, header)
+            (Path(tmp) / "veyra_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
+            (Path(tmp) / "main.cpp").write_text(
+                '#include <cstdio>\nint faults = 0;\nvoid on_fault(const char*) { ++faults; }\n'
+                '#define VEYRA_FAULT_HANDLER on_fault\n#include "prog.hpp"\n'
+                'int main() { double a = veyra_gen::f(-1.0); double b = veyra_gen::f(4.0);\n'
+                '  std::printf("%g %d %g\\n", a, faults, b); return 0; }\n', encoding="utf-8")
+            exe = Path(tmp) / "main.exe"
+            subprocess.run([shutil.which("g++") or "clang++", "-std=c++17", "-O1", "-o", str(exe), str(Path(tmp) / "main.cpp")],
+                           check=True, capture_output=True)
+            out = subprocess.run([str(exe)], capture_output=True, text=True).stdout.split()
+        self.assertEqual(out[1], "2")  # sqrt and x ^ 0.5 of -1 fault; nothing is NaN
+        self.assertNotIn("nan", out[0])
+
     def test_loops_records_enums_and_lists(self):
         self.assert_matches("""module p {
             enum Side { left, right }

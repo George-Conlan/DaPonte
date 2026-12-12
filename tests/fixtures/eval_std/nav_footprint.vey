@@ -1,0 +1,10 @@
+@navigate module t {
+    frame lab;
+    import std.map as map;
+    import std.navigate as nav;
+    // a footprint wider than the map: refused before the map is inflated by it (item 179b)
+    export const floor = map.grid(frame: lab, resolution: 50 mm, size: [4 m, 3 m], revision: "lab");
+    export const huge = nav.base(name: "huge", wheel_radius: 40 mm, track: 200 mm, max_speed: 0.4 [m/s],
+                                 max_turn: 120 [deg/s], footprint: 1e15 mm, localization: "none");
+    export const r = nav.route(floor, huge, start: point(0.5 m, 0.5 m, 0 m, frame: lab), goal: point(3.5 m, 0.5 m, 0 m, frame: lab));
+}

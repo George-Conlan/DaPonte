@@ -2814,13 +2814,13 @@ module veyra {
         const file = if placed { checker.whole_path(path) } else { "" };
         const source = lexer.universal_newlines(d.text);
         return match lexer.tokenize(source) {
-            err(e) => Analysed(doc: d, diags: [lsp_diag(checker.located_plain(source, checker.Diag(code: "SYNTAX_ERROR", start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])))]),
+            err(e) => Analysed(doc: d, diags: [lsp_diag(source, checker.located_plain(source, checker.Diag(code: "SYNTAX_ERROR", start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])))]),
             ok(ts) => analysed_parsed(s, d, ts, parser.parse_file(ts), source, if placed { folder } else { "" }, file),
         };
     }
 
     fn analysed_parsed(s: Lsp, d: LDoc, ts: Array<lexer.Token>, p: parser.Parsed, source: Text, folder: Text, file: Text) -> Analysed = match p.error {
-        some(e) => Analysed(doc: d, diags: [lsp_diag(checker.located_plain(source, checker.Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])))]),
+        some(e) => Analysed(doc: d, diags: [lsp_diag(source, checker.located_plain(source, checker.Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])))]),
         none => analysed_checked(s, d, source, checker.detached_of(ts, p.root), device.with_device_faults(checker.checked(p.root, source, s.backends, folder, s.stdlib, file, true))),
     };
 
@@ -2829,7 +2829,7 @@ module veyra {
         const checks = !any([!x.warning for x in found]);
         const failure = if checks { evaluation_failure(s, ck) } else { [] };
         const all = found + [checker.located(ck, source, x) for x in failure];
-        return Analysed(doc: LDoc(d, analysed: true, source: source, ck: ck, ok: checks && len(failure) == 0), diags: [lsp_diag(x) for x in all]);
+        return Analysed(doc: LDoc(d, analysed: true, source: source, ck: ck, ok: checks && len(failure) == 0), diags: [lsp_diag(source, x) for x in all]);
     }
 
     /// The error that stops the evaluation of every constant, in order (none when they all evaluate, or when what
@@ -2845,13 +2845,31 @@ module veyra {
 
     /// A diagnostic as the editor is sent it: one in a file loaded beside the source is placed at its start, its
     /// message saying where it is.
-    fn lsp_diag(x: checker.Located) -> json.Value {
+    fn lsp_diag(source: Text, x: checker.Located) -> json.Value {
         const msg = x.message + (if x.help != "" { "\nhelp: " + x.help } else { "" }) + join(["\nnote: " + n for n in x.notes], "");
         const own = x.file == "";
         return obj(["range", "severity", "code", "source", "message"], [
-            if own { lsp_range(x.line0, x.col0, x.line1, x.col1) } else { lsp_range(0, 0, 0, 1) },
+            if own { lsp_range(x.line0, line_wide(source, x.line0, x.col0), x.line1, line_wide(source, x.line1, x.col1)) } else { lsp_range(0, 0, 0, 1) },
             int_v(if x.warning { 2 } else { 1 }), str_v(x.code), str_v("veyra"),
             str_v(if own { msg } else { "in imported " + base_name(x.file) + ":" + text(x.line0 + 1) + ": " + msg })]);
+    }
+
+    /// A place as an editor counts it: the line from 0, and the column in UTF-16 units (a character past U+FFFF,
+    /// such as an emoji, is two).
+    fn lsp_at(t: Text, at: Int) -> Array<Int> {
+        const lc = checker.line_col_of(t, at);
+        return [lc[0], wide(t, at - lc[1], lc[1])];
+    }
+
+    fn wide(t: Text, start: Int, col: Int) -> Int = col + len([k for k in start..min(start + col, len(t)) if code(t[k]) > 65535]);
+
+    /// A column (in characters, from 0) of a line of the text, in UTF-16 units.
+    fn line_wide(t: Text, line: Int, col: Int) -> Int {
+        var start = 0;
+        var l = 0;
+        for i in 0..len(t) { if l < line && t[i] == "\n" { l = l + 1; start = i + 1; } }
+        const s = if line == 0 && len(t) > 0 && code(t[0]) == 65279 { 1 } else { start };
+        return wide(t, s, col);
     }
 
     fn lsp_range(l0: Int, c0: Int, l1: Int, c1: Int) -> json.Value =
@@ -2938,18 +2956,25 @@ module veyra {
         const span = checker.decl_name_span(sym_or_none(d.ck, q).decl);
         const w = checker.where_is(d.ck, d.source, span.start);
         const file = file_at(d, w);
-        const a = checker.line_col_of(w.text, span.start - w.base);
-        const b = checker.line_col_of(w.text, span.end - w.base);
+        const a = lsp_at(w.text, span.start - w.base);
+        const b = lsp_at(w.text, span.end - w.base);
         return if manifest.is_file(file) { some(obj(["uri", "range"], [str_v(path_uri(file)), lsp_range(a[0], a[1], b[0], b[1])])) } else { none };
     }
 
     // ------------------------------------------------ what is at a position
 
     /// The offset of a 0-based line and character in a text (its end, past the last line).
+    /// The offset of an editor's position: a line from 0 and a column in UTF-16 units.
     fn offset_in(t: Text, line: Int, character: Int) -> Int {
         var starts = [0];
         for i in 0..len(t) { if t[i] == "\n" { starts = starts + [i + 1]; } }
-        return if line >= len(starts) { len(t) } else { min(starts[line] + character, len(t)) };
+        var at = if line >= len(starts) { len(t) } else { starts[line] };
+        var units = 0;
+        var going = line < len(starts);
+        for k in at..len(t) {
+            if going && units < character && t[k] != "\n" { units = units + (if code(t[k]) > 65535 { 2 } else { 1 }); at = k + 1; } else { going = false; }
+        }
+        return at;
     }
 
     fn position_offset(d: LDoc, t: Text, params: json.Value) -> Int {
@@ -3055,8 +3080,8 @@ module veyra {
         const n = node_at(d, offset);
         const typed = match get(d.ck.node_types, text(n.start) + ":" + text(n.end)) { some(t) => some(t), none => none_type };
         const lines = if n.q != "" { symbol_info(d, n.q) } else { match typed { some(t) => ["```vey\n" + n.name + ": " + docs.describe_type(t) + "\n```"], none => [] } };
-        const a = checker.line_col_of(d.source, n.start);
-        const b = checker.line_col_of(d.source, n.end);
+        const a = lsp_at(d.source, n.start);
+        const b = lsp_at(d.source, n.end);
         return if ann != "" { obj(["contents"], [obj(["kind", "value"], [str_v("markdown"), str_v(annotation_info(s, ann))])]) }
             else if !n.found || len(lines) == 0 { json.Value.null_value }
             else { obj(["contents", "range"], [obj(["kind", "value"], [str_v("markdown"), str_v(join(lines, "\n\n"))]), lsp_range(a[0], a[1], b[0], b[1])]) };
@@ -3133,8 +3158,8 @@ module veyra {
                 const words = [text(len([x for x in arts if artifact_word(d.ck, x) == w])) + " " + w + (if len([x for x in arts if artifact_word(d.ck, x) == w]) != 1 { "s" } else { "" })
                                for w in ["part", "robot", "job"] if len([x for x in arts if artifact_word(d.ck, x) == w]) > 0];
                 const title = (if len(words) > 0 { "affects " + join(words, ", ") + " · " } else { "" }) + text(len(deps)) + " dependent" + (if len(deps) != 1 { "s" } else { "" });
-                const a = checker.line_col_of(d.source, span.start);
-                const b = checker.line_col_of(d.source, span.end);
+                const a = lsp_at(d.source, span.start);
+                const b = lsp_at(d.source, span.end);
                 if len(deps) > 0 {
                     out = out + [obj(["range", "command"], [lsp_range(a[0], a[1], b[0], b[1]),
                                                             obj(["title", "command", "arguments"], [str_v(title), str_v("veyra.showImpact"), json.texts([d.uri, q])])])];

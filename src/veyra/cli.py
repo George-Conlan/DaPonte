@@ -25,7 +25,21 @@ def _print_diags(result: CheckResult) -> None:
         print(f"{errors} error(s), {warnings} warning(s)", file=sys.stderr)
 
 
+def _package_file(args) -> int:
+    """A folder given to `veyra check` or `veyra eval` (the current one when none is given) means its package's entry,
+    as for `veyra test` and `veyra build`: args.path becomes that file. 0, or 1 when there is no entry."""
+    if args.path == "-" or not Path(args.path).is_dir():
+        return 0
+    entry, _, code = _entry_for(argparse.Namespace(path=args.path, target=None))
+    if entry is None:
+        return code or 1
+    args.path = str(entry)
+    return 0
+
+
 def cmd_check(args) -> int:
+    if _package_file(args):
+        return 1
     if args.path != "-" and args.format == "text" and _native_eval_wanted(args):
         got = _native_check(args.path)
         if got is not None:
@@ -80,6 +94,8 @@ def _range(span) -> dict:
 
 
 def cmd_eval(args) -> int:
+    if _package_file(args):
+        return 1
     if getattr(args, "monte_carlo", 0) < 0:
         print("error: --monte-carlo needs at least one sample (0 leaves it out)", file=sys.stderr)
         return 1
@@ -550,7 +566,10 @@ def _entry_for(args):
         target = pkg.targets[wanted]
         return target["entry"], target, 0
     if pkg.entry is None:
-        print("error: this package's veyra.toml declares no entry; give a file", file=sys.stderr)
+        if (Path(pkg.root) / "veyra.toml").exists():
+            print("error: this package's veyra.toml declares no entry; give a file", file=sys.stderr)
+        else:
+            print(f"error: {args.path} has no veyra.toml to name an entry; give a .vey file", file=sys.stderr)
         return None, None, 1
     return pkg.entry, None, 0
 
@@ -2322,14 +2341,15 @@ def _main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("check", help="parse and check a file without evaluating it")
-    c.add_argument("path", help="file to check, or - to read source from stdin")
+    c.add_argument("path", nargs="?", default=".",
+                   help="file to check, a package folder (its entry; default: .), or - to read source from stdin")
     c.add_argument("--format", choices=["text", "json"], default="text")
     c.add_argument("--name", help="file name to report when reading from stdin")
     c.add_argument("--python", action="store_true", help="check with the Python checker instead of the one written in Veyra")
     c.set_defaults(fn=cmd_check)
 
     e = sub.add_parser("eval", help="check, then elaborate constants and print exported values")
-    e.add_argument("path")
+    e.add_argument("path", nargs="?", default=".", help="a .vey file, or a package folder (its entry; default: .)")
     e.add_argument("--all", action="store_true", help="also show non-exported constants")
     e.add_argument("--monte-carlo", type=int, metavar="SAMPLES", default=0,
                    help="also report the monte_carlo tolerance method with this many samples (spec 6.8)")
@@ -2564,7 +2584,7 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 # Commands whose path must be one source file; the others also take a package's folder.
-_ONE_FILE = {"check", "eval", "run", "ir", "compile", "resolve", "impact"}
+_ONE_FILE = {"run", "ir", "compile", "resolve", "impact"}  # check and eval take a package folder for its entry
 
 
 def _unreadable_source(args) -> str:

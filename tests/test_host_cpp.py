@@ -174,6 +174,58 @@ PROGRAMS = {
     export fn main(args: Array<Text>) -> Int = grow(7, 9);
 }''', ()),
     "text_failure": ('module p { export fn main(args: Array<Text>) -> Int = code("ab"); }', ()),
+    # item 179e: what the evaluator refuses, refused natively with its code (not an inf or a nan printed)
+    "nonfinite_failure": ('''module p {
+    import std.io as io;
+    fn grow(x: Scalar, k: Int) -> Scalar = if k == 0 { x } else { grow(x * 1e100, k - 1) };
+    export fn main(args: Array<Text>) -> Int { io.print(text(grow(1.0, 4))); return 0; }
+}''', ()),
+    "domain_failure": ('''module p {
+    import std.io as io;
+    export fn main(args: Array<Text>) -> Int { io.print(text(ln(1.0 * len(args)))); return 0; }
+}''', ()),
+    "power_failure": ('''module p {
+    import std.io as io;
+    export fn main(args: Array<Text>) -> Int { io.print(text((-8.0 + len(args)) ^ 0.5)); return 0; }
+}''', ()),
+    "depth_failure": ('''module p {
+    fn down(n: Int) -> Int = if n == 0 { 0 } else { 1 + down(n - 1) };
+    export fn main(args: Array<Text>) -> Int = down(100000000);
+}''', ()),
+    # item 179i-4: Int's least value can be written
+    "least_int": ('''module p {
+    import std.io as io;
+    export fn main(args: Array<Text>) -> Int {
+        const m = -9223372036854775808;
+        io.print(text(m) + " " + text(m == -9223372036854775807 - 1));
+        return 0;
+    }
+}''', ()),
+    # item 179g-4: two operands that both act are worked out left to right, as the evaluator does
+    "operand_order": ('''module p {
+    import std.io as io;
+    fn say(t: Text, n: Int) -> Int { io.print(t); return n; }
+    fn sayx(t: Text, x: Scalar) -> Scalar { io.print(t); return x; }
+    export fn main(args: Array<Text>) -> Int {
+        const a = say("first", 1) + say("second", 2);
+        const b = sayx("third", 1.5) * sayx("fourth", 2.0);
+        const c = say("fifth", 3) < say("sixth", 4);
+        io.print(text(a) + " " + text(b) + " " + text(c));
+        return 0;
+    }
+}''', ()),
+    # a computed exponent gives a Number, as the checker types it; radians() gives a plain number
+    "power_and_radians": ('''module p {
+    import std.io as io;
+    export fn main(args: Array<Text>) -> Int {
+        const n = 2 + len(args);
+        io.print(text(2 ^ 3 ^ 2, exact: true));
+        io.print(text(n ^ 3, exact: true));
+        io.print(text(n ^ n, exact: true));
+        io.print(text(radians(180 deg)));
+        return 0;
+    }
+}''', ()),
 }
 
 
@@ -216,7 +268,9 @@ class SameProgramBothWays(unittest.TestCase):
 
     def test_failures_stop_with_the_same_code(self):
         expect = {"index_failure": "INDEX_OUT_OF_RANGE", "require_failure": "REQUIREMENT_FAILED",
-                  "overflow_failure": "INT_OVERFLOW", "text_failure": "TEXT_INVALID"}
+                  "overflow_failure": "INT_OVERFLOW", "text_failure": "TEXT_INVALID",
+                  "nonfinite_failure": "NUMERIC_NONFINITE", "domain_failure": "NUMERIC_DOMAIN",
+                  "power_failure": "NUMERIC_NONFINITE", "depth_failure": "EVAL_BUDGET_EXCEEDED"}
         for name, code in expect.items():
             with self.subTest(name):
                 py, native = both(*PROGRAMS[name][:1], *PROGRAMS[name][1])

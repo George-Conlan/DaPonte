@@ -1198,8 +1198,8 @@ class Checker:
         if sym.state == "checking":
             self.diags.error(
                 "RECORD_RECURSIVE",
-                f"record {sym.name} contains itself; a value of it would be infinitely large",
-                node.name_span,
+                f"record {sym.name} holds itself; a record cannot, even through an Option or a list",
+                node.name_span, help="an enum with data may hold itself: enum Chain { link(value: Int, next: Chain), end }",
             )
             return []
         sym.state = "checking"
@@ -2342,8 +2342,11 @@ class Checker:
                 if t.dim != first.dim:
                     self.diags.error("TYPE_UNIT_MISMATCH", f"{fn}() compares like with like: {first} vs {t}", a.span)
                     return T.ERROR
-            return T.QType(first.dim, first.kind, any(getattr(t, "tol", False) for t in args),
-                           all(T.is_int(t) for t in args))
+            tol = next((a for a, t in zip(e.args, args) if getattr(t, "tol", False)), None)
+            if tol is not None:  # item 179c-7: the evaluator would pick by nominal and drop the band
+                self.diags.error("TOLERANCE_DROPPED", f"{fn}() of a toleranced value has no single answer", tol.span, help=f"say which end of each tolerance counts: {fn}(upper(x), ...) or {fn}(lower(x), ...)")
+                return T.ERROR
+            return T.QType(first.dim, first.kind, False, all(T.is_int(t) for t in args))
         xs = args[0]
         if fn in ("get", "has", "keys", "values") and isinstance(xs, T.DictType):
             if fn in ("get", "has"):
@@ -2380,6 +2383,9 @@ class Checker:
         if el is not None and not isinstance(el, T.QType):
             self.diags.error("TYPE_MISMATCH", f"{fn}() takes a list of numbers or quantities, not of {el}",
                              e.args[0].span)
+            return T.ERROR
+        if fn in ("min", "max") and getattr(el, "tol", False):
+            self.diags.error("TOLERANCE_DROPPED", f"{fn}() of a toleranced value has no single answer", e.args[0].span, help=f"say which end of each tolerance counts: {fn}(upper(x), ...) or {fn}(lower(x), ...)")
             return T.ERROR
         return el if el is not None else T.SCALAR
 
@@ -2434,6 +2440,9 @@ class Checker:
         return obj_t.elem
 
     def _infer_Unary(self, e: Unary, ctx: Ctx) -> T.Type:
+        if e.op == "-" and isinstance(e.operand, NumberLit) and e.operand.is_int and e.operand.value == T.INT_MAX + 1:
+            self.node_types[id(e.operand)] = T.INT  # -9223372036854775808: Int's least value, written down
+            return T.INT
         t = self.infer(e.operand, ctx)
         if T.is_error(t):
             return T.ERROR
@@ -3092,6 +3101,10 @@ class Checker:
         else:
             callee_t = self.infer(e.callee, ctx)
         if isinstance(callee_t, FnRef) and callee_t.sym.captures and id(e) not in self.capture_calls:
+            clash = next((a for a in e.args if a.name in callee_t.sym.captures), None)
+            if clash is not None:  # item 179h-9: a value it reads from outside is not a parameter to name
+                self.diags.error("ARGUMENT_UNKNOWN", f"{callee_t.sym.name} has no parameter '{clash.name}'", clash.span)
+                return T.ERROR
             # a call to a local function passes the enclosing function's values it reads, by name
             self.capture_calls.add(id(e))
             e.args = list(e.args) + [Arg(c, Name(e.callee.span, c), e.callee.span) for c in callee_t.sym.captures]

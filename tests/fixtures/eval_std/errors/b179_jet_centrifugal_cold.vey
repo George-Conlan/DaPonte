@@ -1,0 +1,4 @@
+module t {
+    import std.jet as jet;
+    export const cent = jet.centrifugal(rpm: 90000 rpm, diameter: 110 mm, blades: 12, inlet_temp: 1e-90 K);
+}

@@ -72,6 +72,30 @@ WRONG = {
     "exponent_without_digits": (module("1e"), "an exponent needs digits after the e"),
     "signed_exponent_without_digits": (module("1e+ 2"), "an exponent needs digits after the e"),
     "trailing_point": (module("1."), "a number cannot end with a point"),
+    "byte_order_mark": ("\ufeffmodule t { export const x = 1 mm + 1 s; }\n", "byte_order_mark.vey:1:29"),
+    "norm_of_huge": ("module t {\n    frame f;\n    export const x = norm(vector(1e200 mm, 1e200 mm, 0 mm, frame: f));\n}\n",
+                     "x = 1.41421e200 mm"),
+    "norm_of_tiny": ("module t {\n    frame f;\n    export const x = norm(vector(1e-200 mm, 1e-200 mm, 0 mm, frame: f));\n}\n",
+                     "x = 1.41421e-200 mm"),
+    "distance_of_huge": ("module t {\n    frame f;\n    export const x = distance(point(1e200 mm, 0 mm, 0 mm, frame: f), "
+                         "point(0 mm, 1e200 mm, 0 mm, frame: f));\n}\n", "x = 1.41421e200 mm"),
+    "max_of_toleranced": ("module t {\n    const p = 2 mm \u00b1 0.5 mm;\n    export const x = max(p, 2.2 mm);\n}\n",
+                          "error[TOLERANCE_DROPPED]: max() of a toleranced value has no single answer"),
+    "min_of_toleranced_list": ("module t {\n    const p = 2 mm \u00b1 0.5 mm;\n    export const x = min([p, 3 mm]);\n}\n",
+                               "error[TOLERANCE_DROPPED]: min() of a toleranced value has no single answer"),
+    "max_of_upper": ("module t {\n    const p = 2 mm \u00b1 0.5 mm;\n    export const x = max(upper(p), 2.2 mm);\n}\n",
+                     "x = 2.5 mm"),
+    "captured_is_not_a_parameter": ("module t {\n    fn outer(k: Int) -> Int {\n        fn add(x: Int) -> Int = x + k;\n"
+                                    "        return add(1, k: 5);\n    }\n    export const x = outer(2);\n}\n",
+                                    "add has no parameter 'k'"),
+    "unit_per_per": (module("1 [m/s/s]"), "x = 1 m/s^2"),
+    "unit_two_below": (module("167 [W/m/K]"), "x = 167 W/m/K"),
+    "ohm_named": (module("1 V / 1 A"), "x = 1 ohm"),
+    "stiffness_named": (module("1 kN / 1 mm"), "x = 1e6 N/m"),
+    "unit_power_zero": (module("1 [m^0]"), "a unit exponent of 0 cancels the unit"),
+    "rounding_is_not_a_band": ("module t {\n    const p = 2 mm \u00b1 0.5 mm;\n    export const x = p / p;\n}\n", "x = 1\n"),
+    "toleranced_point": ("module t {\n    frame f;\n    const p = 2 mm \u00b1 0.5 mm;\n    export const x = distance(point(p, 0 mm, 0 mm, "
+                         "frame: f), point(0 mm, 0 mm, 0 mm, frame: f));\n}\n", "x = 2 mm \u00b1 0.5 mm"),
 }
 
 
@@ -121,7 +145,7 @@ class Crashes(unittest.TestCase):
         (self.dir / "folder").mkdir()
         (self.dir / "utf16.vey").write_bytes("module t {}".encode("utf-16"))
         cases = [(["eval", str(self.dir / "missing.vey")], "missing.vey: no such file or folder"),
-                 (["check", str(self.dir / "folder")], "folder is a folder; give a .vey file"),
+                 (["check", str(self.dir / "folder")], "folder has no veyra.toml to name an entry; give a .vey file"),
                  (["impact", str(self.dir / "folder"), "x"], "folder is a folder; give a .vey file"),
                  (["eval", str(self.dir / "utf16.vey")], "utf16.vey is not UTF-8 text (byte 0)")]
         for argv, said in cases:

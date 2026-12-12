@@ -246,10 +246,15 @@ def gravity_torques(robot: RobotVal, q: list, payload, ops) -> list:
 
 
 def max_reach(robot: RobotVal) -> float:
-    """Upper bound on the distance from the base origin to the tool (metres, nominal)."""
+    """Upper bound on the distance from the base origin to the tool (metres, nominal): the offsets and the tool,
+    and each prismatic joint's longest travel (item 179c-9)."""
     def norm(v):
         return math.sqrt(sum(c.n ** 2 for c in v))
-    return sum(norm(j.offset) for j in robot.joints) + norm(robot.tool)
+    slide = 0.0  # added in order, as the port in Veyra adds them
+    for j in robot.joints:
+        if j.kind == "prismatic":
+            slide += max(abs(j.lower.n), abs(j.upper.n))
+    return sum(norm(j.offset) for j in robot.joints) + norm(robot.tool) + slide
 
 
 # ------------------------------------------------------------------ numerical IK (nominal floats)

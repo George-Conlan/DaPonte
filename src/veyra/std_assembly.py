@@ -694,6 +694,8 @@ def call(ev, fn: str, e, env, owner):
         if a.name is None:
             pos += 1
         args[key] = ev.eval(a.value, env, owner)
+    from .evaluator import std_extremes
+    std_extremes(args, e.span)
     try:
         if fn == "place":
             return place(args["part"], args["id"], args.get("at"), args.get("rotate"), args.get("orientation"))

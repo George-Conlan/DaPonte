@@ -102,7 +102,11 @@ class MarkerVal:
 
 def _solve8(a, b):
     from .std_dynamics import _solve
-    return _solve(a, b)
+    from .std_mechanics import MechError
+    try:
+        return _solve(a, b)
+    except MechError:  # item 179b: not the mass matrix's message
+        raise VisionError("VISION_CAMERA_INVALID", "the marker's corners are degenerate (three in a line, or two the same): no pose fits them") from None
 
 
 def marker_pose(cam: CameraVal, corners: list, size: float) -> tuple[tuple, tuple, float]:

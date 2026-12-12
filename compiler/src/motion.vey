@@ -42,9 +42,24 @@ module motion {
     fn ceil_n(x: Scalar) -> Int = if x > 9.0e18 { 9000000000000000000 } else { ceil(x) };
 
     /// One operation of std.motion, its arguments by name; `owner` is the declaration it is in (it labels zones).
+    /// Work a check cannot finish (item 179b): a path sampled more than a million times, or a robot reaching more
+    /// than 100 m whose bodies are sampled every 5 mm against keep-out zones.
+    fn budget(op: Text, a: Map<Text, val.Value>, step: Scalar) -> Text {
+        const paths = if op == "conflict" { [traj_of(p) for p in val.items_of(mech.arg(a, "paths"))] }
+            else if op == "collision_check" || op == "min_clearance" || op == "clear_of" || op == "verify" { [traj_of(mech.arg(a, "path"))] } else { [] };
+        const zoned = op == "min_clearance" || op == "clear_of" || op == "keepout_reach"
+            || ((op == "plan" || op == "collision_check" || op == "verify") && len(val.items_of(mech.arg(a, "zones"))) > 0);
+        const robots = if op == "plan" || op == "keepout_reach" { [mech.robot_of(mech.arg(a, "robot"))] } else { [p.robot for p in paths] };
+        return if any([p.duration / step > 1e6 for p in paths]) { "this path would be sampled more than 1000000 times (its duration over the step); give a larger step:" }
+            else if zoned && any([mech.max_reach(r) > 100.0 for r in robots]) { "this robot reaches more than 100 m, and its bodies are sampled every 5 mm against the keep-out zones: too many points to check" }
+            else { "" };
+    }
+
     export fn call(op: Text, a: Map<Text, val.Value>, owner: Text, worker: Text) -> mech.Out {
         const step = mech.q_arg(a, "step", val.scalar(default_step)).n;
-        return if op == "keepout" { keepout(a, owner) } else if op == "keepout_of" { keepout_of(a, owner, worker) }
+        const over = budget(op, a, step);
+        return if over != "" { mech.fail("EVAL_BUDGET_EXCEEDED", over) }
+            else if op == "keepout" { keepout(a, owner) } else if op == "keepout_of" { keepout_of(a, owner, worker) }
             else if op == "joint_path" { joint_path(mech.robot_of(mech.arg(a, "robot")), mech.qs_arg(a, "start"), mech.qs_arg(a, "goal"), mech.q_arg(a, "duration", val.zero_q).n, a) }
             else if op == "joint_waypoints" { waypoints(mech.robot_of(mech.arg(a, "robot")), a) }
             else if op == "line" { line(mech.robot_of(mech.arg(a, "robot")), ns(mech.arg(a, "start")), match mech.arg(a, "to") { val.Value.vec(xyz) => [c.n for c in xyz], _ => [0.0, 0.0, 0.0] },

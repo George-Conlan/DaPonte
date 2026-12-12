@@ -121,11 +121,12 @@ module jet {
         return 1.0 - w[1] / w[0] + abs(c[1] - c[0]) / (2.0 * s.p[7] * w[0]);
     }
 
-    fn inlet_mach(s: Stage) -> Scalar {
+    fn inlet_static(s: Stage) -> Scalar {
         const c = swirls(s);
-        const t_static = t_in(s) - (s.p[2] * s.p[2] + c[0] * c[0]) / (2.0 * gas_cp(s));
-        return relative(s)[0] / sqrt(gas_g(s) * r_gas * t_static);
+        return t_in(s) - (s.p[2] * s.p[2] + c[0] * c[0]) / (2.0 * gas_cp(s));
     }
+
+    fn inlet_mach(s: Stage) -> Scalar = relative(s)[0] / sqrt(gas_g(s) * r_gas * inlet_static(s));
 
     fn problems(s: Stage) -> Array<Text> =
         if centrifugal(s) {
@@ -635,11 +636,13 @@ module jet {
                 if !(0.0 < ax.p[6] && ax.p[6] <= 1.0 && ax.p[7] > 0.0 && n >= 1 && ax.p[3] > 0.0 && ax.p[2] > 0.0 && ax.p[1] > 0.0 && rpm > 0.0) {
                     fail("efficiency in (0, 1], and positive loading, solidity, stages, speed, radius and axial velocity") }
                 else if pressure_ratio(ax) < 0.0 { fail("the turbine stages extract more work than the gas holds at this temperature") }
+                else if inlet_static(ax) <= 0.0 { fail("the gas at the rotor inlet would be colder than 0 K: inlet_temp is too low for these velocities") }
                 else { mech.gave(stage_value(ax)) }
             }
             else if op == "centrifugal" {
                 if !(0.0 < cf.p[4] && cf.p[4] <= 1.0 && cf.p[5] >= 1.0 && cf.p[2] >= 4.0 && cf.p[1] > 0.0 && rpm > 0.0) {
                     fail("efficiency in (0, 1], power input factor >= 1, at least 4 blades, positive speed and diameter") }
+                else if !(pressure_ratio(cf) < 1e300) { fail("the pressure ratio is too large to work out: inlet_temp is too low for this speed") }
                 else { mech.gave(stage_value(cf)) }
             }
             else if op == "stage_check" { verdict(if len(problems(st)) > 0 { "fail" } else { "pass" }, if len(problems(st)) > 0 { join(problems(st), "; ") } else { stage_report(st) }) }
