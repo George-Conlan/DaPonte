@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from helpers import check_text, evaluate
+from needs_tools import missing, said
 
 from veyra import choices
 from veyra.cli import main
@@ -82,16 +83,12 @@ def codes(body) -> list:
     return r.diags.codes()
 
 
-def _needs() -> dict:
-    """The examples whose fixed program runs an outside tool: the tool's check (ok, why), so a machine without it
-    skips that example instead of failing it."""
-    from veyra import kicad_lib, std_cfd, std_fea
-
-    return {"FEA_SOLVER_FAILED": std_fea.available, "CFD_SOLVER_FAILED": std_cfd.available,
-            "SCHEMATIC_INVALID": lambda: (kicad_lib.kicad_share() is not None, "KiCad's libraries are not installed")}
-
-
-NEEDS = _needs()
+def needs(*bodies) -> list:
+    """What an example's broken and fixed programs need that this computer lacks (tests/needs_tools.py)."""
+    texts = []
+    for b in bodies:
+        texts += list(b.values()) if isinstance(b, dict) else [source(b)]
+    return missing("\n".join(texts))
 
 
 class WorkedErrors(unittest.TestCase):
@@ -101,9 +98,9 @@ class WorkedErrors(unittest.TestCase):
     def test_broken_and_fixed(self):
         for code, (fix, broken, fixed) in EXAMPLES.items():
             with self.subTest(code=code):
-                ok, why = NEEDS[code]() if code in NEEDS else (True, "")
-                if not ok:
-                    self.skipTest(why)
+                lacking = needs(broken, fixed)
+                if lacking:
+                    self.skipTest(said(lacking))
                 if code in COMMANDS:
                     finds, fixes = COMMANDS[code] if isinstance(COMMANDS[code], tuple) else (COMMANDS[code],) * 2
                     self.assertEqual(command_codes(broken, finds)[1], [code], finds)

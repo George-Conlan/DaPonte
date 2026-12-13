@@ -37,6 +37,17 @@ class NotCompiled(Exception):
         self.lines = lines
 
 
+def _tell_backends() -> None:
+    """The compiler written in Veyra checks @cad and @sim as this Python would: it reads which backends are
+    installed from VEYRA_BACKENDS, which every compiler started from here inherits."""
+    from . import annotations as ann
+
+    os.environ["VEYRA_BACKENDS"] = ",".join(b for b in ("cad", "sim") if ann.is_supported(b)) or "-"
+
+
+_tell_backends()
+
+
 def _exe(folder: Path, name: str) -> Path:
     return folder / (name + (".exe" if sys.platform == "win32" else ""))
 
@@ -76,7 +87,7 @@ def compiler(log=None) -> Path:
             break
         except FileExistsError:
             try:
-                stale = time.time() - lock.stat().st_mtime > 1800  # a build that died long ago
+                stale = time.time() - lock.stat().st_mtime > 7200  # a build that died long ago (one can take an hour on a slow computer)
             except OSError:
                 continue
             if stale:

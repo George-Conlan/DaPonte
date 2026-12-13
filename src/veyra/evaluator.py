@@ -100,9 +100,16 @@ class ResVal:
     value: "Value"
 
 
-# sys.getrefcount of a value held only by one variable, seen from Evaluator._grow: the environment's entry, the
-# local `cur`, and getrefcount's own argument
-_SOLE = 3
+def _sole() -> int:
+    """sys.getrefcount of a value held only by one variable, seen as Evaluator._grow sees it (the environment's
+    entry and the local `cur`): measured, since Python 3.14 no longer counts getrefcount's own argument, and a
+    value thought unshared when it is shared would be changed under another variable."""
+    env = {"x": []}
+    cur = env.get("x")
+    return sys.getrefcount(cur)
+
+
+_SOLE = _sole()
 
 TEXT_TOOLS = ("code", "char", "slice", "find", "starts_with", "ends_with", "split", "join", "trim", "parse_int",
               "parse_number",  # item 178b

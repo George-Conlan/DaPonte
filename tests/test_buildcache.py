@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import helpers  # noqa: F401
+from helpers import needs_cad
 
 from veyra import std_cad
 from veyra.cli import main
@@ -91,6 +92,7 @@ def metas(folder: Path) -> dict[str, dict]:
 
 
 class AFailureDoesNotStopTheBuild(unittest.TestCase):
+    @needs_cad
     def test_the_rest_are_built(self):
         # one artifact's writer fails (as the V8's intake plenum once crashed the PDF writer, item 177h): it is
         # reported, the others are still written, and the build exits 1 naming the one that failed

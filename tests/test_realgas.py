@@ -1,6 +1,7 @@
-"""Real-gas turbojet cycle (roadmap item 127): Cantera properties against air tables, the burner's energy balance,
-and agreement with the two-gamma model where both are valid. Skipped without Cantera."""
+"""Real-gas turbojet cycle (roadmap item 127): the properties against air tables and against Cantera itself (where
+it is installed), the burner's energy balance, and agreement with the two-gamma model where both are valid."""
 
+import importlib.util
 import unittest
 
 from helpers import check_text, values, wrap
@@ -8,11 +9,23 @@ from helpers import check_text, values, wrap
 from veyra import realgas as R
 from veyra import std_jet as J
 
-OK = R.available()
-
-
-@unittest.skipUnless(OK, "Cantera is not installed (pip install cantera)")
 class RealGas(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("cantera"), "Cantera is not installed (pip install cantera)")
+    def test_the_properties_are_canteras(self):
+        import cantera as ct
+
+        g = ct.Solution("gri30.yaml")
+        for comp in (R.AIR_Y, R.products(0.01), R.products(0.02)):
+            for temp in (220.0, 600.0, 999.0, 1001.0, 1500.0):
+                for pres in (30000.0, 101325.0, 1.5e6):
+                    g.TPY = temp, pres, dict(comp)
+                    mine = R._State(comp, temp, pres)
+                    for name in ("enthalpy_mass", "entropy_mass", "cp_mass", "cv_mass", "mean_molecular_weight",
+                                 "density_mass"):
+                        with self.subTest(temp=temp, pres=pres, name=name):
+                            want = getattr(g, name)
+                            self.assertAlmostEqual(getattr(mine, name), want, delta=1e-12 * max(abs(want), 1.0))
+
     def test_air_properties_match_tables(self):
         # ideal-gas air, e.g. Cengel and Boles table A-2: cp 1.005 kJ/(kg K) at 300 K, 1.142 at 1000 K
         self.assertAlmostEqual(R.cp(R.AIR_Y, 300) / 1000, 1.005, delta=0.004)

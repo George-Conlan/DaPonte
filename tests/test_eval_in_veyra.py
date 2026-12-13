@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 import helpers  # noqa: F401
+from needs_tools import missing, said
 
 from veyra import native
 from veyra.cli import main as cli_main
@@ -200,6 +201,11 @@ class EvaluatorInVeyra(unittest.TestCase):
         self.assertRegex(out, r"area_wh += 800 mm\^2 \+10/-6 mm\^2")
         self.assertIn("contributors (rss share): height 90.0%, width 10.0%", out)
 
+    def skip_lacking(self, f):
+        lacking = missing(f.read_text(encoding="utf-8"))
+        if lacking:
+            self.skipTest(said(lacking))
+
     def skip_unset(self, got):
         """A source whose module calls a C library this computer has not set up (`veyra setup gmsh`, `lapack`...)
         is not evaluated by Veyra: that is the computer, not a mistake, so it is skipped."""
@@ -213,6 +219,7 @@ class EvaluatorInVeyra(unittest.TestCase):
         forward kinematics, the solvers' answers, seeded sampling, and their failures (errors/: the same error)."""
         for f in sorted(STD_SOURCES.glob("*.vey")):
             with self.subTest(source=f.name):
+                self.skip_lacking(f)
                 code, out, err = python_eval(f)
                 got = native.evaluate(f)
                 self.skip_unset(got)
@@ -221,6 +228,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                 self.assertEqual(got.out, out)
         for f in sorted((STD_SOURCES / "errors").glob("*.vey")):
             with self.subTest(source="errors/" + f.name):
+                self.skip_lacking(f)
                 code, out, err = python_eval(f)
                 got = native.evaluate(f)
                 self.skip_unset(got)
@@ -290,7 +298,8 @@ class EvaluatorInVeyra(unittest.TestCase):
                 shown.append((code, out.getvalue()))
             with self.subTest(example=name):
                 self.assertEqual(shown[0], shown[1])
-                self.assertIn("PASS", shown[0][1])
+                if not missing(f.read_text(encoding="utf-8")):  # without its backend both stop at the check
+                    self.assertIn("PASS", shown[0][1])
         got = native.tests(ROOT / "examples" / "arm_reach_tests.vey")
         self.assertEqual(got.code, 0, got.errors)
         self.assertIn("@@test pass checks.tool_x_on_target", got.out)
@@ -535,11 +544,12 @@ class EvaluatorInVeyra(unittest.TestCase):
         sources = gzip.decompress(CORPUS.read_bytes()).decode("utf-8").split(SEP)
         folder = self.dir / "corpus"
         folder.mkdir()
-        same, refused, wrong = 0, 0, []
+        same, refused, lacking, wrong = 0, 0, 0, []
         for k, src in enumerate(sources):
             f = folder / f"s{k:04d}.vey"
             f.write_bytes(src.encode("utf-8"))
             if not check_file(str(f)).ok:
+                lacking += bool(missing(src))  # checks on a computer with every tool, so it counts toward the floor there
                 continue
             got = native.evaluate(f)
             if got.code == 3:
@@ -553,7 +563,7 @@ class EvaluatorInVeyra(unittest.TestCase):
             else:
                 wrong.append(f"s{k:04d}: python {code} {error_code(err)!r}, veyra {got.code} {error_code(got.errors)!r}")
         self.assertEqual(wrong, [], f"{len(wrong)} differ")
-        self.assertGreaterEqual(same, SAME_FLOOR, f"{same} the same, {refused} not worked out yet")
+        self.assertGreaterEqual(same + lacking, SAME_FLOOR, f"{same} the same, {lacking} need tools not here, {refused} not worked out yet")
 
 
 if __name__ == "__main__":

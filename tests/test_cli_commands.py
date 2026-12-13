@@ -55,7 +55,10 @@ class Commands(unittest.TestCase):
     def test_annotations_and_explain(self):
         rc, out = run("annotations")
         self.assertEqual(rc, 0)
-        self.assertEqual(out.count("supported"), 21, out)  # all 16 domain and 5 role annotations
+        from veyra.annotations import NEEDS_BACKEND, is_supported
+
+        # all 16 domain and 5 role annotations, but for @cad and @sim when their backends are not installed
+        self.assertEqual(out.count(" supported "), 21 - sum(not is_supported(n) for n in NEEDS_BACKEND), out)
         rc, out = run("explain", "TYPE_MISMATCH")
         self.assertEqual(rc, 0)
         self.assertIn("TYPE_MISMATCH", out)

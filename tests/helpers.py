@@ -14,6 +14,15 @@ from veyra.driver import check_text, evaluate  # noqa: E402
 from veyra.evaluator import Q  # noqa: E402
 
 
+import importlib.util  # noqa: E402
+import unittest  # noqa: E402
+
+# a test of source inside @cad or @sim needs its backend: without it the checker stops at the annotation
+needs_cad = unittest.skipUnless(importlib.util.find_spec("cadquery") is not None, "CadQuery is not installed")
+needs_sim = unittest.skipUnless(importlib.util.find_spec("mujoco") is not None, "MuJoCo is not installed")
+needs_yaml = unittest.skipUnless(importlib.util.find_spec("yaml") is not None, "PyYAML is not installed")
+
+
 def codes(src: str) -> list[str]:
     return check_text(src).diags.codes()
 

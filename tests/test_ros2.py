@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import check_text, values
+from helpers import check_text, values, needs_yaml
 
 from veyra import ros2, std_sim
 from veyra.cli import main
@@ -72,6 +72,7 @@ module out { import std.system as sys; export const pkg = sys.ros2(mechanics: m.
                           ["tool"])
         self.assertLess(math.dist([c.n for c in v["m.tip"].xyz], got[0]), 1e-7)
 
+    @needs_yaml
     def test_package_files(self):
         import yaml
 

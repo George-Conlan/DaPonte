@@ -4,7 +4,7 @@ and backward whirl, critical speeds and the separation-margin check."""
 import math
 import unittest
 
-from helpers import check_text, codes, evaluate, values, wrap
+from helpers import check_text, codes, evaluate, values, wrap, needs_cad
 
 from veyra import rotor as R
 
@@ -27,6 +27,7 @@ export module m {{
 
 
 class Rotor(unittest.TestCase):
+    @needs_cad
     def test_simply_supported_shaft(self):
         v = values(model("export const c = rot.campbell(r, max_speed: 30000 rpm);\n    export const f = c.first;"))
         area, inertia = math.pi / 4 * 0.05 ** 2, math.pi / 64 * 0.05 ** 4
@@ -54,6 +55,7 @@ class Rotor(unittest.TestCase):
         self.assertLess(spun[0][0], rest[0][0])
         self.assertGreater(spun[1][0], rest[0][0])
 
+    @needs_cad
     def test_critical_check(self):
         body = ("export const c = rot.campbell(r, max_speed: 30000 rpm);\n"
                 "    export const bad = rot.critical_check(c, operating: [5000 rpm, 7000 rpm]);\n"
@@ -65,6 +67,7 @@ class Rotor(unittest.TestCase):
         self.assertEqual(v["m.good"].status, "pass", v["m.good"].message)
         self.assertEqual(v["m.short"].status, "unknown")
 
+    @needs_cad
     def test_mistakes(self):
         self.assertIn("TYPE_MISMATCH", codes(model("", bearings="rot.bearing(at: 0 mm, stiffness: 5 N)")))
         self.assertIn("TYPE_MISMATCH", codes(model("const c = rot.campbell(r, max_speed: 1000 rpm, orders: [1 mm]);")))

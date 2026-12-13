@@ -11,12 +11,15 @@ from pathlib import Path
 from unittest import mock
 
 import helpers  # noqa: F401
+from helpers import needs_cad, needs_sim
 
 from veyra.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@needs_cad
+@needs_sim
 class RunView(unittest.TestCase):
     def test_robot_model_written(self):
         with tempfile.TemporaryDirectory() as tmp:

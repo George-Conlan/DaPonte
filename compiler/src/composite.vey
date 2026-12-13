@@ -220,7 +220,9 @@ module composite {
                 const b = f1 * s[0] + f2 * s[1];
                 if a > 0.0 || b > 0.0 {
                     const lam = if a > 0.0 { (-b + sqrt(b * b + 4.0 * a)) / (2.0 * a) } else { 1.0 / b };
-                    if best[1] < 0.0 || lam < best[0] { best = [lam, 0.0 + k, th]; }
+                    // plies that fail together (a symmetric laminate's mirrored plies) are a tie, kept as the first:
+                    // the last digits of the solve differ between computers
+                    if best[1] < 0.0 || lam < best[0] * (1.0 - 1.0e-9) { best = [lam, 0.0 + k, th]; }
                 }
             }
         }

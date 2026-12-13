@@ -6,7 +6,7 @@ import math
 import os
 import unittest
 
-from helpers import check_text, values, wrap
+from helpers import check_text, values, wrap, needs_cad
 
 from veyra import std_cad, std_cfd
 
@@ -26,6 +26,7 @@ export @test module aero {{
 
 
 class Inputs(unittest.TestCase):
+    @needs_cad
     def test_fluid_and_area_are_checked(self):
         self.assertEqual(check_text(model('cfd.external(part: parts.body, speed: 20 [m/s], fluid: "honey", mesh: 5 mm)'))
                          .diags.codes(), ["TYPE_MISMATCH"])

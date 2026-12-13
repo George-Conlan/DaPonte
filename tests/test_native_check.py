@@ -16,6 +16,8 @@ from unittest import mock
 from pathlib import Path
 
 import helpers  # noqa: F401
+from helpers import needs_cad
+from needs_tools import missing
 from checker_mutants import mutants
 
 from veyra import deps, native
@@ -410,13 +412,16 @@ class NativeCheck(unittest.TestCase):
         for path, fmt in (("turret", "md"), ("forearm", "html"), ("robot_math", "md"), ("balancer.vey", "md"),
                           ("frames.vey", "html"), ("circuit_boards.vey", "md")):
             with self.subTest(path=path, format=fmt):
+                src = examples / path
+                if missing("".join(f.read_text(encoding="utf-8") for f in ([src] if src.is_file() else src.rglob("*.vey")))):
+                    continue
                 shown = []
                 for side, extra in (("native", []), ("python", ["--python"])):
                     out_dir = self.dir / "docs" / f"{path}-{fmt}-{side}"
                     out, err = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         code = cli_main(["docs", str(examples / path), "--out", str(out_dir), "--format", fmt] + extra)
-                    pages = {p.name: p.read_text(encoding="utf-8") for p in sorted(out_dir.iterdir())}
+                    pages = {p.name: p.read_text(encoding="utf-8") for p in sorted(out_dir.iterdir())} if out_dir.is_dir() else {}
                     shown.append((code, out.getvalue().replace(str(out_dir), "OUT"), err.getvalue(), pages))
                 self.assertEqual(shown[0], shown[1])
                 self.assertIn("index." + fmt, shown[0][3])
@@ -961,7 +966,10 @@ class NativeCheck(unittest.TestCase):
                      "    export const closed = cad.shell(body, thickness: 1.5 mm);\n}\n}\n", encoding="utf-8")
         a, b = self.run_both(["eval", str(g)])
         self.assertEqual(a, b)
-        self.assertIn("shelling to a 1.5 mm wall failed", a[2])
+        from veyra import std_cad
+
+        if std_cad.available():  # without CadQuery both stop at @cad, which the line above compares
+            self.assertIn("shelling to a 1.5 mm wall failed", a[2])
 
     def test_laser_cuts_along_splines_measured_as_python_measures_them(self):
         """A laser job with a part whose top has a spline edge: in Veyra its cut is measured along the paths the mesh
@@ -1479,6 +1487,7 @@ class NativeCheck(unittest.TestCase):
         self.assertIn("a waiver for link_mass expired on 2020-01-01", said[0][4][2])
         self.assertIn("rests only on authored values", said[0][5][2])
 
+    @needs_cad
     def test_artifacts_explained_as_python_explains_them(self):
         """`veyra explain ARTIFACT` in Veyra (item 178m): why a built part and CNC job were last built and whether
         they would be built again now (up to date, after an edit, a declaration gone, a source that does not check,

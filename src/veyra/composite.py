@@ -117,7 +117,9 @@ class Laminate:
             if a <= 0 and b <= 0:
                 continue
             lam = (-b + math.sqrt(b * b + 4 * a)) / (2 * a) if a > 0 else 1 / b
-            if lam < best[0]:
+            # plies that fail together (a symmetric laminate's mirrored plies) are a tie, kept as the first: the
+            # last digits of the solve differ between computers
+            if lam < best[0] * (1 - 1e-9):
                 best = (lam, k, th)
         return best
 

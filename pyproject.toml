@@ -10,14 +10,15 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-# numpy: the physics modules (rotor, flight, vlm, composite, magnetics, suspension...) compute with it
-dependencies = ["numpy>=1.24"]
+# numpy and scipy: the physics modules (rotor, flight, vlm, biped, marine, magnetics, topology...) compute with them
+dependencies = ["numpy>=1.24", "scipy>=1.10"]
 keywords = ["robotics", "programming language", "units", "cad", "cnc", "simulation"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Compilers",
@@ -32,9 +33,9 @@ Issues = "https://github.com/George-Conlan/Veyra/issues"
 # Optional backends: without them @cad / @sim report ANNOTATION_NOT_YET_SUPPORTED with the install hint.
 cad = ["cadquery>=2.4"]
 sim = ["mujoco>=3.0"]
-# analysis: meshing for std.fea, real-gas properties for std.jet (the solvers themselves are separate installs)
-analysis = ["gmsh>=4.11", "cantera>=3.0"]
-all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11", "cantera>=3.0"]
+# analysis: meshing for std.fea (the solvers themselves are separate installs)
+analysis = ["gmsh>=4.11"]
+all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11"]
 dev = ["pytest>=8", "pypdf>=4"]
 
 [project.scripts]

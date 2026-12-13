@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import check_text, evaluate, wrap
+from helpers import check_text, evaluate, wrap, needs_cad
 
 from veyra.diagnostic_codes import CODES
 
@@ -144,6 +144,7 @@ clock board;
             evaluate(r)
             self.assertEqual(r.diags.codes(), ["ESTIMATE_INVALID"])  # a sensor with no sigma cannot be weighted
 
+    @needs_cad
     def test_motion_task_scenario_teleop(self):
         self.assertEqual(codes(wrap('''frame base;
 @mechanics module m {
@@ -165,6 +166,7 @@ clock board;
         self.assertEqual(codes(tt.model().replace("raw: [100, 900]", "raw: [500, 500]")),
                          ["TELEOP_CALIBRATION_INVALID"])
 
+    @needs_cad
     def test_laser(self):
         import test_laser as tl
         self.assertEqual(codes(tl.model("parts.square").replace("kerf: 0.2 mm", "kerf: 5 mm")), ["LASER_SETUP_INVALID"])

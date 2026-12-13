@@ -51,6 +51,13 @@ module veyra {
     import self.asm as asm;
     import self.dap as dap;
 
+    /// The optional backends installed (@cad needs CadQuery, @sim MuJoCo), as the Python that started this
+    /// compiler found them (VEYRA_BACKENDS: "cad,sim", "cad", "sim" or "-" for none); both when it is not set.
+    fn backends_here() -> Array<Text> {
+        const given = io.env("VEYRA_BACKENDS");
+        return if given == "" { ["cad", "sim"] } else if given == "-" { [] } else { split(given, ",") };
+    }
+
     fn windows(path: Text) -> Bool = match find(path, "\\") { some(_) => true, none => false };
 
     fn joined(folder: Text, name: Text) -> Text {
@@ -112,14 +119,14 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const problems = problems(source, ["cad", "sim"], folder, stdlib, file);
+        const problems = problems(source, backends_here(), folder, stdlib, file);
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         const pieces = split(join(split(path, "\\"), "/"), "/");
         const base = pieces[len(pieces) - 1];
         const stem = if ends_with(base, ".vey") { slice(base, 0, len(base) - 4) } else { base };
         return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
             none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
-            some(p) => device_written(hosted(check_cx(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), args), ""), shown, out, runtime, stem),
+            some(p) => device_written(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), ""), shown, out, runtime, stem),
         } };
     }
 
@@ -151,14 +158,14 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const problems = problems(source, ["cad", "sim"], folder, stdlib, file);
+        const problems = problems(source, backends_here(), folder, stdlib, file);
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         const pieces = split(join(split(path, "\\"), "/"), "/");
         const base = pieces[len(pieces) - 1];
         const stem = if ends_with(base, ".vey") { slice(base, 0, len(base) - 4) } else { base };
         return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
             none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
-            some(p) => java_written(hosted(check_cx(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), args), ""), shown, out, stem, package),
+            some(p) => java_written(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), ""), shown, out, stem, package),
         } };
     }
 
@@ -220,11 +227,11 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const problems = problems(source, ["cad", "sim"], folder, stdlib, file);
+        const problems = problems(source, backends_here(), folder, stdlib, file);
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         return if any([!checker.is_warning(x) for x in problems]) { err(problems) } else { match parsed {
             none => err(["SYNTAX_ERROR 0 0 the source cannot be read"]),
-            some(p) => ok(hosted(check_cx(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), args), "")),
+            some(p) => ok(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), "")),
         } };
     }
 
@@ -261,7 +268,7 @@ module veyra {
             const main = joined(tmp, "check.cpp");
             const exe = joined(tmp, "check.exe");
             const wrote = io.write_text(main, devcheck.cpp_harness(l, join(split(joined(out, stem + ".hpp"), "\\"), "/")));
-            code = match io.run(compiler, args: ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", out, main, "-o", exe], limit: 1800 s) {
+            code = match io.run(compiler, args: ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", out, main, "-o", exe], limit: 7200 s) {
                 ok(b) => if b.status != 0 { report(["the generated C++ did not compile:\n" + b.errors]) }
                     else { compared_out(match io.run(exe, limit: 600 s) { ok(r) => r.output, err(_) => "" }, want, "C++", file_name(compiler) + " (-Wall -Wextra -Werror)") },
                 err(why) => report([why]),
@@ -304,7 +311,7 @@ module veyra {
             const harness = joined(tmp, cls + "Check.java");
             const a = io.write_text(src, if package != "" { join(split(w.text, "package " + package + ";"), "") } else { w.text });
             const b = io.write_text(harness, devcheck.java_harness(l, cls, w.skipped));
-            code = match io.run(args[6], args: ["--release", "8", "-Xlint:-options", "-Werror", "-d", tmp, src, harness], limit: 1800 s) {
+            code = match io.run(args[6], args: ["--release", "8", "-Xlint:-options", "-Werror", "-d", tmp, src, harness], limit: 7200 s) {
                 ok(r) => if r.status != 0 { report(["the generated Java did not compile:\n" + r.errors]) }
                     else { compared_out(match io.run(args[7], args: ["-cp", tmp, cls + "Check"], limit: 600 s) { ok(x) => x.output, err(_) => "" }, want, "Java", "javac --release 8 (-Werror)") },
                 err(why) => report([why]),
@@ -391,17 +398,17 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const found = rendered_file(source, ["cad", "sim"], folder, stdlib, file, if name == "" { path } else { name });
+        const found = rendered_file(source, backends_here(), folder, stdlib, file, if name == "" { path } else { name });
         const deferred = [d for d in found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         return if len(deferred) > 0 { deferred_exit(deferred[0].lines[0]) }
             else if any([!d.warning for d in found]) { check_failed(found) }
             else { match parsed {
                 none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
-                some(p) => if testing { eval.tests(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), cad_worker, num_worker, sim_worker, mesh_worker, kicad) }
+                some(p) => if testing { eval.tests(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), cad_worker, num_worker, sim_worker, mesh_worker, kicad) }
                     else if mc.samples < 0 { said_error("error: --monte-carlo needs at least one sample (0 leaves it out)") }
-                    else if name == "" { warned(found, eval.report_carlo(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), all_consts, cad_worker, num_worker, sim_worker, mesh_worker, kicad, mc)) }
-                    else { reported(found, checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), source, name, all_consts, cad_worker, num_worker, sim_worker, mesh_worker, kicad, mc) },
+                    else if name == "" { warned(found, eval.report_carlo(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), all_consts, cad_worker, num_worker, sim_worker, mesh_worker, kicad, mc)) }
+                    else { reported(found, checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), source, name, all_consts, cad_worker, num_worker, sim_worker, mesh_worker, kicad, mc) },
             } };
     }
 
@@ -437,7 +444,7 @@ module veyra {
     /// there is no error.
     fn checked_file(path: Text, stdlib: Text, name: Text) -> Int {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
-        const found = rendered_file(source, ["cad", "sim"], checker.folder_of(path), stdlib, checker.whole_path(path), name);
+        const found = rendered_file(source, backends_here(), checker.folder_of(path), stdlib, checker.whole_path(path), name);
         const deferred = [d for d in found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
         return if len(deferred) > 0 { deferred_exit(deferred[0].lines[0]) } else { checked_out(found, name) };
     }
@@ -449,7 +456,7 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const found = rendered_file(source, ["cad", "sim"], folder, stdlib, file, name);
+        const found = rendered_file(source, backends_here(), folder, stdlib, file, name);
         const deferred = [d for d in found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
         return if len(deferred) > 0 { deferred_exit(deferred[0].lines[0]) }
             else if any([!d.warning for d in found]) { check_failed(found) }
@@ -460,7 +467,7 @@ module veyra {
     }
 
     fn program_ready(ts: Array<lexer.Token>, p: parser.Parsed, source: Text, folder: Text, stdlib: Text, file: Text, name: Text, found: Array<checker.Rendered>) -> Int {
-        const ck = checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true);
+        const ck = checker.checked(p.root, source, backends_here(), folder, stdlib, file, true);
         const missing = checker.program_main(ck, p.root);
         return if len(missing) > 0 { written(checker.rendered_after(ts, p.root, checker.with_diags(ck, missing), source, name), written(found, 5)) }
             else { units_listed(checker.loaded_files(ck), written(found, 0)) };
@@ -574,11 +581,11 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(_) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const found = rendered_file(source, ["cad", "sim"], folder, stdlib, file, name);
+        const found = rendered_file(source, backends_here(), folder, stdlib, file, name);
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         return match parsed {
             some(p) => match p.error {
-                none => Read(source: source, found: found, ck: some(device.with_device_faults(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true))), root: some(p.root)),
+                none => Read(source: source, found: found, ck: some(device.with_device_faults(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true))), root: some(p.root)),
                 some(_) => Read(source: source, found: found, ck: none, root: none),
             },
             none => Read(source: source, found: found, ck: none, root: none),
@@ -1824,14 +1831,14 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const problems = problems(source, ["cad", "sim"], folder, stdlib, file);
+        const problems = problems(source, backends_here(), folder, stdlib, file);
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
             none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
             some(p) => if starts_with(args[5], "@firmware:") {
-                firmware_target(hosted(check_cx(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), args), args[3]), slice(args[5], 10, len(args[5])),
+                firmware_target(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), args[3]), slice(args[5], 10, len(args[5])),
                                 args[4], worker_arg(args, "--runtime"), path) } else {
-                eval.artifact(checker.checked(p.root, source, ["cad", "sim"], folder, stdlib, file, true), args[3], args[4], split(args[5], ","),
+                eval.artifact(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args[3], args[4], split(args[5], ","),
                                      worker_arg(args, "--cad"), worker_arg(args, "--num"), worker_arg(args, "--sim"), worker_arg(args, "--mesh"), kicad_args(args),
                                      worker_arg(args, "--runtime"), path, worker_arg(args, "--slicer")) },
         } };
@@ -2112,7 +2119,7 @@ module veyra {
             + (if win { ["-lshell32", "-Wl,--stack,536870912"] } else { [] });
         return if header == "" { report(["no vy_host.hpp in " + runtime]) }
             else if !wrote { report(["cannot write to " + out]) }
-            else { match io.run("g++", args: flags, limit: 1800 s) {
+            else { match io.run("g++", args: flags, limit: 7200 s) {
                 ok(r) => if r.status == 0 { 0 } else { report(["the C++ compiler rejected the program:", r.errors]) },
                 err(why) => report([why]),
             } };
@@ -2142,7 +2149,7 @@ module veyra {
             else if any([!d.warning for d in r.found]) { written(r.found, 1) }
             else { match r.ck {
                 none => written(r.found, 1),
-                some(ck) => impact_of(Change(ck: ck, source: r.source, path: path, stdlib: stdlib, shown: shown, to: to, as_json: as_json, w: w, backends: ["cad", "sim"]), impact_target(ck, name), name),
+                some(ck) => impact_of(Change(ck: ck, source: r.source, path: path, stdlib: stdlib, shown: shown, to: to, as_json: as_json, w: w, backends: backends_here()), impact_target(ck, name), name),
             } };
     }
 
@@ -2634,12 +2641,12 @@ module veyra {
         const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
         const file = checker.whole_path(path);
         const folder = checker.folder_of(path);
-        const found = rendered_file(source, ["cad", "sim"], folder, stdlib, file, path);
+        const found = rendered_file(source, backends_here(), folder, stdlib, file, path);
         var s = dap.Session(s0, program: dap.place(path));
         for d in found { s = dap.output(s, "stderr", join(d.lines, "\n") + "\n"); }
         if !any([!d.warning for d in found]) {
             s = match lexer.tokenize(source) {
-                ok(ts) => eval.debugged(checker.checked(parser.parse_file(ts).root, source, ["cad", "sim"], folder, stdlib, file, true), s, w.cad, w.num, w.sim, w.mesh, w.kicad),
+                ok(ts) => eval.debugged(checker.checked(parser.parse_file(ts).root, source, backends_here(), folder, stdlib, file, true), s, w.cad, w.num, w.sim, w.mesh, w.kicad),
                 err(_) => s,
             };
         }

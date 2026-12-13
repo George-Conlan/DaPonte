@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import check_text, values, wrap
+from helpers import check_text, values, wrap, needs_cad
 
 from veyra import std_fea
 from veyra.cli import main
@@ -67,6 +67,7 @@ class FeaInTheLoop(unittest.TestCase):
         self.assertTrue(any(c["feasible"] is False for c in entry["candidates"]))  # thinner bars were rejected
 
 
+@needs_cad
 class Topology(unittest.TestCase):
     def test_solid_compliance_matches_beam_theory(self):
         v = values(topo(volume="1", iterations=", iterations: 1"))

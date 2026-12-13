@@ -5,7 +5,7 @@ Skipped when CadQuery, Gmsh or CalculiX is missing."""
 import math
 import unittest
 
-from helpers import check_text, evaluate, values, wrap
+from helpers import check_text, evaluate, values, wrap, needs_cad
 
 from veyra import std_fea
 
@@ -43,6 +43,7 @@ CANT = ('export const beam = fea.static(part: parts.bar, supports: ["-x"], '
 
 
 class Statics(unittest.TestCase):
+    @needs_cad
     def test_static_checks_without_tools(self):
         self.assertEqual(check_text(model(CANT.replace('["-x"]', '[]'))).diags.codes(), ["TYPE_INVALID"])
         self.assertEqual(check_text(model(CANT.replace('on: "+x"', 'on: "handle"'))).diags.codes(),

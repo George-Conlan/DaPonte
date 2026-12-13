@@ -407,8 +407,13 @@ module checker {
                 if !is_supported(ck, a.name) {
                     ck = with_scope(ck, Scope(scope_of(ck, key), supported: false));
                     const edition = if spec.first_edition { "first-edition, " } else { "" };
-                    ck = error(ck, "ANNOTATION_NOT_YET_SUPPORTED", a.span, "@" + a.name + " is in the catalog ("
-                               + edition + "planned " + spec.milestone + ") but is not available in this build");
+                    const install = match get(catalog.needs_backend, a.name) {
+                        some(x) => ["this build supports @" + a.name + " once its backend is installed: " + x],
+                        none => [],
+                    };
+                    ck = error_with(ck, "ANNOTATION_NOT_YET_SUPPORTED", a.span, "@" + a.name + " is in the catalog ("
+                                    + edition + "planned " + spec.milestone + ") but is not available in this build", "",
+                                    ["@" + a.name + " owns: " + spec.owns] + install, []);
                 }
             }
         }

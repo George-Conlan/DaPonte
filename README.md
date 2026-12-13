@@ -83,7 +83,7 @@ Each project includes a design that fails before the final one passes: an 8 mm t
 
 ## Install
 
-Python 3.11 or later. The core language needs only numpy.
+Python 3.11 or later. The core language needs only numpy and scipy.
 
 ```sh
 git clone https://github.com/George-Conlan/Veyra && cd Veyra

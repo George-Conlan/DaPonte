@@ -167,7 +167,7 @@ module cffi {
         const args = ["-shared", "-O2", "-std=c++17", "-o", joined(work, name), source] + [f for f in n.sources if !ends_with(f, ".c")]
             + as_c + (if len(c_files) > 0 { ["-x", "none"] } else { [] }) + flags
             + (if windows() { ["-static-libgcc", "-static-libstdc++"] } else { ["-fPIC"] + ["-Wl,-rpath," + d for d in folders] });
-        return if !wrote { Built(path: "", folders: [], why: "cannot write to " + work) } else { match io.run("g++", args: args, limit: 1800 s) {
+        return if !wrote { Built(path: "", folders: [], why: "cannot write to " + work) } else { match io.run("g++", args: args, limit: 7200 s) {
             err(_) => Built(path: "", folders: [], why: "no C++ compiler (g++) to build its C code with"),
             ok(r) => if r.status != 0 { gave_up(work, r.errors + r.output) } else { placed(work, folder, name, folders) },
         } };

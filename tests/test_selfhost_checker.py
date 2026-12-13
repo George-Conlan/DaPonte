@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 import helpers  # noqa: F401
+from helpers import needs_cad
 from checker_mutants import mutants
 
 from veyra.cpp_host import build_program
@@ -37,8 +38,11 @@ MUTANT_SEED = 1
 
 
 def python_diags(src: str) -> list[str]:
+    """As the checker in Veyra writes them: CODE START END MESSAGE, with @FILE first for one in an imported file
+    (a standard module's @cad without CadQuery)."""
     r = check_text(src)
-    return [f"{d.code} {d.span.start} {d.span.end} {d.message.replace(chr(10), ' ')}" for d in r.diags.items]
+    return [("" if d.span.source.name == "<input>" else f"@{d.span.source.name} ")
+            + f"{d.code} {d.span.start} {d.span.end} {d.message.replace(chr(10), ' ')}" for d in r.diags.items]
 
 
 @unittest.skipUnless(HAVE_GXX, "needs g++")
@@ -106,6 +110,7 @@ class CheckerInVeyra(unittest.TestCase):
         self.assertEqual(unclean, [])
         self.assertGreaterEqual(same / len(self.sources), AGREEMENT_FLOOR, f"agree on {same} of {len(self.sources)}")
 
+    @needs_cad
     def test_a_package_of_files(self):
         # files checked as themselves ("@"): a constant named like another file's module (`parts`), a part made in
         # an `if` keeping its material, and a choose recorded in the package's veyra.choices
@@ -199,6 +204,7 @@ class CheckerInVeyra(unittest.TestCase):
             self.assertEqual([w.split()[0] for w in want], codes_wanted, want)
             self.assertEqual(have, want, body)
 
+    @needs_cad
     def test_files_that_give_types(self):
         # a run log gives the streams its header declares, a board snapshot its components and mounting holes: the
         # Veyra checker reads both files (JSON) and judges what rests on them as the Python checker does

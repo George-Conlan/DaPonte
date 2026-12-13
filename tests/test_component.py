@@ -4,7 +4,7 @@ The CAD-backed tests are skipped without CadQuery."""
 
 import unittest
 
-from helpers import check_text, evaluate, values, wrap
+from helpers import check_text, evaluate, values, wrap, needs_cad
 
 from veyra import std_cad
 
@@ -60,10 +60,12 @@ import std.component as comp;
 }"""))
         self.assertTrue(r.diags.codes())
 
+    @needs_cad
     def test_mechanical_source_must_be_stated(self):
         self.assertIn("TYPE_MISMATCH", check_text(model(FULL.replace('source: "design"', 'source: "guess"')))
                       .diags.codes())
 
+    @needs_cad
     def test_parameter_units_are_checked(self):
         self.assertEqual(check_text(model(FULL.replace("max: 120 mm", "max: 120 g"))).diags.codes(),
                          ["TYPE_UNIT_MISMATCH"])

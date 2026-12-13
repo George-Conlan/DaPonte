@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import check_text, evaluate, values, wrap
+from helpers import check_text, evaluate, values, wrap, needs_cad
 
 try:
     import cadquery  # noqa: F401
@@ -152,6 +152,7 @@ class Runs(unittest.TestCase):
         ring = [[(0, 0), (10, 0), (10, 10), (0, 10)], [(2, 2), (8, 2), (8, 8), (2, 8)]]  # a square tube
         self.assertEqual(B.material_runs(ring, 5), [(0, 2), (8, 10)])
 
+    @needs_cad
     def test_errors(self):
         for bad, code in (('drw.blueprint(p.block, name: "a b")', "DRAWING_INVALID"),
                           ('drw.blueprint(p.block, name: "x", sheet: "B4")', "TYPE_MISMATCH"),

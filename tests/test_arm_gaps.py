@@ -5,7 +5,7 @@ treats bodies joined through a zero-length segment as neighbours; simulated serv
 import math
 import unittest
 
-from helpers import check_text, codes, values, wrap
+from helpers import check_text, codes, values, wrap, needs_cad
 
 from veyra import std_cad
 from veyra.std_motion import self_pairs
@@ -87,6 +87,7 @@ class StiffnessPerJoint(unittest.TestCase):
         self.assertIn('joint="a" kp="40"', xml)
         self.assertIn('joint="b" kp="360"', xml)
 
+    @needs_cad
     def test_kp_must_be_a_stiffness_or_a_list_of_them(self):
         src = wrap("""frame base;
 @mechanics module m {

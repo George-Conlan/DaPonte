@@ -1157,8 +1157,6 @@ def call(ev, fn: str, e, env, owner):
             return TestVal(status, msg)
         if fn == "walk":
             from . import std_sim
-            if not std_sim.available():
-                raise MechError("BACKEND_MISSING", "kin.walk simulates with MuJoCo: pip install mujoco")
             g = a["gait"]
             if not g.feasible:
                 raise MechError("GAIT_INVALID", "this gait fails its checks, so it is not simulated: "
@@ -1166,6 +1164,9 @@ def call(ev, fn: str, e, env, owner):
             n = int(a["cycles"].n) if "cycles" in a else 1
             if not 1 <= n <= 20:
                 raise MechError("GAIT_INVALID", "cycles is between 1 and 20")
+            # the source's own mistakes first (as the evaluator in Veyra reports them), then the missing simulator
+            if not std_sim.available():
+                raise MechError("BACKEND_MISSING", "kin.walk simulates with MuJoCo: pip install mujoco")
             return walk(g, n, a["kp"].n if "kp" in a else 50.0)
         if fn == "joint_keepout":
             tree_k: TreeVal = a["robot"]

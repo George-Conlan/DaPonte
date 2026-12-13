@@ -6,7 +6,9 @@
 
 Runs the unit tests, the bug benchmark, the conformance index, and checks every example
 (examples/mistakes.vey must fail; everything else, including projects/*, must check and evaluate cleanly).
-An example that uses @cad or @sim is skipped, and says so, when CadQuery or MuJoCo is not installed.
+An example that uses @cad or @sim, or a library that runs an outside tool (std.fea, std.cfd, std.chip,
+std.schematic), is skipped, and says so, when that is not installed (tests/needs_tools.py); a test that needs one
+is skipped by unittest (helpers.needs_cad, needs_sim).
 
 Each test file runs in its own process, so the jobs share nothing but the disk; they run longest first (the
 times of the last run are kept in .test_times.json), on half the machine's cores by default. Test files that
@@ -28,6 +30,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from needs_tools import missing, said  # noqa: E402
+
 ENV = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONIOENCODING="utf-8")
 EXPECTED_TO_FAIL = {"mistakes.vey"}
 TIMES = ROOT / ".test_times.json"
@@ -52,27 +57,9 @@ class Job:
 
 
 def missing_backends(example: Path) -> list[str]:
-    """Optional backends this example (or a file in its package) needs that are not installed."""
-    import re
-
-    from veyra.annotations import NEEDS_BACKEND, is_supported
-
+    """Optional backends and outside tools this example (or a file in its package) needs that are not here."""
     files = [example] if example.parent.name == "examples" else sorted(example.parent.glob("*.vey"))
-    text = "\n".join(f.read_text(encoding="utf-8") for f in files)
-    used = set(re.findall(r"@(\w+)", text))
-    missing = sorted(name for name in NEEDS_BACKEND if name in used and not is_supported(name))
-    # analysis libraries backed by external solvers (Gmsh + CalculiX, OpenFOAM)
-    for lib, module in (("std.fea", "std_fea"), ("std.cfd", "std_cfd")):
-        if re.search(r"import\s+" + re.escape(lib) + r"\b", text):
-            ok, _ = __import__("veyra." + module, fromlist=["available"]).available()
-            if not ok:
-                missing.append(lib)
-    if re.search(r"import\s+std\.chip\b", text):  # the chip flow (std.chip, written in Veyra) and its Linux tools
-        from veyra.std_tool import found
-
-        if not all(found(t, True) for t in ("yosys", "iverilog", "vvp", "sta", "verilator")):
-            missing.append("std.chip")
-    return missing
+    return missing("\n".join(f.read_text(encoding="utf-8") for f in files))
 
 
 SPLIT_OVER_S = 120.0  # a test file that took longer than this last time runs as several jobs
@@ -101,6 +88,7 @@ def pieces(f: Path) -> list[str]:
 
 def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
     out = []
+    skipped = []
     for f in sorted((ROOT / "tests").glob("test_*.py")):
         label = f"tests/{f.name}"
         long = times.get(label, 0.0) > SPLIT_OVER_S or any(k.startswith(label + "::") for k in times)
@@ -110,7 +98,6 @@ def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
             out.append(Job(sub, [py, "-m", "unittest", "-q", name], cwd=ROOT / "tests", serial=f.name in SERIAL))
     out += [Job("bug benchmark", [py, "benchmarks/run_bug_benchmark.py"]),
             Job("conformance index", [py, "tools/conformance.py", "--missing"])]
-    skipped = []
     examples = sorted((ROOT / "examples").glob("*.vey")) + sorted((ROOT / "examples").glob("*/src/*.vey"))
     # real projects built in Veyra (Phase 21): each is a package, evaluated through its entry file
     examples += [toml.parent / tomllib.loads(toml.read_text(encoding="utf-8"))["package"]["entry"]
@@ -119,7 +106,7 @@ def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
         rel = ex.relative_to(ROOT)
         missing = missing_backends(ex)
         if missing:
-            print(f"skip {rel} (needs " + ", ".join(m if m.startswith("std.") else "@" + m for m in missing) + ")")
+            print(f"skip {rel} ({said(missing)})")
             skipped.append(rel)
         elif ex.name in EXPECTED_TO_FAIL:
             out.append(Job(f"{rel} (must report errors)", [py, "-m", "veyra", "check", str(rel)], ok_codes=(1,)))

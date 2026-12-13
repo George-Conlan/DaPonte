@@ -14,10 +14,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.13"]
+        python: ["3.11", "3.13", "3.14"]
         backends: [core, full]
         exclude:
           - python: "3.11"
+            backends: full
+          - python: "3.14"
             backends: full
     runs-on: ${{ matrix.os }}
     steps:

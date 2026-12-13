@@ -1,8 +1,10 @@
-"""Real-gas turbojet cycle (roadmap item 127): temperature-dependent properties through Cantera.
+"""Real-gas turbojet cycle (roadmap item 127): temperature-dependent properties as Cantera works them out.
 
 Air (N2, O2, Ar, CO2 by mole 0.7809 / 0.2095 / 0.0093 / 0.0004) and its products after burning a kerosene of
 formula CH1.917 completely (CO2, H2O, the excess O2, N2, Ar). Properties come from the GRI-Mech 3.0 thermodynamic
-data shipped with Cantera (NASA polynomials). Compositions are frozen through each component: no dissociation,
+data shipped with Cantera (NASA polynomials), held here for the five species and summed as Cantera's IdealGasPhase
+sums them, so Cantera need not be installed (the compiler written in Veyra does the same, compiler/src/jet.vey,
+and the tests compare both against Cantera where it is installed). Compositions are frozen through each component: no dissociation,
 which is accurate below about 1700 K. The burner balance uses sensible enthalpies (each state minus its own value
 at 298.15 K) with the fuel's lower heating value supplying the chemical energy, so formation enthalpies are not
 counted twice. Compression and expansion are isentropic at constant composition, scaled by the component
@@ -19,19 +21,63 @@ H_TO_C = 1.917
 M = {"C": 12.011, "H": 1.008, "N2": 28.014, "O2": 31.998, "AR": 39.948, "CO2": 44.009, "H2O": 18.015}
 
 
+# GRI-Mech 3.0's species for air and its products, in its order: molecular weight, then NASA polynomial
+# coefficients a0..a6 below and above 1000 K
+SPECIES = ("O2", "H2O", "CO2", "N2", "AR")
+WEIGHT = (31.998, 18.015, 44.009, 28.014, 39.95)
+LOW = ((3.78245636, -0.00299673416, 9.84730201e-06, -9.68129509e-09, 3.24372837e-12, -1063.94356, 3.65767573),
+       (4.19864056, -0.0020364341, 6.52040211e-06, -5.48797062e-09, 1.77197817e-12, -30293.7267, -0.849032208),
+       (2.35677352, 0.00898459677, -7.12356269e-06, 2.45919022e-09, -1.43699548e-13, -48371.9697, 9.90105222),
+       (3.298677, 0.0014082404, -3.963222e-06, 5.641515e-09, -2.444854e-12, -1020.8999, 3.950372),
+       (2.5, 0.0, 0.0, 0.0, 0.0, -745.375, 4.366))
+HIGH = ((3.28253784, 0.00148308754, -7.57966669e-07, 2.09470555e-10, -2.16717794e-14, -1088.45772, 5.45323129),
+        (3.03399249, 0.00217691804, -1.64072518e-07, -9.7041987e-11, 1.68200992e-14, -30004.2971, 4.9667701),
+        (3.85746029, 0.00441437026, -2.21481404e-06, 5.23490188e-10, -4.72084164e-14, -48759.166, 2.27163806),
+        (2.92664, 0.0014879768, -5.68476e-07, 1.0097038e-10, -6.753351e-15, -922.7977, 5.980528),
+        (2.5, 0.0, 0.0, 0.0, 0.0, -745.375, 4.366))
+GAS_CONSTANT = 8314.46261815324
+
+
 def available() -> bool:
-    try:
-        import cantera  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return True  # the properties are worked out here; Cantera is not needed
 
 
-@lru_cache(maxsize=1)
-def _gas():
-    import cantera as ct
+def _nasa(k: int, t: float) -> tuple:
+    """cp/R, h/RT and s/R of species k at t, as Cantera's NasaPoly1 works them out."""
+    a = LOW[k] if t <= 1000.0 else HIGH[k]
+    t2 = t * t
+    t3 = t2 * t
+    t4 = t3 * t
+    c1, c2, c3, c4 = a[1] * t, a[2] * t2, a[3] * t3, a[4] * t4
+    return (a[0] + c1 + c2 + c3 + c4,
+            a[0] + 0.5 * c1 + 1.0 / 3.0 * c2 + 0.25 * c3 + 0.2 * c4 + a[5] * (1.0 / t),
+            a[0] * math.log(t) + c1 + 0.5 * c2 + 1.0 / 3.0 * c3 + 0.25 * c4 + a[6])
 
-    return ct.Solution("gri30.yaml")
+
+class _State:
+    """A mixture's state as Cantera's IdealGasPhase gives it: mass enthalpy, entropy, cp and cv, mean molecular
+    weight (mass fractions normalised as Phase normalises them)."""
+
+    def __init__(self, comp: tuple, t: float, p: float):
+        given = dict(comp)
+        y = [max(given.get(k, 0.0), 0.0) for k in SPECIES]
+        norm = sum(y)
+        ym = [y[k] * (1.0 / norm) * (1.0 / WEIGHT[k]) for k in range(5)]
+        mmw = 1.0 / sum(ym)
+        props = [_nasa(k, t) for k in range(5)]
+        cp = h = s = xlogx = 0.0
+        for k in range(5):
+            cp += ym[k] * props[k][0]
+            h += ym[k] * props[k][1]
+            s += ym[k] * props[k][2]
+            xlogx += ym[k] * math.log(max(ym[k], 1.0e-300))
+        cp_mole = GAS_CONSTANT * (mmw * cp)
+        self.enthalpy_mass = GAS_CONSTANT * t * (mmw * h) / mmw
+        self.entropy_mass = GAS_CONSTANT * (mmw * s - (mmw * xlogx + math.log(mmw)) - math.log(p / 101325.0)) / mmw
+        self.cp_mass = cp_mole / mmw
+        self.cv_mass = (cp_mole - GAS_CONSTANT) / mmw
+        self.mean_molecular_weight = mmw
+        self.density_mass = p * mmw / (GAS_CONSTANT * t)
 
 
 def _air_mass() -> dict:
@@ -57,10 +103,8 @@ def products(far: float) -> tuple:
 AIR_Y = tuple(sorted(_air_mass().items()))
 
 
-def _set(comp: tuple, t: float, p: float):
-    g = _gas()
-    g.TPY = t, p, dict(comp)
-    return g
+def _set(comp: tuple, t: float, p: float) -> _State:
+    return _State(comp, t, p)
 
 
 def h(comp: tuple, t: float) -> float:

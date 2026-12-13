@@ -6,7 +6,7 @@ import math
 import random
 import unittest
 
-from helpers import check_text, evaluate, values, wrap
+from helpers import check_text, evaluate, values, wrap, needs_sim
 
 from veyra import std_humanoid as Hm
 from veyra.std_kinematics import mjcf
@@ -60,6 +60,7 @@ class Body(unittest.TestCase):
 
 
 class Centroidal(unittest.TestCase):
+    @needs_sim
     def test_matches_mujoco(self):
         import mujoco
         import numpy as np

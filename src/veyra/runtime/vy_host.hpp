@@ -1046,9 +1046,9 @@ inline bool run_program(const Text& program, const List<Text>& args, const std::
 inline bool run_program(const Text& program, const List<Text>& args, const std::filesystem::path& dir, double limit,
                         RunOut& got, Text& why, const Text& folder) {
     std::string where = utf8(folder);
-    int fin = open((dir / "in").c_str(), O_RDONLY);
-    int fout = open((dir / "out").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    int ferr = open((dir / "err").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fin = ::open((dir / "in").c_str(), O_RDONLY);
+    int fout = ::open((dir / "out").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int ferr = ::open((dir / "err").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     int report[2];
     if (pipe(report) != 0) { why = program + U": cannot be started"; return false; }
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
@@ -1063,12 +1063,12 @@ inline bool run_program(const Text& program, const List<Text>& args, const std::
         dup2(fin, 0); dup2(fout, 1); dup2(ferr, 2);
         if (where.empty() || chdir(where.c_str()) == 0) execvp(argv[0], argv.data());
         int e = errno;
-        (void)!write(report[1], &e, sizeof e);
+        (void)!::write(report[1], &e, sizeof e);
         _exit(127);
     }
     close(fin); close(fout); close(ferr); close(report[1]);
     int e = 0;
-    bool failed = pid < 0 || read(report[0], &e, sizeof e) > 0;
+    bool failed = pid < 0 || ::read(report[0], &e, sizeof e) > 0;
     close(report[0]);
     if (failed) { if (pid > 0) waitpid(pid, nullptr, 0); why = program + U": cannot be started"; return false; }
     int status = 0;
