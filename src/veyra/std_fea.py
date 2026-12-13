@@ -113,7 +113,7 @@ def available() -> tuple[bool, str]:
         return False, "CadQuery is not installed (pip install cadquery)"
     try:
         import gmsh  # noqa: F401
-    except ImportError:
+    except (ImportError, OSError):
         return False, "Gmsh is not installed (pip install gmsh)"
     if ccx() is None:
         return False, "CalculiX (ccx) was not found (apt install calculix-ccx; on Windows inside WSL)"

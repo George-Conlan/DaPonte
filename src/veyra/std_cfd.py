@@ -61,11 +61,12 @@ def _find_foam() -> tuple[list, str] | None:
             r = subprocess.run(["wsl", "--", "bash", "-c", probe], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             return None
+        # wsl with no Linux installed says so on stdout (in UTF-16) and fails: that is not a path
         rc = r.stdout.strip()
-        return (["wsl", "--", "bash", "-c"], rc) if rc else None
+        return (["wsl", "--", "bash", "-c"], rc) if r.returncode == 0 and rc.endswith("/etc/bashrc") else None
     r = subprocess.run(["bash", "-c", probe], capture_output=True, text=True)
     rc = r.stdout.strip()
-    return (["bash", "-c"], rc) if rc else None
+    return (["bash", "-c"], rc) if r.returncode == 0 and rc.endswith("/etc/bashrc") else None
 
 
 def foam():

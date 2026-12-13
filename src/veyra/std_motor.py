@@ -274,7 +274,7 @@ def _fea_call(fn, a, fail, e):
     if fn == "analyze":
         try:
             import gmsh  # noqa: F401
-        except ImportError:
+        except (ImportError, OSError):
             raise _fail("BACKEND_MISSING", "magnetic FEA needs Gmsh (pip install gmsh)", e.span) from None
         m = a["section"].m
         n = int(a["positions"].n) if "positions" in a else 6

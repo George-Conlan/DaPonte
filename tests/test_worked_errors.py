@@ -82,6 +82,18 @@ def codes(body) -> list:
     return r.diags.codes()
 
 
+def _needs() -> dict:
+    """The examples whose fixed program runs an outside tool: the tool's check (ok, why), so a machine without it
+    skips that example instead of failing it."""
+    from veyra import kicad_lib, std_cfd, std_fea
+
+    return {"FEA_SOLVER_FAILED": std_fea.available, "CFD_SOLVER_FAILED": std_cfd.available,
+            "SCHEMATIC_INVALID": lambda: (kicad_lib.kicad_share() is not None, "KiCad's libraries are not installed")}
+
+
+NEEDS = _needs()
+
+
 class WorkedErrors(unittest.TestCase):
     def test_codes_are_real(self):
         self.assertEqual([c for c in EXAMPLES if c not in CODES], [])
@@ -89,6 +101,9 @@ class WorkedErrors(unittest.TestCase):
     def test_broken_and_fixed(self):
         for code, (fix, broken, fixed) in EXAMPLES.items():
             with self.subTest(code=code):
+                ok, why = NEEDS[code]() if code in NEEDS else (True, "")
+                if not ok:
+                    self.skipTest(why)
                 if code in COMMANDS:
                     finds, fixes = COMMANDS[code] if isinstance(COMMANDS[code], tuple) else (COMMANDS[code],) * 2
                     self.assertEqual(command_codes(broken, finds)[1], [code], finds)

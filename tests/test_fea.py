@@ -166,6 +166,7 @@ class SolverChoice(unittest.TestCase):
                 std_fea._write_inp(f, mesh, ids, {1}, {}, (70000.0, 0.33, 2.7e-9), "static", solver=solver)
                 self.assertIn(line, f.read_text(encoding="ascii").split(chr(10)))
 
+    @unittest.skipUnless(OK, WHY)
     def test_an_iterative_solve_gives_the_direct_answer(self):
         self.with_free(0.001)  # so little memory that every static study is solved iteratively
         std_fea._CACHE.clear()

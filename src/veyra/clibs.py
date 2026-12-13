@@ -70,7 +70,7 @@ def setup_gmsh() -> list:
     not installed."""
     try:
         import gmsh  # noqa: PLC0415  (pip install gmsh)
-    except ImportError as e:  # pragma: no cover  (depends on the computer)
+    except (ImportError, OSError) as e:  # pragma: no cover  (depends on the computer)
         raise LookupError("Gmsh is not installed: pip install gmsh") from e
     library = Path(gmsh.libpath)
     candidates = [library.parent.parent / "include" / "gmshc.h", Path(sys.prefix) / "include" / "gmshc.h",
@@ -223,7 +223,7 @@ def occt_version() -> str:
 
     try:
         import gmsh  # noqa: PLC0415
-    except ImportError as e:  # pragma: no cover
+    except (ImportError, OSError) as e:  # pragma: no cover
         raise LookupError("Gmsh is not installed: pip install gmsh") from e
     started = not gmsh.isInitialized()
     if started:

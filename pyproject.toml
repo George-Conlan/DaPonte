@@ -9,7 +9,8 @@ description = "Veyra: a typed, unit-checked engineering language: one source for
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
-dependencies = []
+# numpy: the physics modules (rotor, flight, vlm, composite, magnetics, suspension...) compute with it
+dependencies = ["numpy>=1.24"]
 keywords = ["robotics", "programming language", "units", "cad", "cnc", "simulation"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -29,7 +30,7 @@ sim = ["mujoco>=3.0"]
 # analysis: meshing for std.fea, real-gas properties for std.jet (the solvers themselves are separate installs)
 analysis = ["gmsh>=4.11", "cantera>=3.0"]
 all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11", "cantera>=3.0"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pypdf>=4"]
 
 [project.scripts]
 veyra = "veyra.cli:main"

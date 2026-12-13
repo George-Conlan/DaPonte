@@ -200,6 +200,12 @@ class EvaluatorInVeyra(unittest.TestCase):
         self.assertRegex(out, r"area_wh += 800 mm\^2 \+10/-6 mm\^2")
         self.assertIn("contributors (rss share): height 90.0%, width 10.0%", out)
 
+    def skip_unset(self, got):
+        """A source whose module calls a C library this computer has not set up (`veyra setup gmsh`, `lapack`...)
+        is not evaluated by Veyra: that is the computer, not a mistake, so it is skipped."""
+        if got.code == 3 and "set up for Veyra" in got.errors:
+            self.skipTest(got.errors.strip().splitlines()[-1])
+
     def test_the_standard_modules_written_out_in_veyra(self):
         """std.mechanics, kinematics, motion, dynamics, arm, parallel, driver, device, teleop, ik, test,
         control, cad, material, assembly, electrical, spatial values, map, navigate, fleet, signal, vision and task
@@ -209,6 +215,7 @@ class EvaluatorInVeyra(unittest.TestCase):
             with self.subTest(source=f.name):
                 code, out, err = python_eval(f)
                 got = native.evaluate(f)
+                self.skip_unset(got)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(got.code, 0, got.errors)
                 self.assertEqual(got.out, out)
@@ -216,6 +223,7 @@ class EvaluatorInVeyra(unittest.TestCase):
             with self.subTest(source="errors/" + f.name):
                 code, out, err = python_eval(f)
                 got = native.evaluate(f)
+                self.skip_unset(got)
                 self.assertNotEqual(code, 0, out)
                 self.assertIn(got.code, (1, 5), got.errors)  # 5: stopped by the checker, its diagnostics rendered
                 self.assertEqual(error_code(got.errors), error_code(err))
