@@ -48,7 +48,15 @@ content_types = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".svg" ContentType="image/svg+xml" />
   <Default Extension=".py" ContentType="text/x-python" />
+  <Default Extension=".txt" ContentType="text/plain" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
+  <Default Extension=".vey" ContentType="text/plain" />
+  <Default Extension=".hpp" ContentType="text/plain" />
+  <Default Extension=".h" ContentType="text/plain" />
+  <Default Extension=".cpp" ContentType="text/plain" />
+  <Default Extension=".in" ContentType="text/plain" />
+  <Default Extension=".cs" ContentType="text/plain" />
+  <Default Extension=".lib" ContentType="application/octet-stream" />
 </Types>
 """
 
@@ -57,7 +65,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("extension.vsixmanifest", manifest)
     for f in FILES:
         z.write(HERE / f, f"extension/{f}")
+    z.write(HERE.parents[1] / "LICENSE", "extension/LICENSE.txt")
     src = HERE.parents[1] / "src" / "veyra"
-    for f in sorted(src.rglob("*.py")):
-        z.write(f, "extension/server/veyra/" + f.relative_to(src).as_posix())
+    for f in sorted(src.rglob("*")):  # the compiler with its standard library in Veyra and its C++ runtime
+        if f.is_file() and "__pycache__" not in f.parts:
+            z.write(f, "extension/server/veyra/" + f.relative_to(src).as_posix())
 print(out)

@@ -86,10 +86,18 @@ Each project includes a design that fails before the final one passes: an 8 mm t
 Python 3.11 or later. The core language needs only numpy and scipy.
 
 ```sh
-git clone https://github.com/George-Conlan/Veyra && cd Veyra
-pip install -e ".[all]"            # the `veyra` command, CadQuery (CAD) and MuJoCo (simulation)
-python -m veyra eval examples/arm_reach.vey
+pip install "veyra-lang[all]"      # the `veyra` command, CadQuery (CAD) and MuJoCo (simulation); plain veyra-lang for the core alone
 ```
+
+To run the examples, or to work on Veyra itself, install from a clone instead:
+
+```sh
+git clone https://github.com/George-Conlan/Veyra && cd Veyra
+pip install -e ".[all]"
+veyra eval examples/arm_reach.vey
+```
+
+Each [release](https://github.com/George-Conlan/Veyra/releases) also carries the wheel and the VS Code extension's `.vsix`.
 
 Optional tools, found automatically and reported when missing:
 
@@ -102,7 +110,7 @@ Optional tools, found automatically and reported when missing:
 | C++ checks / Java (FTC) | g++, or a JDK |
 | Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO (`pip install platformio`); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
 
-The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Build it with `python editors/vscode/build_vsix.py`.
+The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Install it from the Marketplace (search for Veyra), or download the `.vsix` from a release and run `code --install-extension veyra-<version>.vsix`. To build it yourself: `python editors/vscode/build_vsix.py`.
 
 ## The language in five minutes
 

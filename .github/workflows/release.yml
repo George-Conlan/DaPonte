@@ -1,0 +1,73 @@
+# Publishing a GitHub release builds the Python package and the VS Code extension and attaches both to the release.
+# PyPI: published by trusted publishing once the project's owner adds this workflow as a publisher on pypi.org
+#   (project veyra-lang, workflow release.yml, environment pypi). Until then that step fails and the rest still runs.
+# VS Code Marketplace and Open VSX: published when the VSCE_PAT or OVSX_PAT secret is set; skipped otherwise.
+name: release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the package and the extension
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --outdir dist
+          python -m twine check dist/*
+          mkdir -p ext/server
+          cp -r editors/vscode/package.json editors/vscode/extension.js editors/vscode/language-configuration.json \
+                editors/vscode/README.md editors/vscode/syntaxes editors/vscode/icons LICENSE ext/
+          cp -r src/veyra ext/server/veyra
+          (cd ext && npx --yes @vscode/vsce package --no-dependencies --out ../dist/)
+      - name: Attach them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - run: rm -f dist/*.vsix
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  extension:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: VS Code Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then echo "VSCE_PAT is not set: skipped"; exit 0; fi
+          npx --yes @vscode/vsce publish --packagePath dist/*.vsix
+      - name: Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then echo "OVSX_PAT is not set: skipped"; exit 0; fi
+          npx --yes ovsx publish dist/*.vsix -p "$OVSX_PAT"
