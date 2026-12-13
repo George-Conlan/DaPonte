@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "veyra"
+name = "veyra-lang"  # "veyra" on PyPI is someone else's; the command and the import are still veyra
 dynamic = ["version"]
 description = "Veyra: a typed, unit-checked engineering language: one source for CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and robots"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # numpy: the physics modules (rotor, flight, vlm, composite, magnetics, suspension...) compute with it
 dependencies = ["numpy>=1.24"]
@@ -20,8 +21,12 @@ classifiers = [
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Compilers",
-    "License :: OSI Approved :: Apache Software License",
 ]
+
+[project.urls]
+Homepage = "https://github.com/George-Conlan/Veyra"
+Documentation = "https://github.com/George-Conlan/Veyra/blob/master/VEYRA_SYNTAX_GUIDE.md"
+Issues = "https://github.com/George-Conlan/Veyra/issues"
 
 [project.optional-dependencies]
 # Optional backends: without them @cad / @sim report ANNOTATION_NOT_YET_SUPPORTED with the install hint.

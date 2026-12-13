@@ -83,9 +83,10 @@ Each project includes a design that fails before the final one passes: an 8 mm t
 
 ## Install
 
-Python 3.11 or later. The core language has no dependencies.
+Python 3.11 or later. The core language needs only numpy.
 
 ```sh
+git clone https://github.com/George-Conlan/Veyra && cd Veyra
 pip install -e ".[all]"            # the `veyra` command, CadQuery (CAD) and MuJoCo (simulation)
 python -m veyra eval examples/arm_reach.vey
 ```

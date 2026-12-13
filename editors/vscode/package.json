@@ -4,6 +4,7 @@
   "description": "Veyra robotics language: highlighting, live checking, hover, go to definition, completion, references and impact via the Veyra language server",
   "version": "0.4.2",
   "publisher": "veyra-local",
+  "repository": {"type": "git", "url": "https://github.com/George-Conlan/Veyra"},
   "license": "UNLICENSED",
   "engines": {
     "vscode": "^1.80.0"
