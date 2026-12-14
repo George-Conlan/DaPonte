@@ -116,9 +116,16 @@ def setup_lapack() -> list:
         raise LookupError("numpy is not installed: pip install numpy") from e
     root = Path(numpy.__file__).resolve().parent
     found = sorted([*(root.parent / "numpy.libs").glob("libscipy_openblas64_*"), *(root / ".dylibs").glob("libscipy_openblas64_*")])
+    try:  # numpy on macOS uses Apple's Accelerate: there the same OpenBLAS comes from pip install scipy-openblas64
+        import scipy_openblas64  # noqa: PLC0415
+
+        found += sorted(Path(scipy_openblas64.get_lib_dir()).glob("libscipy_openblas64_*"))
+    except ImportError:
+        pass
     library = next((f for f in found if f.suffix in (".dll", ".so", ".dylib") or ".so." in f.name), None)
     if library is None:  # pragma: no cover
-        raise LookupError(f"numpy's OpenBLAS (libscipy_openblas64_...) is not beside numpy ({root})")
+        raise LookupError(f"numpy's OpenBLAS (libscipy_openblas64_...) is not beside numpy ({root}); "
+                          "on macOS, pip install scipy-openblas64")
     header = include() / "vy_lapack.h"  # always written afresh: Veyra's own header changes with Veyra
     header.parent.mkdir(parents=True, exist_ok=True)
     header.unlink(missing_ok=True)

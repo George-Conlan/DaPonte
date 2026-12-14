@@ -37,16 +37,14 @@ the README for the installers).
 | Command | What it does |
 | --- | --- |
 | `veyra check file.vey` | Type-check and unit-check the file; report errors with stable codes |
-| `veyra eval file.vey` | Check, then evaluate and print every exported constant (`--python`: with the Python evaluator) |
+| `veyra eval file.vey` | Check, then evaluate and print every exported constant |
 | `veyra test file.vey -v` | Run the file's `@test` modules: each check is pass, fail or unknown |
 | `veyra build file.vey` | Write the artifacts: CAD files, G-code, firmware projects, simulation models |
 | `veyra compile file.vey` | Compile functions and controllers to C++ |
 | `veyra resolve file.vey` | Search the candidates of every `choose` and record the answers |
 | `veyra explain CODE` | Explain a diagnostic code, such as `veyra explain TYPE_UNIT_MISMATCH` |
-| `veyra setup gmsh` | Set up a C library for `@native` modules (Gmsh, for `std.solid`) |
-| `veyra setup lapack` | Set up numpy's LAPACK for the evaluator written in Veyra (std.rotor's eigenproblems) |
-| `veyra setup mujoco` | Set up MuJoCo for the evaluator written in Veyra (std.sim and std.scenario) |
-| `veyra setup occt` | Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (std.cad's boxes and meshes) |
+| `veyra setup gmsh` | Fetch Gmsh, once, for CAD, meshing and FEA, and for `@native` modules that call its C API (`std.solid`) |
+| `veyra setup mujoco` | Fetch MuJoCo's viewer, once, for `veyra run --target T --view` (MuJoCo's simulation and LAPACK come with Veyra) |
 | `veyra fmt file.vey` | Format the file |
 
 The VS Code extension shows errors as you type, with hover information (types, units, tolerances) and
@@ -601,8 +599,7 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
   millions of turns they can differ from the host's in the last few digits.
 - **Compiling.** `veyra compile` turns the controller into C++. A number computed on the host, such as a gain from
   `bal.lqr(...)`, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by
-  the compiler written in Veyra; `--python` uses the Python back end instead (it is also used, by itself, for such a
-  host-computed number, until the evaluator is written in Veyra).
+  the compiler written in Veyra.
 
 ### Wiring and firmware (`@device`)
 
@@ -788,7 +785,7 @@ stops the integral growing while the output is pinned at its limit.
 
 ## 15b. Programs: files and the console
 
-A design is worked out once; a **program** runs and acts on the world. `veyra run tool.vey a b` calls the file's `main` with `["a", "b"]`, and what `main` returns is the exit code. The program is built by the native compiler the first time and run (`--python` runs it in the Python evaluator). `std.io` reads and writes files and prints, only inside a program:
+A design is worked out once; a **program** runs and acts on the world. `veyra run tool.vey a b` calls the file's `main` with `["a", "b"]`, and what `main` returns is the exit code. The program is built by the native compiler the first time it runs, and kept. `std.io` reads and writes files and prints, only inside a program:
 
 ```veyra
 module count_lines {
@@ -810,7 +807,7 @@ module count_lines {
 
 - `io.read_text`, `io.write_text`, `io.write_bytes` (a list of Ints, each 0 to 255), `io.read_bytes` (a file's bytes, the same), `io.list`, `io.rename` (a file or folder moved to `to:`), `io.remove_tree` (a folder and everything in it, read-only files too), `io.copy` (a file copied to `to:`), `io.link` (a second name for a file at `to:`, a hard link; an `err` where the system cannot make one), `io.size` (a file's size in bytes), `io.make_dir` (a folder
   and any missing parents) and `io.remove` (a file; one not there is fine) give a `Result`: a missing file is an `err` you handle. `io.exists(path)` is a Bool; `io.print(line)` and `io.print_error(line)` write a line; `io.utc_now()` is the time now in UTC as
-  Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.working_folder()` is the folder the program was started in, as a whole path; `io.program_folder()` is the folder the running program is in (its source's under `--python`), for files shipped beside it; `io.env(name)` is an environment variable as Text, `""` when it is not set.
+  Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.working_folder()` is the folder the program was started in, as a whole path; `io.program_folder()` is the folder the running program is in, for files shipped beside it; `io.env(name)` is an environment variable as Text, `""` when it is not set.
 - The standard input and output as a stream, for a program that talks to another (a language server):
   `io.read_line()` is the next line of the input without its line end, and `io.read_input(count)` that many bytes
   of it as UTF-8 text, each a `Result` that is an `err` at the end of the input; `io.write(text)` writes text as it
@@ -917,7 +914,7 @@ module prog {
   `include:` and `library_paths:` are folders for the compiler and linker.
 - `veyra compile --program` builds it into a program. A constant and `veyra run` call the same functions:
   the module's C code is built once into a library (a few seconds, the first time) and called with the same
-  values. C code that does not build is `NATIVE_BUILD_FAILED`. `veyra compile --python` cannot call C.
+  values. C code that does not build is `NATIVE_BUILD_FAILED`.
 
 With a C header (a `.h` file, beside the source or `"<lib.h>"`), the C function's own types are read from it, so a C function can also take arrays and give more than one result:
 

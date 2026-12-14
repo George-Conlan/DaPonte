@@ -19,10 +19,15 @@ Python stage 0.
   calling C libraries directly.
 - The post-self-hosting audit: every crash, silent mistake and disagreement it found between the two compilers,
   the native back ends and device code is fixed, or decided and documented.
+- Veyra on its own: `veyra` is one program written in Veyra, with its standard library, runtime and workers
+  beside it, and no Python needed to run it; releases for Windows, Linux and macOS, installers, and a VS Code
+  extension with Veyra inside.
 
 ## Next
 
-- Publishing to PyPI and the VS Code Marketplace.
+- The first release (v0.5.0) and the VS Code Marketplace.
+- CAD on Linux without Python: Gmsh's Linux builds hide the Open CASCADE the CAD worker links, so the Linux
+  release leaves that worker out for now.
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 

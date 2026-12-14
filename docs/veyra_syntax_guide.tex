@@ -55,16 +55,14 @@ Veyra source files end in \texttt{.vey}. The command-line tool is \texttt{veyra}
 \textbf{Command} & \textbf{What it does} \\
 \midrule
 \texttt{veyra check file.vey} & Type-check and unit-check the file; report errors with stable codes \\
-\texttt{veyra eval file.vey} & Check, then evaluate and print every exported constant (\texttt{-{}-{}python}: with the Python evaluator) \\
+\texttt{veyra eval file.vey} & Check, then evaluate and print every exported constant \\
 \texttt{veyra test file.vey -{}v} & Run the file's \texttt{@test} modules: each check is pass, fail or unknown \\
 \texttt{veyra build file.vey} & Write the artifacts: CAD files, G-code, firmware projects, simulation models \\
 \texttt{veyra compile file.vey} & Compile functions and controllers to C++ \\
 \texttt{veyra resolve file.vey} & Search the candidates of every \texttt{choose} and record the answers \\
 \texttt{veyra explain CODE} & Explain a diagnostic code, such as \texttt{veyra explain TYPE\_UNIT\_MISMATCH} \\
-\texttt{veyra setup gmsh} & Set up a C library for \texttt{@native} modules (Gmsh, for \texttt{std.solid}) \\
-\texttt{veyra setup lapack} & Set up numpy's LAPACK for the evaluator written in Veyra (std.rotor's eigenproblems) \\
-\texttt{veyra setup mujoco} & Set up MuJoCo for the evaluator written in Veyra (std.sim and std.scenario) \\
-\texttt{veyra setup occt} & Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (std.cad's boxes and meshes) \\
+\texttt{veyra setup gmsh} & Fetch Gmsh, once, for CAD, meshing and FEA, and for \texttt{@native} modules that call its C API (\texttt{std.solid}) \\
+\texttt{veyra setup mujoco} & Fetch MuJoCo's viewer, once, for \texttt{veyra run -{}-{}target T -{}-{}view} (MuJoCo's simulation and LAPACK come with Veyra) \\
 \texttt{veyra fmt file.vey} & Format the file \\
 \bottomrule
 \end{tabularx}
@@ -568,7 +566,7 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
 \item \textbf{Real-time rules.} Code reachable from \texttt{tick} must have a bounded running time: loops need constant bounds, and recursion and host-only operations (CAD, files, text) are rejected.
 \item \textbf{Stale input.} You must say what happens when input goes stale (\texttt{on\_stale}). There is no silent default.
 \item \textbf{Faults on the board.} Where the host stops with an error, the board calls \texttt{veyra::fault} (define \texttt{VEYRA\_FAULT\_HANDLER} to stop the motors) and carries on with 0: an Int overflow, a division by zero, an index out of range, and a function of a number outside its domain (\texttt{sqrt} or \texttt{ln} of a negative, \texttt{asin(2)}, \texttt{tan(90 deg)}, a power or \texttt{exp} that is not finite). \texttt{sin} and \texttt{cos} come from the board's own maths library, so for angles of millions of turns they can differ from the host's in the last few digits.
-\item \textbf{Compiling.} \texttt{veyra compile} turns the controller into C++. A number computed on the host, such as a gain from \texttt{bal.lqr(...)}, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by the compiler written in Veyra; \texttt{-{}-{}python} uses the Python back end instead (it is also used, by itself, for such a host-computed number, until the evaluator is written in Veyra).
+\item \textbf{Compiling.} \texttt{veyra compile} turns the controller into C++. A number computed on the host, such as a gain from \texttt{bal.lqr(...)}, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by the compiler written in Veyra.
 \end{itemize}
 
 \subsection*{Wiring and firmware (\texttt{@device})}
@@ -757,7 +755,7 @@ The derivative is taken of the measurement, not the error, so a new target does 
 \needspace{10\baselineskip}
 \section{15b. Programs: files and the console}
 
-A design is worked out once; a \textbf{program} runs and acts on the world. \texttt{veyra run tool.vey a b} calls the file's \texttt{main} with \texttt{["a", "b"]}, and what \texttt{main} returns is the exit code. The program is built by the native compiler the first time and run (\texttt{-{}-{}python} runs it in the Python evaluator). \texttt{std.io} reads and writes files and prints, only inside a program:
+A design is worked out once; a \textbf{program} runs and acts on the world. \texttt{veyra run tool.vey a b} calls the file's \texttt{main} with \texttt{["a", "b"]}, and what \texttt{main} returns is the exit code. The program is built by the native compiler the first time it runs, and kept. \texttt{std.io} reads and writes files and prints, only inside a program:
 
 \begin{lstlisting}[style=veyra]
 module count_lines {
@@ -778,7 +776,7 @@ module count_lines {
 \end{lstlisting}
 
 \begin{itemize}
-\item \texttt{io.read\_text}, \texttt{io.write\_text}, \texttt{io.write\_bytes} (a list of Ints, each 0 to 255), \texttt{io.read\_bytes} (a file's bytes, the same), \texttt{io.list}, \texttt{io.rename} (a file or folder moved to \texttt{to:}), \texttt{io.remove\_tree} (a folder and everything in it, read-only files too), \texttt{io.copy} (a file copied to \texttt{to:}), \texttt{io.link} (a second name for a file at \texttt{to:}, a hard link; an \texttt{err} where the system cannot make one), \texttt{io.size} (a file's size in bytes), \texttt{io.make\_dir} (a folder and any missing parents) and \texttt{io.remove} (a file; one not there is fine) give a \texttt{Result}: a missing file is an \texttt{err} you handle. \texttt{io.exists(path)} is a Bool; \texttt{io.print(line)} and \texttt{io.print\_error(line)} write a line; \texttt{io.utc\_now()} is the time now in UTC as Text, ISO 8601 to the second (\texttt{2026-{}12-{}10T18:04:05+00:00}); \texttt{io.working\_folder()} is the folder the program was started in, as a whole path; \texttt{io.program\_folder()} is the folder the running program is in (its source's under \texttt{-{}-{}python}), for files shipped beside it; \texttt{io.env(name)} is an environment variable as Text, \texttt{""} when it is not set.
+\item \texttt{io.read\_text}, \texttt{io.write\_text}, \texttt{io.write\_bytes} (a list of Ints, each 0 to 255), \texttt{io.read\_bytes} (a file's bytes, the same), \texttt{io.list}, \texttt{io.rename} (a file or folder moved to \texttt{to:}), \texttt{io.remove\_tree} (a folder and everything in it, read-only files too), \texttt{io.copy} (a file copied to \texttt{to:}), \texttt{io.link} (a second name for a file at \texttt{to:}, a hard link; an \texttt{err} where the system cannot make one), \texttt{io.size} (a file's size in bytes), \texttt{io.make\_dir} (a folder and any missing parents) and \texttt{io.remove} (a file; one not there is fine) give a \texttt{Result}: a missing file is an \texttt{err} you handle. \texttt{io.exists(path)} is a Bool; \texttt{io.print(line)} and \texttt{io.print\_error(line)} write a line; \texttt{io.utc\_now()} is the time now in UTC as Text, ISO 8601 to the second (\texttt{2026-{}12-{}10T18:04:05+00:00}); \texttt{io.working\_folder()} is the folder the program was started in, as a whole path; \texttt{io.program\_folder()} is the folder the running program is in, for files shipped beside it; \texttt{io.env(name)} is an environment variable as Text, \texttt{""} when it is not set.
 \item The standard input and output as a stream, for a program that talks to another (a language server): \texttt{io.read\_line()} is the next line of the input without its line end, and \texttt{io.read\_input(count)} that many bytes of it as UTF-8 text, each a \texttt{Result} that is an \texttt{err} at the end of the input; \texttt{io.write(text)} writes text as it is, with no line end added; \texttt{io.watch\_process(id)} ends the program (exit 0) when process \texttt{id} ends.
 \item \texttt{io.run(program, args: ["-{}v"], input: "...", limit: 30 s)} runs another program and gives a \texttt{Result\textless{}ProgramRun, Text\textgreater{}}: its \texttt{.status}, \texttt{.output} and \texttt{.errors}, or an \texttt{err} when it cannot be started or runs past its limit (60 s if none is given), when it is stopped with everything it started. \texttt{folder:} runs it in that folder (its working folder) instead of the program's own.
 \item \texttt{io.run\_attached(program, args: [...])} runs another program on this one's own input, output and errors (what it prints appears as it prints it) and gives a \texttt{Result\textless{}Int, Text\textgreater{}}: its exit status when it ends, or an \texttt{err} when it cannot be started. It has no time limit; \texttt{folder:} works as for \texttt{io.run}. A command-line tool uses it to start a program the user waits on (Veyra's own \texttt{veyra run} does).
@@ -852,7 +850,7 @@ module prog {
 \item What crosses: \texttt{Scalar} is a C \texttt{double}, \texttt{Int} an \texttt{int64\_t}, \texttt{Bool} a \texttt{bool}, and \texttt{Text} a UTF-8 \texttt{const char*} (a returned one is copied; the library keeps its own). Anything else is \texttt{NATIVE\_TYPE\_UNSUPPORTED}.
 \item \texttt{header:} is \texttt{"\textless{}cmath\textgreater{}"} for a header the compiler has, or a file next to the source: a \texttt{.h} file is a C header, a \texttt{.hpp} file a C++ one. With no header, each C function gets a prototype from its Veyra types.
 \item \texttt{sources:} are compiled with the program (\texttt{.c} files as C), \texttt{libraries: ["m"]} are linked, and \texttt{include:} and \texttt{library\_paths:} are folders for the compiler and linker.
-\item \texttt{veyra compile -{}-{}program} builds it into a program. A constant and \texttt{veyra run} call the same functions: the module's C code is built once into a library (a few seconds, the first time) and called with the same values. C code that does not build is \texttt{NATIVE\_BUILD\_FAILED}. \texttt{veyra compile -{}-{}python} cannot call C.
+\item \texttt{veyra compile -{}-{}program} builds it into a program. A constant and \texttt{veyra run} call the same functions: the module's C code is built once into a library (a few seconds, the first time) and called with the same values. C code that does not build is \texttt{NATIVE\_BUILD\_FAILED}.
 \end{itemize}
 
 With a C header (a \texttt{.h} file, beside the source or \texttt{"\textless{}lib.h\textgreater{}"}), the C function's own types are read from it, so a C function can also take arrays and give more than one result:

@@ -246,6 +246,14 @@ module json {
         _ => canonical(v),
     };
 
+    /// A value as Python's json.dumps(value) writes it: as `compact`, every character outside printable ASCII
+    /// escaped.
+    export fn compact_ascii(v: Value) -> Text = match v {
+        Value.array(items) => "[" + join([compact_ascii(x) for x in items], ", ") + "]",
+        Value.object(keys, fields) => "{" + join([ascii_quoted(k) + ": " + (match get(fields, k) { some(x) => compact_ascii(x), none => "null" }) for k in keys], ", ") + "}",
+        _ => canonical(v),
+    };
+
     /// A value as Python's json.dumps(value, indent=2) writes it: as `indented`, every character outside
     /// printable ASCII escaped.
     export fn indented_ascii(v: Value, level: Int) -> Text {

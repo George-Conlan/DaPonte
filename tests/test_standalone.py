@@ -15,12 +15,23 @@ ROOT = Path(__file__).resolve().parents[1]
 EXE = "veyra.exe" if sys.platform == "win32" else "veyra"
 
 
-def without_python() -> dict:
-    """The environment with Python taken off the PATH and none of the variables the Python command line sets."""
+def without_python(shims: Path) -> dict:
+    """The environment with Python taken away and none of the variables the Python command line sets. On Windows
+    each folder with a Python in it leaves the PATH; elsewhere the system's own Python shares /usr/bin with g++, so
+    a folder first on the PATH holds a python and python3 that refuse to run, and the running Python's folder goes."""
     env = {k: v for k, v in os.environ.items() if k not in ("VEYRA_BACKENDS", "VEYRA_EVAL", "VEYRA_RUN", "PYTHONPATH")}
     sep = os.pathsep
-    keep = [d for d in env.get("PATH", "").split(sep)
-            if d and not any((Path(d) / n).exists() for n in ("python.exe", "python3", "python", "py.exe"))]
+    ours = Path(sys.executable).resolve().parent
+    if sys.platform == "win32":
+        keep = [d for d in env.get("PATH", "").split(sep)
+                if d and not any((Path(d) / n).exists() for n in ("python.exe", "python3", "python", "py.exe"))]
+    else:
+        shims.mkdir(parents=True, exist_ok=True)
+        for name in ("python", "python3"):
+            f = shims / name
+            f.write_text("#!/bin/sh\necho 'Python was asked for' >&2\nexit 127\n", encoding="utf-8")
+            f.chmod(0o755)
+        keep = [str(shims)] + [d for d in env.get("PATH", "").split(sep) if d and Path(d).resolve() != ours]
     env["PATH"] = sep.join(keep)
     return env
 
@@ -35,7 +46,7 @@ class Standalone(unittest.TestCase):
                                capture_output=True, text=True, encoding="utf-8")
         assert built.returncode == 0, built.stderr
         cls.home = cls.tmp / "home"  # its own Veyra home: built programs and fetched libraries go there
-        cls.env = without_python()
+        cls.env = without_python(cls.tmp / "no-python")
         cls.env["VEYRA_HOME"] = str(cls.home)
 
     @classmethod
@@ -56,7 +67,10 @@ class Standalone(unittest.TestCase):
         self.assertEqual(self.standalone(*args, cwd=cwd), self.python(*args, cwd=cwd), args)
 
     def test_no_python_is_on_the_path(self):
-        self.assertIsNone(shutil.which("python", path=self.env["PATH"]))
+        for name in ("python", "python3"):
+            found = shutil.which(name, path=self.env["PATH"])
+            if found is not None:  # only the stand-in that refuses to run
+                self.assertEqual(Path(found).parent, self.tmp / "no-python")
 
     def test_version_and_help(self):
         from veyra import __version__
@@ -121,6 +135,63 @@ class Standalone(unittest.TestCase):
             self.assertEqual((code, out), (3, "hello a,b c\n"), err)
             code, out, err = self.standalone("run", str(f), "again")  # built once, then kept
             self.assertEqual((code, out), (3, "hello again\n"), err)
+
+    def test_check_as_json(self):
+        """`veyra check --format json`, for editors and scripts: a unit mistake with the place it concerns, a
+        failing constant (evaluated too), a syntax error with a character outside ASCII, a detached doc comment,
+        and a clean file."""
+        sources = {
+            "units.vey": "module u {\n    fn f(x: Int) -> Int = x;\n    const d = f(2 m);\n    const a = 1 m + 2 s;\n}\n",
+            "zero.vey": "module z {\n    const b = 3 m / 0 m;\n    const c = sqrt(-1.0);\n}\n",
+            "syntax.vey": "module s {\n    const \u00e9 = 2;\n}\n",
+            "doc.vey": "module d {\n    const a = 1;\n    /// nothing after it\n}\n",
+            "fine.vey": "module f {\n    export const a = 2 mm * 3;\n}\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in sources.items():
+                (Path(tmp) / name).write_text(text, encoding="utf-8")
+                with self.subTest(source=name):
+                    self.same("check", name, "--format", "json", cwd=tmp)
+            text = sources["zero.vey"].encode("utf-8")
+            got = subprocess.run([str(self.dist / EXE), "check", "-", "--format", "json", "--name", "in.vey"],
+                                 capture_output=True, env=self.env, input=text, cwd=tmp)
+            env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+            want = subprocess.run([sys.executable, "-m", "veyra", "check", "-", "--format", "json", "--name", "in.vey"],
+                                  capture_output=True, env=env, input=text, cwd=tmp)
+            self.assertEqual(got.stdout.replace(b"\r\n", b"\n"), want.stdout.replace(b"\r\n", b"\n"))
+
+    def test_a_robot_target_viewed(self):
+        """`veyra run --target T --view` writes the robot's MuJoCo model as Python writes it, and (VEYRA_NO_GUI)
+        says how to open it in MuJoCo's viewer instead of opening it."""
+        toml = ('[package]\nname = "two"\nversion = "0.1.0"\nedition = "robotics-1"\nentry = "src/arm.vey"\n\n'
+                '[targets.arm_model]\nkind = "simulation"\nexport = "robot.arm"\n')
+        arm = ("module two {\nframe base;\nexport @mechanics module robot {\n    import std.mechanics as mech;\n"
+               "    export const arm = mech.chain(base: base, joints: [\n"
+               '        mech.revolute("shoulder", axis: "z", offset: [0 mm, 0 mm, 50 mm], lower: -90 deg, upper: 90 deg),\n'
+               '        mech.revolute("elbow", axis: "y", offset: [200 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg)\n'
+               "    ], tool: [150 mm, 0 mm, 0 mm]);\n}\n}\n")
+        models = []
+        for side in ("standalone", "python"):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "src").mkdir()
+                (Path(tmp) / "veyra.toml").write_text(toml, encoding="utf-8")
+                (Path(tmp) / "src" / "arm.vey").write_text(arm, encoding="utf-8")
+                if side == "standalone":
+                    env = {**self.env, "VEYRA_NO_GUI": "1"}
+                    p = subprocess.run([str(self.dist / EXE), "run", tmp, "--target", "arm_model", "--view"],
+                                       capture_output=True, env=env)
+                    self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8"))
+                    self.assertIn("view with:", p.stdout.decode("utf-8"))
+                else:
+                    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "VEYRA_NO_GUI": "1"}
+                    p = subprocess.run([sys.executable, "-m", "veyra", "run", tmp, "--target", "arm_model", "--view"],
+                                       capture_output=True, env=env)
+                    self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8"))
+                found = list((Path(tmp) / "build").glob("*.xml"))
+                self.assertEqual([f.name for f in found], ["robot_arm.xml"])
+                models.append(found[0].read_text(encoding="utf-8"))
+        self.assertIn("<joint", models[0])
+        self.assertEqual(models[0], models[1])
 
     def test_a_system_diagram(self):
         from test_system_diagram import DEVICE, QUAD, with_system

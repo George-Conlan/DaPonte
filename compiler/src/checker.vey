@@ -8773,7 +8773,7 @@ module checker {
         var starts: Map<Int, Bool> = [:];
         for s in doc_starts(root) { starts = put(starts, s, true); }
         return [Diag(code: "DOC_COMMENT_DETACHED", start: t.start, end: t.end,
-                     message: "this /// doc comment is not followed by a declaration, field or variant, so it documents nothing", help: "", notes: [], related: [])
+                     message: "this /// doc comment is not followed by a declaration, field or variant, so it documents nothing", help: "use // for an ordinary comment, or move it right above a declaration", notes: [], related: [])
                 for t in ts if match t.doc { some(_) => !has(starts, t.start), none => false }];
     }
 

@@ -51,6 +51,8 @@ module veyra {
     import self.asm as asm;
     import self.dap as dap;
     import self.front as front;
+    import self.sim as sim;
+    import self.kinematics as kinematics;
 
     /// The optional backends installed, as the Python that started this compiler found them (VEYRA_BACKENDS:
     /// "cad,sim", "cad", "sim" or "-" for none); when it is not set, those whose workers are here (front.backends).
@@ -333,6 +335,7 @@ module veyra {
                                                          Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args)),
                                                          if worker_arg(args, "--name") == "" { args[1] } else { worker_arg(args, "--name") }) }
         else if len(args) >= 4 && args[0] == "--check" { checked_file(args[1], args[2], args[3]) }
+        else if len(args) >= 4 && args[0] == "--check-json" { checked_json(args[1], args[2], args[3], Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
         else if len(args) >= 4 && args[0] == "--prepare" { prepared(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--fmt" { formatted(args[1], args[2], args[3]) }
         else if len(args) >= 3 && args[0] == "--package" { package_command(args[1], args[2], any([a == "--pack" for a in args]),
@@ -351,7 +354,7 @@ module veyra {
         else if len(args) >= 5 && args[0] == "--pcb-refresh" { pcb_refreshed(args[1], args[2], args[3], args[4]) }
         else if len(args) >= 10 && args[0] == "--teach" { taught_run(args[1], args[2], args, Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args)), worker_arg(args, "--name")) }
         else if len(args) >= 7 && args[0] == "--view" { model_viewed(args[1], args[2], args[3], args[4], args[5] == "open", args[6], sw_of(args), Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
-        else if len(args) >= 4 && args[0] == "--run-target" { target_run(args[1], args[2], args[3], Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
+        else if len(args) >= 4 && args[0] == "--run-target" { target_run(args[1], args[2], args[3], any([a == "--view" for a in args]), Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
         else if len(args) >= 4 && args[0] == "--impact" { impacted(args[1], args[2], args[3], worker_arg(args, "--to"), any([a == "--json" for a in args]), Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args)), worker_arg(args, "--name")) }
         else if len(args) >= 4 && args[0] == "--explain-name" { explained_name(args[1], args[2], args[3], Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args)), worker_arg(args, "--name")) }
         else if len(args) >= 3 && args[0] == "--lsp" { lsp_served(args[1], split(args[2], ","), Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
@@ -454,6 +457,42 @@ module veyra {
         const deferred = [d for d in found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
         return if len(deferred) > 0 { deferred_exit(deferred[0].lines[0]) } else { checked_out(found, name) };
     }
+
+    /// veyra --check-json SOURCE STDLIB NAME [WORKERS]: `veyra check --format json`, for editors and scripts: the
+    /// diagnostics as one line of JSON, as cli.py's _diag_json writes them (lines and columns from 0, a related
+    /// place for each secondary span), the source evaluated when it checks so a failing constant is among them.
+    fn checked_json(path: Text, stdlib: Text, name: Text, w: Workers) -> Int {
+        const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(_) => "" };
+        const folder = checker.folder_of(path);
+        const said = match lexer.tokenize(source) {
+            err(e) => [json_diag(name, checker.located_plain(source, checker.Diag(code: "SYNTAX_ERROR", start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])), [])],
+            ok(ts) => json_parsed(ts, parser.parse_file(ts), source, folder, stdlib, checker.whole_path(path), name, w),
+        };
+        io.print(json.compact_ascii(obj(["diagnostics"], [json.Value.array(items: said)])));
+        return 0;
+    }
+
+    fn json_parsed(ts: Array<lexer.Token>, p: parser.Parsed, source: Text, folder: Text, stdlib: Text, file: Text, name: Text, w: Workers) -> Array<json.Value> = match p.error {
+        some(e) => [json_diag(name, checker.located_plain(source, checker.Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])), [])],
+        none => json_checked(source, checker.detached_of(ts, p.root), device.with_device_faults(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true)), name, w),
+    };
+
+    fn json_checked(source: Text, detached: Array<checker.Diag>, ck: checker.Ck, name: Text, w: Workers) -> Array<json.Value> {
+        const placed = [checker.located_plain(source, x) for x in detached] + [checker.located(ck, source, x) for x in ck.diags];
+        const checks = !any([!x.warning for x in placed]);
+        const failed = if checks { evaluation_failure(Lsp(docs: [:], shutdown: false, stdlib: "", backends: [], w: w), ck) } else { [] };
+        return [json_diag(name, checker.located_plain(source, d), []) for d in detached]
+            + [json_diag(name, checker.located(ck, source, d), [checker.located(ck, source, checker.Diag(code: d.code, start: r.start, end: r.end, message: r.label, help: "", notes: [], related: [])) for r in d.related]) for d in ck.diags + failed];
+    }
+
+    fn json_range(x: checker.Located) -> json.Value =
+        obj(["start", "end"], [json.Value.array(items: [int_v(x.line0), int_v(x.col0)]), json.Value.array(items: [int_v(x.line1), int_v(x.col1)])]);
+
+    fn json_diag(name: Text, x: checker.Located, related: Array<checker.Located>) -> json.Value =
+        obj(["code", "severity", "message", "file", "help", "notes", "range", "related"], [
+            str_v(x.code), str_v(if x.warning { "warning" } else { "error" }), str_v(x.message), str_v(if x.file == "" { name } else { x.file }),
+            if x.help == "" { json.Value.null_value } else { str_v(x.help) }, json.texts(x.notes), json_range(x),
+            json.Value.array(items: [obj(["range", "message"], [json_range(r), str_v(r.message)]) for r in related])]);
 
     /// veyra --prepare SOURCE STDLIB NAME: a program checked for `veyra run`: its diagnostics written as `veyra check`
     /// writes them (exit 5 when one is an error, or when there is no `export fn main(args: Array<Text>) -> Int`, which
@@ -3564,7 +3603,7 @@ module veyra {
     /// --target` reports it (cli.cmd_run): "TARGET (KIND): NAME = VALUE", and the data it rests on. A package whose
     /// manifest has a mistake, a value that fails or that this evaluator does not show, and a kind Python does not
     /// check are left to Python (exit 3).
-    fn target_run(path: Text, stdlib: Text, wanted: Text, w: Workers) -> Int {
+    fn target_run(path: Text, stdlib: Text, wanted: Text, view: Bool, w: Workers) -> Int {
         const root = package_root(path);
         const info = if root == "" { checker.no_package } else { manifest.read(root) };
         const named = [t for t in info.targets if t.name == wanted];
@@ -3576,7 +3615,7 @@ module veyra {
                                                  + (if len(names) > 0 { "; targets: " + join(names, ", ") } else { "; it declares no [targets]" })) }
             else if named[0].kind == "firmware" { said_error("error: firmware targets are built, not run: veyra build --target " + wanted) }
             else if !any([named[0].kind == k for k in ["cad", "simulation", "manufacturing", "extension", "ros", "ftc", "platformio", "bom", "pcb", "drawing", "schematic", "visualization"]]) { deferred_exit("error[NATIVE_DEFERRED]: a target of this kind is run by Python") }
-            else { target_read(read_named(named[0].entry, stdlib, named[0].entry), named[0], w) };
+            else { target_read(read_named(named[0].entry, stdlib, named[0].entry), named[0], view, w) };
     }
 
     /// veyra --entry PATH SHOWN: the package a folder (or a file in it) belongs to, for the command line: "root R",
@@ -3602,17 +3641,17 @@ module veyra {
         return 1;
     }
 
-    fn target_read(r: Read, t: manifest.Target, w: Workers) -> Int {
+    fn target_read(r: Read, t: manifest.Target, view: Bool, w: Workers) -> Int {
         const waiting = [d.lines[0] for d in r.found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
         return if len(waiting) > 0 { deferred_exit(waiting[0]) }
             else if any([!d.warning for d in r.found]) { written(r.found, 1) }
             else { match r.ck {
                 none => written(r.found, 1),
-                some(ck) => target_valued(r, ck, t, w),
+                some(ck) => target_valued(r, ck, t, view, w),
             } };
     }
 
-    fn target_valued(r: Read, ck: checker.Ck, t: manifest.Target, w: Workers) -> Int {
+    fn target_valued(r: Read, ck: checker.Ck, t: manifest.Target, view: Bool, w: Workers) -> Int {
         const cx = eval.Cx(ck: ck, tols: eval.tolerance_counts(ck), cad: w.cad, num: w.num, sim: w.sim, mesh: w.mesh, kicad: w.kicad, choices: checker.recorded_choices(ck));
         const all = all_values(cx, ck);
         const resolved = export_problems(ck, r.source, t.entry, t, false);
@@ -3626,7 +3665,24 @@ module veyra {
             else if len(resolved) == 0 && t.kind != "firmware" && !value_fits(t.kind, value) && py_class(value) == "" { deferred_exit("error[NATIVE_DEFERRED]: a value of this kind is named by Python") }
             else if len(problems) > 0 { target_refused(r.found, problems) }
             else if contains(shown, electrical_unshown) { deferred_exit("error[NATIVE_DEFERRED]: a value the evaluator in Veyra does not show yet") }
+            else if view { viewed_target(target_shown(r.found, t, q, shown, eval.data_line(ck, q)), value, q, manifest.walk(checker.folder_of(checker.folder_of(t.entry)), "build")) }
             else { target_shown(r.found, t, q, shown, eval.data_line(ck, q)) };
+    }
+
+    fn viewed_target(shown: Int, value: val.Value, q: Text, out: Text) -> Int = if shown != 0 { shown } else { model_written(value, q, out) };
+
+    /// `veyra run --target NAME --view`: the robot's MuJoCo model written (as std_sim.mjcf or std_kinematics.mjcf
+    /// writes it, with their defaults) into the package's build folder, and "@@view PATH" for the command line,
+    /// which opens it in MuJoCo's viewer.
+    fn model_written(value: val.Value, q: Text, out: Text) -> Int {
+        const model = match value { val.Value.robot(r) => sim.build_mjcf(r), val.Value.tree(t) => kinematics.tree_model(t), _ => "" };
+        const path = manifest.walk(out, join(split(q, "."), "_") + ".xml");
+        const made = if model == "" { false } else { match io.make_dir(out) { ok(_) => true, err(_) => false } };
+        const wrote = made && match io.write_text(path, model) { ok(_) => true, err(_) => false };
+        if wrote { io.print("  wrote " + path); io.print("@@view " + path); }
+        return if model == "" { said_error("error: --view shows a robot (mech.chain, a kinematic tree) in MuJoCo; " + q + " is not one") }
+            else if !wrote { said_error("error: cannot write " + path) }
+            else { 0 };
     }
 
     /// Whether a target of this kind builds the value (targets.check_value): a kind whose backend judges its own

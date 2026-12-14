@@ -52,7 +52,11 @@ def main(argv: list[str]) -> int:
     workers = out / "workers"
     workers.mkdir()
     for name, make in WORKERS:
-        exe = make(log)
+        try:
+            exe = make(log)
+        except Exception as e:  # noqa: BLE001  (a worker that does not build here is left out, and said)
+            print(f"note: {name} does not build here, so it is left out: {str(e).splitlines()[-1][:300]}", file=sys.stderr)
+            continue
         if exe is None:
             print(f"note: {name} is not built here (its library is not set up), so it is left out", file=sys.stderr)
             continue

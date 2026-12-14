@@ -16,6 +16,7 @@ module front {
     import std.io as io;
     import self.manifest as manifest;
     import self.sha256 as sha;
+    import self.setup as setup_lib;
 
     /// Veyra's version, as `veyra --version` says it (src/veyra/__init__.py has the same).
     export const version = "0.5.0";
@@ -270,12 +271,12 @@ module front {
 
     export const commands = [
         Cmd(name: "check", help: "parse and check a file without evaluating it", usage: "[PATH]",
-            opts: [o("--name", "file name to report when reading from stdin (PATH -)")]),
+            opts: [o("--format", "text, or json for editors and scripts (evaluates too)"), o("--name", "file name to report when reading from stdin (PATH -)")]),
         Cmd(name: "eval", help: "check, then elaborate constants and print exported values", usage: "[PATH]",
             opts: [f("--all", "also show non-exported constants"), o("--monte-carlo", "also report the monte_carlo tolerance method with this many samples"),
                    o("--seed", "random seed for --monte-carlo (default 1)"), o("--distribution", "uniform or normal (default uniform)")]),
         Cmd(name: "run", help: "run a program's main (a .vey file and its arguments), or evaluate one [targets.NAME] export (--target)", usage: "[PATH] [ARGS...]",
-            opts: [o("--target", "a target from veyra.toml; without it, the file's main runs")]),
+            opts: [o("--target", "a target from veyra.toml; without it, the file's main runs"), f("--view", "open a robot target in MuJoCo's viewer")]),
         Cmd(name: "build", help: "build artifacts: public parts, robots and CNC jobs, or one --target", usage: "[PATH]",
             opts: [o("--target", "build this [targets.NAME] from veyra.toml"), o("--out", "output folder (default: <package>/build)"),
                    o("--format", "comma-separated: stl, step, 3mf, solidworks"), o("--policy", "check this [provenance.NAME] policy first"),
@@ -324,7 +325,7 @@ module front {
         Cmd(name: "lsp", help: "run the language server on stdin/stdout (for editors)", usage: "", opts: []),
         Cmd(name: "debug", help: "the step-through debugger, speaking the Debug Adapter Protocol on stdin and stdout", usage: "", opts: []),
         Cmd(name: "annotations", help: "list the annotation catalog and its status", usage: "", opts: []),
-        Cmd(name: "setup", help: "fetch a library some domains need: gmsh (CAD and meshing)", usage: "LIBRARY", opts: []),
+        Cmd(name: "setup", help: "fetch what some domains need: gmsh (CAD and meshing), mujoco (MuJoCo's viewer, for run --view)", usage: "LIBRARY", opts: []),
     ];
 
     export fn is_command(word: Text) -> Bool = any([c.name == word for c in commands]) || word == "help" || word == "-h" || word == "--help" || word == "--version";
@@ -345,7 +346,7 @@ module front {
             else if a == "--" { rest = true; }
             else if a == "-h" || a == "--help" { g = Given(g, help: true); }
             else if a == "--python" { g = Given(g, problem: "--python asks for the Python compiler, and this veyra is Veyra alone (no Python)"); }
-            else if cmd.name == "run" && len(g.pos) >= 1 && !(starts_with(a, "--target")) { g = Given(g, pos: g.pos + [a]); rest = true; }
+            else if cmd.name == "run" && len(g.pos) >= 1 && !(starts_with(a, "--target")) && a != "--view" { g = Given(g, pos: g.pos + [a]); rest = true; }
             else if len(known) > 0 && known[0].value {
                 if eq > 0 { g = Given(g, values: put(g.values, name, slice(a, eq + 1, len(a)))); }
                 else if k + 1 < len(args) { g = Given(g, values: put(g.values, name, args[k + 1])); skip = true; }
@@ -516,19 +517,29 @@ module front {
 
     fn checked(g: Given) -> Int {
         const path = pos(g, 0, ".");
-        return if path == "-" { checked_stdin(value(g, "--name", "<stdin>")) }
-            else { file_checked(file_for(path)) };
+        const json = value(g, "--format", "text") == "json";
+        return if path == "-" { checked_stdin(value(g, "--name", "<stdin>"), json) }
+            else { file_checked(file_for(path), json) };
     }
 
-    fn file_checked(file: Text) -> Int = if file == "" { 1 } else { attached(["--check", whole(file), stdlib(), file]) };
+    fn file_checked(file: Text, json: Bool) -> Int = if file == "" { 1 } else { check_mode(file, file, json) };
+
+    /// The file checked as `veyra check` checks it, or with --format json as one line of JSON (the source evaluated
+    /// too, through the workers, so a failing constant is reported).
+    fn check_mode(file: Text, name: Text, json: Bool) -> Int {
+        const work = scratch("check");
+        const code = if json { refused(attached(["--check-json", whole(file), stdlib(), name] + tools(work))) } else { attached(["--check", whole(file), stdlib(), name]) };
+        const gone = io.remove_tree(work);
+        return code;
+    }
 
     /// `veyra check -`: the source read from the standard input, named as --name says.
-    fn checked_stdin(name: Text) -> Int {
+    fn checked_stdin(name: Text, json: Bool) -> Int {
         const text0 = all_input("");
         const work = scratch("stdin");
         const f = walk(work, "stdin.vey");
         const w = io.write_text(f, text0);
-        const code = attached(["--check", f, stdlib(), name]);
+        const code = check_mode(f, name, json);
         const gone = io.remove_tree(work);
         return code;
     }
@@ -742,8 +753,38 @@ module front {
 
     fn ran(g: Given) -> Int {
         const path = pos(g, 0, ".");
-        return if given(g, "--target") { evaluated("--run-target", path, [value(g, "--target", "")], "") }
+        return if given(g, "--target") && flag(g, "--view") { target_viewed(path, value(g, "--target", "")) }
+            else if given(g, "--target") { evaluated("--run-target", path, [value(g, "--target", "")], "") }
             else { program_ran(path, [g.pos[k] for k in 1..len(g.pos)]) };
+    }
+
+    /// `veyra run --target NAME --view`: the target reported, the robot's MuJoCo model written, and the model
+    /// opened in MuJoCo's own viewer (`veyra setup mujoco` fetches it); VEYRA_NO_GUI=1 prints the command instead.
+    fn target_viewed(path: Text, target: Text) -> Int {
+        const work = scratch("run");
+        const r = captured(["--run-target", whole(path), stdlib(), target, "--view"] + tools(work));
+        const gone = io.remove_tree(work);
+        var model = "";
+        for l in split(r.output, "\n") {
+            if starts_with(l, "@@view ") { model = slice(l, 7, len(l)); } else if l != "" { const s = io.print(l); }
+        }
+        const e = errors_out(r.errors);
+        return if r.status != 0 { refused(r.status) } else if model == "" { 0 } else { mujoco_opened(model) };
+    }
+
+    fn mujoco_opened(model: Text) -> Int {
+        const viewer = setup_lib.mujoco_viewer();
+        const here = io.exists(viewer);
+        if io.env("VEYRA_NO_GUI") != "" { const s = io.print("  view with: " + (if here { viewer } else { "simulate" }) + " " + model); }
+        else if !here { const s = io.print("  MuJoCo's viewer is not set up here (veyra setup mujoco fetches it); the model is written for any MuJoCo viewer"); }
+        else {
+            const ran = if windows() { io.run("cmd", args: ["/c", "start", "", viewer, model], limit: 60 s) }
+                else if is_dir(viewer) { io.run("open", args: ["-a", viewer, "--args", model], limit: 60 s) }
+                else { io.run("sh", args: ["-c", "\"$0\" \"$1\" >/dev/null 2>&1 &", viewer, model], limit: 60 s) };
+            const s = io.print(match ran { ok(_) => "  opened in MuJoCo's viewer: drag a joint's slider, or press space to run the simulation",
+                                           err(why) => "  MuJoCo's viewer did not start: " + why });
+        }
+        return 0;
     }
 
     /// A program checked, built once per version of Veyra and of its files (kept in the Veyra home), and run with

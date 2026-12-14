@@ -141,16 +141,19 @@ module setup {
 
     fn setup_lapack(python: Text, runtime: Text) -> Done {
         const said = asked(python, "import numpy, os; print(os.path.dirname(os.path.realpath(numpy.__file__)))");
-        return if len(said) < 1 { failed("numpy is not installed: pip install numpy") } else { lapack_found(said[0], runtime) };
+        // numpy on macOS uses Apple's Accelerate: there the same OpenBLAS comes from pip install scipy-openblas64
+        const wheel = asked(python, "import scipy_openblas64; print(scipy_openblas64.get_lib_dir())");
+        return if len(said) < 1 { failed("numpy is not installed: pip install numpy") } else { lapack_found(said[0], if len(wheel) > 0 { wheel[0] } else { "" }, runtime) };
     }
 
-    fn lapack_found(root: Text, runtime: Text) -> Done {
+    fn lapack_found(root: Text, wheel: Text, runtime: Text) -> Done {
         const libs = walk(parent(root), "numpy.libs");
         const dylibs = walk(root, ".dylibs");
         const found = sorted_texts([walk(libs, n) for n in names_in(libs) if starts_with(n, "libscipy_openblas64_")]
-                                   + [walk(dylibs, n) for n in names_in(dylibs) if starts_with(n, "libscipy_openblas64_")]);
+                                   + [walk(dylibs, n) for n in names_in(dylibs) if starts_with(n, "libscipy_openblas64_")]
+                                   + (if wheel == "" { [] } else { [walk(wheel, n) for n in names_in(wheel) if starts_with(n, "libscipy_openblas64_")] }));
         const usable = [f for f in found if is_library(base_name(f))];
-        return if len(usable) == 0 { failed("numpy's OpenBLAS (libscipy_openblas64_...) is not beside numpy (" + root + ")") }
+        return if len(usable) == 0 { failed("numpy's OpenBLAS (libscipy_openblas64_...) is not beside numpy (" + root + "); on macOS, pip install scipy-openblas64") }
             else if !fresh(runtime, "vy_lapack.h") || !place(usable[0], walk(lib(), base_name(usable[0]))) { failed("could not place OpenBLAS in " + home()) }
             else { with_import(["vy_lapack.h -> " + include(), base_name(usable[0]) + " -> " + lib()], import_library("vylapack", walk(lib(), base_name(usable[0])), lapack_functions)) };
     }
@@ -331,10 +334,72 @@ module setup {
         return Done(lines: lines + (if why == "" && !windows() && !mac() { ["note: Gmsh's library needs the system's GLU, Xcursor, Xinerama and Xft libraries (on Ubuntu: apt install libglu1-mesa libxcursor1 libxinerama1 libxft2)"] } else { [] }), why: why);
     }
 
+    /// The MuJoCo whose viewer (`simulate`) `veyra run --target --view` opens: the same as the simulation worker's.
+    export const mujoco_version = "4.1.0";
+
+    fn mujoco_release() -> Text =
+        "mujoco-" + mujoco_version + (if windows() { "-windows-x86_64.zip" } else if mac() { "-macos-universal2.dmg" } else if arm() { "-linux-aarch64.tar.gz" } else { "-linux-x86_64.tar.gz" });
+
+    /// Where MuJoCo's viewer is kept in the Veyra home: simulate (simulate.exe), or MuJoCo.app on macOS.
+    export fn mujoco_viewer() -> Text {
+        const folder = walk(manifest.veyra_home(), "mujoco");
+        return if windows() { walk(walk(folder, "bin"), "simulate.exe") } else if mac() { walk(folder, "MuJoCo.app") } else { walk(walk(folder, "bin"), "simulate") };
+    }
+
+    fn parent_of(p: Text) -> Text {
+        var cut = -1;
+        for i in 0..len(p) { if p[i] == "/" || p[i] == "\\" { cut = i; } }
+        return if cut <= 0 { p } else { slice(p, 0, cut) };
+    }
+
+    fn ran_ok(program: Text, args: Array<Text>) -> Text = match io.run(program, args: args, limit: 3600 s) {
+        ok(r) => if r.status == 0 { "" } else { trim(r.errors + r.output) },
+        err(why) => why,
+    };
+
+    /// `veyra setup mujoco` with no Python: MuJoCo's simulation is part of this Veyra (the simulation worker), and
+    /// its viewer is fetched: MuJoCo's own release from GitHub (Apache-2.0), of which the viewer and the libraries
+    /// it loads are kept in the Veyra home's mujoco/ folder (macOS: MuJoCo.app from its disk image).
+    fn fetched_viewer() -> Done {
+        const tmp = walk(walk(manifest.veyra_home(), "tmp"), "mujoco-release");
+        const keep = walk(manifest.veyra_home(), "mujoco");
+        const cleared = io.remove_tree(tmp);
+        const made = ok_of(io.make_dir(tmp));
+        const archive = walk(tmp, mujoco_release());
+        const url = "https://github.com/google-deepmind/mujoco/releases/download/" + mujoco_version + "/" + mujoco_release();
+        const got = if !made { "cannot make " + tmp } else { ran_ok("curl", ["-L", "-f", "-s", "-S", "-o", archive, url]) };
+        const why = if got != "" { "downloading " + url + " failed: " + got } else if mac() { viewer_from_image(archive, tmp, keep) } else { viewer_from_archive(archive, tmp, keep) };
+        const gone = io.remove_tree(tmp);
+        return Done(lines: ["MuJoCo's simulation is part of this Veyra (beside it, in workers/)"] + (if why == "" { ["MuJoCo " + mujoco_version + "'s viewer -> " + mujoco_viewer()] } else { [] }), why: why);
+    }
+
+    fn viewer_from_archive(archive: Text, tmp: Text, keep: Text) -> Text {
+        const unpacked = walk(tmp, "unpacked");
+        const opened = if !ok_of(io.make_dir(unpacked)) { "cannot make " + unpacked } else { ran_ok("tar", ["-xf", archive, "-C", unpacked]) };
+        const viewer = if windows() { "simulate.exe" } else { "simulate" };
+        const found = if opened == "" { [f for f in every_file(unpacked) if base_name(f) == viewer] } else { [] };
+        const root = if len(found) > 0 { parent_of(parent_of(found[0])) } else { "" };
+        const old = io.remove_tree(keep);
+        const moved = root != "" && ok_of(io.rename(root, keep));
+        if moved { for n in names_in(keep) { if n != "bin" && n != "lib" { const x = io.remove_tree(walk(keep, n)); } } }
+        return if opened != "" { "unpacking " + archive + " failed: " + opened } else if root == "" { "MuJoCo's release holds no " + viewer }
+            else if !moved { "cannot write " + keep } else { "" };
+    }
+
+    fn viewer_from_image(archive: Text, tmp: Text, keep: Text) -> Text {
+        const mount = walk(tmp, "image");
+        const attached = ran_ok("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, archive]);
+        const old = io.remove_tree(keep);
+        const copied = if attached != "" { attached } else if !ok_of(io.make_dir(keep)) { "cannot make " + keep } else { ran_ok("cp", ["-R", walk(mount, "MuJoCo.app"), keep]) };
+        const detached = if attached == "" { ran_ok("hdiutil", ["detach", mount]) } else { "" };
+        return if attached != "" { "opening " + archive + " failed: " + attached } else if copied != "" { "copying MuJoCo.app failed: " + copied } else { "" };
+    }
+
     /// veyra --fetch LIBRARY HERE RUNTIME: `veyra setup` for Veyra on its own (HERE is this program's folder).
     export fn fetch(library: Text, here: Text, runtime: Text) -> Int {
         const d = if library == "gmsh" || library == "occt" { fetched_gmsh(here) }
-            else if library == "lapack" || library == "mujoco" { Done(lines: [library + " is part of this Veyra (beside it, in workers/): nothing to set up"], why: "") }
+            else if library == "mujoco" { fetched_viewer() }
+            else if library == "lapack" { Done(lines: [library + " is part of this Veyra (beside it, in workers/): nothing to set up"], why: "") }
             else { failed("'" + library + "' is not a library Veyra sets up (gmsh, lapack, mujoco or occt)") };
         for l in d.lines { io.print(l); }
         if d.why != "" { io.print_error("error: " + d.why); }

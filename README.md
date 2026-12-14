@@ -146,6 +146,7 @@ For models and tools learning Veyra, [docs/VEYRA_FOR_AI.md](docs/VEYRA_FOR_AI.md
 | `veyra resolve` | Resolve `choose` expressions by search and record the evidence |
 | `veyra explain CODE-or-NAME` | What a diagnostic means, or what a value rests on |
 | `veyra setup gmsh` | Fetch Gmsh (from gmsh.info) for CAD, meshing and FEA, and for `@native` modules that call its C API; LAPACK and MuJoCo come with Veyra |
+| `veyra run FILE --target T --view` | Write a robot target's MuJoCo model and open it in MuJoCo's viewer (`veyra setup mujoco` fetches the viewer once) |
 | `veyra compile FILE --target cpp\|java --check` | Generate C++ or Java and check it against the interpreter |
 | `veyra deploy`, `teach`, `diff` | Deployment bundles, demonstrations to source, model against recording |
 | `veyra fmt`, `docs`, `lsp`, `init`, `package`, `lock` | Formatting, API docs, editor server, packages |
