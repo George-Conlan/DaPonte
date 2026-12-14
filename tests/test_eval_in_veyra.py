@@ -439,6 +439,8 @@ class EvaluatorInVeyra(unittest.TestCase):
             return got
 
         for k, argv in enumerate(builds):
+            if missing(Path(argv[-1]).read_text(encoding="utf-8")):
+                continue  # a tool this computer lacks (the runner names such skips for the examples themselves)
             said = []
             for way, env in (("vy", ""), ("py", "python")):
                 out = io.StringIO()

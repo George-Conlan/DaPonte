@@ -18,7 +18,8 @@ try:
 
     LIB = Path(_gmsh.libpath).parent
     INCLUDE = LIB.parent / "include"
-    DLL = Path(_gmsh.libpath).stem  # gmsh-4.15
+    NAME = Path(_gmsh.libpath).name
+    DLL = Path(NAME).stem if NAME.endswith(".dll") else NAME.split(".")[0].removeprefix("lib")  # gmsh-4.15, or gmsh
     HAVE_GMSH = (INCLUDE / "gmshc.h").is_file()
 except Exception:  # noqa: BLE001  (not installed, or no library in the wheel)
     HAVE_GMSH = False

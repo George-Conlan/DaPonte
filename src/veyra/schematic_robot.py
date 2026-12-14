@@ -16,6 +16,8 @@ not yet wire), naming it, rather than leaving it out.
 
 from __future__ import annotations
 
+import os
+
 from . import kicad_lib as K
 from .schematic import Circuit, Net, Part, SchematicError
 
@@ -97,7 +99,7 @@ def robot_circuit(body, name: str, title: str, libs: K.Libraries, power=None) ->
             libs.symbol(BOARDS[key][0])
         except K.LibraryError:
             raise SchematicError(f"the {key} board's symbol is in a vendor library that is not installed "
-                                 f"({BOARDS[key][0]})", help="install it under %LOCALAPPDATA%/veyra/kicad-libs/")                 from None
+                                 f"({BOARDS[key][0]})", help="install it under " + ("%LOCALAPPDATA%" if os.name == "nt" else "~/.local/share") + "/veyra/kicad-libs/") from None
     if key is None:
         raise SchematicError(f"KiCad's libraries have no symbol for the {body.board.label if hasattr(body.board, 'label') else board} "
                              f"board, so its schematic is not drawn (boards with one: {', '.join(BOARDS)})")

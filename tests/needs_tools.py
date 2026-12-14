@@ -32,6 +32,23 @@ def _kicad() -> bool:
     return kicad_lib.kicad_share() is not None
 
 
+def _board_symbols_missing(text: str) -> list[str]:
+    """The boards a wiring schematic (sch.robot) of this source may draw whose KiCad symbol is not installed (some,
+    such as the Pico's, are in vendor libraries)."""
+    from veyra import kicad_lib
+    from veyra.schematic_robot import BOARDS
+
+    libs = kicad_lib.Libraries()
+    out = []
+    for key, (symbol, _footprint) in BOARDS.items():
+        if re.search(r"\b" + re.escape(key) + r"\b", text):
+            try:
+                libs.symbol(symbol)
+            except kicad_lib.LibraryError:
+                out.append(key)
+    return out
+
+
 LIBRARIES = {"std.fea": _fea, "std.cfd": _cfd, "std.chip": _chip, "std.schematic": _kicad}
 
 
@@ -44,6 +61,8 @@ def missing(text: str) -> list[str]:
     for lib, here in LIBRARIES.items():
         if re.search(r"import\s+" + re.escape(lib) + r"\b", text) and not here():
             out.append(lib)
+    if "std.schematic" not in out and re.search(r"\.robot\(", text):
+        out += [f"KiCad's {key} symbol" for key in _board_symbols_missing(text)]
     if re.search(r"\.walk\(", text) and "sim" not in out and not is_supported("sim"):
         out.append("sim")  # kin.walk simulates the gait in MuJoCo, outside any @sim module
     return out
