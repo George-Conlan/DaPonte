@@ -439,8 +439,10 @@ class EvaluatorInVeyra(unittest.TestCase):
                 made.append(got.code)
             return got
 
+        skipped = 0
         for k, argv in enumerate(builds):
             if missing(Path(argv[-1]).read_text(encoding="utf-8")):
+                skipped += 1
                 continue  # a tool this computer lacks (the runner names such skips for the examples themselves)
             said = []
             for way, env in (("vy", ""), ("py", "python")):
@@ -473,7 +475,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                     (s1, p1, n1), (s2, p2, n2) = three_mf(vy / name), three_mf(py / name)
                     self.assertEqual((s1, len(p1), n1), (s2, len(p2), n2), name)
                     self.assertLess(max(abs(x - y) for a, b in zip(p1, p2) for x, y in zip(a, b)), 1e-9, name)
-        self.assertEqual(made, [0] * len(builds))
+        self.assertEqual(made, [0] * (len(builds) - skipped))
 
     def test_a_firmware_target_is_built_in_veyra(self):
         """`veyra build --target NAME` of a firmware module has the back end written in Veyra write its header, the
