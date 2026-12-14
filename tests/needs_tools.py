@@ -1,5 +1,5 @@
 """What a Veyra source needs that a computer may not have: the optional backends (@cad, @sim) and the outside tools
-some standard libraries run (MuJoCo for kin.walk, Gmsh and CalculiX for std.fea, OpenFOAM for std.cfd, the chip
+some standard libraries run (PrusaSlicer for std.print3d, MuJoCo for kin.walk, Gmsh and CalculiX for std.fea, OpenFOAM for std.cfd, the chip
 tools for std.chip, KiCad's libraries for std.schematic). The test runner skips an example that needs one this computer lacks, and the
 tests skip such a source, saying which."""
 
@@ -49,7 +49,13 @@ def _board_symbols_missing(text: str) -> list[str]:
     return out
 
 
-LIBRARIES = {"std.fea": _fea, "std.cfd": _cfd, "std.chip": _chip, "std.schematic": _kicad}
+def _slicer() -> bool:
+    from veyra import std_print3d
+
+    return std_print3d.slicer_path() is not None
+
+
+LIBRARIES = {"std.print3d": _slicer, "std.fea": _fea, "std.cfd": _cfd, "std.chip": _chip, "std.schematic": _kicad}
 
 
 def missing(text: str) -> list[str]:
