@@ -104,7 +104,7 @@ veyra eval examples/arm_reach.vey      # the examples are in this repository
 veyra setup gmsh                       # once, for CAD (@cad, std.cad, std.fea): fetches Gmsh from gmsh.info
 ```
 
-`veyra run` and `veyra compile --program` build native programs, so they need a C++ compiler (g++ or clang; on Windows, MinGW-w64). On Linux the release does not do CAD yet: Gmsh's Linux builds hide the Open CASCADE that Veyra's CAD worker links, so it is left out until that is solved. Working on Veyra's own compiler is the one thing that uses Python: see [CONTRIBUTING.md](CONTRIBUTING.md).
+`veyra run` and `veyra compile --program` build native programs, so they need a C++ compiler (g++ or clang; on Windows, MinGW-w64). On Linux, CAD also uses the system's GLU and X libraries that Gmsh loads (on Ubuntu: `apt install libglu1-mesa libxcursor1 libxinerama1 libxft2`); `veyra setup gmsh` says so. Working on Veyra's own compiler is the one thing that uses Python: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Optional tools, found automatically and reported when missing:
 

@@ -347,7 +347,25 @@ static inline int64_t vy_occt_write_step(const char* path, const char* out) {
 static inline std::string vy_occt_scratch(const char* what) {
     const char* tmp = std::getenv("TEMP");
     if (tmp == nullptr) tmp = std::getenv("TMPDIR");
+#ifndef _WIN32
+    if (tmp == nullptr) tmp = "/tmp";
+#endif
     return std::string(tmp != nullptr ? tmp : ".") + "/vy_" + what + "_" + std::to_string((long long)VY_OCCT_PID) + ".brep";
+}
+
+/* A shape this worker made, handed to Gmsh's current model (its highest dimension only). Elsewhere Gmsh's library
+   carries the Open CASCADE this worker links, so the shape goes over by pointer; Gmsh's Linux builds hide their Open
+   CASCADE, so there the worker links one of its own and the shape goes over as a BREP file, which keeps every
+   number. */
+static inline void vy_occt_import(const TopoDS_Shape& shape, int** dim_tags, size_t* n, int* ierr) {
+#if defined(__linux__)
+    std::string path = vy_occt_scratch("import");
+    if (!BRepTools::Write(shape, path.c_str())) { *ierr = 1; *dim_tags = nullptr; *n = 0; return; }
+    gmshModelOccImportShapes(path.c_str(), dim_tags, n, 1, "brep", ierr);
+    std::remove(path.c_str());
+#else
+    gmshModelOccImportShapesNativePointer(&shape, dim_tags, n, 1, ierr);
+#endif
 }
 
 static inline int64_t vy_occt_curved_bounds(double** box, size_t* nbox) {
@@ -418,7 +436,7 @@ static inline int64_t vy_occt_offset_join(const char* back, double d, int64_t ok
     if (made.IsNull()) return -1;
     int* dim_tags = nullptr;
     size_t n = 0;
-    gmshModelOccImportShapesNativePointer(&made, &dim_tags, &n, 1, &ierr);
+    vy_occt_import(made, &dim_tags, &n, &ierr);
     int64_t tag = -1;
     for (size_t k = 0; k + 1 < n; k += 2)
         if (dim_tags[k] == 2 && tag < 0) tag = dim_tags[k + 1];
@@ -459,7 +477,7 @@ static inline int64_t vy_occt_loft(int64_t count, int64_t ruled) {
     int ierr = 0;
     int* dim_tags = nullptr;
     size_t n = 0;
-    gmshModelOccImportShapesNativePointer(&made, &dim_tags, &n, 1, &ierr);
+    vy_occt_import(made, &dim_tags, &n, &ierr);
     int64_t tag = -1;
     for (size_t k = 0; k + 1 < n; k += 2)
         if (dim_tags[k] == 3 && tag < 0) tag = dim_tags[k + 1];
@@ -535,7 +553,7 @@ static inline int64_t vy_occt_hollow(double volume, double cx, double cy, double
     if (!check->IsValid() || pieces != 1 || left <= 0 || left > whole - taken + 1e-6 * whole) return -1;
     int* dim_tags = nullptr;
     size_t n = 0;
-    gmshModelOccImportShapesNativePointer(&out, &dim_tags, &n, 1, &ierr);
+    vy_occt_import(out, &dim_tags, &n, &ierr);
     std::vector<int64_t> solids;
     for (size_t k = 0; k + 1 < n; k += 2)
         if (dim_tags[k] == 3) solids.push_back(dim_tags[k + 1]);
@@ -1863,7 +1881,7 @@ static inline int64_t vy_occt_root_fillet(double r, const double* solids, size_t
     if (!vy_occt_valid(out)) return -2;
     int* dim_tags = nullptr;
     size_t n = 0;
-    gmshModelOccImportShapesNativePointer(&out, &dim_tags, &n, 1, &ierr);
+    vy_occt_import(out, &dim_tags, &n, &ierr);
     std::vector<int64_t> made;
     for (size_t k = 0; k + 1 < n; k += 2)
         if (dim_tags[k] == 3) made.push_back(dim_tags[k + 1]);
@@ -1980,7 +1998,7 @@ static inline int64_t vy_occt_round(const char* back, double r, int64_t ok) {
     if (made.IsNull()) return code == 0 ? -1 : code;
     int* dim_tags = nullptr;
     size_t nt = 0;
-    gmshModelOccImportShapesNativePointer(&made, &dim_tags, &nt, 1, &ierr);
+    vy_occt_import(made, &dim_tags, &nt, &ierr);
     int64_t tag = -1;
     for (size_t k = 0; k + 1 < nt; k += 2)
         if (dim_tags[k] == 2 && tag < 0) tag = dim_tags[k + 1];

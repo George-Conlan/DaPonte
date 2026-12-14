@@ -46,7 +46,7 @@ module cadwork {
 
     /// CadQuery's bounding box of the curved faces of the model's solids (BRepBndLib::AddOptimal), through
     /// runtime/vy_occt.h.
-    @native(header: "<vy_occt.h>", libraries: ["gmsh"])
+    @native(header: "<vy_occt.h>", libraries: ["gmsh", "vyocct"])
     module occt {
         export record Solids { solids: Int; box: Array<Scalar>; }
 

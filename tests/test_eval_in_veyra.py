@@ -8,6 +8,7 @@ refuses by name, as NOT_EVALUATED, and that is counted, not compared. Sources th
 the checker's own test (tests/test_selfhost_checker.py)."""
 
 import contextlib
+import importlib.util
 import gzip
 import io
 import re
@@ -267,8 +268,8 @@ class EvaluatorInVeyra(unittest.TestCase):
 
     def test_a_drafted_spline_outline_is_worked_out_as_python_does(self):
         """Once refused (NOT_EVALUATED): the evaluator in Veyra now drafts a spline outline through Gmsh as Python does."""
-        if native.cad_worker() is None:
-            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra")
+        if native.cad_worker() is None or importlib.util.find_spec("cadquery") is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra, and CadQuery for the Python evaluator it is compared with")
         f = self.dir / "leaf.vey"
         f.write_text("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
                      "    export const leaf = cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [cad.line([40 mm, 0 mm]),\n"
@@ -336,8 +337,8 @@ class EvaluatorInVeyra(unittest.TestCase):
         import struct
         from unittest import mock
 
-        if native.mesh_worker() is None or native.cad_worker() is None:
-            self.skipTest("needs Gmsh and Open CASCADE's headers set up for Veyra")
+        if native.mesh_worker() is None or native.cad_worker() is None or importlib.util.find_spec("cadquery") is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra, and CadQuery for the Python evaluator it is compared with")
         src = self.dir / "built" / "parts.vey"
         src.parent.mkdir()
         src.write_text("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
@@ -396,8 +397,8 @@ class EvaluatorInVeyra(unittest.TestCase):
         import os
         from unittest import mock
 
-        if native.cad_worker() is None:
-            self.skipTest("needs Gmsh set up for Veyra")
+        if native.cad_worker() is None or importlib.util.find_spec("cadquery") is None:
+            self.skipTest("needs Gmsh set up for Veyra, and CadQuery for the Python evaluator it is compared with")
         listed = self.dir / "listed.vey"  # a bill of materials (a file's exports are built by what they are)
         listed.write_text(
             'module listed {\n    import std.bom as bom;\n    export const parts = bom.list(name: "arm", items: [\n'
@@ -524,8 +525,8 @@ class EvaluatorInVeyra(unittest.TestCase):
 
         if not solidworks.available():
             self.skipTest("needs SolidWorks")
-        if native.mesh_worker() is None or native.cad_worker() is None:
-            self.skipTest("needs Gmsh and Open CASCADE's headers set up for Veyra")
+        if native.mesh_worker() is None or native.cad_worker() is None or importlib.util.find_spec("cadquery") is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra, and CadQuery for the Python evaluator it is compared with")
         src = self.dir / "sw" / "parts.vey"
         src.parent.mkdir()
         src.write_text("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"

@@ -25,7 +25,7 @@
 module meshwork {
     import std.io as io;
 
-    @native(header: "<vy_occt.h>", libraries: ["gmsh"])
+    @native(header: "<vy_occt.h>", libraries: ["gmsh", "vyocct"])
     module occt {
         export record Tess { triangles: Int; xyz: Array<Scalar>; tris: Array<Int>; }
 

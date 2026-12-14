@@ -30,7 +30,26 @@ WORKERS = (("numwork", native.num_worker), ("simwork", native.sim_worker), ("cad
 
 def shared(p: Path) -> bool:
     n = p.name
-    return p.is_file() and (n.endswith(".dll") or ".so" in n or n.endswith(".dylib")) and "gmsh" not in n
+    return p.is_file() and (n.endswith(".dll") or ".so" in n or n.endswith(".dylib")) and "gmsh" not in n and "vyocct" not in n
+
+
+def linked_occt(exe: Path) -> list[Path]:
+    """On Linux, the system's Open CASCADE libraries a CAD worker loads (ldd), and the TBB they load, to ship beside
+    it: Gmsh's Linux builds hide their own Open CASCADE, so the worker links the system's (veyra setup occt)."""
+    if not sys.platform.startswith("linux"):
+        return []
+    import subprocess  # noqa: PLC0415
+
+    out = subprocess.run(["ldd", str(exe)], capture_output=True, text=True).stdout
+    found = []
+    for line in out.splitlines():
+        parts = line.split("=>")
+        name = parts[0].strip()
+        if len(parts) == 2 and (name.startswith("libTK") or name.startswith("libtbb")):
+            where = parts[1].split("(")[0].strip()
+            if where and Path(where).is_file():
+                found.append(Path(where))
+    return found
 
 
 def system() -> str:
@@ -55,12 +74,16 @@ def main(argv: list[str]) -> int:
         try:
             exe = make(log)
         except Exception as e:  # noqa: BLE001  (a worker that does not build here is left out, and said)
-            print(f"note: {name} does not build here, so it is left out: {str(e).splitlines()[-1][:300]}", file=sys.stderr)
+            said = [l for l in str(e).splitlines() if "error" in l.lower()][:12] or str(e).splitlines()[-1:]
+            print(f"note: {name} does not build here, so it is left out:", *("  " + l[:400] for l in said), sep="\n", file=sys.stderr)
             continue
         if exe is None:
             print(f"note: {name} is not built here (its library is not set up), so it is left out", file=sys.stderr)
             continue
         shutil.copy2(exe, workers / exe.name)
+        for f in linked_occt(exe):
+            if not (workers / f.name).exists():
+                shutil.copy2(f.resolve(), workers / f.name)
     # the libraries the workers load (not Gmsh): beside the compiler on Windows, in the Veyra home's c/lib elsewhere
     for folder in (compiler.parent, clibs.lib()):
         for f in folder.iterdir() if folder.is_dir() else ():

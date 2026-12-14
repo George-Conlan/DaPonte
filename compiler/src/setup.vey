@@ -4,8 +4,9 @@
 ///   gmsh    Gmsh's C header and library (pip install gmsh), and on Windows the import library MinGW links against
 ///   lapack  the OpenBLAS numpy ships, and Veyra's header for it (runtime/vy_lapack.h)
 ///   mujoco  the MuJoCo the Python package ships, its headers and Veyra's header for it (runtime/vy_mujoco.h)
-///   occt    the headers of the Open CASCADE inside Gmsh's library, downloaded for the version Gmsh reports, and
-///           Veyra's header for it (runtime/vy_occt.h)
+///   occt    the headers of the Open CASCADE inside Gmsh's library, downloaded for the version Gmsh reports (on
+///           Linux, the system's Open CASCADE, which the CAD worker links itself), and Veyra's header for it
+///           (runtime/vy_occt.h)
 ///
 /// Where pip put a package is asked of the Python pip installed it for (`python`, given), the one outside tool
 /// that knows; everything else is done here. A file is linked where it can be (Gmsh's library is about 90 MB),
@@ -209,21 +210,58 @@ module setup {
     }
 
     fn setup_occt(python: Text, runtime: Text) -> Done {
-        const version = if gmsh_ready() { occt_version(python) } else { "" };
+        const linux = !windows() && !mac();
+        const version = if gmsh_ready() && !linux { occt_version(python) } else { "" };
         return if !gmsh_ready() { failed("set up Gmsh first: veyra setup gmsh") }
+            else if linux { occt_linked(system_occt(), runtime) }
             else if version == "-" { failed("Gmsh is not installed: pip install gmsh") }
             else if version == "" { failed("this Gmsh was built without Open CASCADE") }
-            else { occt_headers(version, runtime) };
+            else { occt_linked(occt_headers(version), runtime) };
     }
 
-    fn occt_headers(version: Text, runtime: Text) -> Done {
+    /// Where Ubuntu keeps Open CASCADE's headers.
+    const occt_system_headers = "/usr/include/opencascade";
+
+    /// The Open CASCADE libraries the CAD worker uses: on Linux, the system's, named in a GNU linker script that
+    /// `-lvyocct` reads (Gmsh's Linux builds hide the Open CASCADE inside them).
+    const occt_libraries = ["TKernel", "TKMath", "TKG2d", "TKG3d", "TKGeomBase", "TKBRep", "TKGeomAlgo", "TKTopAlgo", "TKPrim",
+                            "TKBO", "TKBool", "TKHLR", "TKFillet", "TKOffset", "TKFeat", "TKShHealing", "TKMesh", "TKXSBase",
+                            "TKDE", "TKDESTEP"];
+
+    /// The system's Open CASCADE headers linked in as include/occt.
+    fn system_occt() -> Done {
+        const folder = walk(include(), "occt");
+        const there = io.exists(walk(occt_system_headers, "Standard_Version.hxx"));
+        const made = there && ok_of(io.make_dir(include()));
+        const cleared = made && (ok_of(io.remove(folder)) || ok_of(io.remove_tree(folder)) || !io.exists(folder));
+        const linked = cleared && ran_ok("ln", ["-sfn", occt_system_headers, folder]) == "";
+        return if !there { failed("Open CASCADE's headers are not in " + occt_system_headers + ": on Ubuntu, apt install "
+                                  + "libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-foundation-dev libocct-data-exchange-dev") }
+            else if !linked { failed("could not link " + occt_system_headers + " as " + folder) }
+            else { Done(lines: ["Open CASCADE's headers (" + occt_system_headers + ") -> " + folder], why: "") };
+    }
+
+    /// Veyra's header placed, and libvyocct: on Linux a linker script naming the system's Open CASCADE, elsewhere an
+    /// empty archive (Gmsh's library holds Open CASCADE).
+    fn occt_linked(got: Done, runtime: Text) -> Done {
+        const linux = !windows() && !mac();
+        const script = walk(lib(), "libvyocct.so");
+        const archive = walk(lib(), "libvyocct.a");
+        const made = got.why == "" && ok_of(io.make_dir(lib()));
+        const cleared = made && (!io.exists(script) || ok_of(io.remove(script))) && (!io.exists(archive) || ok_of(io.remove(archive)));
+        const written = cleared && (if linux { ok_of(io.write_text(script, "INPUT(" + join(["-l" + n for n in occt_libraries], " ") + ")\n")) }
+                                    else { ok_of(io.write_text(archive, "!<arch>\n")) });
+        return if got.why != "" { got }
+            else if !written { failed("could not write libvyocct in " + lib()) }
+            else if !fresh(runtime, "vy_occt.h") { failed("could not place vy_occt.h in " + include()) }
+            else { Done(lines: got.lines + (if linux { ["libvyocct.so (the system's Open CASCADE) -> " + lib()] } else { [] }) + ["vy_occt.h -> " + include()], why: "") };
+    }
+
+    fn occt_headers(version: Text) -> Done {
         const folder = walk(include(), "occt");
         const stamp = walk(folder, "VERSION");
         const current = match io.read_text(stamp) { ok(t) => trim(t) == version, err(_) => false };
-        const got = if current { Done(lines: [], why: "") } else { downloaded(version, folder, stamp) };
-        return if got.why != "" { got }
-            else if !fresh(runtime, "vy_occt.h") { failed("could not place vy_occt.h in " + include()) }
-            else { Done(lines: got.lines + ["vy_occt.h -> " + include()], why: "") };
+        return if current { Done(lines: [], why: "") } else { downloaded(version, folder, stamp) };
     }
 
     const header_kinds = [".hxx", ".lxx", ".gxx", ".pxx"];
@@ -329,6 +367,14 @@ module setup {
                     if place(from, walk(lib(), name)) { lines = lines + [name + " -> " + lib()]; } else { why = "cannot write " + walk(lib(), name); }
                 }
             }
+            // on Linux the CAD workers bring the Open CASCADE they link (Gmsh's Linux builds hide theirs)
+            var occt = 0;
+            for n in names_in(walk(here, "workers")) {
+                if starts_with(n, "libTK") || starts_with(n, "libtbb") {
+                    if place(walk(walk(here, "workers"), n), walk(lib(), n)) { occt = occt + 1; } else { why = "cannot write " + walk(lib(), n); }
+                }
+            }
+            if occt > 0 { lines = lines + ["Open CASCADE (" + text(occt) + " libraries) -> " + lib()]; }
         }
         const gone = io.remove_tree(tmp);
         return Done(lines: lines + (if why == "" && !windows() && !mac() { ["note: Gmsh's library needs the system's GLU, Xcursor, Xinerama and Xft libraries (on Ubuntu: apt install libglu1-mesa libxcursor1 libxinerama1 libxft2)"] } else { [] }), why: why);

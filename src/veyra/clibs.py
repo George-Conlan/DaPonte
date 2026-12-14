@@ -250,15 +250,58 @@ def setup_occt() -> list:
     """The headers of the Open CASCADE inside Gmsh's library (downloaded once, for the version Gmsh reports) and
     Veyra's header for it put where Veyra finds them; what was done, line by line. Raises LookupError when Gmsh is
     not set up or the headers cannot be downloaded."""
+    if not gmsh_ready():
+        raise LookupError("set up Gmsh first: veyra setup gmsh")
+    folder = include() / "occt"
+    stamp = folder / "VERSION"
+    done = []
+    if sys.platform.startswith("linux"):
+        # Gmsh's Linux builds hide the Open CASCADE inside them, so the CAD worker links the system's own
+        # (Ubuntu: apt install libocct-modeling-algorithms-dev libocct-data-exchange-dev) and hands shapes to Gmsh
+        # as BREP files (vy_occt.h).
+        system = Path(OCCT_SYSTEM_HEADERS)
+        if not (system / "Standard_Version.hxx").is_file():
+            raise LookupError(f"Open CASCADE's headers are not in {system}: on Ubuntu, apt install "
+                              "libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-foundation-dev "
+                              "libocct-data-exchange-dev")
+        if folder.is_symlink() or folder.is_file():
+            folder.unlink()
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
+        folder.symlink_to(system, target_is_directory=True)
+        done.append(f"Open CASCADE's headers ({system}) -> {folder}")
+    else:
+        done += _occt_downloaded(folder, stamp)
+    (lib() / "libvyocct.a").unlink(missing_ok=True)
+    (lib() / "libvyocct.so").unlink(missing_ok=True)
+    lib().mkdir(parents=True, exist_ok=True)
+    if sys.platform.startswith("linux"):
+        (lib() / "libvyocct.so").write_text(OCCT_LINKER_SCRIPT, encoding="utf-8")
+        done.append(f"libvyocct.so (the system's Open CASCADE) -> {lib()}")
+    else:
+        (lib() / "libvyocct.a").write_bytes(b"!<arch>\n")  # nothing to add: Gmsh's library holds Open CASCADE
+    header = include() / "vy_occt.h"  # always written afresh: Veyra's own header changes with Veyra
+    header.unlink(missing_ok=True)
+    shutil.copy2(Path(__file__).resolve().parent / "runtime" / "vy_occt.h", header)
+    return done + [f"vy_occt.h -> {include()}"]
+
+
+# Where Ubuntu keeps Open CASCADE's headers, and the libraries the CAD worker uses from it, as a GNU linker script
+# that `-lvyocct` reads.
+OCCT_SYSTEM_HEADERS = "/usr/include/opencascade"
+OCCT_LIBRARIES = ["TKernel", "TKMath", "TKG2d", "TKG3d", "TKGeomBase", "TKBRep", "TKGeomAlgo", "TKTopAlgo", "TKPrim",
+                  "TKBO", "TKBool", "TKHLR", "TKFillet", "TKOffset", "TKFeat", "TKShHealing", "TKMesh", "TKXSBase",
+                  "TKDE", "TKDESTEP"]
+OCCT_LINKER_SCRIPT = "INPUT(" + " ".join("-l" + n for n in OCCT_LIBRARIES) + ")\n"
+
+
+def _occt_downloaded(folder: Path, stamp: Path) -> list:
+    """The headers of the Open CASCADE inside Gmsh's library, downloaded once for the version Gmsh reports."""
     import tarfile  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
     import urllib.request  # noqa: PLC0415
 
-    if not gmsh_ready():
-        raise LookupError("set up Gmsh first: veyra setup gmsh")
     version = occt_version()
-    folder = include() / "occt"
-    stamp = folder / "VERSION"
     done = []
     if not (stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == version):
         url = f"https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V{version.replace('.', '_')}.tar.gz"
@@ -278,14 +321,12 @@ def setup_occt() -> list:
                         (folder / name.name).write_bytes(source.read())
         stamp.write_text(version + "\n", encoding="utf-8")
         done.append(f"Open CASCADE {version}'s headers -> {folder}")
-    header = include() / "vy_occt.h"  # always written afresh: Veyra's own header changes with Veyra
-    header.unlink(missing_ok=True)
-    shutil.copy2(Path(__file__).resolve().parent / "runtime" / "vy_occt.h", header)
-    return done + [f"vy_occt.h -> {include()}"]
+    return done
 
 
 def occt_ready() -> bool:
-    return current("vy_occt.h") and (include() / "occt" / "Standard_Version.hxx").is_file() and gmsh_ready()
+    linked = (lib() / ("libvyocct.so" if sys.platform.startswith("linux") else "libvyocct.a")).is_file()
+    return current("vy_occt.h") and (include() / "occt" / "Standard_Version.hxx").is_file() and linked and gmsh_ready()
 
 
 LIBRARIES = {"gmsh": setup_gmsh, "lapack": setup_lapack, "mujoco": setup_mujoco, "occt": setup_occt}
