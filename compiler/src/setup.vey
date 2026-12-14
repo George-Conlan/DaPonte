@@ -259,7 +259,7 @@ module setup {
 
     fn occt_headers(version: Text) -> Done {
         const folder = walk(include(), "occt");
-        const stamp = walk(folder, "VERSION");
+        const stamp = walk(folder, ".veyra-occt-version");
         const current = match io.read_text(stamp) { ok(t) => trim(t) == version, err(_) => false };
         return if current { Done(lines: [], why: "") } else { downloaded(version, folder, stamp) };
     }

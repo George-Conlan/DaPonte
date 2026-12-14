@@ -253,7 +253,7 @@ def setup_occt() -> list:
     if not gmsh_ready():
         raise LookupError("set up Gmsh first: veyra setup gmsh")
     folder = include() / "occt"
-    stamp = folder / "VERSION"
+    stamp = folder / ".veyra-occt-version"  # not VERSION: on macOS that is <version>
     done = []
     if sys.platform.startswith("linux"):
         # Gmsh's Linux builds hide the Open CASCADE inside them, so the CAD worker links the system's own
