@@ -186,6 +186,7 @@ def error_code(text: str) -> str:
 # files meshed by Open CASCADE, which differs between Gmsh's (7.8) and CadQuery's (7.9): compared by name, not bytes
 # (metadata first: compared by neither); G-code is sliced from the STL; a 3MF by its metadata and its mesh's points
 MESHED = (".json", ".stl", ".step", ".gcode", ".3mf")
+TEXTS = (".vlog", ".csv", ".md", ".txt", ".xml", ".sdf", ".urdf", ".nc", ".h", ".hpp", ".cpp", ".java")  # read as text, numbers within noise
 
 
 def three_mf(path):
@@ -443,12 +444,13 @@ class EvaluatorInVeyra(unittest.TestCase):
                 continue  # a tool this computer lacks (the runner names such skips for the examples themselves)
             said = []
             for way, env in (("vy", ""), ("py", "python")):
-                out = io.StringIO()
+                out, errors = io.StringIO(), io.StringIO()
                 folder = self.dir / f"b{k}" / way
                 args = argv[:1] + (["--python"] if env else []) + argv[1:] + ["--out", str(folder), "--clean"]
                 with mock.patch.dict(os.environ, {"VEYRA_EVAL": env}), mock.patch.object(native, "evaluate", spy), \
-                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                    self.assertEqual(cli_main(args), 0, argv)
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+                    code = cli_main(args)
+                self.assertEqual(code, 0, (argv, way, errors.getvalue()[-3000:]))
                 said.append(out.getvalue().replace(str(folder), "OUT"))
             self.assertEqual(said[0], said[1], argv)
             vy, py = self.dir / f"b{k}" / "vy", self.dir / f"b{k}" / "py"
@@ -458,7 +460,10 @@ class EvaluatorInVeyra(unittest.TestCase):
                 if Path(name).suffix in SHEETS:
                     same_sheet(self, (vy / name).read_bytes(), (py / name).read_bytes(), name)
                 else:
-                    self.assertEqual((vy / name).read_bytes(), (py / name).read_bytes(), name)
+                    a, b = (vy / name).read_bytes(), (py / name).read_bytes()
+                    if a != b and Path(name).suffix in TEXTS:  # rounding noise, as in what is printed (agree)
+                        a, b = agree(a.decode("utf-8"), b.decode("utf-8")).encode("utf-8"), b
+                    self.assertEqual(a, b, name)
             meshed = sorted(str(p.relative_to(py)) for p in py.rglob("*") if p.is_file() and p.suffix in MESHED[1:])
             self.assertEqual(meshed, sorted(str(p.relative_to(vy)) for p in vy.rglob("*") if p.is_file() and p.suffix in MESHED[1:]))
             for name in meshed:  # an assembly's STEP reads back the same: its parts, instances, placements and colours
