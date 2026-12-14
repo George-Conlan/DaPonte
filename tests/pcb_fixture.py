@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from veyra.std_pcb import source_sha
+
 SOURCE = """(kicad_pcb (version 20240108) (generator "fixture")
   (general (thickness 1.6))
   (gr_poly (pts (xy 0 0) (xy 80 0) (xy 80 30) (xy 40 30) (xy 40 50) (xy 0 50)) (layer "Edge.Cuts"))
@@ -63,7 +65,7 @@ def make(root: Path, **kw) -> Path:
     (snap / "models").mkdir(parents=True, exist_ok=True)
     model = snap / "models" / "j1.step"
     model.write_text("ISO-10303-21; (placeholder model for the fixture) END-ISO-10303-21;\n", encoding="utf-8")
-    m = manifest(hashlib.sha256(model.read_bytes()).hexdigest(), hashlib.sha256(src.read_bytes()).hexdigest(), **kw)
+    m = manifest(hashlib.sha256(model.read_bytes()).hexdigest(), source_sha(src), **kw)
     path = snap / "snapshot.json"
     path.write_text(json.dumps(m, indent=2), encoding="utf-8")
     return path

@@ -24,6 +24,7 @@
       "supported": "limited",
       "description": "In Restricted Mode Veyra files get highlighting and their icon; the language server and commands (which run Python) start once you trust the folder.",
       "restrictedConfigurations": [
+        "veyra.path",
         "veyra.pythonPath",
         "veyra.compilerPath"
       ]
@@ -61,15 +62,20 @@
     "configuration": {
       "title": "Veyra",
       "properties": {
+        "veyra.path": {
+          "type": "string",
+          "default": "",
+          "description": "The veyra program to run. Empty = the Veyra bundled with this extension, or veyra on the PATH (inside the Veyra repository, its own compiler)."
+        },
         "veyra.pythonPath": {
           "type": "string",
           "default": "python",
-          "description": "Python interpreter used to run the Veyra checker."
+          "description": "Only for working on Veyra's compiler itself: the Python that runs the repository's stage-0 compiler."
         },
         "veyra.compilerPath": {
           "type": "string",
           "default": "",
-          "description": "Folder containing the veyra package (the repository's src folder). Empty = search upward from the open file for src/veyra, then use the compiler bundled with this extension."
+          "description": "Only for working on Veyra's compiler itself: the folder holding the repository's src/veyra. Empty = search upward from the open file."
         },
         "veyra.checkOnType": {
           "type": "boolean",

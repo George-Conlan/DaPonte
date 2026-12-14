@@ -150,7 +150,7 @@ module mechanics {
                 hh = hh + h * h;
             }
             const dev = sqrt(hh);
-            if n == 0 || dev > best {
+            if n == 0 || dev > best * (1.0 + 1e-9) {  // a tie within rounding keeps the first, on every computer
                 best = dev;
                 best_q = q;
             }

@@ -396,7 +396,8 @@ module pcbsnap {
         return found;
     }
 
-    fn file_digest(path: Text) -> Text = match io.read_bytes(path) { ok(b) => sha.hex_bytes(b), err(_) => "" };
+    /// A board file's digest with its line endings made LF, so a checkout with CRLF is not stale.
+    fn file_digest(path: Text) -> Text = match io.read_text(path) { ok(t) => sha.hex(join(split(t, "\r\n"), "\n")), err(_) => "" };
 
     /// The board `src` (a full path) refreshed into the folder `out` (a full path), named `board_id` (its stem
     /// when ""); `kicad` is kicad-cli ("" when it is not installed). `sep` separates the folders of a path.

@@ -16,6 +16,8 @@ python tests/run_all.py          # the whole gate; tests that need a tool you do
 python tests/test_diagnostic_codes.py   # or one file
 ```
 
+- Using Veyra needs no Python. Working on its compiler does: the Python compiler is stage 0, which builds the
+  compiler written in Veyra (`python tools/make_dist.py OUT` lays out Veyra on its own, as a release ships it).
 - Veyra has two compilers that must agree: the Python one (`src/veyra`) and the one written in Veyra
   (`compiler/src`). A change to what the language accepts or reports goes in both; the tests compare them.
 - Every diagnostic has a code registered in `src/veyra/diagnostic_codes.py` and an explanation `veyra explain` can show.

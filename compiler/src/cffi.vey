@@ -173,13 +173,13 @@ module cffi {
         } };
     }
 
-    /// The first errors g++ gave (a static assertion's own message first), each once.
+    /// The first errors g++ gave (a static assertion's own message first, and the linker's own lines), each once.
     fn gave_up(work: Text, said: Text) -> Built {
         const cleared = match io.remove_tree(work) { ok(_) => true, err(_) => false };
         const lines = split(join(split(said, "\r\n"), "\n"), "\n");
         const mark = "static assertion failed: ";
         const asserted = [slice(x, match find(x, mark) { some(i) => i, none => 0 } + len(mark), len(x)) for x in lines if match find(x, mark) { some(_) => true, none => false }];
-        const errors = if len(asserted) > 0 { asserted } else if any([contains(x, "error") for x in lines]) { [x for x in lines if contains(x, "error")] } else { lines };
+        const errors = if len(asserted) > 0 { asserted } else if any([contains(x, "error") || contains(x, "ld: ") for x in lines]) { [x for x in lines if contains(x, "error") || contains(x, "ld: ")] } else { lines };
         var once: Array<Text> = [];
         for x in [errors[i] for i in 0..min(3, len(errors))] { if !any([y == x for y in once]) { once = once + [x]; } }
         return Built(path: "", folders: [], why: "g++ could not build its C code: " + join(once, " / ") + (if cleared { "" } else { "" }));

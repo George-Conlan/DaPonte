@@ -1047,6 +1047,9 @@ def run_program(path: str, program_args: list[str], python: bool = False) -> int
         return 1
     ev = Evaluator(result.checker)
     ev.io_allowed = True
+    from . import std_io
+
+    std_io.PROGRAM_FOLDER = str(Path(path).resolve().parent)
     limits = result.checker.limits
     limits.setdefault("loop_steps", 10 ** 9)  # a program runs as long as it needs; a design's budget stays
     limits.setdefault("call_depth", 2000)

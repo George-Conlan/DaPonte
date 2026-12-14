@@ -270,6 +270,77 @@ module setup {
 
     /// veyra --setup LIBRARY PYTHON RUNTIME: LIBRARY set up, what was done printed line by line (exit 0), or why
     /// not said as an error (exit 1).
+    // ---------------------------------------------------------------- without Python (item 180)
+
+    /// The Gmsh Veyra's CAD and mesh workers are built against, fetched from gmsh.info.
+    export const gmsh_version = "4.15.2";
+
+    fn mac() -> Bool = !windows() && match io.run("uname", args: ["-s"], limit: 30 s) { ok(r) => trim(r.output) == "Darwin", err(_) => false };
+
+    fn arm() -> Bool = !windows() && match io.run("uname", args: ["-m"], limit: 30 s) { ok(r) => trim(r.output) == "arm64" || trim(r.output) == "aarch64", err(_) => false };
+
+    fn gmsh_sdk() -> Text =
+        if windows() { "Windows/gmsh-" + gmsh_version + "-Windows64-sdk.zip" }
+        else if mac() { "MacOSX/gmsh-" + gmsh_version + (if arm() { "-MacOSARM-sdk.tgz" } else { "-MacOSX-sdk.tgz" }) }
+        else { "Linux/gmsh-" + gmsh_version + "-Linux64-sdk.tgz" };
+
+    /// The files of a folder and of the folders in it.
+    fn every_file(folder: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        for n in names_in(folder) {
+            const p = walk(folder, n);
+            out = out + (match io.list(p) { ok(_) => every_file(p), err(_) => [p] });
+        }
+        return out;
+    }
+
+    /// `veyra setup gmsh` with no Python: Gmsh's SDK downloaded from gmsh.info (curl and tar, which Windows 10,
+    /// macOS and Linux have), its library and C header placed in the Veyra home's c/ folder, and the CAD and mesh
+    /// workers shipped beside this program (workers/) placed beside the library, so they load it.
+    fn fetched_gmsh(here: Text) -> Done {
+        const tmp = walk(walk(manifest.veyra_home(), "tmp"), "gmsh-sdk");
+        const cleared = io.remove_tree(tmp);
+        const made = ok_of(io.make_dir(tmp)) && ok_of(io.make_dir(lib())) && ok_of(io.make_dir(include()));
+        const archive = walk(tmp, base_name(gmsh_sdk()));
+        const url = "https://gmsh.info/bin/" + gmsh_sdk();
+        const got = match io.run("curl", args: ["-L", "-f", "-s", "-S", "-o", archive, url], limit: 3600 s) { ok(r) => if r.status == 0 { "" } else { trim(r.errors) }, err(why) => why };
+        const opened = if got != "" { got } else { match io.run("tar", args: ["-xf", archive, "-C", tmp], limit: 1800 s) { ok(r) => if r.status == 0 { "" } else { trim(r.errors) }, err(why) => why } };
+        const files = if opened == "" { every_file(tmp) } else { [] };
+        const libs = [f for f in files if contains(f, "lib") && (starts_with(base_name(f), "gmsh") || starts_with(base_name(f), "libgmsh"))
+                      && (ends_with(f, ".dll") || contains(base_name(f), ".so") || ends_with(f, ".dylib"))];
+        const header = [f for f in files if base_name(f) == "gmshc.h"];
+        var lines: Array<Text> = [];
+        var why = if !made { "the Veyra home's c/ folder cannot be made" } else if got != "" { "downloading " + url + " failed: " + got }
+            else if opened != "" { "unpacking " + archive + " failed: " + opened } else if len(libs) == 0 { "Gmsh's SDK holds no library" } else { "" };
+        if why == "" {
+            for f in libs {
+                if place(f, walk(lib(), base_name(f))) { lines = lines + [base_name(f) + " -> " + lib()]; } else { why = "cannot write " + walk(lib(), base_name(f)); }
+            }
+            for h in header {
+                if ok_of(io.copy(h, walk(include(), "gmshc.h"))) { lines = lines + ["gmshc.h -> " + include()]; }
+            }
+            for w in ["cadwork", "meshwork"] {
+                const name = if windows() { w + ".exe" } else { w };
+                const from = walk(walk(here, "workers"), name);
+                if io.exists(from) {
+                    if place(from, walk(lib(), name)) { lines = lines + [name + " -> " + lib()]; } else { why = "cannot write " + walk(lib(), name); }
+                }
+            }
+        }
+        const gone = io.remove_tree(tmp);
+        return Done(lines: lines + (if why == "" && !windows() && !mac() { ["note: Gmsh's library needs the system's GLU, Xcursor, Xinerama and Xft libraries (on Ubuntu: apt install libglu1-mesa libxcursor1 libxinerama1 libxft2)"] } else { [] }), why: why);
+    }
+
+    /// veyra --fetch LIBRARY HERE RUNTIME: `veyra setup` for Veyra on its own (HERE is this program's folder).
+    export fn fetch(library: Text, here: Text, runtime: Text) -> Int {
+        const d = if library == "gmsh" || library == "occt" { fetched_gmsh(here) }
+            else if library == "lapack" || library == "mujoco" { Done(lines: [library + " is part of this Veyra (beside it, in workers/): nothing to set up"], why: "") }
+            else { failed("'" + library + "' is not a library Veyra sets up (gmsh, lapack, mujoco or occt)") };
+        for l in d.lines { io.print(l); }
+        if d.why != "" { io.print_error("error: " + d.why); }
+        return if d.why == "" { 0 } else { 1 };
+    }
+
     export fn run(library: Text, python: Text, runtime: Text) -> Int {
         const d = if library == "gmsh" { setup_gmsh(python) } else if library == "lapack" { setup_lapack(python, runtime) }
             else if library == "mujoco" { setup_mujoco(python, runtime) } else if library == "occt" { setup_occt(python, runtime) }

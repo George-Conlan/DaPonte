@@ -158,7 +158,7 @@ def _library(scope, fns: list):
             shutil.rmtree(work, ignore_errors=True)
             said = (r.stderr or r.stdout).splitlines()
             asserted = [x.split("static assertion failed: ", 1)[1] for x in said if "static assertion failed: " in x]
-            errors = asserted or [x for x in said if "error" in x] or said
+            errors = asserted or [x for x in said if "error" in x or "ld: " in x] or said  # the linker's own lines too
             raise BuildFailed("g++ could not build its C code: " + " / ".join(dict.fromkeys(errors[:3])))
         try:
             os.replace(work, folder)

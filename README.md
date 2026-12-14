@@ -23,7 +23,7 @@ module bracket {
 
 **The first result:** on 11 realistic engineering mistakes (wrong units, degrees passed to `cos`, torque confused with energy, ignored tolerances), Veyra caught or prevented all 11 before run time. The same mistakes in plain Python silently gave a wrong answer in 9 of 11 ([results and limitations](benchmarks/RESULTS.md)).
 
-The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation, in Python 3.11+. Every spec test ID has a passing test; see [conformance](tools/conformance.py).
+The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Veyra, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py).
 
 ## What you can design with it
 
@@ -83,34 +83,41 @@ Each project includes a design that fails before the final one passes: an 8 mm t
 
 ## Install
 
-Python 3.11 or later. The core language needs only numpy and scipy.
+Veyra is one program with no other requirements: its compiler is written in Veyra.
 
-```sh
-pip install "veyra-lang[all]"      # the `veyra` command, CadQuery (CAD) and MuJoCo (simulation); plain veyra-lang for the core alone
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/George-Conlan/Veyra/master/install.ps1 | iex
 ```
 
-To run the examples, or to work on Veyra itself, install from a clone instead:
+**macOS and Linux:**
 
 ```sh
-git clone https://github.com/George-Conlan/Veyra && cd Veyra
-pip install -e ".[all]"
-veyra eval examples/arm_reach.vey
+curl -fsSL https://raw.githubusercontent.com/George-Conlan/Veyra/master/install.sh | sh
 ```
 
-Each [release](https://github.com/George-Conlan/Veyra/releases) also carries the wheel and the VS Code extension's `.vsix`.
+Or download `veyra-<version>-<system>.zip` from the [releases](https://github.com/George-Conlan/Veyra/releases), unpack it anywhere and put the folder on your PATH. Then:
+
+```sh
+veyra eval examples/arm_reach.vey      # the examples are in this repository
+veyra setup gmsh                       # once, for CAD (@cad, std.cad, std.fea): fetches Gmsh from gmsh.info
+```
+
+`veyra run` and `veyra compile --program` build native programs, so they need a C++ compiler (g++ or clang; on Windows, MinGW-w64). Working on Veyra's own compiler is the one thing that uses Python: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Optional tools, found automatically and reported when missing:
 
 | For | Install |
 |---|---|
-| FEA (`std.fea`) | `pip install gmsh`, plus CalculiX `ccx` (on Windows: inside WSL, `apt install calculix-ccx`) |
+| FEA (`std.fea`) | `veyra setup gmsh`, plus CalculiX `ccx` (on Windows: inside WSL, `apt install calculix-ccx`) |
 | CFD (`std.cfd`) | OpenFOAM from openfoam.org (on Windows: inside WSL) |
 | 3D printing | PrusaSlicer |
 | Chip flow (`std.chip`) | `apt install yosys iverilog verilator opensta`; place and route: OpenROAD (`micromamba create -p ~/eda/env -c litex-hub -c conda-forge openroad`) and a process's Liberty and LEF files (on Windows: inside WSL) |
 | C++ checks / Java (FTC) | g++, or a JDK |
-| Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO (`pip install platformio`); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
+| Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO Core (platformio.org's installer); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
 
-The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Install it from the Marketplace (search for Veyra), or download the `.vsix` from a release and run `code --install-extension veyra-<version>.vsix`. To build it yourself: `python editors/vscode/build_vsix.py`.
+The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Its package for each system has Veyra inside it, so it needs nothing else: install it from the Marketplace (search for Veyra), or download `veyra-<version>-<system>.vsix` from a release and run `code --install-extension` on it.
 
 ## The language in five minutes
 
@@ -138,10 +145,7 @@ For models and tools learning Veyra, [docs/VEYRA_FOR_AI.md](docs/VEYRA_FOR_AI.md
 | `veyra impact FILE NAME --to VALUE` | What a change would move, which checks newly fail, and which `choose` picks it would change |
 | `veyra resolve` | Resolve `choose` expressions by search and record the evidence |
 | `veyra explain CODE-or-NAME` | What a diagnostic means, or what a value rests on |
-| `veyra setup gmsh` | Set up a C library for `@native` modules (Gmsh's C API, for `std.solid`) |
-| `veyra setup lapack` | Set up numpy's LAPACK (OpenBLAS) for the evaluator written in Veyra (std.rotor's eigenproblems) |
-| `veyra setup mujoco` | Set up MuJoCo (from pip install mujoco) for the evaluator written in Veyra (std.sim and std.scenario) |
-| `veyra setup occt` | Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (std.cad's boxes and meshes) |
+| `veyra setup gmsh` | Fetch Gmsh (from gmsh.info) for CAD, meshing and FEA, and for `@native` modules that call its C API; LAPACK and MuJoCo come with Veyra |
 | `veyra compile FILE --target cpp\|java --check` | Generate C++ or Java and check it against the interpreter |
 | `veyra deploy`, `teach`, `diff` | Deployment bundles, demonstrations to source, model against recording |
 | `veyra fmt`, `docs`, `lsp`, `init`, `package`, `lock` | Formatting, API docs, editor server, packages |

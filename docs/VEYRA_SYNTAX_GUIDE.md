@@ -31,8 +31,8 @@ This guide teaches the syntax from the ground up. Every example in it has been r
 
 ## 1. Running Veyra
 
-Veyra source files end in `.vey`. The command-line tool is `veyra`. If it is not on your path, run it as
-`python -m veyra`.
+Veyra source files end in `.vey`. The command-line tool is `veyra`, one program with nothing else to install (see
+the README for the installers).
 
 | Command | What it does |
 | --- | --- |
@@ -810,7 +810,7 @@ module count_lines {
 
 - `io.read_text`, `io.write_text`, `io.write_bytes` (a list of Ints, each 0 to 255), `io.read_bytes` (a file's bytes, the same), `io.list`, `io.rename` (a file or folder moved to `to:`), `io.remove_tree` (a folder and everything in it, read-only files too), `io.copy` (a file copied to `to:`), `io.link` (a second name for a file at `to:`, a hard link; an `err` where the system cannot make one), `io.size` (a file's size in bytes), `io.make_dir` (a folder
   and any missing parents) and `io.remove` (a file; one not there is fine) give a `Result`: a missing file is an `err` you handle. `io.exists(path)` is a Bool; `io.print(line)` and `io.print_error(line)` write a line; `io.utc_now()` is the time now in UTC as
-  Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.working_folder()` is the folder the program was started in, as a whole path; `io.env(name)` is an environment variable as Text, `""` when it is not set.
+  Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.working_folder()` is the folder the program was started in, as a whole path; `io.program_folder()` is the folder the running program is in (its source's under `--python`), for files shipped beside it; `io.env(name)` is an environment variable as Text, `""` when it is not set.
 - The standard input and output as a stream, for a program that talks to another (a language server):
   `io.read_line()` is the next line of the input without its line end, and `io.read_input(count)` that many bytes
   of it as UTF-8 text, each a `Result` that is an `err` at the end of the input; `io.write(text)` writes text as it
@@ -819,6 +819,10 @@ module count_lines {
   `Result<ProgramRun, Text>`: its `.status`, `.output` and `.errors`, or an `err` when it cannot be started
   or runs past its limit (60 s if none is given), when it is stopped with everything it started. `folder:` runs it in
   that folder (its working folder) instead of the program's own.
+- `io.run_attached(program, args: [...])` runs another program on this one's own input, output and errors (what it
+  prints appears as it prints it) and gives a `Result<Int, Text>`: its exit status when it ends, or an `err` when it
+  cannot be started. It has no time limit; `folder:` works as for `io.run`. A command-line tool uses it to start
+  a program the user waits on (Veyra's own `veyra run` does).
 - `io.call_library(library, function, input, folders)` calls a function of a shared library built for Veyra (one
   shaped `char* f(const char* in, size_t* n)`, its result released by the library's `vy_ffi_release`) with a text,
   and gives a `Result<Text, Text>`: what the function wrote, or an `err` when the library cannot be loaded or has no
@@ -962,7 +966,7 @@ export const m = solid.mass(drilled, density: 2.7 [g/cm^3]);
   `.elements` (each a list of node numbers in Gmsh's order; CalculiX's C3D10 swaps the last two), `.node_count`, `.element_count`.
 - `write(part, "plate.step")` writes a `.step`, `.stp`, `.brep` or `.stl` file and gives `ok(path)` or
   `err(why)`. OpenCascade's STEP writer prints a summary as it writes.
-- It needs Gmsh: `pip install gmsh`, then `veyra setup gmsh`, which puts Gmsh's C header and library in the
+- It needs Gmsh: `veyra setup gmsh` fetches it from gmsh.info and puts its C header and library in the
   Veyra home's `c` folder. Both compilers search that folder for every `@native` module.
 
 ## 15e. Extension packages: a domain of your own

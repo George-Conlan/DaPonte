@@ -693,7 +693,9 @@ def workspace(robot: RobotVal, samples: int, seed: int, method: str) -> Workspac
             r = tol.analyze(c.n, c.c)
             halves.append(max(abs(r.wc_lower), abs(r.wc_upper)) if method == "worst_case_linear" else r.rss_half)
         dev = math.sqrt(sum(h * h for h in halves))
-        if best[1] is None or dev > best[0]:
+        # a deviation equal to the worst so far within rounding keeps the first: last-digit noise in sin and cos
+        # differs between maths libraries, and must not pick a different configuration on another computer
+        if best[1] is None or dev > best[0] * (1 + 1e-9):
             best = (dev, q)
     cover = (f"{samples} seeded random configurations (seed {seed}) uniformly within the joint limits, "
              f"{method} per axis; sampled, not exhaustive: extremes may lie between samples")

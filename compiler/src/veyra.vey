@@ -50,12 +50,13 @@ module veyra {
     import self.pack as pack;
     import self.asm as asm;
     import self.dap as dap;
+    import self.front as front;
 
-    /// The optional backends installed (@cad needs CadQuery, @sim MuJoCo), as the Python that started this
-    /// compiler found them (VEYRA_BACKENDS: "cad,sim", "cad", "sim" or "-" for none); both when it is not set.
+    /// The optional backends installed, as the Python that started this compiler found them (VEYRA_BACKENDS:
+    /// "cad,sim", "cad", "sim" or "-" for none); when it is not set, those whose workers are here (front.backends).
     fn backends_here() -> Array<Text> {
         const given = io.env("VEYRA_BACKENDS");
-        return if given == "" { ["cad", "sim"] } else if given == "-" { [] } else { split(given, ",") };
+        return if given == "" { front.backends() } else if given == "-" { [] } else { split(given, ",") };
     }
 
     fn windows(path: Text) -> Bool = match find(path, "\\") { some(_) => true, none => false };
@@ -346,6 +347,7 @@ module veyra {
         else if len(args) >= 4 && args[0] == "--extension" { extension_command(args[1], args[2], args[3], if len(args) > 4 { args[4] } else { "" }) }
         else if len(args) >= 8 && args[0] == "--deploy" { deployed(args[1], args[2], Deploying(bundle: args[3], target: args[4], out: args[5], install: args[6], activate: any([a == "--activate" for a in args]), parent: args[7]), Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args)), worker_arg(args, "--name")) }
         else if len(args) >= 4 && args[0] == "--setup" { setup_lib.run(args[1], args[2], args[3]) }
+        else if len(args) >= 4 && args[0] == "--fetch" { setup_lib.fetch(args[1], args[2], args[3]) }
         else if len(args) >= 5 && args[0] == "--pcb-refresh" { pcb_refreshed(args[1], args[2], args[3], args[4]) }
         else if len(args) >= 10 && args[0] == "--teach" { taught_run(args[1], args[2], args, Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args)), worker_arg(args, "--name")) }
         else if len(args) >= 7 && args[0] == "--view" { model_viewed(args[1], args[2], args[3], args[4], args[5] == "open", args[6], sw_of(args), Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
@@ -359,6 +361,10 @@ module veyra {
         else if len(args) >= 4 && args[0] == "--init" { initialised(args[1], args[2], args[3], any([a == "--library" for a in args])) }
         else if len(args) >= 2 && args[0] == "--targets" { targets_listed(args[1]) }
         else if len(args) >= 2 && args[0] == "--lock" { locked(args[1], any([a == "--check" for a in args])) }
+        else if len(args) >= 3 && args[0] == "--entry" { entry_said(args[1], args[2]) }
+        else if len(args) >= 4 && args[0] == "--diagrams" { diagrams_listed(args[1], args[2], args[3]) }
+        else if len(args) == 0 { front.main(["--help"]) }
+        else if front.is_command(args[0]) { front.main(args) }
         else if len(args) >= 3 && (args[0] == "--eval" || args[0] == "--test") { evaluated(args[1], args[2], any([a == "--all" for a in args]), args[0] == "--test", worker_arg(args, "--cad"), worker_arg(args, "--num"), worker_arg(args, "--sim"), worker_arg(args, "--mesh"), kicad_args(args), worker_arg(args, "--name"),
                                                                                                     carlo_asked(args)) }
         else { program(args) };
@@ -1844,6 +1850,50 @@ module veyra {
         } };
     }
 
+    // ---------------------------------------------------------------- veyra diagram
+
+    /// veyra --diagrams PATH STDLIB SHOWN: the system diagrams (sch.system) a file or package exports, for `veyra
+    /// diagram`: "@@entry FILE", "@@out FOLDER" (the package's build folder) and "@@diagram NAME" for each, on
+    /// stdout; the source's diagnostics on stderr (exit 1 when it does not check, or has none, said as cmd_diagram
+    /// says it).
+    fn diagrams_listed(path: Text, stdlib: Text, shown: Text) -> Int {
+        const folder_given = manifest.is_dir(path);
+        const root = package_root(path);
+        const info = if root == "" { checker.no_package } else { manifest.read(root) };
+        const problems = if folder_given && root != "" { checker.manifest_rendered(info) } else { [] };
+        for d in problems { for l in d.lines { io.print_error(l); } }
+        const entry = if folder_given { info.entry } else { path };
+        return if folder_given && root == "" { said_error("error: " + shown + " has no veyra.toml to name an entry; give a .vey file") }
+            else if any([!d.warning for d in problems]) { 1 }
+            else if entry == "" { said_error("error: this package's veyra.toml declares no entry; give a file") }
+            else { diagrams_read(read_named(entry, stdlib, if folder_given { entry } else { shown }), entry,
+                                 manifest.walk(if root != "" { root } else { checker.folder_of(entry) }, "build")) };
+    }
+
+    fn diagrams_read(r: Read, entry: Text, out: Text) -> Int {
+        const waiting = [d.lines[0] for d in r.found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
+        return if len(waiting) > 0 { deferred_exit(waiting[0]) }
+            else if any([!d.warning for d in r.found]) { written(r.found, 1) }
+            else { match r.ck {
+                none => written(r.found, 1),
+                some(ck) => diagrams_found(r.found, ck, entry, out),
+            } };
+    }
+
+    fn diagrams_found(found: Array<checker.Rendered>, ck: checker.Ck, entry: Text, out: Text) -> Int {
+        const p = pkg_of(entry);
+        const names = [q for q in ck.order if kind_of(ck, q) == "const" && docs.is_public(ck, sym_or_none(ck, q)) && own_decl(ck, q, p)
+                       && match get(ck.types, q) { some(t) => match t { types.Type.dom(cls, kind) => cls == "Opaque" && kind == "SystemDiagram", _ => false }, none => false }];
+        const shown = written(found, 0);
+        io.print("@@entry " + entry);
+        io.print("@@out " + out);
+        for q in names { io.print("@@diagram " + q); }
+        return if len(names) > 0 { 0 } else { said_error("no system diagram in this package: add one in an @electrical module, e.g.\n"
+            + "    import std.schematic as sch;\n"
+            + "    export const diagram = sch.system(firmware.arm, name: \"arm_system\", remote: firmware.glove,\n"
+            + "        power: arm_power.arm);") };
+    }
+
     // ---------------------------------------------------------------- veyra view
 
     /// veyra --view PATH STDLIB OUT EXPORT OPEN SHOWN [workers]: a part or assembly of the package turned in the
@@ -2082,7 +2132,7 @@ module veyra {
     fn c_libraries(folder: Text) -> Array<Text> {
         const lib = joined(folder, "lib");
         return ["-I" + joined(folder, "include"), "-I" + joined(joined(folder, "include"), "occt"), "-L" + lib]
-            + (if windows(folder) { [] } else { ["-Wl,-rpath," + lib] });
+            + (if windows(folder) { [] } else { ["-Wl,-rpath," + lib, "-Wl,-rpath,$ORIGIN", "-Wl,-rpath,@loader_path"] });
     }
 
     /// What the back end could not compile reported, and the C++ kept as OUT/NAME.refused.cpp to find where.
@@ -2103,6 +2153,8 @@ module veyra {
         return out;
     }
 
+    fn linux() -> Bool = io.env("OS") != "Windows_NT" && match io.run("uname", args: ["-s"], limit: 30 s) { ok(r) => trim(r.output) == "Linux", err(_) => false };
+
     /// The C++ and the runtime written to the folder, and g++ run on them.
     fn built(out: Text, runtime: Text, name: Text, cpp: Text, link: Array<Text>) -> Int {
         const header = match io.read_text(joined(runtime, "vy_host.hpp")) { ok(t) => t, err(why) => "" };
@@ -2115,7 +2167,8 @@ module veyra {
         // on Windows the program is static, but a library named in libraries: may be a DLL (linked dynamically)
         const libs = [x for x in link if starts_with(x, "-l")];
         const linked = if win && len(libs) > 0 { [x for x in link if !starts_with(x, "-l")] + ["-Wl,-Bdynamic"] + libs + ["-Wl,-Bstatic"] } else { link };
-        const flags = (if win { ["-static"] } else { [] }) + ["-std=c++17", "-O2", "-o", exe, source] + linked
+        // on Linux the C++ library is built in, so a program (and Veyra itself) runs on another distribution
+        const flags = (if win { ["-static"] } else if linux() { ["-static-libstdc++", "-static-libgcc"] } else { [] }) + ["-std=c++17", "-O2", "-o", exe, source] + linked
             + (if win { ["-lshell32", "-Wl,--stack,536870912"] } else { [] });
         return if header == "" { report(["no vy_host.hpp in " + runtime]) }
             else if !wrote { report(["cannot write to " + out]) }
@@ -3524,6 +3577,24 @@ module veyra {
             else if named[0].kind == "firmware" { said_error("error: firmware targets are built, not run: veyra build --target " + wanted) }
             else if !any([named[0].kind == k for k in ["cad", "simulation", "manufacturing", "extension", "ros", "ftc", "platformio", "bom", "pcb", "drawing", "schematic", "visualization"]]) { deferred_exit("error[NATIVE_DEFERRED]: a target of this kind is run by Python") }
             else { target_read(read_named(named[0].entry, stdlib, named[0].entry), named[0], w) };
+    }
+
+    /// veyra --entry PATH SHOWN: the package a folder (or a file in it) belongs to, for the command line: "root R",
+    /// "source_root S" and "entry E" on stdout, and what is wrong with its manifest on stderr; exit 1 when there is
+    /// no entry (said, naming the path as SHOWN), as Python's _entry_for says it.
+    fn entry_said(path: Text, shown: Text) -> Int {
+        const root = package_root(path);
+        const info = if root == "" { checker.no_package } else { manifest.read(root) };
+        const problems = if root != "" { checker.manifest_rendered(info) } else { [] };
+        for d in problems { for l in d.lines { io.print_error(l); } }
+        const implicit = if manifest.is_dir(path) { path } else { checker.folder_of(path) };
+        io.print("root " + (if root == "" { implicit } else { info.root }));
+        io.print("source_root " + (if root == "" { implicit } else { info.source_root }));
+        io.print("entry " + info.entry);
+        return if any([!d.warning for d in problems]) { 1 }
+            else if root == "" { said_error("error: " + shown + " has no veyra.toml to name an entry; give a .vey file") }
+            else if info.entry == "" { said_error("error: this package's veyra.toml declares no entry; give a file") }
+            else { 0 };
     }
 
     fn said_error(line: Text) -> Int {

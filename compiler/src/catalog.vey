@@ -229,6 +229,8 @@ module catalog {
         "exists": [StdParam(name: "path", kind: "text", required: true)],
         "utc_now": no_params,
         "working_folder": no_params,
+        "program_folder": no_params,
+        "run_attached": [StdParam(name: "program", kind: "text", required: true), StdParam(name: "args", kind: "any", required: false), StdParam(name: "folder", kind: "text", required: false)],
         "env": [StdParam(name: "name", kind: "text", required: true)],
         "read_line": no_params,
         "read_input": [StdParam(name: "count", kind: "count", required: true)],

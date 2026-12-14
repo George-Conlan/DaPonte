@@ -47,7 +47,7 @@ This guide teaches the syntax from the ground up. Every example in it has been r
 \needspace{10\baselineskip}
 \section{Running Veyra}
 
-Veyra source files end in \texttt{.vey}. The command-line tool is \texttt{veyra}. If it is not on your path, run it as \texttt{python -{}m veyra}.
+Veyra source files end in \texttt{.vey}. The command-line tool is \texttt{veyra}, one program with nothing else to install (see the README for the installers).
 
 \begin{center}\small
 \begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}X}
@@ -64,7 +64,7 @@ Veyra source files end in \texttt{.vey}. The command-line tool is \texttt{veyra}
 \texttt{veyra setup gmsh} & Set up a C library for \texttt{@native} modules (Gmsh, for \texttt{std.solid}) \\
 \texttt{veyra setup lapack} & Set up numpy's LAPACK for the evaluator written in Veyra (std.rotor's eigenproblems) \\
 \texttt{veyra setup mujoco} & Set up MuJoCo for the evaluator written in Veyra (std.sim and std.scenario) \\
-\texttt{veyra setup occt} & Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (\texttt{std.cad}'s boxes and meshes) \\
+\texttt{veyra setup occt} & Set up the headers of the Open CASCADE inside Gmsh for the evaluator written in Veyra (std.cad's boxes and meshes) \\
 \texttt{veyra fmt file.vey} & Format the file \\
 \bottomrule
 \end{tabularx}
@@ -135,7 +135,7 @@ module workshop {                  // the root module
 \begin{itemize}
 \item \textbf{Visibility.} Declarations are private unless marked \texttt{export}. A nested module's exports are reached through its name (\texttt{helpers.double}). Code inside a nested module can use the enclosing module's names directly.
 \item \textbf{Statements} end with \texttt{;}. Blocks \texttt{\{ ... \}} do not need one after them.
-\item \textbf{Source files are UTF-8.} Brackets of any kind nest at most 1000 deep, and at most 1000 signs (\texttt{-}, \texttt{!}) stand in a row; deeper is a syntax error. A long chain such as \texttt{"a" + "b" + ...} has no limit.
+\item \textbf{Source files are UTF-8.} Brackets of any kind nest at most 1000 deep, and at most 1000 signs (\texttt{-{}}, \texttt{!}) stand in a row; deeper is a syntax error. A long chain such as \texttt{"a" + "b" + ...} has no limit.
 \item \textbf{Comments.} \texttt{//} and \texttt{\#} start line comments. \texttt{/* ... */} is a block comment, and block comments nest, so a block of code that already has one in it can be switched off with another: \texttt{/* off /* inner */ still off */}.
 \item \textbf{Doc comments.} \texttt{///} documents the declaration that follows. The editor shows it on hover, and \texttt{veyra docs} collects it into reference pages. A \texttt{///} that documents nothing is a warning, so a doc is never silently lost.
 \item \textbf{Imports.} \texttt{import std.cad as cad;} brings in a standard-library domain. \texttt{import self.parts as parts;} brings in another file of the same package (\texttt{parts.vey}). Dots in a path are folders.
@@ -181,7 +181,7 @@ export const feed = 600 [mm/min];
 export const stiffness = 25 [N/mm];
 \end{lstlisting}
 
-\texttt{100 km/h} without brackets is an error. Write \texttt{100 [km/h]}. Parentheses are not allowed inside brackets: write \texttt{[kg/kW/h]}, not \texttt{[kg/(kW*h)]}. An exponent is a whole number from -12 to 12 (\texttt{[m\^{}2]}, \texttt{[s\^{}-1]}).
+\texttt{100 km/h} without brackets is an error. Write \texttt{100 [km/h]}. Parentheses are not allowed inside brackets: write \texttt{[kg/kW/h]}, not \texttt{[kg/(kW*h)]}. An exponent is a whole number from -12 to 12 (\texttt{[m\textasciicircum{}2]}, \texttt{[s\textasciicircum{}-{}1]}).
 
 \subsection*{What the checker enforces}
 
@@ -240,8 +240,8 @@ export const middle = stops[1];                                     // 45 deg
 \begin{itemize}
 \item \textbf{Text} is for labels and messages. \texttt{+} joins two texts, and \texttt{==} and \texttt{!=} compare them. To include a number, write it out with \texttt{text(value)}, \texttt{text(value, unit: "mm", digits: 1)} (decimals) or \texttt{text(value, unit: "N", significant: 4)} (significant figures). These write the number's exact value rounded to the digits asked for, a tie to the even digit as C and Python write numbers (\texttt{text(2.5, digits: 0)} is "2"); \texttt{round(2.5)} is 3, since \texttt{round} rounds halves away from zero. A temperature difference asked for in \texttt{degC} or \texttt{degF} is written as a difference: \texttt{text(5 delta\_K, unit: "degC")} is "5 K".
 \item \textbf{Reading text.} \texttt{t[i]} is the character at position \texttt{i} (from 0), and \texttt{len(t)} counts characters. \texttt{slice(t, start, end)}, \texttt{find(t, part)} (an \texttt{Option\textless{}Int\textgreater{}}), \texttt{starts\_with}, \texttt{ends\_with}, \texttt{split(t, ",")}, \texttt{join(pieces, ", ")} and \texttt{trim(t)} take text apart and put it together; \texttt{code("A")} is 65 and \texttt{char(65)} is \texttt{"A"}. \texttt{parse\_int("42")} and \texttt{parse\_number("2.5e-{}3")} read numbers (an \texttt{Option}: \texttt{none} if the text is not one), and \texttt{text(x, exact: true)} writes a number so that \texttt{parse\_number} gets exactly the same number back.
-\item \textbf{Escapes in text.} \verb|\n| (a new line), \verb|\t| (a tab), \verb|\r| (a carriage return), \verb|\"|, \verb|\\|, and \verb|\u{e9}| for any character by its hex code (here é). Any other backslash is an error.
-\item \textbf{Bits of an Int.} \texttt{bit\_and(a, b)}, \texttt{bit\_or(a, b)} and \texttt{bit\_xor(a, b)} work on the 64 bits of two's complement; \texttt{shift\_left(a, n)} is \texttt{a} times $2^n$ and \texttt{shift\_right(a, n)} divides by $2^n$ rounding down, \texttt{n} from 0 to 63. A bit shifted out of range is an overflow, as any Int arithmetic is.
+\item \textbf{Escapes in text.} \texttt{\textbackslash{}n} (a new line), \texttt{\textbackslash{}t} (a tab), \texttt{\textbackslash{}r} (a carriage return), \texttt{\textbackslash{}"}, \texttt{\textbackslash{}\textbackslash{}}, and \texttt{\textbackslash{}u\{e9\}} for any character by its hex code (here \texttt{é}). Any other backslash is an error.
+\item \textbf{Bits of an Int.} \texttt{bit\_and(a, b)}, \texttt{bit\_or(a, b)} and \texttt{bit\_xor(a, b)} work on the 64 bits of two's complement; \texttt{shift\_left(a, n)} is \texttt{a} times 2\textasciicircum{}n and \texttt{shift\_right(a, n)} divides by 2\textasciicircum{}n rounding down, \texttt{n} from 0 to 63. A bit shifted out of range is an overflow, as any Int arithmetic is.
 \item \textbf{Truth values} are \texttt{true} and \texttt{false}, combined with \texttt{\&\&}, \texttt{\textbar{}\textbar{}} and \texttt{!}.
 \item \textbf{Lists} (\texttt{Array\textless{}T\textgreater{}}) hold one type. Indexes are \texttt{Int} and start at 0. \texttt{[0 s, 10 s]} is fine; \texttt{[2 mm, 3 s]} is not. An empty \texttt{[]} takes its element type from where it goes: \texttt{var out: Array\textless{}Length\textgreater{} = [];}, an argument \texttt{count([])}, a field, a function's result, or the other branch \texttt{if ok \{ [] \} else \{ [x] \}}. On its own, \texttt{const a = [];} says nothing about what it holds, so it is an error. \texttt{xs + ys} joins two lists, so a loop builds one with \texttt{out = out + [x];}, and \texttt{len(xs)} is its length.
 \item \textbf{Working with lists.} \texttt{[2 * x for x in xs if x \textgreater{} 1 mm]} builds a new list (also \texttt{for i in 0..n}). \texttt{sum(xs)}, \texttt{min(xs)}, \texttt{max(xs)} (or \texttt{max(a, b)}), \texttt{any(flags)} and \texttt{all(flags)} reduce one; \texttt{first(xs)} and \texttt{get(xs, i)} are Options, so an empty list or an index past the end is a \texttt{none} to handle, not a fault.
@@ -778,15 +778,17 @@ module count_lines {
 \end{lstlisting}
 
 \begin{itemize}
-\item \texttt{io.read\_text}, \texttt{io.write\_text}, \texttt{io.write\_bytes} (a list of Ints, each 0 to 255), \texttt{io.read\_bytes} (a file's bytes, the same), \texttt{io.list}, \texttt{io.rename} (a file or folder moved to \texttt{to:}), \texttt{io.remove\_tree} (a folder and everything in it, read-only files too; one not there is fine), \texttt{io.copy} (a file copied to \texttt{to:}), \texttt{io.link} (a second name for a file at \texttt{to:}, a hard link; an \texttt{err} where the system cannot make one), \texttt{io.size} (a file's size in bytes), \texttt{io.make\_dir} (a folder and any missing parents) and \texttt{io.remove} (a file; one not there is fine) give a \texttt{Result}: a missing file is an \texttt{err} you handle. \texttt{io.exists(path)} is a Bool; \texttt{io.print(line)} and \texttt{io.print\_error(line)} write a line; \texttt{io.utc\_now()} is the time now in UTC as Text, ISO 8601 to the second (\texttt{2026-12-10T18:04:05+00:00}); \texttt{io.working\_folder()} is the folder the program was started in, as a whole path; \texttt{io.env(name)} is an environment variable as Text, \texttt{""} when it is not set.
+\item \texttt{io.read\_text}, \texttt{io.write\_text}, \texttt{io.write\_bytes} (a list of Ints, each 0 to 255), \texttt{io.read\_bytes} (a file's bytes, the same), \texttt{io.list}, \texttt{io.rename} (a file or folder moved to \texttt{to:}), \texttt{io.remove\_tree} (a folder and everything in it, read-only files too), \texttt{io.copy} (a file copied to \texttt{to:}), \texttt{io.link} (a second name for a file at \texttt{to:}, a hard link; an \texttt{err} where the system cannot make one), \texttt{io.size} (a file's size in bytes), \texttt{io.make\_dir} (a folder and any missing parents) and \texttt{io.remove} (a file; one not there is fine) give a \texttt{Result}: a missing file is an \texttt{err} you handle. \texttt{io.exists(path)} is a Bool; \texttt{io.print(line)} and \texttt{io.print\_error(line)} write a line; \texttt{io.utc\_now()} is the time now in UTC as Text, ISO 8601 to the second (\texttt{2026-{}12-{}10T18:04:05+00:00}); \texttt{io.working\_folder()} is the folder the program was started in, as a whole path; \texttt{io.program\_folder()} is the folder the running program is in (its source's under \texttt{-{}-{}python}), for files shipped beside it; \texttt{io.env(name)} is an environment variable as Text, \texttt{""} when it is not set.
 \item The standard input and output as a stream, for a program that talks to another (a language server): \texttt{io.read\_line()} is the next line of the input without its line end, and \texttt{io.read\_input(count)} that many bytes of it as UTF-8 text, each a \texttt{Result} that is an \texttt{err} at the end of the input; \texttt{io.write(text)} writes text as it is, with no line end added; \texttt{io.watch\_process(id)} ends the program (exit 0) when process \texttt{id} ends.
-\item \texttt{io.run(program, args: ["-v"], input: "...", limit: 30 s)} runs another program and gives a \texttt{Result\textless{}ProgramRun, Text\textgreater{}}: its \texttt{.status}, \texttt{.output} and \texttt{.errors}, or an \texttt{err} when it cannot be started or runs past its limit (60 s if none is given), when it is stopped with everything it started. \texttt{folder:} runs it in that folder (its working folder) instead of the program's own.
+\item \texttt{io.run(program, args: ["-{}v"], input: "...", limit: 30 s)} runs another program and gives a \texttt{Result\textless{}ProgramRun, Text\textgreater{}}: its \texttt{.status}, \texttt{.output} and \texttt{.errors}, or an \texttt{err} when it cannot be started or runs past its limit (60 s if none is given), when it is stopped with everything it started. \texttt{folder:} runs it in that folder (its working folder) instead of the program's own.
+\item \texttt{io.run\_attached(program, args: [...])} runs another program on this one's own input, output and errors (what it prints appears as it prints it) and gives a \texttt{Result\textless{}Int, Text\textgreater{}}: its exit status when it ends, or an \texttt{err} when it cannot be started. It has no time limit; \texttt{folder:} works as for \texttt{io.run}. A command-line tool uses it to start a program the user waits on (Veyra's own \texttt{veyra run} does).
 \item \texttt{io.call\_library(library, function, input, folders)} calls a function of a shared library built for Veyra (one shaped \texttt{char* f(const char* in, size\_t* n)}, its result released by the library's \texttt{vy\_ffi\_release}) with a text, and gives a \texttt{Result\textless{}Text, Text\textgreater{}}: what the function wrote, or an \texttt{err} when the library cannot be loaded or has no such function. \texttt{folders} are searched for the libraries it loads. The evaluator written in Veyra calls an \texttt{@native} module's C functions through it; a program rarely needs it.
 \item A call can stand alone as a statement when you want what it does, not its value: \texttt{io.print(line);}. A \texttt{Result} cannot be dropped that way, because it may say something failed.
 \item \texttt{std.io} in a constant is an error, and so is reaching it while a design is built or tested.
 \item \texttt{veyra compile tool.vey -{}-{}program} builds the same program into a native executable, which runs much faster and behaves the same. It is built by the compiler written in Veyra, which compiled itself. It stops where \texttt{veyra run} stops, with the same error: a number that is not finite, \texttt{sqrt} of a negative, recursion too deep. A program ported from code that relies on IEEE numbers (an infinity or a NaN handed on and tested for) can say \texttt{ieee\_floats = 1} under \texttt{[limits]} in its \texttt{veyra.toml}; the compiler written in Veyra does.
 \end{itemize}
 
+\needspace{10\baselineskip}
 \section{15c. Outside tools from a design: \texttt{std.tool} and \texttt{File}}
 
 A library that drives an outside tool (a synthesizer, a mesher, a solver) is written in Veyra with \texttt{std.tool}. Unlike \texttt{std.io}, it may be used in a constant: a run depends only on what it is given, so the same inputs give the same run, and a run is not repeated.
@@ -810,12 +812,13 @@ module netlist {
 \end{lstlisting}
 
 \begin{itemize}
-\item A \textbf{\texttt{File}} is a file your source names. Write a text literal where a \texttt{File} is expected (a parameter, a list of them, or \texttt{const f: File = "data/x.csv";}) and it means the file at that path next to the source. It is checked when the source is checked (\texttt{ASSET\_NOT\_FOUND}, \texttt{ASSET\_OUTSIDE\_ROOTS}), and builds hash it. Only a literal becomes a \texttt{File}. \texttt{f.name} is its name; \texttt{tool.read(f)} is its text.
+\item A **\texttt{File}** is a file your source names. Write a text literal where a \texttt{File} is expected (a parameter, a list of them, or \texttt{const f: File = "data/x.csv";}) and it means the file at that path next to the source. It is checked when the source is checked (\texttt{ASSET\_NOT\_FOUND}, \texttt{ASSET\_OUTSIDE\_ROOTS}), and builds hash it. Only a literal becomes a \texttt{File}. \texttt{f.name} is its name; \texttt{tool.read(f)} is its text.
 \item \texttt{tool.run(program, args:, files:, write:, read:, limit:, linux:)} runs the program in a new, empty folder holding \texttt{files} (by name) and the \texttt{write:} texts as files. It gives a \texttt{Result\textless{}ToolRun, Text\textgreater{}}: \texttt{.status}, \texttt{.output}, \texttt{.errors}, and \texttt{.files}, a \texttt{Map\textless{}Text, Text\textgreater{}} of the files named in \texttt{read:} that the program wrote. It is an \texttt{err} when the program cannot be started, or runs past its limit (10 minutes if none is given). \texttt{linux: true} runs it on Linux (in WSL on Windows). Arguments reach the program as written (no shell).
 \item \texttt{tool.found(program, linux: true)} says whether the program is installed.
-\item \texttt{std.chip} is written this way (\texttt{src/veyra/stdlib/chip.vey}), and so is \texttt{std.elastic}: a \texttt{std.solid} part (section 15d) meshed and solved by CalculiX, fixed on one face and pushed on another: \texttt{elastic.static(part, mesh: 4 mm, modulus: 200 GPa, poisson: 0.3, fixed: "x\_min", loaded: "x\_max", force: [0 N, 0 N, -100 N])} gives \texttt{.max\_displacement}, \texttt{.max\_stress} (von Mises) and \texttt{.load\_displacement}. A face is the side of the part's bounding box it lies on (\texttt{"x\_min"} to \texttt{"z\_max"}).
+\item \texttt{std.chip} is written this way (\texttt{src/veyra/stdlib/chip.vey}), and so is \texttt{std.elastic}: a \texttt{std.solid} part (section 15d) meshed and solved by CalculiX, fixed on one face and pushed on another: \texttt{elastic.static(part, mesh: 4 mm, modulus: 200 GPa, poisson: 0.3, fixed: "x\_min", loaded: "x\_max", force: [0 N, 0 N, -{}100 N])} gives \texttt{.max\_displacement}, \texttt{.max\_stress} (von Mises) and \texttt{.load\_displacement}. A face is the side of the part's bounding box it lies on (\texttt{"x\_min"} to \texttt{"z\_max"}).
 \end{itemize}
 
+\needspace{10\baselineskip}
 \section{15d. Calling C: \texttt{@native}}
 
 Veyra calls C and C++ libraries through an \texttt{@native} module, which lists the functions it uses with their Veyra types.
@@ -849,7 +852,7 @@ module prog {
 \item What crosses: \texttt{Scalar} is a C \texttt{double}, \texttt{Int} an \texttt{int64\_t}, \texttt{Bool} a \texttt{bool}, and \texttt{Text} a UTF-8 \texttt{const char*} (a returned one is copied; the library keeps its own). Anything else is \texttt{NATIVE\_TYPE\_UNSUPPORTED}.
 \item \texttt{header:} is \texttt{"\textless{}cmath\textgreater{}"} for a header the compiler has, or a file next to the source: a \texttt{.h} file is a C header, a \texttt{.hpp} file a C++ one. With no header, each C function gets a prototype from its Veyra types.
 \item \texttt{sources:} are compiled with the program (\texttt{.c} files as C), \texttt{libraries: ["m"]} are linked, and \texttt{include:} and \texttt{library\_paths:} are folders for the compiler and linker.
-\item \texttt{veyra compile --program} builds it into a program. A constant and \texttt{veyra run} call the same functions: the module's C code is built once into a library (a few seconds, the first time) and called with the same values. C code that does not build is \texttt{NATIVE\_BUILD\_FAILED}. \texttt{veyra compile --python} cannot call C.
+\item \texttt{veyra compile -{}-{}program} builds it into a program. A constant and \texttt{veyra run} call the same functions: the module's C code is built once into a library (a few seconds, the first time) and called with the same values. C code that does not build is \texttt{NATIVE\_BUILD\_FAILED}. \texttt{veyra compile -{}-{}python} cannot call C.
 \end{itemize}
 
 With a C header (a \texttt{.h} file, beside the source or \texttt{"\textless{}lib.h\textgreater{}"}), the C function's own types are read from it, so a C function can also take arrays and give more than one result:
@@ -871,7 +874,7 @@ module gmsh {
 
 \begin{itemize}
 \item \texttt{const double*} or \texttt{const int*} followed by a count takes an \texttt{Array\textless{}Scalar\textgreater{}} or \texttt{Array\textless{}Int\textgreater{}}.
-\item A pointer the function writes through (\texttt{int* ierr}, \texttt{double* x}) is an output. \texttt{T*{}*} followed by \texttt{size\_t*} is an array output, and \texttt{char*{}*} a Text output; the library allocates them, and \texttt{free:} names the function that releases them (\texttt{free()} if none is given).
+\item A pointer the function writes through (\texttt{int* ierr}, \texttt{double* x}) is an output. \texttt{T**} followed by \texttt{size\_t*} is an array output, and \texttt{char**} a Text output; the library allocates them, and \texttt{free:} names the function that releases them (\texttt{free()} if none is given).
 \item Any other pointer is a handle: an \texttt{Int} (0 is NULL), given back to the library later.
 \item The results are the function's value, if it gives one, then its outputs in order. One result is given as it is; several are the fields of a record, in order.
 \item A wrong count is found when the C code is built (\texttt{NATIVE\_BUILD\_FAILED} names it).
@@ -893,7 +896,7 @@ export const m = solid.mass(drilled, density: 2.7 [g/cm^3]);
 \item Measures: \texttt{volume}, \texttt{mass(part, density:)}, \texttt{area}, \texttt{center} and \texttt{bounds}.
 \item \texttt{mesh(part, size: 5 mm)} meshes it with tetrahedra (quadratic, or \texttt{linear: true}): \texttt{.nodes}, \texttt{.positions}, \texttt{.elements} (each a list of node numbers in Gmsh's order; CalculiX's C3D10 swaps the last two), \texttt{.node\_count}, \texttt{.element\_count}.
 \item \texttt{write(part, "plate.step")} writes a \texttt{.step}, \texttt{.stp}, \texttt{.brep} or \texttt{.stl} file and gives \texttt{ok(path)} or \texttt{err(why)}. OpenCascade's STEP writer prints a summary as it writes.
-\item It needs Gmsh: \texttt{pip install gmsh}, then \texttt{veyra setup gmsh}, which puts Gmsh's C header and library in the Veyra home's \texttt{c} folder. Both compilers search that folder for every \texttt{@native} module.
+\item It needs Gmsh: \texttt{veyra setup gmsh} fetches it from gmsh.info and puts its C header and library in the Veyra home's \texttt{c} folder. Both compilers search that folder for every \texttt{@native} module.
 \end{itemize}
 
 \needspace{10\baselineskip}

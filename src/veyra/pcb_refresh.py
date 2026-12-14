@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .std_pcb import SCHEMA, PcbError, load
+from .std_pcb import SCHEMA, PcbError, load, source_sha
 
 ADAPTER = "veyra-kicad-sexpr/1"
 
@@ -250,7 +250,7 @@ def refresh(src: Path, out: Path, board_id: str | None = None, fail_after_write:
     src = src.resolve()
     if not src.is_file():
         raise PcbError("PCB_SNAPSHOT_INVALID", f"no board file {src}")
-    before = hashlib.sha256(src.read_bytes()).hexdigest()
+    before = source_sha(src)
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=out.name + ".refresh-", dir=out.parent))
@@ -272,7 +272,7 @@ def refresh(src: Path, out: Path, board_id: str | None = None, fail_after_write:
         if fail_after_write:
             raise PcbError("PCB_ADAPTER_UNAVAILABLE", "refresh interrupted after writing temporary files")
         load(tmp / "snapshot.json", pinned=False)  # integrity and currency of the new snapshot before publishing
-        if hashlib.sha256(src.read_bytes()).hexdigest() != before:
+        if source_sha(src) != before:
             raise PcbError("PCB_SNAPSHOT_STALE", "the board file changed while it was being read")
         backup = None
         if out.exists():

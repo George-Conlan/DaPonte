@@ -199,6 +199,11 @@ class HostGen:
                         f"{self.e(given_input) if given_input is not None else 'vy::Text()'}, "
                         f"{self.num(limit) if limit is not None else repr(DEFAULT_RUN_LIMIT)}"
                         f"{', ' + self.e(folder) if folder is not None else ''})")
+            if x.fn == "run_attached":
+                prog, args, folder = x.args
+                return (f"vy::run_attached({self.e(prog)}, "
+                        f"{self.e(args) if args is not None else 'vy::List<vy::Text>()'}"
+                        f"{', ' + self.e(folder) if folder is not None else ''})")
             fn = {"list": "list_dir"}.get(x.fn, x.fn)
             return f"vy::{fn}(" + ", ".join(self.e(a) for a in x.args) + ")"
         raise NotCompiled(f"{type(x).__name__} is not compiled for the host yet")

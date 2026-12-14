@@ -9,13 +9,12 @@ description = "Veyra: a typed, unit-checked engineering language: one source for
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 # numpy and scipy: the physics modules (rotor, flight, vlm, biped, marine, magnetics, topology...) compute with them
 dependencies = ["numpy>=1.24", "scipy>=1.10"]
 keywords = ["robotics", "programming language", "units", "cad", "cnc", "simulation"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",

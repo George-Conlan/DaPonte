@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import subprocess
 import sys
 
 from . import typesys as T
@@ -73,6 +74,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                      ("folders", "any", True)),
     "utc_now": (),  # the time now in UTC, ISO 8601 to the second: 2026-12-10T18:04:05+00:00
     "working_folder": (),  # the folder the program was started in, as a whole path
+    "program_folder": (),  # the folder the running program is in (its source's, under the Python evaluator)
     "env": (("name", "text", True),),  # an environment variable, "" when it is not set
     "read_line": (),  # a line of the standard input, without its line end; err at its end
     "read_input": (("count", "count", True),),  # that many bytes of the standard input, as UTF-8 text
@@ -83,8 +85,12 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # another program (item 178i): its arguments, what it reads on its input, and how long it may take
     "run": (("program", "text", True), ("args", "any", False), ("input", "text", False), ("limit", "time", False),
             ("folder", "text", False)),  # the folder it runs in (its working directory)
+    # another program run with this one's input, output and errors (a command-line tool starting a program): its
+    # exit status, when it ends; no time limit
+    "run_attached": (("program", "text", True), ("args", "any", False), ("folder", "text", False)),
 }
 DEFAULT_LIMIT_S = 60.0
+PROGRAM_FOLDER = ""  # set by `veyra run --python` to the source's folder
 T.OPAQUE_MEMBERS["ProgramRun"] = {"status": T.INT, "output": T.TEXT, "errors": T.TEXT}
 T.NAMEABLE_OPAQUE.add("ProgramRun")
 
@@ -96,10 +102,10 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
                        "constant is worked out once and may be cached", e.span,
                        help="call it from a function that `main` calls, and run the program with `veyra run`")
         return T.ERROR
-    if fn == "run" and "args" in bound:
+    if fn in ("run", "run_attached") and "args" in bound:
         arg, at = bound["args"]
         if not (isinstance(at, T.ArrayType) and (at.elem is None or isinstance(at.elem, T.TextType))):
-            ck.diags.error("TYPE_MISMATCH", f"io.run: 'args' must be a list of Text, found {at}", arg.span)
+            ck.diags.error("TYPE_MISMATCH", f"io.{fn}: 'args' must be a list of Text, found {at}", arg.span)
             return T.ERROR
     if fn == "write_bytes":
         arg, bt = bound["bytes"]
@@ -109,6 +115,8 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         return T.ResultType(T.INT, T.TEXT)
     if fn == "run":
         return T.ResultType(T.OpaqueType("ProgramRun"), T.TEXT)
+    if fn == "run_attached":
+        return T.ResultType(T.INT, T.TEXT)
     return {
         "read_text": T.ResultType(T.TEXT, T.TEXT),
         "read_bytes": T.ResultType(T.ArrayType(T.INT), T.TEXT),
@@ -125,6 +133,7 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         "call_library": T.ResultType(T.TEXT, T.TEXT),
         "utc_now": T.TEXT,
         "working_folder": T.TEXT,
+        "program_folder": T.TEXT,
         "env": T.TEXT,
         "read_line": T.ResultType(T.TEXT, T.TEXT),
         "read_input": T.ResultType(T.TEXT, T.TEXT),
@@ -425,6 +434,8 @@ def call(ev, fn: str, e, env, owner):
         return os.environ.get(a["name"], "")
     if fn == "working_folder":
         return os.getcwd()
+    if fn == "program_folder":
+        return PROGRAM_FOLDER or os.getcwd()
     if fn == "utc_now":
         import datetime
 
@@ -464,6 +475,14 @@ def call(ev, fn: str, e, env, owner):
             return ResVal(True, Q(0, units.DIMLESS))
         except OSError as err:
             return failed(err)
+    if fn == "run_attached":
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            done = subprocess.run([a["program"]] + [str(x) for x in (a.get("args") or [])], cwd=a.get("folder") or None)
+        except OSError:
+            return ResVal(False, f"{a['program']}: cannot be started")
+        return ResVal(True, Q(done.returncode, units.DIMLESS))
     if fn == "run":
         limit = a["limit"].n if "limit" in a else DEFAULT_LIMIT_S
         return _run(a["program"], list(a.get("args") or []), a.get("input") or "", limit, a.get("folder") or "")

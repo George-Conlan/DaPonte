@@ -20,6 +20,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 #ifdef _WIN32
 #include <io.h>
@@ -861,6 +864,27 @@ inline Text working_folder() {
     auto p = std::filesystem::current_path(ec);
     return ec ? Text() : text_of_utf8(p.u8string());
 }
+// the folder the running program's executable is in, as a whole path
+inline Text program_folder() {
+    std::filesystem::path p;
+#ifdef _WIN32
+    std::wstring buf(32768, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+    buf.resize(n);
+    p = std::filesystem::path(buf);
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) == 0) p = std::filesystem::path(buf.c_str());
+#else
+    std::error_code ec;
+    p = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+    std::error_code ec2;
+    auto whole = std::filesystem::weakly_canonical(p, ec2);
+    return text_of_utf8((ec2 ? p : whole).parent_path().u8string());
+}
 // the environment variable `name`, "" when it is not set (read as UTF-16 on Windows, UTF-8 elsewhere)
 inline Text env(const Text& name) {
 #ifdef _WIN32
@@ -1109,6 +1133,51 @@ inline Res<R, Text> run(const Text& program, const List<Text>& args, const Text&
     std::filesystem::remove_all(dir, ec);
     if (!fine) return Res<R, Text>::Err(why);
     return Res<R, Text>::Ok(R{got.status, got.output, got.errors});
+}
+
+// another program run with this program's own input, output and errors, waited for: its exit status
+inline Res<int64_t, Text> run_attached(const Text& program, const List<Text>& args, const Text& folder = Text()) {
+    std::fflush(stdout); std::fflush(stderr);
+#ifdef _WIN32
+    std::wstring cmd = quoted_arg(wide_of(program));
+    for (const Text& a : args) cmd += L" " + quoted_arg(wide_of(a));
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    std::wstring where = wide_of(folder);
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, 0, nullptr, where.empty() ? nullptr : where.c_str(), &si, &pi))
+        return Res<int64_t, Text>::Err(program + U": cannot be started");
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return Res<int64_t, Text>::Ok((int64_t)code);
+#else
+    std::string where = utf8(folder);
+    std::vector<std::string> words{utf8(program)};
+    for (const Text& a : args) words.push_back(utf8(a));
+    std::vector<char*> argv;
+    for (auto& w : words) argv.push_back(&w[0]);
+    argv.push_back(nullptr);
+    int report[2];
+    if (pipe(report) != 0) return Res<int64_t, Text>::Err(program + U": cannot be started");
+    fcntl(report[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (where.empty() || chdir(where.c_str()) == 0) execvp(argv[0], argv.data());
+        int e = errno;
+        (void)!::write(report[1], &e, sizeof e);
+        _exit(127);
+    }
+    close(report[1]);
+    int e = 0;
+    bool failed = pid < 0 || ::read(report[0], &e, sizeof e) > 0;
+    close(report[0]);
+    int status = 0;
+    if (pid > 0) waitpid(pid, &status, 0);
+    if (failed) return Res<int64_t, Text>::Err(program + U": cannot be started");
+    return Res<int64_t, Text>::Ok(WIFEXITED(status) ? (int64_t)WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? (int64_t)WTERMSIG(status) : 0));
+#endif
 }
 
 // ---- one canonical form for any value, to compare a program's constants with the Python evaluator's

@@ -102,4 +102,4 @@ module demo {
 }
 ```
 
-Run it with `python -m veyra eval demo.vey`.
+Run it with `veyra eval demo.vey`.

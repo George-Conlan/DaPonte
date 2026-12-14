@@ -109,7 +109,7 @@ module pcb {
         const src_root = checker.path_text(checker.path_walk(root, py_str(field(src, "root"))), sep);
         const sources = [checker.path_text(checker.path_walk(src_root, rel), sep) for rel in rels];
         const checked = len(rels) > 0 && truthy(field(src, "root")) && all([is_file(p) for p in sources]);
-        const changed = if checked { [rels[k] for k in 0..len(rels) if match file_text(sources[k]) { some(t) => sha.hex(t) != py_str(field(files, rels[k])), none => true }] } else { [] };
+        const changed = if checked { [rels[k] for k in 0..len(rels) if match file_text(sources[k]) { some(t) => sha.hex(join(split(t, "\r\n"), "\n")) != py_str(field(files, rels[k])), none => true }] } else { [] };
         const found = if !checked { "unverified" } else if len(changed) > 0 { "stale" } else { "current" };
         const currency = if pinned && found != "current" { "historical (pinned)" } else { found };
         const board = py_str(field(m, "board_id"));

@@ -6224,10 +6224,11 @@ module checker {
             else if fn_name == "write_text" { ok(ck, types.Type.result(ok: types.int, ok_known: true, err: failing, err_known: true)) }
             else if fn_name == "list" { ok(ck, types.Type.result(ok: types.Type.array(elem: types.Type.text, known: true), ok_known: true, err: failing, err_known: true)) }
             else if fn_name == "exists" { ok(ck, types.Type.boolean) }
-            else if fn_name == "utc_now" || fn_name == "working_folder" || fn_name == "env" { ok(ck, types.Type.text) }
+            else if fn_name == "utc_now" || fn_name == "working_folder" || fn_name == "program_folder" || fn_name == "env" { ok(ck, types.Type.text) }
             else if fn_name == "read_line" || fn_name == "read_input" { ok(ck, types.Type.result(ok: types.Type.text, ok_known: true, err: failing, err_known: true)) }
             else if fn_name == "make_dir" || fn_name == "remove" || fn_name == "rename" || fn_name == "remove_tree" || fn_name == "copy" || fn_name == "link" || fn_name == "size" { ok(ck, types.Type.result(ok: types.int, ok_known: true, err: failing, err_known: true)) }
             else if fn_name == "run" { run_ret(ck, bound, args, ts) }
+            else if fn_name == "run_attached" { attached_ret(ck, bound, args, ts) }
             else if fn_name == "write_bytes" { bytes_ret(ck, bound, args, ts) }
             else { ok(ck, types.int) };
     }
@@ -6239,6 +6240,14 @@ module checker {
         const texts = match at { types.Type.array(elem, known) => !known || match elem { types.Type.text => true, _ => false }, _ => false };
         return if has(bound, "args") && !texts { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "args").span, "io.run: 'args' must be a list of Text, found " + types.name(at)) }
             else { ok(ck, types.Type.result(ok: types.opaque("ProgramRun", ""), ok_known: true, err: types.Type.text, err_known: true)) };
+    }
+
+    /// io.run_attached: another program run with this one's input and output; its exit status.
+    fn attached_ret(ck: Ck, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {
+        const at = bound_t(bound, ts, "args");
+        const texts = match at { types.Type.array(elem, known) => !known || match elem { types.Type.text => true, _ => false }, _ => false };
+        return if has(bound, "args") && !texts { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "args").span, "io.run_attached: 'args' must be a list of Text, found " + types.name(at)) }
+            else { ok(ck, types.Type.result(ok: types.int, ok_known: true, err: types.Type.text, err_known: true)) };
     }
 
     /// io.write_bytes: a file of the given bytes, each an Int from 0 to 255 (checked when it runs).

@@ -138,6 +138,28 @@ CORE = """module core {
 """
 
 
+NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def agree(native_out: str, python_out: str) -> str:
+    """What the native evaluator printed, with each number Python printed in its place when the two differ only in
+    rounding noise: the same text around them, and each number within 1e-9 of the largest number on its line. A
+    value that is zero in exact arithmetic (a residual, an off-diagonal inertia) comes out as noise of a few 1e-20,
+    and which noise depends on the processor, so it is not compared digit by digit."""
+    a, b = native_out.split("\n"), python_out.split("\n")
+    if len(a) != len(b):
+        return native_out
+    lines = []
+    for x, y in zip(a, b):
+        if x == y or NUMBER.sub("#", x) != NUMBER.sub("#", y):
+            lines.append(x)
+            continue
+        nx, ny = [float(m) for m in NUMBER.findall(x)], [float(m) for m in NUMBER.findall(y)]
+        scale = max([abs(v) for v in nx + ny] + [1e-300])
+        lines.append(y if all(abs(u - v) <= 1e-9 * scale for u, v in zip(nx, ny)) else x)
+    return "\n".join(lines)
+
+
 def python_eval(path: Path) -> tuple:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -197,7 +219,7 @@ class EvaluatorInVeyra(unittest.TestCase):
         got = native.evaluate(f)
         self.assertEqual(code, 0, err)
         self.assertEqual(got.code, 0, got.errors)
-        self.assertEqual(got.out, out)
+        self.assertEqual(agree(got.out, out), out)
         self.assertRegex(out, r"area_wh += 800 mm\^2 \+10/-6 mm\^2")
         self.assertIn("contributors (rss share): height 90.0%, width 10.0%", out)
 
@@ -225,7 +247,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                 self.skip_unset(got)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(got.code, 0, got.errors)
-                self.assertEqual(got.out, out)
+                self.assertEqual(agree(got.out, out), out)
         for f in sorted((STD_SOURCES / "errors").glob("*.vey")):
             with self.subTest(source="errors/" + f.name):
                 self.skip_lacking(f)
@@ -538,7 +560,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                 if got.code == 3:
                     continue
                 code, out, err = python_eval(f)
-                self.assertEqual((got.code, got.out), (code, out), got.errors or err)
+                self.assertEqual((got.code, agree(got.out, out)), (code, out), got.errors or err)
 
     def test_every_source_of_the_test_suite(self):
         sources = gzip.decompress(CORPUS.read_bytes()).decode("utf-8").split(SEP)
@@ -556,7 +578,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                 refused += 1
                 continue
             code, out, err = python_eval(f)
-            if code == 0 and got.code == 0 and out == got.out:
+            if code == 0 and got.code == 0 and out == agree(got.out, out):
                 same += 1
             elif code != 0 and got.code != 0 and error_code(err) == error_code(got.errors):
                 same += 1

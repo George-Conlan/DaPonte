@@ -320,11 +320,14 @@ module emit {
 
     fn std_call(ck: checker.Ck, e: ast.Expr, obj: ast.Expr, attr: Text, args: Array<ast.Arg>) -> Text {
         const vals = [x.value for x in args];
-        const given = in_order(["program", "args", "input", "limit", "folder"], args);
+        const given = in_order(if attr == "run_attached" { ["program", "args", "folder"] } else { ["program", "args", "input", "limit", "folder"] }, args);
         return if attr == "run" {
                 "vy::run<" + cname("vr_", run_record) + ">(" + expr_or(ck, get(given, "program"), "vy::Text()") + ", "
                 + expr_or(ck, get(given, "args"), "vy::List<vy::Text>()") + ", " + expr_or(ck, get(given, "input"), "vy::Text()") + ", "
                 + (match get(given, "limit") { some(x) => num(ck, x), none => "60.0" })
+                + (match get(given, "folder") { some(x) => ", " + expr(ck, x), none => "" }) + ")" }
+            else if attr == "run_attached" {
+                "vy::run_attached(" + expr_or(ck, get(given, "program"), "vy::Text()") + ", " + expr_or(ck, get(given, "args"), "vy::List<vy::Text>()")
                 + (match get(given, "folder") { some(x) => ", " + expr(ck, x), none => "" }) + ")" }
             else { "vy::" + (if attr == "list" { "list_dir" } else { attr }) + "(" + join([expr(ck, v) for v in vals], ", ") + ")" };
     }

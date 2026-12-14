@@ -1,4 +1,4 @@
-// Veyra for VS Code: a small Language Server Protocol client for `python -m veyra lsp`.
+// Veyra for VS Code: a small Language Server Protocol client for `veyra lsp`.
 // Diagnostics, hover (types, units, tolerance, provenance, docs), go to definition and completion.
 // Plain CommonJS, no build step and no npm dependencies.
 
@@ -15,7 +15,7 @@ const pending = new Map();
 const timers = new Map();
 let buffer = Buffer.alloc(0);
 let warnedMissing = false;
-let bundled = null; // the compiler shipped inside the extension (server/veyra)
+let bundled = null; // Veyra shipped inside the extension: server/veyra(.exe), with its stdlib, runtime and workers
 
 function activate(context) {
   bundled = path.join(context.extensionPath, "server");
@@ -45,8 +45,10 @@ function activate(context) {
     vscode.commands.registerCommand("veyra.test", () => runInOutput("test")),
     // the step-through debugger (roadmap item 175): `python -m veyra debug` speaks the Debug Adapter Protocol
     vscode.debug.registerDebugAdapterDescriptorFactory("veyra", {
-      createDebugAdapterDescriptor: () => new vscode.DebugAdapterExecutable(
-        config().get("pythonPath") || "python", ["-m", "veyra", "debug"], { env: veyraEnv() })
+      createDebugAdapterDescriptor: () => {
+        const v = launcher();
+        return new vscode.DebugAdapterExecutable(v.command, [...v.args, "debug"], { env: v.env });
+      }
     }),
     vscode.debug.registerDebugConfigurationProvider("veyra", {
       resolveDebugConfiguration: (folder, cfg) => {
@@ -65,7 +67,7 @@ function activate(context) {
     }),
     { dispose: () => { if (compilerWatcher) compilerWatcher.dispose(); clearTimeout(restartTimer); } }
   );
-  // Restricted Mode: highlighting and the file icon still work (they need no code); the server runs Python,
+  // Restricted Mode: highlighting and the file icon still work (they need no code); the server runs a program,
   // possibly from this folder's src/veyra, so it waits until the folder is trusted.
   if (vscode.workspace.isTrusted) begin();
   else {
@@ -136,21 +138,30 @@ function compilerRoot() {
       dir = parent;
     }
   }
-  // Outside the Veyra repository: the compiler bundled with this extension.
-  if (bundled && fs.existsSync(path.join(bundled, "veyra", "__init__.py"))) return bundled;
-  return null; // rely on an installed `veyra` package
+  return null;
 }
 
-function veyraEnv() {
+// How to start Veyra: the `veyra.path` setting; inside the Veyra repository (or with veyra.compilerPath), its own
+// compiler through Python, for working on Veyra itself; else the Veyra bundled with this extension; else `veyra` on
+// the PATH. Veyra itself needs no Python: only working on its compiler does.
+function launcher() {
+  const exe = process.platform === "win32" ? "veyra.exe" : "veyra";
+  const given = config().get("path");
+  if (given) return { command: given, args: [], env: process.env, python: false };
   const root = compilerRoot();
-  const env = Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" });
-  if (root) env.PYTHONPATH = root + (env.PYTHONPATH ? path.delimiter + env.PYTHONPATH : "");
-  return env;
+  if (root) {
+    const env = Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" });
+    env.PYTHONPATH = root + (env.PYTHONPATH ? path.delimiter + env.PYTHONPATH : "");
+    return { command: config().get("pythonPath") || "python", args: ["-m", "veyra"], env, python: true };
+  }
+  if (bundled && fs.existsSync(path.join(bundled, exe))) return { command: path.join(bundled, exe), args: [], env: process.env, python: false };
+  return { command: "veyra", args: [], env: process.env, python: false };
 }
 
 function startServer() {
   buffer = Buffer.alloc(0);
-  const proc = cp.spawn(config().get("pythonPath") || "python", ["-m", "veyra", "lsp"], { env: veyraEnv() });
+  const v = launcher();
+  const proc = cp.spawn(v.command, [...v.args, "lsp"], { env: v.env });
   server = proc;
   // Each handler answers for its own process only: a server stopped for a restart exits after its replacement
   // has started, and must neither forget the new server (which would then never be stopped, one more process
@@ -362,7 +373,7 @@ function reportMissing(detail) {
   warnedMissing = true;
   output.appendLine(detail);
   vscode.window.showWarningMessage(
-    "Veyra: could not start the language server. Open the Veyra repository folder, or set 'veyra.compilerPath' / 'veyra.pythonPath'.",
+    "Veyra: could not start veyra. Install Veyra (github.com/George-Conlan/Veyra/releases) and put it on your PATH, or set 'veyra.path' to the veyra program.",
     "Open Settings"
   ).then(choice => {
     if (choice) vscode.commands.executeCommand("workbench.action.openSettings", "veyra");
@@ -371,7 +382,7 @@ function reportMissing(detail) {
 
 async function runInOutput(command) {
   if (!vscode.workspace.isTrusted) {
-    vscode.window.showInformationMessage("Veyra runs Python to check code: trust this folder first (Restricted Mode).");
+    vscode.window.showInformationMessage("Veyra runs its compiler to check code: trust this folder first (Restricted Mode).");
     return;
   }
   const editor = vscode.window.activeTextEditor;
@@ -388,8 +399,8 @@ async function runInOutput(command) {
   output.clear();
   output.show(true);
   output.appendLine(`> veyra ${command} ${path.basename(doc.uri.fsPath)}\n`);
-  const proc = cp.spawn(config().get("pythonPath") || "python", ["-m", "veyra", command, doc.uri.fsPath],
-    { env: veyraEnv(), cwd: path.dirname(doc.uri.fsPath) });
+  const v = launcher();
+  const proc = cp.spawn(v.command, [...v.args, command, doc.uri.fsPath], { env: v.env, cwd: path.dirname(doc.uri.fsPath) });
   proc.stdout.on("data", d => output.append(d.toString()));
   proc.stderr.on("data", d => output.append(d.toString()));
   proc.on("error", err => reportMissing(err.message));

@@ -255,6 +255,11 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def source_sha(path: Path) -> str:
+    """A board file's digest with its line endings made LF, so a checkout with CRLF is not stale."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def _inside(root: Path, rel: str) -> Path:
     p = (root / rel).resolve()
     if p != root and root not in p.parents:
@@ -300,7 +305,7 @@ def load(path: Path, pinned: bool) -> SnapshotVal:
         src_root = (root / src["root"]).resolve()
         present = {rel: src_root / rel for rel in files}
         if all(p.is_file() for p in present.values()):
-            changed = [rel for rel, p in present.items() if _sha(p) != files[rel]]
+            changed = [rel for rel, p in present.items() if source_sha(p) != files[rel]]
             currency = "stale" if changed else "current"
             if changed and not pinned:
                 raise PcbError("PCB_SNAPSHOT_STALE", f"snapshot {m['board_id']} is stale: {', '.join(changed)} "

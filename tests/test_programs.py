@@ -131,6 +131,34 @@ class Programs(unittest.TestCase):
                                    text=True, env=env, cwd=tmp)
                 self.assertEqual(Path(p.stdout.strip()).resolve(), Path(tmp).resolve(), (extra, p.stderr))
 
+    @unittest.skipUnless(__import__("shutil").which("g++"), "needs g++")
+    def test_the_program_folder(self):
+        """io.program_folder() is the folder the running program is in: its executable's natively (so a program finds
+        the files shipped beside it), its source's under the Python evaluator."""
+        import subprocess
+        import sys
+
+        src = '''module p {
+    import std.io as io;
+    export fn main(args: Array<Text>) -> Int {
+        io.print(io.program_folder());
+        return 0;
+    }
+}'''
+        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
+            f = Path(tmp) / "where.vey"
+            f.write_text(src, encoding="utf-8")
+            p = subprocess.run([sys.executable, "-m", "veyra", "run", "--python", str(f)], capture_output=True,
+                               text=True, env=env, cwd=elsewhere)
+            self.assertEqual(Path(p.stdout.strip()).resolve(), Path(tmp).resolve(), p.stderr)
+            p = subprocess.run([sys.executable, "-m", "veyra", "run", str(f)], capture_output=True, text=True, env=env,
+                               cwd=elsewhere)
+            folder = Path(p.stdout.strip())
+            self.assertTrue(folder.is_absolute(), p.stdout + p.stderr)
+            self.assertTrue(any(x.stem == "where" and x.suffix in ("", ".exe") for x in folder.iterdir()), p.stdout + p.stderr)
+
     def test_the_standard_input_and_output_as_a_stream(self):
         """io.read_line, io.read_input and io.write: a header line, then a counted UTF-8 body, echoed back framed as it
         came (CR LF kept, no line end added), natively and in Python; err at the end of the input."""

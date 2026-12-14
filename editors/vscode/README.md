@@ -14,15 +14,15 @@ Adds support for `.vey` files:
 
 ```sh
 python editors/vscode/build_vsix.py
-code --install-extension editors/vscode/veyra-0.4.0.vsix --force
+code --install-extension editors/vscode/veyra-0.5.0.vsix --force
 ```
 
 Then reload the VS Code window. Rebuild and reinstall after changing the extension.
 
-The checker runs as `python -m veyra`. The extension finds the compiler by searching upward from the open file for `src/veyra`, so files inside this repository work automatically. Elsewhere, set `veyra.compilerPath` to the repository's `src` folder, or `pip install -e .` the repository.
+The extension runs `veyra`: the copy inside it (the packages for each system on the Marketplace and in each release carry Veyra), else the `veyra` on your PATH, or the program the `veyra.path` setting names. Inside the Veyra repository it runs the repository's own compiler instead, for working on Veyra itself.
 
 ## Uninstall
 
 ```sh
-code --uninstall-extension veyra-local.veyra
+code --uninstall-extension georgeconlan.veyra
 ```

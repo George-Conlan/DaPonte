@@ -1,13 +1,15 @@
 """Package the extension as a .vsix without needing npm or vsce.
 
-    python editors/vscode/build_vsix.py
+    python editors/vscode/build_vsix.py [--dist FOLDER --target PLATFORM]
     code --install-extension editors/vscode/veyra-<version>.vsix --force
 
-The Veyra compiler (src/veyra) is bundled under extension/server/, so the extension checks .vey
-files in any folder without a separate `pip install`.
+With --dist, Veyra itself (the folder tools/make_dist.py lays out) is bundled under extension/server/, so the
+extension checks .vey files with nothing else installed; the package is then for one platform (win32-x64,
+linux-x64, darwin-arm64, ...). Without it, the extension runs the veyra on the PATH.
 """
 
 import json
+import sys
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -17,12 +19,15 @@ FILES = ["package.json", "extension.js", "language-configuration.json", "syntaxe
          "README.md", "icons/veyra-light.svg", "icons/veyra-dark.svg"]
 
 pkg = json.loads((HERE / "package.json").read_text(encoding="utf-8"))
-out = HERE / f"{pkg['name']}-{pkg['version']}.vsix"
+args = sys.argv[1:]
+dist = Path(args[args.index("--dist") + 1]) if "--dist" in args else None
+target = args[args.index("--target") + 1] if "--target" in args else ""
+out = HERE / f"{pkg['name']}-{pkg['version']}{'-' + target if target else ''}.vsix"
 
 manifest = f"""<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="{pkg['name']}" Version="{pkg['version']}" Publisher="{pkg['publisher']}" />
+    <Identity Language="en-US" Id="{pkg['name']}" Version="{pkg['version']}" Publisher="{pkg['publisher']}"{f' TargetPlatform="{target}"' if target else ''} />
     <DisplayName>{escape(pkg['displayName'])}</DisplayName>
     <Description xml:space="preserve">{escape(pkg['description'])}</Description>
     <Categories>{escape(','.join(pkg['categories']))}</Categories>
@@ -57,6 +62,10 @@ content_types = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".in" ContentType="text/plain" />
   <Default Extension=".cs" ContentType="text/plain" />
   <Default Extension=".lib" ContentType="application/octet-stream" />
+  <Default Extension=".exe" ContentType="application/octet-stream" />
+  <Default Extension=".dll" ContentType="application/octet-stream" />
+  <Default Extension=".so" ContentType="application/octet-stream" />
+  <Default Extension=".dylib" ContentType="application/octet-stream" />
 </Types>
 """
 
@@ -66,8 +75,10 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for f in FILES:
         z.write(HERE / f, f"extension/{f}")
     z.write(HERE.parents[1] / "LICENSE", "extension/LICENSE.txt")
-    src = HERE.parents[1] / "src" / "veyra"
-    for f in sorted(src.rglob("*")):  # the compiler with its standard library in Veyra and its C++ runtime
-        if f.is_file() and "__pycache__" not in f.parts:
-            z.write(f, "extension/server/veyra/" + f.relative_to(src).as_posix())
+    if dist is not None:  # Veyra itself: the compiler, its standard library and runtime, and the workers
+        for f in sorted(dist.rglob("*")):
+            if f.is_file():
+                info = zipfile.ZipInfo.from_file(f, "extension/server/" + f.relative_to(dist).as_posix())
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, f.read_bytes())
 print(out)

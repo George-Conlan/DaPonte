@@ -14,10 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.13", "3.14"]
+        python: ["3.12", "3.13", "3.14"]
         backends: [core, full]
         exclude:
-          - python: "3.11"
+          - python: "3.12"
             backends: full
           - python: "3.14"
             backends: full
@@ -39,7 +39,7 @@ jobs:
         if: matrix.backends == 'full'
         shell: bash
         run: |
-          for lib in gmsh lapack mujoco; do veyra setup $lib --python || echo "veyra setup $lib failed: its tests are skipped"; done
+          for lib in gmsh lapack mujoco occt; do veyra setup $lib --python || echo "veyra setup $lib failed: its tests are skipped"; done
       - name: Versions
         shell: bash
         run: |
