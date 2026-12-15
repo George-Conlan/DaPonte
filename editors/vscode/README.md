@@ -43,6 +43,20 @@ The test reads the CAD part directly, so changing the rod's size re-runs the str
   - Chip design with the open-source tools (Yosys, Icarus Verilog, Verilator, OpenSTA).
 - **Firmware and control:** controllers that run at declared rates, device drivers, and firmware compiled to C++ for Arduino, Raspberry Pi Pico, ESP32 and other boards, with inverse kinematics on the board.
 
+## See it work
+
+Every picture comes from the Veyra source beside it.
+
+![Unit mistakes caught as they are typed](https://raw.githubusercontent.com/George-Conlan/Veyra/master/docs/media/units.gif)
+
+![A pan-tilt head modelled in Veyra, saved and shown by SolidWorks](https://raw.githubusercontent.com/George-Conlan/Veyra/master/docs/media/solidworks.gif)
+
+![A machining plan, its G-code and the toolpath](https://raw.githubusercontent.com/George-Conlan/Veyra/master/docs/media/cnc.gif)
+
+![A schematic and circuit board written in Veyra, in KiCad](https://raw.githubusercontent.com/George-Conlan/Veyra/master/docs/media/kicad.gif)
+
+![A hexapod's gait, simulated and rendered by Veyra](https://raw.githubusercontent.com/George-Conlan/Veyra/master/docs/media/spider.gif)
+
 ## Checked as you type
 
 - **Units are part of the type.** `0.3 m + 25 cm` is fine; `0.3 m + 2 s` is an error. Torque is not energy, and degrees passed to `cos` are caught.

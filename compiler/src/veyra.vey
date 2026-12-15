@@ -660,7 +660,7 @@ module veyra {
             if cls == "Part" || cls == "Assembly" || (cls == "View" && kind == "collision") { "cad" }
             else if cls == "Robot" || cls == "Tree" { "simulation" }
             else if cls != "Opaque" { "" }
-            else if kind == "SimRun" || kind == "TeleopRun" { "simulation" }
+            else if kind == "SimRun" || kind == "TeleopRun" || kind == "Walk" { "simulation" }
             else if kind == "Ros2Package" { "ros" }
             else if kind == "FtcOpMode" || kind == "FrcConstants" { "ftc" }
             else if any([kind == k for k in ["ArmFirmware", "GloveFirmware", "BodyFirmware", "FlightFirmware", "EngineFirmware"]]) { "platformio" }

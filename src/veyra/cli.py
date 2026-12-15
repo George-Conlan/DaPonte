@@ -1484,6 +1484,11 @@ def _write_artifact(kind: str, sym, value, out, formats, ev=None) -> list:
         _write_text(written[0], std_kinematics.mjcf(value))
         _write_text(written[1], sdf.tree(value, sym.qualified.replace(".", "_")))
         print(f"{sym.qualified}: MuJoCo model and SDF of a kinematic tree ({value.report()})")
+    elif kind == "simulation" and type(value).__name__ == "WalkVal":  # a walk in MuJoCo (std.kinematics)
+        written = [stem.with_name(stem.name + ".walk.csv")]
+        _write_text(written[0], value.recording)
+        frames = value.recording.count("\n") - 1
+        print(f"{sym.qualified}: walk recording, {frames} frames over {value.duration:g} s; {value.report()}")
     elif kind == "simulation" and type(value).__name__ == "RunVal":  # a teleop rehearsal (spec 11.5)
         from . import runlog, std_teleop
         from .std_cad import revision

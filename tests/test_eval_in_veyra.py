@@ -411,6 +411,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                   ["build", str(ROOT / "examples" / "industrial_arms.vey")],
                   ["build", str(listed)],
                   ["build", str(ROOT / "examples" / "spider.vey")],
+                  ["build", str(ROOT / "examples" / "spider_film" / "src" / "spider.vey")],  # a walk's recording (kin.walk)
                   ["build", str(ROOT / "examples" / "ftc_robot.vey")],
                   ["build", str(ROOT / "examples" / "frc_robot.vey")],
                   ["build", str(ROOT / "examples" / "can_arm.vey")],

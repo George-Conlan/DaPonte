@@ -29,11 +29,31 @@ module bracket {
 
 The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Veyra, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py). GitHub's language bar counts only the Python and C++, because it does not recognise `.vey` files: the code is about 89,000 lines of Veyra (the compiler's 71,000 among them), 69,000 lines of the Python stage 0 and 34,000 lines of Python tests. The compiler rebuilds itself to a fixed point: stage 2 and stage 3 write the same C++, byte for byte ([test_bootstrap.py](tests/test_bootstrap.py)).
 
+## See it work
+
+Each picture below comes from the Veyra source beside it: the errors and numbers are what Veyra printed, and the parts, programs and boards are the files `veyra build` wrote.
+
+**Units are checked as you type.** Adding a length to a time, or putting a force where a torque belongs, is an error before anything runs. Fixed, the file evaluates.
+
+![Typing a small arm in Veyra: two unit mistakes are caught as they are typed, fixed, and the file evaluates](docs/media/units.gif)
+
+**CAD, saved by SolidWorks.** Parts and assemblies are modelled in Veyra, with their materials and colours, built to STEP and STL, and saved as native `.SLDPRT` and `.SLDASM` files by SolidWorks itself ([examples/pan_tilt.vey](examples/pan_tilt.vey)).
+
+![A pan-tilt camera head modelled in Veyra, turning in SolidWorks](docs/media/solidworks.gif)
+
+**CNC from the same part.** The machining plan reads like a machinist's. `veyra build` writes the G-code and a setup sheet from it, including turning the part over ([examples/forearm/src/machining.vey](examples/forearm/src/machining.vey)).
+
+![The forearm's machining plan beside its G-code, with the toolpath drawn as the program runs](docs/media/cnc.gif)
+
+**Electronics in KiCad.** A schematic is written from KiCad's own parts, and the board is laid out from it. KiCad reads both back, and its netlist must be exactly the nets in the code ([examples/schematics.vey](examples/schematics.vey)).
+
+![A schematic and circuit board written in Veyra, shown in KiCad](docs/media/kicad.gif)
+
+**Walking robots.** A tripod gait is checked at every sample for reach, joint limits and balance, then walked in MuJoCo, and the walk is recorded. The picture is drawn by [a Veyra program](examples/spider_film/film.vey) that ray traces each frame and writes the GIF itself ([examples/spider_film](examples/spider_film/src/spider.vey)).
+
+![A hexapod's tripod gait in Veyra beside the walk, simulated and rendered by Veyra](docs/media/spider.gif)
+
 ## What you can design with it
-
-![A hexapod's tripod gait walked in MuJoCo](docs/media/spider_walk.gif)
-
-*[examples/spider.vey](examples/spider.vey): a tripod gait checked at every sample for reach, joint limits and stability, then walked in MuJoCo.*
 
 | Area | What Veyra does | Namespaces |
 |---|---|---|

@@ -1119,7 +1119,7 @@ module kinematics {
         const path = work + "/walk_model.xml";
         const wrote = io.write_text(path, model);
         const rows = [join([exact_text(x) for x in plan_q_at(periodic, times, qs, cycle, dt, (0.0 + k) * 0.001)], " ") for k in 0..steps];
-        const request = "walk " + path + " " + text(len(names)) + " 500 " + text(steps) + "\n" + join([text(x) for x in adr], " ") + "\n" + join([exact_text(x) for x in q0], " ") + "\n" + join(rows, "\n") + "\n";
+        const request = "walk " + path + " " + text(len(names)) + " 500 " + text(steps) + " " + text(walk_every) + "\n" + join([text(x) for x in adr], " ") + "\n" + join([exact_text(x) for x in q0], " ") + "\n" + join(rows, "\n") + "\n";
         const req_path = work + "/walk_request.txt";
         const wrote_req = io.write_text(req_path, request);
         const ran = io.run(worker, args: [req_path], limit: 1800 s);
@@ -1131,6 +1131,8 @@ module kinematics {
         const dx = w[2] - w[0];
         const dy = w[3] - w[1];
         const tilt = acos(max(-1.0, min(1.0, w[4]))) / 1 rad;
+        const shots = [[match parse_number(s) { some(v) => v, none => 0.0 } for s in split(x, " ") if s != "frame" && s != ""] for x in lines if starts_with(x, "frame ")];
+        const recording = walk_csv(t, shots, adr, 0.001);
         const h = [mech.r_cos(heading), mech.r_sin(heading)];
         const distance = dx * h[0] + dy * h[1];
         const drift = abs(-dx * h[1] + dy * h[0]);
@@ -1143,9 +1145,49 @@ module kinematics {
         const fail_words = if len(failed) > 0 { split(failed[0], " ") } else { [] };
         return if len(failed) > 0 { mech.fail("SIM_EXPORT_INVALID", join([fail_words[k] for k in 2..len(fail_words)], " ")) }
             else if len(got) == 0 { mech.fail("NOT_EVALUATED", "the simulation worker did not answer") }
-            else { mech.gave(val.thing("Walk", "Walk(" + rep + ")", put(put(put(val.no_values, "distance", val.number(val.Q(val.scalar(distance), dim: length_dim, unit: units.parse("mm")))),
-                "fell", val.Value.flag(b: fell)), "report", val.Value.words(t: rep)))) };
+            else { mech.gave(val.thing("Walk", "Walk(" + rep + ")", put(put(put(put(put(val.no_values, "distance", val.number(val.Q(val.scalar(distance), dim: length_dim, unit: units.parse("mm")))),
+                "fell", val.Value.flag(b: fell)), "report", val.Value.words(t: rep)), "@recording", val.Value.words(t: recording)), "@duration", val.number(val.Q(val.scalar(dur), dim: time_dim, unit: units.parse("s")))))) };
     }
+
+    /// Simulation steps (1 ms) between the frames of a walk's recording: 25 a second (std_kinematics.WALK_EVERY).
+    const walk_every = 40;
+
+    const time_dim = units.Dim(m: 0, kg: 0, s: 1, a: 0, k: 0, mol: 0, cd: 0);
+
+    fn quat_matrix(w: Scalar, x: Scalar, y: Scalar, z: Scalar) -> Array<Scalar> =
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+         2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+         2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)];
+
+    /// A walk's recording (std_kinematics.walk_csv): per frame (each shot is the step count, then the whole qpos) the
+    /// time, the base's position and orientation, every joint's angle, every joint's place and axis and every
+    /// branch's tool point in the world; metres, radians, seconds.
+    fn walk_csv(t: val.Tree, shots: Array<Array<Scalar>>, adr: Array<Int>, dt: Scalar) -> Text {
+        const names = [h.branch + "." + h.joint.name for h in movable(t)];
+        var head = ["t", "x", "y", "z", "qw", "qx", "qy", "qz"] + names;
+        for nm in names { head = head + [nm + ".x", nm + ".y", nm + ".z", nm + ".ax", nm + ".ay", nm + ".az"]; }
+        for b in t.branches { head = head + [b.name + ".tip.x", b.name + ".tip.y", b.name + ".tip.z"]; }
+        var rows = [join(head, ",")];
+        for s in shots {
+            const q = [s[k] for k in 1..len(s)];
+            const r = quat_matrix(q[3], q[4], q[5], q[6]);
+            const at = [q[0], q[1], q[2]];
+            const angles = [q[a] for a in adr];
+            const fr = frames(t, angles);
+            var vals = [s[0] * dt] + [q[k] for k in 0..7] + angles;
+            for p in fr {
+                for st in p.steps {
+                    if st.joint.kind != "fixed" { vals = vals + mech.plus3(at, mech.mv(r, st.origin)) + mech.mv(r, mech.mv(st.r, mech.axis_n(st.joint.axis))); }
+                }
+            }
+            for p in fr { vals = vals + mech.plus3(at, mech.mv(r, p.tip)); }
+            rows = rows + [join([val.g_sig(v, 7) for v in vals], ",")];
+        }
+        return join(rows, "\n") + "\n";
+    }
+
+    /// A walk's recording as CSV (veyra build writes it to NAME.walk.csv).
+    export fn walk_recording(v: val.Value) -> Text = val.text_value(val.member_of(v, "@recording"));
 
     fn first_index(xs: Array<Text>, x: Text) -> Int = match first([k for k in 0..len(xs) if xs[k] == x]) { some(k) => k, none => 0 };
 

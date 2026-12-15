@@ -13,8 +13,9 @@
 ///     fk MJCF N             then the pose: mj_forward
 ///     settle MJCF N STEPS   then the joints' qpos addresses, the pose, and the feet's names: the pose set and held
 ///                           by its servos, mj_forward, STEPS steps
-///     walk MJCF N SETTLE STEPS  then the joints' qpos addresses, the first pose, and STEPS lines of commands: the
-///                           pose set and held, SETTLE steps, then one step per command
+///     walk MJCF N SETTLE STEPS [EVERY]  then the joints' qpos addresses, the first pose, and STEPS lines of
+///                           commands: the pose set and held, SETTLE steps, then one step per command; with
+///                           EVERY, the whole qpos before every EVERY-th command and after the last
 ///
 /// Every number is written exactly, as Python's repr writes it. The answer is lines:
 ///
@@ -26,6 +27,7 @@
 ///     site X Y Z                        hold and fk: where the tool site ends
 ///     settle Z0 Z W X Y Z M F...        settle: the base's height before and after, its quaternion after, the total
 ///                                       mass, each foot's contact force
+///     frame K Q...                      walk with EVERY: the whole qpos after K commands
 ///     walk X0 Y0 X1 Y1 C                walk: the base before and after the commands, the least cos of its tilt
 ///     fail CODE MESSAGE                 the model could not be made
 module simwork {
@@ -126,7 +128,7 @@ module simwork {
 
     /// A free-floating walker (kin.walk): placed at its first pose, settled, then driven step by step; where its
     /// base started and ended, and the smallest cosine of its tilt.
-    fn walk(lines: Array<Text>, n: Int, settle: Int, steps: Int) -> Array<Text> {
+    fn walk(lines: Array<Text>, n: Int, settle: Int, steps: Int, every: Int) -> Array<Text> {
         const adr = [int_of(w) for w in split(trim(lines[1]), " ") if w != ""];
         const q0 = nums_of(lines[2]);
         const placed = sum_int([mj.vy_mj_set(0, adr[i], q0[i]) for i in 0..n]);
@@ -135,9 +137,14 @@ module simwork {
         const settled = sum_int([mj.vy_mj_step(0) for k in 0..settle]);
         const start = qpos_of(mj.vy_mj_state(-1).out);
         var lowest = 1.0;
-        for k in 0..steps { lowest = min(lowest, walk_step(lines[3 + k])); }
+        var shots: Array<Text> = [];
+        for k in 0..steps {
+            if every > 0 && k % every == 0 { shots = shots + ["frame " + text(k) + " " + joined(qpos_of(mj.vy_mj_state(-1).out))]; }
+            lowest = min(lowest, walk_step(lines[3 + k]));
+        }
         const end = qpos_of(mj.vy_mj_state(-1).out);
-        return ["walk " + joined([start[0], start[1], end[0], end[1], lowest])];
+        const last = if every > 0 { ["frame " + text(steps) + " " + joined(end)] } else { [] };
+        return shots + last + ["walk " + joined([start[0], start[1], end[0], end[1], lowest])];
     }
 
     /// A free-floating robot set at its pose, held there by its servos and let settle (kin.settle): its base's
@@ -172,7 +179,7 @@ module simwork {
             else if what == "hold" && len(head) >= 4 && len(lines) >= 2 { [engine] + hold(lines, int_of(head[3])) }
             else if what == "fk" && len(lines) >= 2 { [engine] + fk(lines) }
             else if what == "settle" && len(head) >= 4 && len(lines) >= 4 { [engine] + settle(lines, int_of(head[2]), int_of(head[3])) }
-            else if what == "walk" && len(head) >= 5 && len(lines) >= 3 + int_of(head[4]) { [engine] + walk(lines, int_of(head[2]), int_of(head[3]), int_of(head[4])) }
+            else if what == "walk" && len(head) >= 5 && len(lines) >= 3 + int_of(head[4]) { [engine] + walk(lines, int_of(head[2]), int_of(head[3]), int_of(head[4]), if len(head) >= 6 { int_of(head[5]) } else { 0 }) }
             else { ["fail NOT_EVALUATED unknown request " + what] };
     }
 

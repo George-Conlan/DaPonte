@@ -593,6 +593,7 @@ class WalkVal:
     fell: bool
     duration: float
     engine: str
+    recording: str = ""  # the walk 25 times a second as CSV (walk_csv), written by veyra build
 
     def report(self) -> str:
         ratio = self.distance / self.expected if self.expected else 0.0
@@ -642,18 +643,59 @@ def walk(g, cycles: int, kp: float = 50.0) -> WalkVal:
     x0, y0 = float(d.qpos[0]), float(d.qpos[1])
     dur = cycles * g.cycle if isinstance(g, GaitVal) else g.duration
     tilt = 0.0
-    for k in range(int(round(dur / m.opt.timestep))):
+    steps = int(round(dur / m.opt.timestep))
+    shots = []
+    for k in range(steps):
+        if k % WALK_EVERY == 0:
+            shots.append((k, [float(c) for c in d.qpos]))
         q = g.q_at(k * m.opt.timestep)
         for a, v in zip(aids, q):
             d.ctrl[a] = v
         mujoco.mj_step(m, d)
         w, x, y, z = (float(c) for c in d.qpos[3:7])
         tilt = max(tilt, math.acos(max(-1.0, min(1.0, 1 - 2 * (x * x + y * y)))))
+    shots.append((steps, [float(c) for c in d.qpos]))
     dx, dy = float(d.qpos[0]) - x0, float(d.qpos[1]) - y0
     h = (math.cos(g.heading), math.sin(g.heading))
     expected = g.stride * cycles if isinstance(g, GaitVal) else g.distance
+    adr = [int(m.jnt_qposadr[j]) for j in jids]
     return WalkVal(dx * h[0] + dy * h[1], expected, abs(-dx * h[1] + dy * h[0]), tilt,
-                   tilt > math.radians(30), dur, f"MuJoCo {mujoco.__version__}")
+                   tilt > math.radians(30), dur, f"MuJoCo {mujoco.__version__}",
+                   walk_csv(tree, shots, adr, m.opt.timestep))
+
+
+WALK_EVERY = 40  # simulation steps (1 ms) between the frames of a walk's recording: 25 a second
+
+
+def _quat_matrix(w: float, x: float, y: float, z: float) -> tuple:
+    return ((1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)),
+            (2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)),
+            (2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)))
+
+
+def walk_csv(tree: TreeVal, shots: list, adr: list, dt: float) -> str:
+    """A walk's recording: per frame the time, the base's position and orientation (a quaternion), every joint's
+    angle, every joint's place and axis and every branch's tool point in the world; metres, radians, seconds."""
+    head = ["t", "x", "y", "z", "qw", "qx", "qy", "qz"] + tree.names
+    for name in tree.names:
+        head += [name + ".x", name + ".y", name + ".z", name + ".ax", name + ".ay", name + ".az"]
+    for b in tree.branches:
+        head += [b.name + ".tip.x", b.name + ".tip.y", b.name + ".tip.z"]
+    rows = [",".join(head)]
+    for k, q in shots:
+        R = _quat_matrix(q[3], q[4], q[5], q[6])
+        at = (q[0], q[1], q[2])
+        angles = [q[a] for a in adr]
+        fr = tree.frames(angles)
+        vals = [k * dt] + q[0:7] + angles
+        for b in tree.branches:
+            for j, o, Rj in fr[b.name][2]:
+                if j.kind != "fixed":
+                    vals += [a + d for a, d in zip(at, _mv(R, o))] + list(_mv(R, _mv(Rj, AXES[j.axis])))
+        for b in tree.branches:
+            vals += [a + d for a, d in zip(at, _mv(R, fr[b.name][3]))]
+        rows.append(",".join(f"{v:.7g}" for v in vals))
+    return "\n".join(rows) + "\n"
 
 
 def finger_force(tree: TreeVal, q: list, name: str, direction: tuple) -> tuple[float, str]:

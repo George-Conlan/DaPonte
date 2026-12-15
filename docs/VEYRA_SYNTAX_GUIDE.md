@@ -1016,6 +1016,7 @@ module tendon_plugin {
 | ROS 2 and FTC | A ROS 2 package; Java OpModes for the FTC SDK |
 | `std.bom` | A bill of materials (CSV and Markdown) |
 | `std.visualize`, simulation runs | SVG plots, CSV traces |
+| `kin.walk` walks | A recording (`.walk.csv`), 25 frames a second: the body's position and orientation, every joint's angle, place and axis, and every foot, in metres, radians and seconds. A program can draw it: `examples/spider_film/film.vey` ray traces it into a GIF |
 | `std.drawing` drawings | An SVG drawing: three views, datums, feature control frames, a hole table |
 | `drw.blueprint` / `drw.drawing_set` | A fully dimensioned sheet (views, section A-A, isometric, callouts) as SVG and PDF; a set as one PDF |
 | `drw.assembly_drawing` | An assembly ballooned with its parts list, and exploded: two sheets |

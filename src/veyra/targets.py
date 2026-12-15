@@ -77,7 +77,7 @@ def kind_of_type(t) -> str | None:
 
     if isinstance(t, (T.PartType, T.AssemblyType)) or (isinstance(t, T.ViewType) and t.view == "collision"):
         return "cad"
-    if isinstance(t, (T.RobotType, T.TreeType)) or (isinstance(t, T.OpaqueType) and t.kind in ("SimRun", "TeleopRun")):
+    if isinstance(t, (T.RobotType, T.TreeType)) or (isinstance(t, T.OpaqueType) and t.kind in ("SimRun", "TeleopRun", "Walk")):
         return "simulation"
     if isinstance(t, T.OpaqueType) and t.kind == "Ros2Package":
         return "ros"

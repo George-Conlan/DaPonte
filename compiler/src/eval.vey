@@ -2067,6 +2067,7 @@ module eval {
                   else if cls == "Topology" { log_file(stem + ".svg", fea.topology_svg(r.v), q + ": " + val.text_value(val.member_of(r.v, "report"))) }
                   else if cls == "Plot" { log_file(stem + ".svg", replay.svg(r.v), q + ": plot '" + val.text_value(val.member_of(r.v, "@title")) + "', " + text(len(val.items_of(val.member_of(r.v, "@series")))) + " series") }
                   else if cls == "SimRun" { sim_files(q, r.v, stem) }
+                  else if cls == "Walk" { walk_file(q, r.v, stem) }
                   else if cls == "TeleopRun" { log_file(stem + ".vlog", runlog.teleop(r.v), q + ": teleop rehearsal, " + val.text_value(val.member_of(r.v, "report"))) }
                   else if cls == "ArmFirmware" { pio_files(q, r.v, out, pio.arm_project(ck, r.v, runtime, file)) }
                   else if cls == "EngineFirmware" { pio_files(q, r.v, out, pio.engine_project(ck, r.v, runtime, file)) }
@@ -2283,6 +2284,14 @@ module eval {
         const said = q + ": CNC program, " + text(val.q_of(val.member_of(v, "@steps")).i) + " steps, about " + text(nav.ceil_int(minutes)) + " min";
         return if ok1 && ok2 { cad.Written(files: ["@@said " + said] + files, code: "", message: "") }
             else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + files[0]) };
+    }
+
+    /// A walk's recording, 25 frames a second.
+    fn walk_file(q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const csv = kinematics.walk_recording(v);
+        const frames = len(split(csv, "\n")) - 2;
+        const said = q + ": walk recording, " + text(frames) + " frames over " + val.g_text(val.q_of(val.member_of(v, "@duration")).n) + " s; " + val.text_value(val.member_of(v, "report"));
+        return log_file(stem + ".walk.csv", csv, said);
     }
 
     /// A kinematic tree's MuJoCo model and SDF.
