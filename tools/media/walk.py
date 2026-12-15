@@ -22,22 +22,103 @@ os.environ.setdefault("VEYRA_EVAL", "python")
 
 from veyra.driver import check_text, evaluate  # noqa: E402
 
-LEG = "0.93 0.55 0.16 1"  # warm orange
-BODY = "0.17 0.24 0.38 1"  # Veyra's dark blue
-FOOT = "0.10 0.10 0.12 1"
+LEG = "0.95 0.53 0.13 1"  # anodised orange
+SHELL = "0.13 0.14 0.16 1"  # graphite
+SERVO = "0.06 0.06 0.07 1"
+RUBBER = "0.04 0.04 0.04 1"
+EYE = "0.85 0.12 0.10 1"
+ACCENT = "0.95 0.53 0.13 1"
 
 SCENE = """
   <visual>
-    <headlight ambient="0.32 0.32 0.34" diffuse="0.38 0.38 0.38" specular="0.05 0.05 0.05"/>
-    <quality shadowsize="4096"/>
+    <headlight ambient="0.30 0.30 0.32" diffuse="0.40 0.40 0.40" specular="0.08 0.08 0.08"/>
+    <quality shadowsize="4096" offsamples="8"/>
     <global offwidth="1280" offheight="720"/>
   </visual>
   <asset>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.96 0.97 0.99" rgb2="0.80 0.85 0.92" width="512" height="512"/>
-    <texture name="grid" type="2d" builtin="checker" rgb1="0.92 0.93 0.95" rgb2="0.84 0.86 0.89" width="512" height="512"/>
-    <material name="floor" texture="grid" texrepeat="400 400" reflectance="0.04"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.92 0.93 0.95" rgb2="0.85 0.87 0.90" width="512" height="512"/>
+    <material name="floor" texture="grid" texrepeat="300 300" reflectance="0.05"/>
+    <material name="shell" rgba="0.13 0.14 0.16 1" specular="0.6" shininess="0.7" reflectance="0.08"/>
+    <material name="leg" rgba="0.95 0.53 0.13 1" specular="0.5" shininess="0.6"/>
+    <material name="servo" rgba="0.06 0.06 0.07 1" specular="0.3" shininess="0.4"/>
   </asset>
 """
+
+VIS = 'contype="0" conaffinity="0" mass="0"'
+AXES = {"1 0 0": "x", "0 1 0": "y", "0 0 1": "z"}
+
+
+def _knuckle(axis: str, r: float, half: float) -> str:
+    """A servo's round housing at a joint, along its axis."""
+    a = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[axis]
+    f = " ".join(f"{-half * c:.4f}" for c in a) + " " + " ".join(f"{half * c:.4f}" for c in a)
+    return f'<geom type="cylinder" fromto="{f}" size="{r}" material="servo" {VIS}/>'
+
+
+def _segment(kind: str, axis: str, end: tuple) -> list[str]:
+    """What a leg link looks like: a servo at its joint, then a bracket (coxa), a flat link (femur) or a tapered shin
+    ending in a rubber foot (tibia)."""
+    ex, ey, ez = end
+    to = f"0 0 0 {ex:.4f} {ey:.4f} {ez:.4f}"
+    if kind == "coxa":
+        return [_knuckle(axis, 0.0080, 0.0080),
+                f'<geom type="box" fromto="{to}" size="0.0065 0.0035" material="leg" {VIS}/>']
+    if kind == "femur":
+        mid = f"{ex * 0.5:.4f} {ey * 0.5:.4f} {ez * 0.5:.4f}"
+        return [_knuckle(axis, 0.0070, 0.0085),
+                f'<geom type="box" fromto="{to}" size="0.0075 0.0028" material="leg" {VIS}/>',
+                f'<geom type="cylinder" fromto="{to}" size="0.0022" material="servo" {VIS}/>',
+                f'<geom type="sphere" pos="{mid}" size="0.0042" material="servo" {VIS}/>']
+    k = 0.62
+    knee = f"{ex * k:.4f} {ey * k:.4f} {ez * k:.4f}"
+    return [_knuckle(axis, 0.0064, 0.0080),
+            f'<geom type="capsule" fromto="0 0 0 {knee}" size="0.0062" material="leg" {VIS}/>',
+            f'<geom type="capsule" fromto="{knee} {ex:.4f} {ey:.4f} {ez:.4f}" size="0.0036" material="leg" {VIS}/>',
+            f'<geom type="sphere" pos="{ex:.4f} {ey:.4f} {ez:.4f}" size="0.0058" rgba="{RUBBER}" {VIS}/>']
+
+
+def dressed(xml: str) -> str:
+    """Veyra's MJCF made good to look at: each leg link drawn as a hexapod's (servos at the joints, brackets, tapered
+    shins and rubber feet), a floor, a sky and a light. Only looks: contact and masses are Veyra's own."""
+    out, kind, axis = [], "", "z"
+    for line in xml.split("\n"):
+        m = re.search(r'<body name="[^"]*\.(\w+)"', line)
+        if m:
+            kind = m.group(1)
+        m = re.search(r'<joint [^>]*axis="([^"]+)"', line)
+        if m:
+            axis = AXES.get(m.group(1), "z")
+        m = re.search(r'<geom type="capsule" fromto="0 0 0 ([^"]+)"', line)
+        if m:
+            end = tuple(float(v) for v in m.group(1).split())
+            pad = line[: len(line) - len(line.lstrip())]
+            out += [pad + g for g in _segment(kind if kind in ("coxa", "femur") else "tibia", axis, end)]
+            continue
+        out.append(line)
+    xml = "\n".join(out)
+    xml = xml.replace("<worldbody>", SCENE.strip() + "\n  <worldbody>\n"
+                      '    <light pos="0.4 -0.6 1.6" dir="-0.25 0.35 -1" diffuse="0.65 0.65 0.65" specular="0.15 0.15 0.15" castshadow="true"/>\n'
+                      '    <light pos="-0.6 0.5 0.8" dir="0.5 -0.4 -0.6" diffuse="0.22 0.24 0.28" castshadow="false"/>', 1)
+    return xml.replace('<geom name="floor" type="plane" size="5 5 0.1"', '<geom name="floor" type="plane" size="20 20 0.1" material="floor"', 1)
+
+
+def body_plate(xml: str, mounts: list) -> str:
+    """The body on the floating base: a graphite shell over the legs' mounts, a head with eyes in front (+x) and an
+    abdomen behind, so the robot reads as a spider."""
+    xs, ys = [m[0] for m in mounts], [m[1] for m in mounts]
+    hx, hy = (max(xs) - min(xs)) / 2 + 0.016, (max(ys) - min(ys)) / 2 + 0.004
+    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+    front, back = max(xs) + 0.016, min(xs) - 0.016
+    g = [f'<geom type="ellipsoid" pos="{cx:.4f} {cy:.4f} 0.006" size="{hx:.4f} {hy:.4f} 0.016" material="shell" {VIS}/>',
+         f'<geom type="box" pos="{cx:.4f} {cy:.4f} -0.006" size="{hx * 0.92:.4f} {hy * 0.95:.4f} 0.003" material="servo" {VIS}/>',
+         f'<geom type="box" pos="{cx:.4f} {cy:.4f} 0.0215" size="{hx * 0.55:.4f} 0.0035 0.0012" rgba="{ACCENT}" {VIS}/>',
+         f'<geom type="ellipsoid" pos="{front + 0.006:.4f} {cy:.4f} 0.008" size="0.017 0.019 0.013" material="shell" {VIS}/>',
+         f'<geom type="ellipsoid" pos="{back - 0.022:.4f} {cy:.4f} 0.007" size="0.036 0.028 0.020" material="shell" {VIS}/>',
+         f'<geom type="box" pos="{back - 0.022:.4f} {cy:.4f} 0.0268" size="0.020 0.0035 0.0012" rgba="{ACCENT}" {VIS}/>']
+    for dy, dz, r in ((0.0055, 0.016, 0.0036), (-0.0055, 0.016, 0.0036), (0.0125, 0.012, 0.0026), (-0.0125, 0.012, 0.0026)):
+        g.append(f'<geom type="sphere" pos="{front + 0.019:.4f} {cy + dy:.4f} {dz:.4f}" size="{r}" rgba="{EYE}" {VIS}/>')
+    return re.sub(r'(<freejoint[^>]*/>)', lambda m: m.group(1) + "\n      " + "\n      ".join(g), xml, count=1)
 
 
 def gait_of(source: Path, name: str):
@@ -49,24 +130,6 @@ def gait_of(source: Path, name: str):
         if sym.qualified.endswith("." + name) or sym.qualified == name:
             return value
     raise SystemExit(f"{source} has no constant {name}")
-
-
-def dressed(xml: str) -> str:
-    """Veyra's MJCF made good to look at: thicker coloured capsules, a body plate, a floor, a sky and a light."""
-    xml = re.sub(r'(<geom type="capsule"[^>]*?)size="[0-9.e-]+"', r'\1size="0.0075" rgba="' + LEG + '"', xml)
-    xml = xml.replace("<worldbody>", SCENE.strip() + "\n  <worldbody>\n"
-                      '    <light pos="0.4 -0.6 1.6" dir="-0.25 0.35 -1" diffuse="0.6 0.6 0.6" specular="0.1 0.1 0.1" castshadow="true"/>', 1)
-    return xml.replace('<geom name="floor" type="plane" size="5 5 0.1"', '<geom name="floor" type="plane" size="20 20 0.1" material="floor"', 1)
-
-
-def body_plate(xml: str, mounts: list) -> str:
-    """A plate under the legs' mounts, on the floating base, so the robot reads as one body."""
-    xs, ys = [m[0] for m in mounts], [m[1] for m in mounts]
-    hx, hy = (max(xs) - min(xs)) / 2 + 0.014, (max(ys) - min(ys)) / 2 + 0.006
-    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
-    plate = (f'<geom type="box" pos="{cx:.4f} {cy:.4f} 0.004" size="{hx:.4f} {hy:.4f} 0.009" rgba="{BODY}" '
-             f'contype="0" conaffinity="0" mass="0"/>')
-    return re.sub(r'(<freejoint[^>]*/>)', r'\1\n      ' + plate, xml, count=1)
 
 
 def main(argv: list[str]) -> int:
@@ -109,7 +172,7 @@ def main(argv: list[str]) -> int:
     renderer = mujoco.Renderer(m, height=h, width=w)
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam.distance, cam.elevation = 0.42, -22.0
+    cam.distance, cam.elevation = 0.36, -20.0
     option = mujoco.MjvOption()
     frames = []
     dur = a.cycles * g.cycle

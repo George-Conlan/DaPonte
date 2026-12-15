@@ -27,7 +27,7 @@ module bracket {
 
 **The first result:** on 11 realistic engineering mistakes (wrong units, degrees passed to `cos`, torque confused with energy, ignored tolerances), Veyra caught or prevented all 11 before run time. The same mistakes in plain Python silently gave a wrong answer in 9 of 11 ([results and limitations](benchmarks/RESULTS.md)).
 
-The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Veyra, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py).
+The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Veyra, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py). GitHub's language bar counts only the Python and C++, because it does not recognise `.vey` files: the code is about 89,000 lines of Veyra (the compiler's 71,000 among them), 69,000 lines of the Python stage 0 and 34,000 lines of Python tests. The compiler rebuilds itself to a fixed point: stage 2 and stage 3 write the same C++, byte for byte ([test_bootstrap.py](tests/test_bootstrap.py)).
 
 ## What you can design with it
 
