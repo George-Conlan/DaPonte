@@ -3,7 +3,8 @@
 # each the compiler written in Veyra with its standard library, runtime and workers, which runs with no Python; and
 # the VS Code extension for each system with that Veyra inside it.
 # Python is stage 0 here, on the build machine only: it builds the compiler, which then builds itself.
-# VS Code Marketplace and Open VSX: published when the VSCE_PAT or OVSX_PAT secret is set; skipped otherwise.
+# VS Code Marketplace: published by Trusted Publishing (the publisher georgeconlan trusts this workflow).
+# Open VSX: published when the OVSX_PAT secret is set; skipped otherwise.
 name: release
 
 on:
@@ -74,17 +75,19 @@ jobs:
     needs: standalone
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # the Marketplace's Trusted Publishing: GitHub vouches for this workflow, no token is stored
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist/
           merge-multiple: true
-      - name: VS Code Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: |
-          if [ -z "$VSCE_PAT" ]; then echo "VSCE_PAT is not set: skipped"; exit 0; fi
-          for f in dist/*.vsix; do npx --yes @vscode/vsce publish --packagePath "$f"; done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: VS Code Marketplace (Trusted Publishing policy for George-Conlan/Veyra, release.yml)
+        run: npx --yes @vscode/vsce@latest publish --oidc --packagePath dist/*.vsix
       - name: Open VSX
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
