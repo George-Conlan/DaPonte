@@ -4,6 +4,8 @@
 
 This extension has Veyra inside it, so there's nothing else to install.
 
+![Changing the forearm's length: the CAD part, its mass and its printer check update](https://raw.githubusercontent.com/George-Conlan/Veyra/master/docs/media/forearm.gif)
+
 ## A whole machine in one hierarchy
 
 A Veyra file is a tree of modules. The root module is the machine. The modules inside it are its parts, mechanics, electronics, tests, manufacturing and firmware, each marked with what it is:

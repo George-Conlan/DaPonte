@@ -2,6 +2,10 @@
 
 **Describe a machine once.** Veyra is a programming language for engineering. In one typed, unit-checked source you design parts, plan their manufacture, analyse them, simulate them and program them. Every stage shares the same objects, units, coordinate frames, tolerances, provenance and revisions. Change a forearm length, a battery cell or a wing chord, and `veyra impact` shows what moves and which checks newly fail, before anything is built.
 
+![Changing the forearm's length in forearm.vey: the CAD part, its mass and its printer check update](docs/media/forearm.gif)
+
+*Change one number and the part, its mass and its checks follow ([examples/forearm](examples/forearm/src/forearm.vey)). A 27-second overview: [docs/media/veyra_overview.mp4](docs/media/veyra_overview.mp4).*
+
 ```veyra
 module bracket {
     export @cad module parts {
@@ -26,6 +30,10 @@ module bracket {
 The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Veyra, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py).
 
 ## What you can design with it
+
+![A hexapod's tripod gait walked in MuJoCo](docs/media/spider_walk.gif)
+
+*[examples/spider.vey](examples/spider.vey): a tripod gait checked at every sample for reach, joint limits and stability, then walked in MuJoCo.*
 
 | Area | What Veyra does | Namespaces |
 |---|---|---|
