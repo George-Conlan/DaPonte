@@ -21,11 +21,10 @@ Python stage 0.
   the native back ends and device code is fixed, or decided and documented.
 - Veyra on its own: `veyra` is one program written in Veyra, with its standard library, runtime and workers
   beside it, and no Python needed to run it; releases for Windows, Linux and macOS, installers, and a VS Code
-  extension with Veyra inside, released as v0.5.0 (2026-12-14). On Linux the CAD worker links the system's Open CASCADE, shipped beside it.
+  extension with Veyra inside, released as v0.5.0 (2026-12-14); the extension is on the VS Code Marketplace as Veyra Language (georgeconlan.veyra-lang). On Linux the CAD worker links the system's Open CASCADE, shipped beside it.
 
 ## Next
 
-- The VS Code Marketplace (the extension is on the release page until then).
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 
