@@ -1,25 +1,65 @@
-# Veyra for VS Code
+# Veyra Language
 
-[Veyra](https://github.com/George-Conlan/Veyra) is a programming language for robots and engineering. Units are checked as you type (`0.3 m + 25 cm` is fine, `0.3 m + 2 s` is an error), and the same files describe parts (`@cad`), mechanisms, simulations, electronics and firmware.
+**Describe a machine once.** [Veyra](https://github.com/George-Conlan/Veyra) is a programming language for robotics and engineering. In one source, checked for units as you type, you design a machine's parts and electronics, analyse them, simulate them, plan how they're made and program the boards that run them. Every stage shares the same objects, units, coordinate frames and tolerances. Change one dimension and Veyra shows what moves and which checks now fail, before anything is built.
 
-This extension has Veyra inside it, so there is nothing else to install.
+This extension has Veyra inside it, so there's nothing else to install.
 
-## Features
+## A whole machine in one hierarchy
+
+A Veyra file is a tree of modules. The root module is the machine. The modules inside it are its parts, mechanics, electronics, tests, manufacturing and firmware, each marked with what it is:
+
+```veyra
+module bracket {
+    export @cad module parts {                       // geometry: sketches, features, assemblies
+        import std.cad as cad;
+        import std.material as mat;
+        export const rod = mat.assign(cad.extrude(cad.rect(150 mm, 22 mm), 18 mm), mat.named("1018"));
+    }
+
+    export @test module checks {                     // engineering checks: pass, fail or unknown
+        import std.fea as fea;
+        export const squeeze = fea.static(part: parts.rod, supports: ["-x"],
+                                          loads: [fea.force(on: "+x", force: [-40 kN, 0 N, 0 N])], mesh: 4 mm);
+        export const strong_enough = fea.check(squeeze, min_safety: 2);
+    }
+}
+```
+
+The test reads the CAD part directly, so changing the rod's size re-runs the stress check. There are annotations for each kind of work: `@cad`, `@mechanics`, `@motion`, `@sim`, `@control`, `@electrical`, `@device`, `@test`, `@fabricate(process: cnc)` and more. A robot's system diagram is drawn from the same tree.
+
+## What you can design with it
+
+- **Robots:** arms (up to seven axes), legged robots, humanoids, drones, wheeled and tracked robots, grippers, parallel and cable robots, and FTC and FRC robots. Covers kinematics, inverse kinematics, dynamics and gaits, with MuJoCo simulation, URDF and SDF export, and ROS 2 packages.
+- **CAD:** parametric parts whose named features survive edits, plus assemblies, materials and mass properties. Exports STEP, STL and 3MF, native SolidWorks parts, and shop drawings with GD&T.
+- **Manufacturing:** CNC G-code with setup sheets, 3D printing through PrusaSlicer, and laser cutting.
+- **Analysis:** structural FEA (static, thermal, modal, fatigue), CFD, motors, engines, vehicles, aircraft and battery packs.
+- **Electronics:**
+  - Schematics built from KiCad's own parts, then checked by KiCad's electrical rules and netlist.
+  - Circuit boards designed in Veyra: trace widths sized by IPC-2221, KiCad's design rule check, and Gerber and drill files ready for a board maker.
+  - A robot's wiring schematic drawn from the robot itself, plus wiring and power budgets.
+  - Trace impedance, power delivery and enclosure temperatures.
+  - Chip design with the open-source tools (Yosys, Icarus Verilog, Verilator, OpenSTA).
+- **Firmware and control:** controllers that run at declared rates, device drivers, and firmware compiled to C++ for Arduino, Raspberry Pi Pico, ESP32 and other boards, with inverse kinematics on the board.
+
+## Checked as you type
+
+- **Units are part of the type.** `0.3 m + 25 cm` is fine; `0.3 m + 2 s` is an error. Torque is not energy, and degrees passed to `cos` are caught.
+- **Tolerances are values.** `220 mm ± 0.15 mm` carries through the maths and the CAD, and Veyra reports the worst-case stack.
+- **Checks have three outcomes.** `pass`, `fail` or `unknown`. An unconverged mesh is `unknown`, never a pass.
+
+## The extension
 
 - **Live checking:** errors appear as squiggles while you type. Hover over one to see its code and how to fix it.
-- **Hover, go to definition, completion and find references,** from the Veyra language server.
+- **Language server:** hover (with units and tolerances), go to definition, completion and find references.
 - **Syntax highlighting** for keywords, `@annotations`, units after numbers (`180 mm`, `9.81 [m/s^2]`), `±` and types.
-- **Commands:** **Veyra: Evaluate Current File** and **Veyra: Check Current File** print their results in the Veyra output panel.
-- **Debugging:** press F5 on a `.vey` file to evaluate it under Veyra's debugger.
-  - Set breakpoints on a constant's line (it stops before the constant is evaluated) or on a statement in a function.
-  - Step over, in and out.
-  - The stack shows the constants and calls being evaluated. Variables shows each frame's locals, records and lists.
+- **Commands:** **Veyra: Evaluate Current File** and **Veyra: Check Current File** print results in the Veyra output panel.
+- **Debugging:** press F5 on a `.vey` file to step through its evaluation, with breakpoints, the call stack and variables.
 
 ## Getting started
 
 Make a file named `hello.vey`:
 
-```
+```veyra
 module hello {
     export const reach = 0.3 m + 25 cm;
 }
@@ -27,13 +67,13 @@ module hello {
 
 Then run **Veyra: Evaluate Current File**. The output panel shows `reach = 0.55 m`.
 
-The [examples](https://github.com/George-Conlan/Veyra/tree/master/examples) and the [syntax guide](https://github.com/George-Conlan/Veyra/blob/master/docs/VEYRA_SYNTAX_GUIDE.md) cover the rest of the language.
+The [examples](https://github.com/George-Conlan/Veyra/tree/master/examples) include a hexapod, a quadruped on a Raspberry Pi Pico, a quadcopter, a V8 engine and an electric car, each in one file. The [syntax guide](https://github.com/George-Conlan/Veyra/blob/master/docs/VEYRA_SYNTAX_GUIDE.md) covers the language.
 
-## Settings
+## Settings and requirements
 
-The extension uses its own copy of Veyra. To use another one, put it on your PATH or set `veyra.path` to the program. To use Veyra from a terminal as well, install it with the one-line installer in the [README](https://github.com/George-Conlan/Veyra#install).
-
-CAD (`@cad`) needs Gmsh, which you fetch once with `veyra setup gmsh`. Building native programs needs a C++ compiler (g++ or clang; on Windows, MinGW-w64).
+- The extension uses its own copy of Veyra. To use another, put it on your PATH or set `veyra.path`. To use Veyra from a terminal too, use the one-line installer in the [README](https://github.com/George-Conlan/Veyra#install).
+- CAD needs Gmsh, fetched once with `veyra setup gmsh`.
+- Building native programs needs a C++ compiler: g++ or clang (on Windows, MinGW-w64).
 
 ## Feedback
 
@@ -45,5 +85,5 @@ From the Veyra repository:
 
 ```sh
 python editors/vscode/build_vsix.py
-code --install-extension editors/vscode/veyra-lang-0.5.0.vsix --force
+code --install-extension editors/vscode/veyra-lang-0.5.1.vsix --force
 ```

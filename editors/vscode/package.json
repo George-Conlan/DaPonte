@@ -1,7 +1,7 @@
 {
   "name": "veyra-lang",
   "displayName": "Veyra Language",
-  "description": "Veyra robotics language: highlighting, live checking, hover, go to definition, completion, references and impact via the Veyra language server",
+  "description": "A language for robotics and engineering: CAD, electronics, analysis, simulation, manufacturing and firmware in one unit-checked source. Live checking, hover, completion and debugging, with Veyra built in.",
   "icon": "icon.png",
   "galleryBanner": {
     "color": "#1F2A44",
@@ -14,13 +14,25 @@
   "keywords": [
     "veyra",
     "robotics",
+    "robot",
     "cad",
     "engineering",
+    "mechanical engineering",
+    "electronics",
+    "pcb",
+    "schematic",
+    "kicad",
     "units",
     "simulation",
+    "mujoco",
+    "fea",
+    "cnc",
+    "firmware",
+    "arduino",
+    "ros",
     "language server"
   ],
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "georgeconlan",
   "repository": {
     "type": "git",
