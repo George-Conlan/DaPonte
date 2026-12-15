@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
 FILES = ["package.json", "extension.js", "language-configuration.json", "syntaxes/veyra.tmLanguage.json",
-         "README.md", "icons/veyra-light.svg", "icons/veyra-dark.svg"]
+         "README.md", "icons/veyra-light.svg", "icons/veyra-dark.svg", "icon.png"]
 
 pkg = json.loads((HERE / "package.json").read_text(encoding="utf-8"))
 args = sys.argv[1:]
@@ -30,11 +30,22 @@ manifest = f"""<?xml version="1.0" encoding="utf-8"?>
     <Identity Language="en-US" Id="{pkg['name']}" Version="{pkg['version']}" Publisher="{pkg['publisher']}"{f' TargetPlatform="{target}"' if target else ''} />
     <DisplayName>{escape(pkg['displayName'])}</DisplayName>
     <Description xml:space="preserve">{escape(pkg['description'])}</Description>
+    <Tags>{escape(','.join(pkg.get('keywords', []) + ['vey']))}</Tags>
     <Categories>{escape(','.join(pkg['categories']))}</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{escape(pkg['engines']['vscode'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value="{escape(pkg['repository']['url'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.GitHub" Value="{escape(pkg['repository']['url'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.Learn" Value="{escape(pkg['homepage'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value="{escape(pkg['bugs']['url'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.Branding.Color" Value="{escape(pkg['galleryBanner']['color'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.Branding.Theme" Value="{escape(pkg['galleryBanner']['theme'])}" />
+      <Property Id="Microsoft.VisualStudio.Services.GitHubFlavoredMarkdown" Value="true" />
+      <Property Id="Microsoft.VisualStudio.Services.Content.Pricing" Value="Free" />
     </Properties>
+    <License>extension/LICENSE.txt</License>
+    <Icon>extension/{pkg['icon']}</Icon>
   </Metadata>
   <Installation>
     <InstallationTarget Id="Microsoft.VisualStudio.Code" />
@@ -42,6 +53,9 @@ manifest = f"""<?xml version="1.0" encoding="utf-8"?>
   <Dependencies />
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/{pkg['icon']}" Addressable="true" />
   </Assets>
 </PackageManifest>
 """
@@ -52,6 +66,7 @@ content_types = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".js" ContentType="application/javascript" />
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".svg" ContentType="image/svg+xml" />
+  <Default Extension=".png" ContentType="image/png" />
   <Default Extension=".py" ContentType="text/x-python" />
   <Default Extension=".txt" ContentType="text/plain" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />

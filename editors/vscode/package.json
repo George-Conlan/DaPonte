@@ -2,9 +2,30 @@
   "name": "veyra",
   "displayName": "Veyra",
   "description": "Veyra robotics language: highlighting, live checking, hover, go to definition, completion, references and impact via the Veyra language server",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#1F2A44",
+    "theme": "dark"
+  },
+  "homepage": "https://github.com/George-Conlan/Veyra",
+  "bugs": {
+    "url": "https://github.com/George-Conlan/Veyra/issues"
+  },
+  "keywords": [
+    "veyra",
+    "robotics",
+    "cad",
+    "engineering",
+    "units",
+    "simulation",
+    "language server"
+  ],
   "version": "0.5.0",
   "publisher": "georgeconlan",
-  "repository": {"type": "git", "url": "https://github.com/George-Conlan/Veyra"},
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/George-Conlan/Veyra"
+  },
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.80.0"
