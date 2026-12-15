@@ -1,6 +1,6 @@
 {
-  "name": "veyra",
-  "displayName": "Veyra",
+  "name": "veyra-lang",
+  "displayName": "Veyra Language",
   "description": "Veyra robotics language: highlighting, live checking, hover, go to definition, completion, references and impact via the Veyra language server",
   "icon": "icon.png",
   "galleryBanner": {

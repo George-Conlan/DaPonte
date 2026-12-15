@@ -117,7 +117,7 @@ Optional tools, found automatically and reported when missing:
 | C++ checks / Java (FTC) | g++, or a JDK |
 | Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO Core (platformio.org's installer); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
 
-The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Its package for each system has Veyra inside it, so it needs nothing else: install it from the Marketplace (search for Veyra), or download `veyra-<version>-<system>.vsix` from a release and run `code --install-extension` on it.
+The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Its package for each system has Veyra inside it, so it needs nothing else: install it from the Marketplace (search for "Veyra Language"), or download `veyra-lang-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
 
 ## The language in five minutes
 

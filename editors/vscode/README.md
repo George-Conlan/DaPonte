@@ -45,5 +45,5 @@ From the Veyra repository:
 
 ```sh
 python editors/vscode/build_vsix.py
-code --install-extension editors/vscode/veyra-0.5.0.vsix --force
+code --install-extension editors/vscode/veyra-lang-0.5.0.vsix --force
 ```
