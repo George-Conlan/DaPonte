@@ -370,8 +370,9 @@ module heat {
     // the Fanning friction factor times Re and the Nusselt number (the wall at one temperature round it, heat
     // flux even along the flow). To about Re 70 the flow is steady (48 and 96 cells a side agree to 0.5 %).
     // Above, it is unsteady: those figures are time averages of 21 snapshots over the second half of a
-    // time-accurate run, and single snapshots vary by up to 10 %. On a finer mesh at Re 223, f Re moves 0.1 %
-    // and Nu 3.5 %: take the unsteady Nusselt numbers as good to about 5 %.
+    // time-accurate run, and single snapshots vary by up to 10 %. On a finer mesh (64 cells a side), f Re moves
+    // 0.1 % and Nu 3.5 % at Re 223, and 1.2 % and 1.7 % at Re 495: take the unsteady Nusselt numbers as good to
+    // about 5 %.
     const flow_levels = [0.1, 0.2, 0.3, 0.4, 0.5];
     const flow_re = [[0.0, 6.903, 19.405, 44.009, 73.073, 152.61, 280.26, 498.79],
                      [0.0, 5.788, 16.813, 38.178, 63.130, 132.11, 252.24, 446.31],
