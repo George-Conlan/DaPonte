@@ -57,7 +57,7 @@ def build(source: Path, out: Path) -> str:
     return text.getvalue()
 
 
-@unittest.skipIf(missing("import std.cad"), missing("import std.cad"))
+@unittest.skipIf(missing("@cad"), missing("@cad"))
 class LatheTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

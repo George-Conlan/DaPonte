@@ -140,7 +140,7 @@ def evaluated(source: str) -> str:
         shutil.rmtree(d, ignore_errors=True)
 
 
-@unittest.skipIf(missing("import std.cad"), missing("import std.cad"))
+@unittest.skipIf(missing("@cad"), missing("@cad"))
 class RotaryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
