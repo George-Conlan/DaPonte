@@ -423,9 +423,11 @@ module eval {
         return Range(r: if too_long { R(r, v: val.Value.flag(b: true)) } else { r }, values: [val.number(val.int_q(first_i + j)) for j in 0..count]);
     }
 
-    /// The loop budget (spec 20.4) charged with n more iterations.
+    /// The loop budget (spec 20.4) charged with n more iterations: the program's own loops; a standard library
+    /// module's loops are bounded by what it is given, and are not charged.
     fn charged(cx: Cx, ev: Ev, n: Int, span: ast.Span, help: Text) -> R =
-        if ev.steps + n > limit_of(cx, "loop_steps", max_steps) { failure(ev, "EVAL_BUDGET_EXCEEDED", span, "loops ran more than " + val.grouped(limit_of(cx, "loop_steps", max_steps)) + " iterations" + mechanics.note_mark + "the result is incomplete, not wrong: evaluation stopped at the budget (spec 20.4)" + mechanics.help_mark + help) }
+        if span.start > cx.ck.entry_size && in_library(cx.ck, span, checker.whole_path(cx.ck.stdlib)) { done(ev, val.Value.empty) }
+        else if ev.steps + n > limit_of(cx, "loop_steps", max_steps) { failure(ev, "EVAL_BUDGET_EXCEEDED", span, "loops ran more than " + val.grouped(limit_of(cx, "loop_steps", max_steps)) + " iterations" + mechanics.note_mark + "the result is incomplete, not wrong: evaluation stopped at the budget (spec 20.4)" + mechanics.help_mark + help) }
         else { done(Ev(ev, steps: ev.steps + n), val.Value.empty) };
 
     fn too_long(rg: Range) -> Bool = match rg.r.v { val.Value.flag(b) => b && len(rg.values) == 0, _ => false };
@@ -2054,6 +2056,7 @@ module eval {
                   else if !failed(r.ev) && is_tree(r.v) { tree_files(q, r.v, stem) }
                   else if cls == "Job" { cnc_files(q, r.v, stem) }
                   else if cls == "PrintJob" { fab.print_files(q, r.v, stem, slicer, cx.cad, cx.mesh, cx.kicad.work) }
+                  else if cls == "PrintBuild" { fab.build_files(q, r.v, stem, cx.cad, cx.mesh, cx.kicad.work) }
                   else if cls == "LaserJob" { fab.laser_files(q, r.v, stem, cx.cad, cx.mesh, cx.kicad.work) }
                   else if cls == "Schematic" { schematic_files(cx, q, r.v, out) }
                   else if cls == "Ros2Package" { ros_files(q, r.v, out) }

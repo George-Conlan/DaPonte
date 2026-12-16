@@ -188,6 +188,9 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "centrifugal": (("rpm", "angvel", True), ("diameter", "length", True), ("blades", "count", True),
                     ("inlet_temp", "any", True), ("efficiency", "scalar", False), ("power_input", "scalar", False)),
     "stage_check": (("stage", "any", True),),
+    # an axial stage's flow angles at another radius, by free vortex (swirl times radius constant, the axial
+    # velocity the same): the hub and tip sections of a twisted blade
+    "angles": (("stage", "any", True), ("radius", "length", True)),
     "turbine_check": (("run", "any", True), ("turbine", "any", True)),
     "nozzle": (("throat_area", "quantity", True), ("exit_area", "quantity", True), ("supply", "pressure", True),
                ("supply_temp", "any", True), ("back", "pressure", True), ("gamma", "scalar", False)),
@@ -196,7 +199,43 @@ _SPEC_WORK = units.dim(L=2, T=-2)
 T.OPAQUE_MEMBERS["TurboStage"] = {"pressure_ratio": T.SCALAR, "temperature_rise": T.QType(units.dim(Th=1), units.TEMP_DIFF),
                                   "work": T.QType(_SPEC_WORK), "blade_speed": T.QType(units.dim(L=1, T=-1)),
                                   "de_haller": T.SCALAR, "diffusion_factor": T.SCALAR, "efficiency": T.SCALAR,
-                                  "report": T.TEXT}
+                                  "rotor_inlet": T.ANGLE, "rotor_outlet": T.ANGLE, "vane_inlet": T.ANGLE,
+                                  "vane_outlet": T.ANGLE, "report": T.TEXT}
+# an axial stage's flow angles at the mean radius, from the axis, positive the way the rotor turns: the rotor's
+# relative inlet and outlet angles and its vane's (the stator after a compressor rotor, the nozzle before a turbine
+# rotor; a repeating stage, so the vane takes the flow from the rotor's exit swirl back to its inlet swirl); for
+# cad.blade_section, whose metal angles differ from these by the incidence and the deviation
+_STAGE_ANGLES = ("rotor_inlet", "rotor_outlet", "vane_inlet", "vane_outlet")
+T.OPAQUE_MEMBERS["BladeAngles"] = {**{k: T.ANGLE for k in _STAGE_ANGLES}, "reaction": T.SCALAR}
+
+
+def _swirl_angles(c1: float, c2: float, u: float, ca: float) -> dict:
+    return {"rotor_inlet": math.atan2(c1 - u, ca), "rotor_outlet": math.atan2(c2 - u, ca),
+            "vane_inlet": math.atan2(c2, ca), "vane_outlet": math.atan2(c1, ca)}
+
+
+class AnglesVal:
+    """jet.angles(stage, radius:): an axial stage's flow angles at a radius, by free vortex."""
+
+    def __init__(self, radius: float, angles: dict, reaction: float):
+        self.radius, self.angles, self.reaction = radius, angles, reaction
+
+    def veyra_member(self, name: str):
+        from .evaluator import Q
+
+        if name == "reaction":
+            return Q(self.reaction, units.DIMLESS)
+        return Q(self.angles[name], units.DIMLESS, units.ANGLE, units.parse("deg"))
+
+    def veyra_fmt(self) -> str:
+        d = {k: v * (180.0 / math.pi) for k, v in self.angles.items()}
+        return (f"BladeAngles(at {self.radius * 1000:.4g} mm: rotor {d['rotor_inlet']:.4g} -> {d['rotor_outlet']:.4g} "
+                f"deg, vane {d['vane_inlet']:.4g} -> {d['vane_outlet']:.4g} deg, reaction {self.reaction:.3g}"
+                + ("; the reaction is negative here: raise the stage's reaction" if self.reaction < 0 else "")
+                + "; free vortex)")
+
+    def veyra_key(self):
+        return ("angles", self.radius, self.reaction, tuple(self.angles[k] for k in _STAGE_ANGLES))
 
 
 class StageVal:
@@ -231,6 +270,12 @@ class StageVal:
             return Q(st.diffusion_factor() if hasattr(st, "diffusion_factor") else math.nan, units.DIMLESS)
         if name == "efficiency":
             return Q(self.overall_efficiency(), units.DIMLESS)
+        if name in _STAGE_ANGLES:
+            deg = units.parse("deg")
+            if not hasattr(st, "swirls"):
+                return Q(math.nan, units.DIMLESS, units.ANGLE, deg)
+            c1, c2 = st.swirls()
+            return Q(_swirl_angles(c1, c2, st.u, st.ca)[name], units.DIMLESS, units.ANGLE, deg)
         if name == "report":
             return st.report()
         raise AttributeError(name)
@@ -309,6 +354,11 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
             ck.diags.error("TYPE_MISMATCH", 'kind is "compressor" or "turbine"', bound["kind"][0].span)
             return T.ERROR
         return T.OpaqueType("TurboStage") if _want_temp(ck, bound, "inlet_temp") else T.ERROR
+    if fn == "angles":
+        if not _is(bound["stage"][1], "TurboStage"):
+            ck.diags.error("TYPE_MISMATCH", "'stage' is from jet.axial(...)", bound["stage"][0].span)
+            return T.ERROR
+        return T.OpaqueType("BladeAngles")
     if fn == "stage_check":
         if not _is(bound["stage"][1], "TurboStage"):
             ck.diags.error("TYPE_MISMATCH", "'stage' is from jet.axial(...) or jet.centrifugal(...)", bound["stage"][0].span)
@@ -374,6 +424,15 @@ def call(ev, fn: str, e, env, owner):
                                           a["exit_area"].n, g))
         except ValueError as err:
             raise _fail("JET_INVALID", str(err), e.span) from None
+    if fn == "angles":
+        st, r = a["stage"].stage, a["radius"].n
+        if not hasattr(st, "swirls"):
+            raise _fail("JET_INVALID", "blade angles at a radius are for an axial stage (jet.axial)", e.span)
+        if r <= 0:
+            raise _fail("JET_INVALID", "the radius must be positive", e.span)
+        c1, c2 = st.swirls()
+        k = st.radius / r
+        return AnglesVal(r, _swirl_angles(c1 * k, c2 * k, st.u / k, st.ca), 1.0 - (c1 * k + c2 * k) / (2.0 * (st.u / k)))
     if fn in ("axial", "centrifugal", "stage_check", "turbine_check"):
         return _turbo_call(fn, a, e)
     if fn == "turbojet":

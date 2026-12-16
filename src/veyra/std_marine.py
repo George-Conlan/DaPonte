@@ -30,11 +30,9 @@ AXES = ("surge (x)", "sway (y)", "heave (z)", "roll", "pitch", "yaw")
 
 def hull_volume(part) -> tuple[float, tuple]:
     """(volume m^3, centroid m) of the hull solid."""
-    from OCP.BRepGProp import BRepGProp
-    from OCP.GProp import GProp_GProps
+    from .std_cad import volume_props
 
-    g = GProp_GProps()
-    BRepGProp.VolumeProperties_s(part.shape.val().wrapped, g)
+    g = volume_props(part.shape.val())
     c = g.CentreOfMass()
     return g.Mass() * 1e-9, (c.X() / 1000, c.Y() / 1000, c.Z() / 1000)
 

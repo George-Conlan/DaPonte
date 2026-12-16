@@ -547,6 +547,13 @@ class Parser:
 
     def type_expr(self) -> TypeExpr:
         start = self.tok.span
+        if self.at_p("["):  # a quantity type written as its unit: [W/m^2/K]
+            self.advance()
+            u = self.composite_unit()
+            self.expect_p("]")
+            span = self.span_from(start)
+            # the unit kept as the type's argument, a quantity of 1 (as the compiler written in Veyra keeps it)
+            return TypeExpr(span, "[" + u.text + "]", [QuantityLit(span, 1.0, u)], {})
         name = self.qualified_name()
         args: list[TypeExpr | Expr] = []
         named: dict[str, str] = {}

@@ -1303,6 +1303,18 @@ EXAMPLES.update({
               "export const t = cont.tip(one, bends: [[200 deg, 0 deg]]);"),
         _mech("continuum as cont", _SEGMENT + "export const one = cont.robot(segments: [seg]);\n"
               "export const t = cont.tip(one, bends: [[60 deg, 0 deg]]);")),
+    "COMBUSTOR_INVALID": (
+        "lose from 2 to 10 % of the inlet pressure across the combustor: less cannot mix the gas",
+        _mech("combustor as comb", 'export const c = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, '
+              'outlet: 1100 K, loss: 0.01);'),
+        _mech("combustor as comb", 'export const c = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, '
+              'outlet: 1100 K, loss: 0.05);')),
+    "HEAT_INVALID": (
+        "make the core's walls at least 0.15 mm thick: thinner ones do not print gas tight",
+        _mech("heat", 'export const core = heat.checkerboard(length: 100 mm, width: 60 mm, height: 60 mm, '
+              'channel: 1.5 mm, wall: 0.1 mm);'),
+        _mech("heat", 'export const core = heat.checkerboard(length: 100 mm, width: 60 mm, height: 60 mm, '
+              'channel: 1.5 mm, wall: 0.3 mm);')),
     "HUMANOID_INVALID": (
         "give one angle for each of the humanoid's 20 joints",
         _mech("humanoid as hum", "export const body = hum.humanoid(base: pelvis, height: 1.6 m, mass: 55 kg);\n"

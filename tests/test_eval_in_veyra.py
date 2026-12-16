@@ -161,6 +161,28 @@ def agree(native_out: str, python_out: str) -> str:
     return "\n".join(lines)
 
 
+# examples that mesh spline faces for FEA: each compiler hands Gmsh a STEP file written by its own Open CASCADE
+# (CadQuery's 7.9, Gmsh's 7.8), whose B-spline faces agree to the last bit or two but mesh a little differently
+# (the turbojet's lofted, filleted blade: 15098 against 15044 elements), so the results agree to a fraction of a
+# percent, well inside the studies' own convergence tolerance, rather than to rounding noise
+KERNEL_MESHED = {"turbojet.vey": 0.005}
+
+
+def agree_meshed(native_out: str, python_out: str, rel: float) -> str:
+    """agree(), but each number within rel of its counterpart (relative to the larger of the two)."""
+    a, b = agree(native_out, python_out).split("\n"), python_out.split("\n")
+    if len(a) != len(b):
+        return native_out
+    lines = []
+    for x, y in zip(a, b):
+        if x == y or NUMBER.sub("#", x) != NUMBER.sub("#", y):
+            lines.append(x)
+            continue
+        nx, ny = [float(m) for m in NUMBER.findall(x)], [float(m) for m in NUMBER.findall(y)]
+        lines.append(y if all(abs(u - v) <= rel * max(abs(u), abs(v)) for u, v in zip(nx, ny)) else x)
+    return "\n".join(lines)
+
+
 def python_eval(path: Path) -> tuple:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -393,7 +415,7 @@ class EvaluatorInVeyra(unittest.TestCase):
 
     def test_veyra_build_writes_robots_jobs_and_lists_in_veyra(self):
         """`veyra build` has the evaluator written in Veyra write a robot's MuJoCo model, URDF and SDF, a kinematic
-        tree's MuJoCo model and SDF, a CNC job's G-code and setup sheet, a bill of materials, a ROS 2 package and the
+        tree's MuJoCo model and SDF, a CNC job's G-code and setup sheet (milled, and turned by std.lathe), a bill of materials, a ROS 2 package and the
         Java of FTC and FRC robots (item 178i): it says the same as Python and writes the same bytes."""
         import os
         from unittest import mock
@@ -412,6 +434,7 @@ class EvaluatorInVeyra(unittest.TestCase):
                   ["build", str(listed)],
                   ["build", str(ROOT / "examples" / "spider.vey")],
                   ["build", str(ROOT / "examples" / "spider_film" / "src" / "spider.vey")],  # a walk's recording (kin.walk)
+                  ["build", str(ROOT / "examples" / "lathe_spindle.vey")],  # std.lathe, written in Veyra: the same G-code
                   ["build", str(ROOT / "examples" / "ftc_robot.vey")],
                   ["build", str(ROOT / "examples" / "frc_robot.vey")],
                   ["build", str(ROOT / "examples" / "can_arm.vey")],
@@ -425,6 +448,8 @@ class EvaluatorInVeyra(unittest.TestCase):
                   ["build", str(STD_SOURCES / "board.vey")],
                   ["build", str(STD_SOURCES / "board_from_schematic.vey")],
                   ["build", str(STD_SOURCES / "print3d.vey")],
+                  ["build", str(STD_SOURCES / "lpbf.vey")],  # std.lpbf, written in Veyra: the same build sheet
+                  ["build", str(STD_SOURCES / "mill3d.vey")],  # std.mill3d: a block and a rotary bar, the same G-code
                   ["build", str(STD_SOURCES / "drawing.vey")],
                   ["build", str(STD_SOURCES / "blueprint.vey")],
                   ["build", str(STD_SOURCES / "blueprint_tapped.vey")],
@@ -571,7 +596,8 @@ class EvaluatorInVeyra(unittest.TestCase):
                 if got.code == 3:
                     continue
                 code, out, err = python_eval(f)
-                self.assertEqual((got.code, agree(got.out, out)), (code, out), got.errors or err)
+                same = agree_meshed(got.out, out, KERNEL_MESHED[f.name]) if f.name in KERNEL_MESHED else agree(got.out, out)
+                self.assertEqual((got.code, same), (code, out), got.errors or err)
 
     def test_every_source_of_the_test_suite(self):
         sources = gzip.decompress(CORPUS.read_bytes()).decode("utf-8").split(SEP)

@@ -41,6 +41,7 @@ module veyra {
     import self.pcbsnap as pcbsnap;
     import self.cad as cad;
     import self.java as java;
+    import self.js as js;
     import self.devcheck as devcheck;
     import self.view as view;
     import self.fea as fea;
@@ -187,6 +188,38 @@ module veyra {
         return if len(l.refused) > 0 || w.defer { 3 } else if !wrote { report(["cannot write " + target]) } else { 0 };
     }
 
+    /// `veyra compile --target js`: the source's JavaScript module, by the JavaScript back end written in Veyra, as
+    /// OUT_FOLDER/<stem>.js (SHOWN the path as the places it gives name it); what was lowered is written out. A
+    /// constant only the host can work out leaves the source to the Python back end (exit 3).
+    fn js_code(path: Text, out: Text, stdlib: Text, shown: Text, args: Array<Text>) -> Int {
+        const source = match io.read_text(path) { ok(t) => lexer.universal_newlines(t), err(why) => "" };
+        const file = checker.whole_path(path);
+        const folder = checker.folder_of(path);
+        const problems = problems(source, backends_here(), folder, stdlib, file);
+        const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
+        const pieces = split(join(split(path, "\\"), "/"), "/");
+        const base = pieces[len(pieces) - 1];
+        const stem = if ends_with(base, ".vey") { slice(base, 0, len(base) - 4) } else { base };
+        return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
+            none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
+            some(p) => js_written(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), ""), shown, out, stem),
+        } };
+    }
+
+    fn js_written(l: device.Low, path: Text, out: Text, stem: Text) -> Int {
+        const w = js.generated(l, stem + ".vey", path);
+        const target = joined(out, stem + ".js");
+        var wrote = false;
+        if len(l.refused) == 0 && !w.defer {
+            wrote = match io.write_text(target + ".tmp", w.text) { ok(_) => match io.rename(target + ".tmp", target) { ok(_) => true, err(_) => false }, err(_) => false };
+        }
+        if wrote {
+            io.print("wrote " + target);
+            io.print(js.summary(l));
+        }
+        return if len(l.refused) > 0 || w.defer { 3 } else if !wrote { report(["cannot write " + target]) } else { 0 };
+    }
+
     const nothing_skipped: Array<Text> = [];
 
     /// A source lowered for devices (SCOPE "" for the whole source, else a firmware target's module), each constant
@@ -327,6 +360,7 @@ module veyra {
     export fn main(args: Array<Text>) -> Int =
         if len(args) >= 6 && args[0] == "--device" { device_code(args[1], args[2], args[3], args[4], args[5], args) }
         else if len(args) >= 6 && args[0] == "--java" { java_code(args[1], args[2], args[3], args[4], args[5], args) }
+        else if len(args) >= 5 && args[0] == "--js" { js_code(args[1], args[2], args[3], args[4], args) }
         else if len(args) >= 6 && args[0] == "--device-check" { device_checked(args) }
         else if len(args) >= 8 && args[0] == "--java-check" { java_checked(args) }
         else if len(args) >= 6 && args[0] == "--build" { built_artifact(args) }
@@ -669,7 +703,7 @@ module veyra {
             else if kind == "Board" { "pcb" }
             else if kind == "Bom" { "bom" }
             else if kind == "Plot" || kind == "Topology" { "visualization" }
-            else if kind == "Job" || kind == "PrintJob" || kind == "LaserJob" { "manufacturing" }
+            else if kind == "Job" || kind == "PrintJob" || kind == "PrintBuild" || kind == "LaserJob" { "manufacturing" }
             else { "" },
         _ => "",
     };
@@ -3691,7 +3725,7 @@ module veyra {
         const cls = match v { val.Value.thing(cls) => cls, _ => "" };
         return if kind == "cad" { any([cls == k for k in ["Part", "Assembly", "CollisionView", "MeasuredView"]]) }
             else if kind == "simulation" { match v { val.Value.robot(r) => true, val.Value.tree(t) => true, _ => cls == "SimRun" || cls == "TeleopRun" } }
-            else if kind == "manufacturing" { any([cls == k for k in ["Job", "PrintJob", "LaserJob"]]) }
+            else if kind == "manufacturing" { any([cls == k for k in ["Job", "PrintJob", "PrintBuild", "LaserJob"]]) }
             else { true };
     }
 
@@ -3700,7 +3734,7 @@ module veyra {
         val.Value.number(q) => "Q", val.Value.flag(b) => "bool", val.Value.words(t) => "str", val.Value.seq(items) => "list",
         val.Value.rec(q) => "Record", val.Value.variant(q) => "Enum", val.Value.opt(present) => "Opt", val.Value.res(ok) => "Res",
         val.Value.robot(r) => "Robot", val.Value.tree(t) => "Tree",
-        val.Value.thing(cls) => if any([cls == k for k in ["Part", "Assembly", "Job", "PrintJob", "LaserJob", "SimRun"]]) { cls } else { "" },
+        val.Value.thing(cls) => if any([cls == k for k in ["Part", "Assembly", "Job", "PrintJob", "PrintBuild", "LaserJob", "SimRun"]]) { cls } else { "" },
         _ => "",
     };
 

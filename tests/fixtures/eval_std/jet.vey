@@ -45,5 +45,13 @@ export @test module checks {
     export const mf = inside.mass_flow;
     export const sa = inside.shock_area;
     export const sa0 = over.shock_area;
+    // blade angles at the mean radius and, by free vortex, at others (roadmap item 182)
+    export const comp_angles = [comp.rotor_inlet, comp.rotor_outlet, comp.vane_inlet, comp.vane_outlet];
+    export const turb_angles = [turb.rotor_inlet, turb.rotor_outlet, turb.vane_inlet, turb.vane_outlet];
+    export const turb_hub = jet.angles(turb, radius: 50 mm);
+    export const turb_tip = jet.angles(turb, radius: 90 mm);
+    export const hub_beta = turb_hub.rotor_outlet;
+    export const hub_reaction = turb_hub.reaction;
+    export const comp_hub = jet.angles(comp, radius: 40 mm);
 }
 }

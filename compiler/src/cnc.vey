@@ -1123,6 +1123,20 @@ module cnc {
     /// A job's setup sheet under its name.
     export fn setup_sheet(job: val.Value, name: Text) -> Text = "# Setup sheet: " + name + "\n" + t_of(job, "@sheet");
 
+    /// cnc.program: G-code and a setup sheet worked out in Veyra (std.lathe, or your own), written by `veyra build` as
+    /// a job's are (std_cnc.Program).
+    fn made_program(a: Map<Text, val.Value>) -> mech.Out {
+        const body = val.text_value(mech.arg(a, "gcode"));
+        const count = val.q_of(mech.arg(a, "steps"));
+        const minutes = val.q_of(mech.arg(a, "minutes")).n / 60.0;
+        const lines = len([c for c in split(body, "\n")]) - 1 + 2;
+        return if count.n != floor(count.n) || count.n < 0.0 { bad("a program's steps are a whole number, not " + val.g_text(count.n)) }
+            else if minutes < 0.0 { bad("a program's run time cannot be negative") }
+            else { mech.gave(val.Value.thing(cls: "Job", shown: "CNC program: " + text(floor(count.n)) + " steps, about " + text(nav.ceil_int(minutes)) + " min, " + text(lines) + " lines of G-code",
+                                             names: ["@minutes", "@steps", "@program", "@sheet"],
+                                             fields: [num(minutes), int_v(floor(count.n)), words(body), words(val.text_value(mech.arg(a, "sheet")))])) };
+    }
+
     export fn call(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
         if op == "machine" { mech.gave(made_machine(a)) }
         else if op == "stock" { made_stock(a) }
@@ -1130,6 +1144,7 @@ module cnc {
         else if op == "end_mill" || op == "drill_bit" { made_tool(op, a) }
         else if op == "flip" { made_flip(a) }
         else if op == "job" { job(a, worker) }
+        else if op == "program" { made_program(a) }
         else if op == "estimated_time" {
             mech.gave(val.number(val.Q(val.scalar(hid(mech.arg(a, "job"), "@minutes") * 60.0), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("min")))) }
         else if any([op == x for x in ["holes", "drill", "helical_bore", "pocket", "profile", "face"]]) { made_step(op, a) }

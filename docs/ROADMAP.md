@@ -22,9 +22,21 @@ Python stage 0.
 - Veyra on its own: `veyra` is one program written in Veyra, with its standard library, runtime and workers
   beside it, and no Python needed to run it; releases for Windows, Linux and macOS, installers, and a VS Code
   extension with Veyra inside, released as v0.5.0 (2026-12-14); the extension is on the VS Code Marketplace as Veyra Language (georgeconlan.veyra-lang). On Linux the CAD worker links the system's Open CASCADE, shipped beside it.
+- Engines start to finish (2026-12-15): blade shapes from a stage's flow angles (airfoils, blade sections, lofts,
+  root fillets); `std.lathe` (facing, drilling, boring, roughing, finishing, grooving, threading, parting off);
+  `std.mill3d` (3D roughing, scallop-height finishing, waterline walls, checked by replaying the G-code);
+  `std.heat` (recuperators, recuperated cycles, flames at chemical equilibrium); `std.lpbf` (metal powder-bed
+  builds: orientation, supports, thin walls, trapped powder); `std.combustor` (sizing, air split, hole layout,
+  pattern factor); a 36 kW recuperated microturbine in one file (examples/microturbine.vey).
+- Tilted (3+2) and 4-axis rotary milling: indexed faces and a finish wrapped round a bar, checked by replaying the
+  G-code (no gouge past the tolerance, the holder kept clear).
+- JavaScript target (`veyra compile --target js`): functions, constants and controllers as one ES module for a web
+  page or a simulator, written the same by both compilers; Ints stay exact (BigInt); faults are recorded, never
+  thrown. The arm on veyra.georgeconlan.com runs `examples/cursor_arm.vey` this way.
 
 ## Next
 
+- Simultaneous 5-axis milling (impellers and blades), then lattice and gyroid walls for printed heat exchangers.
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 

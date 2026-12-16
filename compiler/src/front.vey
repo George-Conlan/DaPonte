@@ -19,7 +19,7 @@ module front {
     import self.setup as setup_lib;
 
     /// Veyra's version, as `veyra --version` says it (src/veyra/__init__.py has the same).
-    export const version = "0.5.2";
+    export const version = "0.6.0";
     export const spec_revision = "0.5";
 
     // ---------------------------------------------------------------- where things are

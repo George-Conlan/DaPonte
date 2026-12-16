@@ -48,6 +48,15 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "round_corners": (("sketch", "sketch", True), ("radius", "length", True)),
     "on": (("sketch", "sketch", True), ("plane", "plane_name", True), ("at", "length", False)),
     "on_face": (("sketch", "sketch", True), ("part", "part", True), ("face", "face_name", True)),
+    # wing and blade sections: a NACA 4-digit airfoil (its leading edge at (x, y), chord along +x, turned
+    # anticlockwise by angle about the leading edge), and a turbomachine blade section from its inlet and outlet
+    # angles (measured from +x, the flow's direction; a circular-arc camber line with NACA thickness, its centroid at
+    # (x, y), so sections stacked at one point make a blade the spin does not bend; edge thickens the trailing edge to that, the thickness growing along the chord)
+    "airfoil": (("naca", "text", True), ("chord", "length", True), ("x", "length", False), ("y", "length", False),
+                ("angle", "angle", False)),
+    "blade_section": (("chord", "length", True), ("inlet", "angle", True), ("outlet", "angle", True),
+                      ("thickness", "scalar", True), ("edge", "length", False), ("x", "length", False),
+                      ("y", "length", False)),
     # solids
     "extrude_to": (("sketch", "sketch", True), ("part", "part", True)),
     "loft": (("sketches", "sketches", True), ("ruled", "bool", False)),
@@ -65,7 +74,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                   ("bore", "length", False)),
 }
 SEGMENTS = ("line", "arc", "tangent", "spline")
-SKETCH_OPS = ("outline", "rounded_rect", "offset", "on", "on_face", "round_corners")
+SKETCH_OPS = ("outline", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section")
 PLANES = ("xy", "xz", "yz")
 FACES = ("+x", "-x", "+y", "-y", "+z", "-z", "none")
 EDGE_SETS = ("top", "bottom", "vertical", "all", "|x", "|y", "|z", "+x", "-x", "+y", "-y", "+z", "-z", "circular",
@@ -185,8 +194,127 @@ def tube_path(pts: list, r, cad_error):
     return edges, length
 
 
+FOIL_STEPS = 40  # points along each side of an airfoil or blade section, cosine-spaced (closer at the edges)
+
+
+def _half_thickness(t: float, x: float) -> float:
+    """NACA 4-digit half-thickness per chord at x (the original equation, with its thin open trailing edge)."""
+    return 5.0 * t * (0.2969 * math.sqrt(x) - 0.1260 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1015 * x * x * x * x)
+
+
+def _naca_camber(m: float, p: float, x: float) -> tuple:
+    if m == 0.0:
+        return 0.0, 0.0
+    if x < p:
+        return m / (p * p) * (2.0 * p * x - x * x), 2.0 * m / (p * p) * (p - x)
+    return m / ((1.0 - p) * (1.0 - p)) * (1.0 - 2.0 * p + 2.0 * p * x - x * x), 2.0 * m / ((1.0 - p) * (1.0 - p)) * (p - x)
+
+
+def _arc_camber(h: float, x: float) -> tuple:
+    """A circular-arc camber line turning 2h from leading to trailing edge (per chord): its height and slope."""
+    if abs(h) < 1e-12:
+        return 0.0, 0.0
+    r = 1.0 / (2.0 * abs(math.sin(h)))
+    s = 1.0 if h > 0 else -1.0
+    root = math.sqrt(r * r - (x - 0.5) * (x - 0.5))
+    return s * (root - math.sqrt(r * r - 0.25)), -s * (x - 0.5) / root
+
+
+def foil_unit(t: float, camber, edge: float = 0.0) -> list:
+    """The outline round a camber line (per chord): from the trailing edge along the upper side to the leading
+    edge and back along the lower side, the thickness laid square to the camber line."""
+    n = FOIL_STEPS
+    xs = [(1.0 - math.cos(math.pi * float(i) / float(n))) / 2.0 for i in range(n + 1)]
+    up, low = [], []
+    for x in xs:
+        yc, d = camber(x)
+        yt = _half_thickness(t, x) + x * edge / 2.0
+        k = math.sqrt(1.0 + d * d)
+        si, co = d / k, 1.0 / k
+        up.append((x - yt * si, yc + yt * co))
+        low.append((x + yt * si, yc - yt * co))
+    return list(reversed(up)) + low[1:]
+
+
+def _foil_sketch(kind, pts, sketch_val):
+    start, through, to = pts[0], pts[1:-1], pts[-1]
+
+    def draw(wp, start=start, through=through, to=to):
+        w = wp.moveTo(*start).spline(list(through) + [to], includeCurrent=True)
+        if math.dist(to, start) > 1e-9:
+            w = w.lineTo(*start)
+        return w.close()
+
+    return _sketch_of(kind, draw, pts, sketch_val)
+
+
+def airfoil_points(code: str, chord: float, x0: float, y0: float, angle: float, cad_error) -> list:
+    if len(code) != 4 or not code.isdigit():
+        raise cad_error("CAD_INVALID", f"a NACA airfoil here has four digits, such as \"2412\" or \"0012\"; found \"{code}\"")
+    m, p, t = int(code[0]) / 100.0, int(code[1]) / 10.0, int(code[2:]) / 100.0
+    if t <= 0.0:
+        raise cad_error("CAD_INVALID", f"NACA \"{code}\" has no thickness: its last two digits are the thickness in "
+                        "percent of the chord")
+    if m > 0.0 and p == 0.0:
+        raise cad_error("CAD_INVALID", f"NACA \"{code}\" is cambered but puts the camber's peak at the leading edge",
+                        help="the second digit is where the camber peaks, in tenths of the chord: 1 to 9 when the "
+                             "first digit is not 0")
+    if chord <= 0.0:
+        raise cad_error("CAD_INVALID", "an airfoil's chord must be positive")
+    c, s = math.cos(angle), math.sin(angle)
+    return [(x0 + chord * (u * c - v * s), y0 + chord * (u * s + v * c))
+            for u, v in foil_unit(t, lambda x: _naca_camber(m, p, x))]
+
+
+def blade_points(chord: float, inlet: float, outlet: float, t: float, x0: float, y0: float, cad_error,
+                 edge: float = 0.0) -> list:
+    if chord <= 0.0:
+        raise cad_error("CAD_INVALID", "a blade section's chord must be positive")
+    if not (0.0 < t <= 0.4):
+        raise cad_error("CAD_INVALID", f"a blade section's thickness is its greatest thickness per chord, more than 0 "
+                        f"and at most 0.4; found {t:g}")
+    lim = math.radians(89.0) + 1e-12
+    if abs(inlet) > lim or abs(outlet) > lim:
+        raise cad_error("CAD_INVALID", "a blade section's inlet and outlet angles are measured from +x (the flow's "
+                        "direction) and must be within 89 deg of it")
+    if edge < 0.0 or edge > t * chord:
+        raise cad_error("CAD_INVALID", f"a blade section's trailing edge ({edge:g} mm) must be from 0 to its greatest "
+                        f"thickness ({t * chord:g} mm)")
+    h = (inlet - outlet) / 2.0
+    stagger = (inlet + outlet) / 2.0
+    c, s = math.cos(stagger), math.sin(stagger)
+    pts = [(chord * ((u - 0.5) * c - v * s), chord * ((u - 0.5) * s + v * c))
+           for u, v in foil_unit(t, lambda x: _arc_camber(h, x), edge / chord)]
+    cx, cy = polygon_centroid(pts)
+    return [(x0 + (px - cx), y0 + (py - cy)) for px, py in pts]
+
+
+def polygon_centroid(pts: list) -> tuple:
+    """The centroid of the polygon through the points (summed in order, as the CAD worker's evaluator sums)."""
+    a = sx = sy = 0.0
+    for i in range(len(pts)):
+        (x1, y1), (x2, y2) = pts[i], pts[(i + 1) % len(pts)]
+        cross = x1 * y2 - x2 * y1
+        a = a + cross
+        sx = sx + (x1 + x2) * cross
+        sy = sy + (y1 + y2) * cross
+    return sx / (3.0 * a), sy / (3.0 * a)
+
+
 def run(op: str, a: dict, sketch_val, part_val, cad_error):
     import cadquery as cq
+
+    if op == "airfoil":
+        pts = airfoil_points(a["naca"], _mm(a["chord"]), _mm(a["x"]) if a.get("x") is not None else 0.0,
+                             _mm(a["y"]) if a.get("y") is not None else 0.0,
+                             a["angle"].n if a.get("angle") is not None else 0.0, cad_error)
+        return _foil_sketch("airfoil", pts, sketch_val)
+    if op == "blade_section":
+        pts = blade_points(_mm(a["chord"]), a["inlet"].n, a["outlet"].n, float(a["thickness"].n),
+                           _mm(a["x"]) if a.get("x") is not None else 0.0,
+                           _mm(a["y"]) if a.get("y") is not None else 0.0, cad_error,
+                           _mm(a["edge"]) if a.get("edge") is not None else 0.0)
+        return _foil_sketch("blade_section", pts, sketch_val)
 
     if op in SEGMENTS:
         thr = ()

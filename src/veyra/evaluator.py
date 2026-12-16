@@ -433,6 +433,7 @@ class Evaluator:
         self._in_progress: list[Symbol] = []
         self.failed: dict[Symbol, Diagnostic | None] = {}
         self._loop_steps = 0
+        self._library_sources: dict[int, bool] = {}
         self._depth = 0
         self._calls: list = []  # the spans of the calls being evaluated, outermost first
         # Monte Carlo (spec 6.8): when set, each tolerance source evaluates to nominal + sampler(label, minus, plus)
@@ -588,7 +589,8 @@ class Evaluator:
                     raise _fail("LOOP_BOUND_INVALID", f"range bounds must be whole numbers, got {b.n:g}",  # type: ignore[union-attr]
                                 x.span)
             values = [Q(i, units.DIMLESS) for i in range(int(lo.n), int(hi.n))]  # type: ignore[union-attr]
-        self._loop_steps += len(values)
+        if not self._in_library(e.span):
+            self._loop_steps += len(values)
         limit = self.ck.limits.get("loop_steps", MAX_LOOP_STEPS)
         if self._loop_steps > limit:
             raise _fail("EVAL_BUDGET_EXCEEDED", f"loops ran more than {limit:,} iterations", e.span,
@@ -1191,6 +1193,19 @@ class Evaluator:
             return RecordVal(ret.decl, {name: value(ft, v) for (name, ft), v in zip(ret.fields, r)})
         return value(ret, r[0])
 
+    def _in_library(self, span) -> bool:
+        """Whether code is a standard library module's: its loops are bounded by what it is given, and the loop
+        budget (spec 20.4) counts only the program's own."""
+        got = self._library_sources.get(id(span.source))
+        if got is None:
+            from pathlib import Path
+
+            from .loader import STDLIB
+
+            got = str(Path(span.source.name).resolve()).startswith(str(STDLIB.resolve()))
+            self._library_sources[id(span.source)] = got
+        return got
+
     def _user_call_site(self):
         """The outermost call made from outside the Veyra standard library: where a library's require failed."""
         from pathlib import Path
@@ -1351,7 +1366,8 @@ class Evaluator:
                             raise _fail("LOOP_BOUND_INVALID", f"loop bounds must be whole numbers, got {b.n:g}",  # type: ignore[union-attr]
                                         x.span)  # type: ignore[union-attr]
                     values = [Q(i, units.DIMLESS) for i in range(int(lo.n), int(hi.n))]  # type: ignore[union-attr]
-                self._loop_steps += len(values)
+                if not self._in_library(st.span):
+                    self._loop_steps += len(values)
                 limit = self.ck.limits.get("loop_steps", MAX_LOOP_STEPS)
                 if self._loop_steps > limit:
                     raise _fail("EVAL_BUDGET_EXCEEDED", f"loops ran more than {limit:,} iterations", st.span,
@@ -1587,6 +1603,8 @@ def fmt_value(v: Value) -> str:
     from . import std_print3d as _p3
     if isinstance(v, _p3.PrintJobVal):
         return f"PrintJob({v.report})"
+    if isinstance(v, _p3.PrintBuildVal):
+        return f"PrintBuild({v.report})"
     if isinstance(v, _p3.PrinterVal):
         return f"Printer({v.name}: {' × '.join(f'{x:g}' for x in v.bed)} mm, {v.nozzle:g} mm nozzle)"
     if isinstance(v, _p3.SettingsVal):
@@ -1670,6 +1688,8 @@ def fmt_value(v: Value) -> str:
     if isinstance(v, _cnc.Job):
         return (f"CNC job: {len(v.steps)} steps, about {math.ceil(v.minutes)} min, "
                 f"{v.gcode.count(chr(10))} lines of G-code")
+    if isinstance(v, _cnc.Program):
+        return v.shown()
     if isinstance(v, _cnc.Tool):
         return f"Tool({v.label()})"
     if isinstance(v, _cnc.Step):
@@ -1862,7 +1882,10 @@ def value_key(v) -> object:
     if isinstance(v, Xform):
         return ("xform", v.src.qualified, v.dst.qualified, value_key(v.r), value_key(v.t))
     if isinstance(v, PartVal):
-        return ("part", v.volume_m3(), v.bbox_mm(), tuple((n, value_key(f)) for n, f in v.features.items()))
+        # volume and size to 12 significant digits: the last bits differ between Open CASCADE versions and
+        # processors on spline faces, and a part's revision must not change with them
+        return ("part", format(v.volume_m3(), ".12g"), tuple(format(round(s, 6), ".12g") for s in v.bbox_mm()),
+                tuple((n, value_key(f)) for n, f in v.features.items()))
     from .std_cad import ViewVal
     if isinstance(v, ViewVal):
         return ("view", v.view, v.rev)
@@ -1921,6 +1944,9 @@ def value_key(v) -> object:
         return ("budget", v.source, tuple(v.rows), v.capacity_ah, v.usable)
     if isinstance(v, _el2.PhaseVal):
         return ("phase", v.name, v.duration, tuple(p.name for p in v.active), v.others)
+    from . import std_cnc as _cnc2
+    if isinstance(v, _cnc2.Program):
+        return ("cncprogram", v.body, v.sheet_body, v.minutes, v.count)
     from . import std_laser as _lz
     if isinstance(v, _lz.LaserJobVal):
         return ("laserjob", v.report, tuple((lb, tuple(tuple(p) for p in paths)) for lb, paths, _ in v.placed))
@@ -1930,6 +1956,8 @@ def value_key(v) -> object:
     if isinstance(v, _p3.PrintJobVal):
         return ("printjob", value_key(v.part), v.printer.name, v.printer.bed, v.printer.nozzle,
                 tuple(vars(v.settings).items()), v.max_overhang_deg)
+    if isinstance(v, _p3.PrintBuildVal):
+        return ("printbuild", value_key(v.part), v.sheet, v.hours)
     if isinstance(v, (_p3.PrinterVal, _p3.SettingsVal)):
         return (type(v).__name__, tuple(vars(v).items()))
     from . import std_measure as _meas

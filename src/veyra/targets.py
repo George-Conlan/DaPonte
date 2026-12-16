@@ -96,7 +96,7 @@ def kind_of_type(t) -> str | None:
         return "bom"
     if isinstance(t, T.OpaqueType) and t.kind in ("Plot", "Topology"):
         return "visualization"
-    if isinstance(t, T.OpaqueType) and t.kind in ("Job", "PrintJob", "LaserJob"):
+    if isinstance(t, T.OpaqueType) and t.kind in ("Job", "PrintJob", "PrintBuild", "LaserJob"):
         return "manufacturing"
     from .extensions import BACKENDS, veyra_backend
 
@@ -119,10 +119,10 @@ def check_static(res: Resolved, target: dict) -> list[Diagnostic]:
 def check_value(res: Resolved, value, target: dict) -> list[Diagnostic]:
     from .std_assembly import AssemblyVal
     from .std_cad import PartVal, ViewVal
-    from .std_cnc import Job
+    from .std_cnc import Job, Program
     from .std_mechanics import RobotVal
     from .std_laser import LaserJobVal
-    from .std_print3d import PrintJobVal
+    from .std_print3d import PrintBuildVal, PrintJobVal
     from .std_sim import SimRunVal
     from .std_teleop import RunVal as TeleopRunVal
     from .std_kinematics import TreeVal
@@ -130,7 +130,7 @@ def check_value(res: Resolved, value, target: dict) -> list[Diagnostic]:
     if res.kind in ("extension", "ros", "ftc", "platformio", "bom", "pcb", "drawing", "schematic", "visualization"):
         return []  # the extension backend validates its own values (spec 14.3)
     want = {"cad": (PartVal, AssemblyVal, ViewVal), "simulation": (RobotVal, SimRunVal, TeleopRunVal, TreeVal),
-            "manufacturing": (Job, PrintJobVal, LaserJobVal)}[res.kind]
+            "manufacturing": (Job, Program, PrintJobVal, PrintBuildVal, LaserJobVal)}[res.kind]
     if isinstance(value, want):
         return []
     return [Diagnostic("TARGET_KIND_MISMATCH", Severity.ERROR,

@@ -40,4 +40,17 @@ module t { export @cad module c {
     export const front = cad.extrude(cad.on_face(cad.rect(6 mm, 4 mm, x: 7 mm, y: 2 mm), base, face: "-y"), 2 mm);
     const step = cad.union(base, cad.translate(cad.box([10 mm, 30 mm, 10 mm]), x: 15 mm, z: 15 mm));
     export const on_top = cad.extrude(cad.on_face(cad.circle(2 mm, x: 15 mm, y: 0 mm), step, face: "+z"), 1 mm);
+
+    // airfoils, blade sections and intersections (roadmap item 182)
+    export const foil = cad.airfoil(naca: "2412", chord: 40 mm, x: 5 mm, angle: -4 deg);
+    export const wing = cad.loft([cad.airfoil(naca: "0012", chord: 40 mm),
+                                  cad.on(cad.airfoil(naca: "4415", chord: 25 mm, x: 8 mm, angle: -4 deg), plane: "xy", at: 100 mm)]);
+    export const vane = cad.blade_section(chord: 20 mm, inlet: 40 deg, outlet: -20 deg, thickness: 0.08, x: 3 mm, y: -1 mm);
+    export const blade = cad.loft([cad.on(cad.blade_section(chord: 22 mm, inlet: 30 deg, outlet: -10 deg, thickness: 0.1, edge: 0.3 mm), plane: "xy", at: 20 mm),
+                                   cad.on(cad.blade_section(chord: 18 mm, inlet: 50 deg, outlet: -15 deg, thickness: 0.06), plane: "xy", at: 40 mm)]);
+    export const trimmed = cad.intersect(blade, cad.cylinder(radius: 30 mm, height: 70 mm));
+    export const spline_plate = cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [
+        cad.spline(to: [50 mm, 0 mm], through: [[10 mm, 3 mm], [25 mm, 4 mm], [40 mm, 2 mm]])]), 10 mm);
+    export const spline_ring = cad.revolve(cad.outline(start: [20 mm, 0 mm], segments: [
+        cad.spline(to: [20 mm, 30 mm], through: [[26 mm, 8 mm], [23 mm, 20 mm]])]));
 } }

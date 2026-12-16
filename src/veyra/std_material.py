@@ -139,13 +139,10 @@ class MassPropsVal:
 
 def properties(part, ev=None):
     """Volume integrals from the geometry kernel, times the part's density (its band carries through)."""
-    from OCP.BRepGProp import BRepGProp
-    from OCP.GProp import GProp_GProps
-
     from .evaluator import Q, qmul
+    from .std_cad import volume_props
 
-    g = GProp_GProps()
-    BRepGProp.VolumeProperties_s(part.shape.val().wrapped, g)
+    g = volume_props(part.shape.val())
     rho = part.material.density
     vol = Q(g.Mass() * 1e-9, units.dim(L=3))
     c = g.CentreOfMass()

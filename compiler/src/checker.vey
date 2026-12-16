@@ -581,8 +581,8 @@ module checker {
     fn imported_path(d: ast.Decl) -> Array<Text> = match d { ast.Decl.imported(path) => path, _ => [] };
 
     /// The standard modules written in Veyra (src/veyra/stdlib): importing one loads it.
-    const veyra_stdlib = ["std.chip", "std.elastic", "std.gantry", "std.grip", "std.ground", "std.hardware", "std.linkage", "std.naval",
-                          "std.safety", "std.solid", "std.space", "std.wiring"];
+    const veyra_stdlib = ["std.chip", "std.combustor", "std.elastic", "std.gantry", "std.grip", "std.ground", "std.hardware", "std.heat", "std.lathe", "std.linkage", "std.lpbf",
+                          "std.mill3d", "std.naval", "std.safety", "std.solid", "std.space", "std.wiring"];
 
     /// Each folder and the file named exactly as written (item 179d-4): Windows and macOS find `e.vey` for
     /// `import self.E`, and the same package then fails on Linux.
@@ -932,7 +932,7 @@ module checker {
                            "review it, then run: veyra extension activate " + info.name,
                            ["its host code (" + file_name(plugin) + ") " + join([manifest.effect_said(e) for e in manifest.extension_effects(info)], "; "),
                             "depending on a package never runs its plugin (spec 14.4)"], []) }
-            else if !manifest.language_met(info) { error(ck, "EXTENSION_INCOMPATIBLE", span, "extension " + info.name + " needs Veyra " + manifest.extension_text(info, "language") + "; this is 0.5.2") }
+            else if !manifest.language_met(info) { error(ck, "EXTENSION_INCOMPATIBLE", span, "extension " + info.name + " needs Veyra " + manifest.extension_text(info, "language") + "; this is " + manifest.language_version) }
             else { plugin_checked(load_file(Ck(ck, unit_state: put(put(put(ck.unit_state, owner_key, info.root), "@namespace " + q, info.root), "@needs " + q, annotation)), span, plugin, "@plugin " + path[0], info.source_root, [path[0]], trail),
                                   span, q, ns, info.name, file_name(plugin), annotation) };
     }
@@ -1197,6 +1197,12 @@ module checker {
 
     fn all_types(args: Array<ast.TypeArg>) -> Bool = all([match a { ast.TypeArg.of_type => true, _ => false } for a in args]);
 
+    /// The type of `[W/m^2/K]`: its unit's dimension and kind.
+    fn unit_type(a: ast.TypeArg) -> types.Type = match a {
+        ast.TypeArg.of_expr(e) => match e { ast.Expr.quantity(unit) => quantity(unit.dim, unit.kind, false, false), _ => types.Type.error },
+        _ => types.Type.error
+    };
+
     fn named_quantity(name: Text) -> Option<types.Type> {
         const hits = [n for n in types.quantity_types if n.name == name];
         return if len(hits) > 0 { some(quantity(hits[0].dim, hits[0].kind, false, false)) } else { none };
@@ -1217,6 +1223,7 @@ module checker {
             fail(ck, "TYPE_INVALID", span, name + "<…> declares where a module constant's value comes from; use it on "
                  + "constants (here, write the plain type)") }
             else if len(args) == 0 && is_quantity_name(name) { ok(ck, match named_quantity(name) { some(t) => t, none => types.Type.error }) }
+            else if starts_with(name, "[") && len(args) == 1 { ok(ck, unit_type(args[0])) }
             else if name == "Bool" && len(args) == 0 { ok(ck, types.Type.boolean) }
             else if name == "Int" && len(args) == 0 { ok(ck, types.int) }
             else if name == "Option" {
@@ -4410,7 +4417,7 @@ module checker {
 
     fn with_material(t: types.Type, material: Text) -> types.Type = part_t(dom_names(t), dom_tags(t), material);
 
-    const cad_shape_ops = ["line", "arc", "tangent", "spline", "outline", "rounded_rect", "offset", "round_corners", "on", "on_face", "extrude_to",
+    const cad_shape_ops = ["line", "arc", "tangent", "spline", "outline", "rounded_rect", "offset", "round_corners", "on", "on_face", "airfoil", "blade_section", "extrude_to",
                            "loft", "sweep", "tube", "shell", "rotate", "mirror", "circular", "linear", "named", "spur_gear"];
 
     /// std.cad's result types; a part keeps the material of the part (or parts) it was made from.
@@ -4429,18 +4436,21 @@ module checker {
             else if fn_name == "opening" || fn_name == "board" { snapshot_part_ret(ck, fn_name, bound, args, ts) }
             else if fn_name == "volume" { ok(ck, quantity(units.Dim(m: 3, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false)) }
             else if fn_name == "mass" { ok(ck, quantity(units.Dim(m: 0, kg: 1, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false)) }
+            else if (fn_name == "section" || fn_name == "drop" || fn_name == "triangles") { ok(ck, types.Type.array(elem: types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true), known: true)) }
+            else if fn_name == "bounds" { ok(ck, types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true)) }
             else if any([x == fn_name for x in ["box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"]]) { ok(ck, blank_part) }
             else if any([x == fn_name for x in ["rect", "circle", "polygon"]]) { ok(ck, types.opaque("Sketch", "")) }
             else if any([x == fn_name for x in cad_shape_ops]) {
                 if shape_keeps(fn_name, bound, args) && types.is_dom(part, "Part") { ok(ck, part_t(dom_names(part), dom_tags(part), "")) }
                 else if any([x == fn_name for x in ["line", "arc", "tangent", "spline"]]) { ok(ck, types.opaque("Segment", "")) }
-                else if any([x == fn_name for x in ["outline", "rounded_rect", "offset", "on", "on_face", "round_corners"]]) { ok(ck, types.opaque("Sketch", "")) }
+                else if any([x == fn_name for x in ["outline", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section"]]) { ok(ck, types.opaque("Sketch", "")) }
                 else { ok(ck, blank_part) } }
             else if fn_name == "collision" { ok(ck, types.Type.dom(cls: "View", kind: "collision", detail: "", frame: "", elems: [part], names: [], tags: [], count: -1, flag: false)) }
             else if fn_name == "as_built" { as_built_ret(ck, bound, args, ts) }
             else if fn_name == "translate" || fn_name == "fillet_edges" { ok(ck, part) }
             else if fn_name == "fillet" || fn_name == "chamfer" { edge_ret(ck, fn_name, part, bound_t(bound, ts, "edges"), bound_arg(bound, args, "edges")) }
             else if fn_name == "cut" { ok(ck, bound_t(bound, ts, "a")) }
+            else if fn_name == "intersect" { ok(ck, blank_part) }
             else if fn_name == "union" { union_ret(ck, span, bound_t(bound, ts, "a"), bound_t(bound, ts, "b")) }
             else if fn_name == "root_fillet" { union_ret(ck, span, bound_t(bound, ts, "base"), bound_t(bound, ts, "walls")) }
             else if fn_name == "holes" { holes_ret(ck, part, bound, args) }
@@ -4855,6 +4865,9 @@ module checker {
                     fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "kind").span, "kind is \"compressor\" or \"turbine\"") }
                 else if !absolute_temp(bound_t(bound, ts, "inlet_temp")) { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "inlet_temp").span, "inlet_temp is an absolute temperature, e.g. 288 K") }
                 else { ok(ck, types.opaque("TurboStage", "")) } }
+            else if fn_name == "angles" {
+                if opaque_kind(bound_t(bound, ts, "stage")) != "TurboStage" { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "stage").span, "'stage' is from jet.axial(...)") }
+                else { ok(ck, types.opaque("BladeAngles", "")) } }
             else if fn_name == "stage_check" {
                 if opaque_kind(bound_t(bound, ts, "stage")) != "TurboStage" { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "stage").span, "'stage' is from jet.axial(...) or jet.centrifugal(...)") }
                 else { ok(ck, types.opaque("TestResult", "")) } }
@@ -5516,6 +5529,7 @@ module checker {
                           types.opaque("Step", feature_name(feat))) }
             else if any([f == fn_name for f in ["profile", "face", "holes", "flip"]]) { ok(ck, opaque_t("Step")) }
             else if fn_name == "estimated_time" { ok(ck, quantity(dim(0, 0, 1, 0, 0), "", false, false)) }
+            else if fn_name == "program" { ok(ck, opaque_t("Job")) }
             else { cnc_job(ck, c) };
     }
 
@@ -6150,7 +6164,8 @@ module checker {
         ok(ck, opaque_t(if fn_name == "cutter" { "LaserCutter" } else if fn_name == "sheet" { "LaserSheet" } else { "LaserJob" }));
 
     fn print3d_ret(ck: Ck, fn_name: Text) -> TI =
-        ok(ck, opaque_t(if fn_name == "printer" { "Printer" } else if fn_name == "settings" { "PrintSettings" } else { "PrintJob" }));
+        ok(ck, opaque_t(if fn_name == "printer" { "Printer" } else if fn_name == "settings" { "PrintSettings" }
+                        else if fn_name == "build" { "PrintBuild" } else { "PrintJob" }));
 
     // ---------------------------------------------------------------- std.estimate, std.measure, std.pcb and std.record
 

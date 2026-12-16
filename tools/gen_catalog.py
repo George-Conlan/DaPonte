@@ -137,6 +137,12 @@ module catalog {
     for i, (ns, table) in enumerate(tables):
         out.append(f"        {'if' if i == 0 else 'else if'} ns == {q(ns)} {{ get({table}, op) }}")
     out.append("        else { no_sig };")
+    out.append("")
+    out.append("    /// The operations of a standard module, in the order they are declared (for the help of a misspelt one).")
+    out.append("    export fn std_ops(ns: Text) -> Array<Text> =")
+    for i, (ns, table) in enumerate(tables):
+        out.append(f"        {'if' if i == 0 else 'else if'} ns == {q(ns)} {{ keys({table}) }}")
+    out.append("        else { [] };")
     from veyra.cad_shapes import EDGE_SETS, FACES, PLANES
     from veyra.std_electrical import PIN_KINDS
     from veyra.std_print3d import MATERIALS

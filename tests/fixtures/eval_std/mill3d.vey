@@ -1,0 +1,24 @@
+// std.mill3d: a dome milled from a block on a 3-axis mill, and a hexagon milled round a bar on a rotary axis, with a
+// wrapped finish (both compilers write the same G-code and setup sheets). Small and coarse, so it builds quickly.
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const dome = cad.intersect(cad.sphere(radius: 15 mm), cad.translate(cad.box([40 mm, 40 mm, 15 mm]), z: 7.5 mm));
+        // a hexagon 12 mm across its flats and 10 mm long, round the x axis
+        const slab = cad.translate(cad.box([10 mm, 40 mm, 12 mm]), x: 5 mm);
+        export const hex = cad.intersect(cad.intersect(slab, cad.rotate(slab, axis: "x", angle: 60 deg)), cad.rotate(slab, axis: "x", angle: 120 deg));
+    }
+    export @fabricate(process: cnc) module make {
+        import std.mill3d as mill3d;
+        const vmc = mill3d.machine(name: "VMC", travel: [500 mm, 400 mm, 300 mm], max_spindle: 12000 rpm, max_feed: 8000 [mm/min], power: 7.5 kW);
+        const rotary = mill3d.rotary(name: "VMC with a 4th axis", travel: [400 mm, 300 mm, 200 mm], max_spindle: 12000 rpm, max_feed: 6000 [mm/min],
+                                     power: 5.5 kW, chuck: 60 mm);
+        const flat = mill3d.flat_mill(number: 1, diameter: 6 mm, reach: 15 mm, holder: 14 mm);
+        const ball = mill3d.ball_mill(number: 2, diameter: 4 mm, reach: 12 mm, holder: 10 mm);
+        export const dome_job = mill3d.job(part: parts.dome, stock: mill3d.block(size: [36 mm, 36 mm, 20 mm], material: "6061-t6"), machine: vmc,
+            steps: [mill3d.rough(tool: flat, stepdown: 4 mm), mill3d.finish(tool: ball, scallop: 0.1 mm, tolerance: 0.02 mm)]);
+        export const hex_job = mill3d.job(part: parts.hex, stock: mill3d.bar(diameter: 16 mm, length: 40 mm, material: "6061-t6"), machine: rotary,
+            steps: [mill3d.indexed(mill3d.rough(tool: flat, stepdown: 4 mm), a: 0 deg), mill3d.indexed(mill3d.rough(tool: flat, stepdown: 4 mm), a: 120 deg),
+                    mill3d.indexed(mill3d.rough(tool: flat, stepdown: 4 mm), a: 240 deg), mill3d.wrap(tool: ball, scallop: 0.1 mm, tolerance: 0.02 mm)]);
+    }
+}

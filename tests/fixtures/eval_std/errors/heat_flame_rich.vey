@@ -1,0 +1,5 @@
+// std.heat: a flame's fuel-air ratio is at most 0.2 (HEAT_INVALID).
+module t {
+    import std.heat as heat;
+    export const t = heat.flame(inlet: 450 K, fuel_air: 0.3, pressure: 3 bar);
+}

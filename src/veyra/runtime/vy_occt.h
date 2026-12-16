@@ -7,6 +7,8 @@
 //       meshes it (BRepMesh_IncrementalMesh, the tolerance relative, not in parallel): every face's nodes, x y z in
 //       turn, and its triangles as node indices counted from 0 across the faces, the corners of a reversed face
 //       taken 1 3 2; its value is the number of triangles, or -1 when the file cannot be read
+//   vy_occt_tessellate_exact(path, tolerance, angular, &xyz, &tris)   the same, meshed afresh with the tolerance
+//       absolute (mm), as std_cad.triangles meshes a part for cad.drop
 //   vy_occt_curved_bounds(&box)   the box of the curved faces of the solids in Gmsh's current model and of their
 //       edges that are not lines, each as CadQuery's BoundingBox boxes it (BRepBndLib::AddOptimal:
 //       the surface over the face's parameters, trimmed to its edges, no shape tolerance): xmin ymin zmin xmax ymax zmax. The model goes through a BREP file of this
@@ -100,6 +102,14 @@
 //       turn round the wire), made a face again; the scratch model removed and the face handed to the model `back`;
 //       its value is the face's tag, or -2 when no corner is sharp, -(1000 + n) when rounding n corners fails,
 //       -(2000 + n) when it leaves no valid face, -1 when the profile cannot be read (or ok is 0)
+//   vy_occt_props(&nums)   each solid of Gmsh's current model measured as std_cad.volume_props measures it: 17 numbers
+//       a solid, Open CASCADE's own volume and centre (4, which Gmsh's getMass and getCenterOfMass give, so the
+//       solid can be matched to its tag), then its volume, centre and matrix of inertia about the centre (4 + 9)
+//       measured as std_cad.volume_props measures them. Open CASCADE's default Gauss rule, over a whole spline, can
+//       be tens of percent out (a lofted blade 19% low, a thin spline outline 16%); its adaptive rule fixes the loft but can be far out the other way (the outline
+//       93% high); splitting the shape at every knot first fixes both but can spoil a face (a filleted wheel 6%
+//       light). Each fails on different shapes, so all three are measured and the middle volume's properties kept.
+//       Its value is the number of solids, or -1 when the model cannot be passed
 // The CAD worker links Gmsh, whose C API this header calls for the model it holds.
 //
 // Veyra includes a C header inside extern "C"; Open CASCADE is C++, so this one asks for C++ again.
@@ -152,6 +162,8 @@ extern "C" {
 #include <STEPControl_Writer.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepGProp.hxx>
+#include <ShapeUpgrade_ShapeDivideContinuity.hxx>
+#include <GeomAbs_Shape.hxx>
 #include <BRepOffsetAPI_MakeOffset.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
@@ -210,15 +222,16 @@ extern "C" {
 #include <gp_Vec.hxx>
 #include <gp.hxx>
 
-static inline int64_t vy_occt_tessellate(const char* path, double tolerance, double angular, double** xyz, size_t* nxyz,
-                                         int64_t** tris, size_t* ntris) {
+static inline int64_t vy_occt_tessellate_as(const char* path, double tolerance, double angular, bool absolute, double** xyz,
+                                            size_t* nxyz, int64_t** tris, size_t* ntris) {
     std::vector<double> nodes;
     std::vector<int64_t> corners;
     TopoDS_Shape shape;
     BRep_Builder builder;
     bool read = BRepTools::Read(shape, path, builder);
     if (read) {
-        if (!BRepTools::Triangulation(shape, tolerance)) BRepMesh_IncrementalMesh(shape, tolerance, Standard_True, angular);
+        if (absolute) BRepMesh_IncrementalMesh(shape, tolerance, Standard_False, angular, Standard_False);
+        else if (!BRepTools::Triangulation(shape, tolerance)) BRepMesh_IncrementalMesh(shape, tolerance, Standard_True, angular);
         TopTools_IndexedMapOfShape faces;
         TopExp::MapShapes(shape, TopAbs_FACE, faces);
         int64_t offset = 0;
@@ -251,6 +264,16 @@ static inline int64_t vy_occt_tessellate(const char* path, double tolerance, dou
     *tris = (int64_t*)std::malloc((corners.size() ? corners.size() : 1) * sizeof(int64_t));
     for (size_t i = 0; i < corners.size(); ++i) (*tris)[i] = corners[i];
     return read ? (int64_t)(corners.size() / 3) : -1;
+}
+static inline int64_t vy_occt_tessellate(const char* path, double tolerance, double angular, double** xyz, size_t* nxyz,
+                                         int64_t** tris, size_t* ntris) {
+    return vy_occt_tessellate_as(path, tolerance, angular, false, xyz, nxyz, tris, ntris);
+}
+// vy_occt_tessellate_exact: meshed afresh with the tolerance absolute, in mm (as std_cad.triangles meshes a part for
+// cad.drop): no point of a face further than the tolerance from its triangles
+static inline int64_t vy_occt_tessellate_exact(const char* path, double tolerance, double angular, double** xyz, size_t* nxyz,
+                                               int64_t** tris, size_t* ntris) {
+    return vy_occt_tessellate_as(path, tolerance, angular, true, xyz, nxyz, tris, ntris);
 }
 static inline void vy_occt_put_float(std::FILE* f, double x) {
     float v = (float)x;
@@ -483,6 +506,60 @@ static inline int64_t vy_occt_loft(int64_t count, int64_t ruled) {
         if (dim_tags[k] == 3 && tag < 0) tag = dim_tags[k + 1];
     if (dim_tags != nullptr) gmshFree(dim_tags);
     return ierr == 0 ? tag : -1;
+}
+// a shape's volume properties, the middle of three measurements (see vy_occt_props; std_cad.volume_props alike)
+static inline void vy_occt_split_props(const TopoDS_Shape& s, GProp_GProps& props) {
+    GProp_GProps plain, adaptive, split;
+    BRepGProp::VolumeProperties(s, plain);
+    BRepGProp::VolumeProperties(s, adaptive, 1.0e-7, Standard_False, Standard_False);
+    // Made with new and deleted through its base: Gmsh's Windows library exports the class's constructor but not
+    // its vtable, which a destructor called here (on the stack) would name.
+    ShapeUpgrade_ShapeDivideContinuity* divide = new ShapeUpgrade_ShapeDivideContinuity(s);
+    divide->SetBoundaryCriterion(GeomAbs_C3);
+    divide->SetPCurveCriterion(GeomAbs_C3);
+    divide->SetSurfaceCriterion(GeomAbs_C3);
+    divide->Perform();
+    TopoDS_Shape pieces = divide->Result();
+    delete static_cast<ShapeUpgrade_ShapeDivide*>(divide);
+    BRepGProp::VolumeProperties(pieces.IsNull() ? s : pieces, split);
+    double va = plain.Mass(), vb = adaptive.Mass(), vc = split.Mass();
+    // the plain rule when it agrees with another to 1e-9 (std_cad.middle), so rounding does not choose
+    auto near = [](double x, double y) { return std::fabs(x - y) <= 1e-9 * std::max(std::fabs(x), std::fabs(y)); };
+    if (near(va, vb) || near(va, vc) || (std::min(vb, vc) <= va && va <= std::max(vb, vc))) props = plain;
+    else if (near(vb, vc) || (std::min(va, vc) <= vb && vb <= std::max(va, vc))) props = adaptive;
+    else props = split;
+}
+// vy_occt_props(&nums): see the top of this header
+static inline int64_t vy_occt_props(double** nums, size_t* nnums) {
+    *nnums = 0;
+    *nums = (double*)std::malloc(sizeof(double));
+    std::string path = vy_occt_scratch("props");
+    int ierr = 0;
+    gmshWrite(path.c_str(), &ierr);
+    TopoDS_Shape shape;
+    BRep_Builder builder;
+    bool read = ierr == 0 && BRepTools::Read(shape, path.c_str(), builder);
+    std::remove(path.c_str());
+    if (!read) return -1;
+    std::vector<double> out;
+    int64_t solids = 0;
+    for (TopExp_Explorer ex(shape, TopAbs_SOLID); ex.More(); ex.Next()) {
+        ++solids;
+        GProp_GProps own, split;
+        BRepGProp::VolumeProperties(ex.Current(), own);
+        vy_occt_split_props(ex.Current(), split);
+        gp_Pnt c0 = own.CentreOfMass(), c = split.CentreOfMass();
+        gp_Mat m = split.MatrixOfInertia();
+        double row[8] = {own.Mass(), c0.X(), c0.Y(), c0.Z(), split.Mass(), c.X(), c.Y(), c.Z()};
+        out.insert(out.end(), row, row + 8);
+        for (int i = 1; i <= 3; ++i)
+            for (int j = 1; j <= 3; ++j) out.push_back(m.Value(i, j));
+    }
+    std::free(*nums);
+    *nums = (double*)std::malloc(sizeof(double) * (out.size() > 0 ? out.size() : 1));
+    for (size_t k = 0; k < out.size(); ++k) (*nums)[k] = out[k];
+    *nnums = out.size();
+    return solids;
 }
 static inline double vy_occt_volume(const TopoDS_Shape& s, gp_Pnt* centre) {
     GProp_GProps props;
@@ -1088,7 +1165,7 @@ static inline int64_t vy_occt_probe(const char* path, const char* questions, dou
 
 // One wire as a ring of points (blueprint._wire_points): its edges in the order they join, each sampled to 0.01 mm
 // from its start to its end as the wire runs it, the last point of each left to the next edge.
-static inline void vy_occt_ring(const TopoDS_Wire& wire, std::vector<double>& pts) {
+static inline void vy_occt_ring(const TopoDS_Wire& wire, std::vector<double>& pts, double tol = 0.01) {
     std::vector<TopoDS_Edge> edges;
     for (TopoDS_Iterator it(wire); it.More(); it.Next())
         if (it.Value().ShapeType() == TopAbs_EDGE) edges.push_back(TopoDS::Edge(it.Value()));
@@ -1098,7 +1175,7 @@ static inline void vy_occt_ring(const TopoDS_Wire& wire, std::vector<double>& pt
         const TopoDS_Edge& e = edges[at];
         used[at] = true;
         BRepAdaptor_Curve* c = new BRepAdaptor_Curve(e);
-        GCPnts_QuasiUniformDeflection* q = new GCPnts_QuasiUniformDeflection(*c, 0.01, c->FirstParameter(), c->LastParameter());
+        GCPnts_QuasiUniformDeflection* q = new GCPnts_QuasiUniformDeflection(*c, tol, c->FirstParameter(), c->LastParameter());
         std::vector<gp_Pnt> ps;
         if (q->IsDone())
             for (int i = 1; i <= q->NbPoints(); ++i) ps.push_back(q->Value(i));
@@ -1118,7 +1195,7 @@ static inline void vy_occt_ring(const TopoDS_Wire& wire, std::vector<double>& pt
     }
 }
 
-static inline int64_t vy_occt_section(const char* path, double at_y, const char* out, double** xy, size_t* nxy, int64_t** counts, size_t* ncounts) {
+static inline int64_t vy_occt_section_at(const char* path, double at_y, const char* out, double tol, double** xy, size_t* nxy, int64_t** counts, size_t* ncounts) {
     std::vector<double> nums;
     std::vector<int64_t> sizes;
     TopoDS_Shape shape;
@@ -1163,7 +1240,7 @@ static inline int64_t vy_occt_section(const char* path, double at_y, const char*
                     if (!ws(i).IsSame(outer)) wires.push_back(TopoDS::Wire(ws(i)));
                 for (auto& w : wires) {
                     std::vector<double> ring;
-                    vy_occt_ring(w, ring);
+                    vy_occt_ring(w, ring, tol);
                     if (ring.size() >= 6) {
                         nums.insert(nums.end(), ring.begin(), ring.end());
                         sizes.push_back((int64_t)ring.size());
@@ -1174,6 +1251,11 @@ static inline int64_t vy_occt_section(const char* path, double at_y, const char*
     }
     vy_occt_out(nums, sizes, xy, nxy, counts, ncounts);
     return ok ? (int64_t)sizes.size() : -1;
+}
+
+// The part cut at y, each curve within 0.01 mm of its chords (the blueprint's section).
+static inline int64_t vy_occt_section(const char* path, double at_y, const char* out, double** xy, size_t* nxy, int64_t** counts, size_t* ncounts) {
+    return vy_occt_section_at(path, at_y, out, 0.01, xy, nxy, counts, ncounts);
 }
 
 // ---------------------------------------------------------------------------------------------------- the viewer

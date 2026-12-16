@@ -67,6 +67,65 @@ def home() -> Path:
     return veyra_home() / "native"
 
 
+
+def _alive(pid: int) -> bool:
+    """Whether a process is still running (a lock's builder: one stopped part-way leaves its lock behind)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return k.GetLastError() == 5  # access denied: it exists
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _take(lock: Path) -> bool:
+    """Make the lock, with this process's id in it; False if another holds it. A lock whose builder has gone (a
+    build stopped part-way) is taken over at once."""
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            pid = int(lock.read_text(encoding="ascii").strip() or "0")
+            old = time.time() - lock.stat().st_mtime
+        except (OSError, ValueError):
+            return False  # being written or removed
+        if (pid and not _alive(pid)) or (not pid and old > 60):  # no id after a minute: an older Veyra's lock
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+        return False
+    os.write(fd, str(os.getpid()).encode("ascii"))
+    os.close(fd)
+    return True
+
+
+def _release(lock: Path) -> None:
+    """Remove the lock when done. Windows refuses while a waiter has it open to read the builder's id: try again
+    for a few seconds, then leave it (its builder has gone, so the next waiter takes it over)."""
+    for _ in range(20):
+        try:
+            lock.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            time.sleep(0.25)
+        except OSError:
+            return
+
+
 def compiler(log=None) -> Path:
     """The native compiler, built the first time it is wanted (a few minutes)."""
     if not (SOURCES / "veyra.vey").is_file():
@@ -83,30 +142,19 @@ def compiler(log=None) -> Path:
     lock = folder.parent / (folder.name + ".lock")
     while True:
         try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except FileExistsError:
-            try:
-                stale = time.time() - lock.stat().st_mtime > 7200  # a build that died long ago (one can take an hour on a slow computer)
-            except OSError:
-                continue
-            if stale:
-                try:
-                    lock.unlink(missing_ok=True)
-                except OSError:  # another waiter is removing it (Windows: access denied while it is deleted)
-                    time.sleep(2)
-            elif exe.is_file():
-                return exe
-            else:
-                time.sleep(2)
+            if _take(lock):
+                break
         except PermissionError:  # Windows: the lock is still being deleted by another waiter
-            time.sleep(2)
+            pass
+        if exe.is_file():
+            return exe
+        time.sleep(2)
     try:
         if exe.is_file():
             return exe
         _build_compiler(folder, log)
     finally:
-        lock.unlink(missing_ok=True)
+        _release(lock)
     return exe
 
 
@@ -183,6 +231,18 @@ def java(source: Path, out: str, package: str, shown: str, log=None) -> int:
     return p.returncode
 
 
+def js(source: Path, out: str, shown: str, log=None) -> int:
+    """The JavaScript module of a source, written by the JavaScript back end written in Veyra into the folder `out`
+    (a path ending in its separator), as `veyra compile --target js` writes it; what it reports is printed. Its exit
+    code: 3 when the source is left to the Python back end, nothing written."""
+    p = subprocess.run([str(compiler(log)), "--js", str(Path(source).resolve()), out, str(STDLIB), shown] + worker_args(log),
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 3:
+        print(p.stdout, end="")
+        print(p.stderr, end="", file=sys.stderr)
+    return p.returncode
+
+
 def build(source: Path, out: Path, name: str, log=None) -> Path:
     """A program built by the native compiler: its executable."""
     return _build(compiler(log), Path(source).resolve(), Path(out).resolve(), name)
@@ -246,24 +306,13 @@ def _worker(name: str, ready: bool, log=None) -> Path | None:
     lock = folder / f"{name}.lock"
     while True:
         try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except FileExistsError:
-            try:
-                stale = time.time() - lock.stat().st_mtime > 900
-            except OSError:
-                continue
-            if stale:
-                try:
-                    lock.unlink(missing_ok=True)
-                except OSError:  # another waiter is removing it (Windows: access denied while it is deleted)
-                    time.sleep(2)
-            elif exe.is_file():
-                return exe
-            else:
-                time.sleep(2)
+            if _take(lock):
+                break
         except PermissionError:  # Windows: the lock is still being deleted by another waiter
-            time.sleep(2)
+            pass
+        if exe.is_file():
+            return exe
+        time.sleep(2)
     try:
         if not exe.is_file():
             work = folder / f"{name}.building-{os.getpid()}"
@@ -275,7 +324,7 @@ def _worker(name: str, ready: bool, log=None) -> Path | None:
             shutil.rmtree(work, ignore_errors=True)
             assert built.name == exe.name
     finally:
-        lock.unlink(missing_ok=True)
+        _release(lock)
     return exe if exe.is_file() else None
 
 

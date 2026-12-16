@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const b = cad.blade_section(chord: 20 mm, inlet: 30 deg, outlet: -10 deg, thickness: 0.5);
+} }

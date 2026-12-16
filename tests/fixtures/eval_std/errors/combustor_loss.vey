@@ -1,0 +1,5 @@
+// std.combustor: a combustor loses 2 to 10 % of its pressure (COMBUSTOR_INVALID).
+module t {
+    import std.combustor as comb;
+    export const c = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, outlet: 1100 K, loss: 0.01);
+}

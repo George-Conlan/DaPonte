@@ -40,7 +40,7 @@ the README for the installers).
 | `veyra eval file.vey` | Check, then evaluate and print every exported constant |
 | `veyra test file.vey -v` | Run the file's `@test` modules: each check is pass, fail or unknown |
 | `veyra build file.vey` | Write the artifacts: CAD files, G-code, firmware projects, simulation models |
-| `veyra compile file.vey` | Compile functions and controllers to C++ |
+| `veyra compile file.vey` | Compile functions and controllers to C++ (`--target java` for Java, `--target js` for JavaScript) |
 | `veyra resolve file.vey` | Search the candidates of every `choose` and record the answers |
 | `veyra explain CODE` | Explain a diagnostic code, such as `veyra explain TYPE_UNIT_MISMATCH` |
 | `veyra setup gmsh` | Fetch Gmsh, once, for CAD, meshing and FEA, and for `@native` modules that call its C API (`std.solid`) |
@@ -155,6 +155,15 @@ export const stiffness = 25 [N/mm];
 
 `100 km/h` without brackets is an error. Write `100 [km/h]`. Parentheses are not allowed inside brackets: write
 `[kg/kW/h]`, not `[kg/(kW*h)]`. An exponent is a whole number from -12 to 12 (`[m^2]`, `[s^-1]`).
+
+A type can be written as a unit in brackets too, for quantities that have no name of their own. The type is the
+unit's dimension, so any unit of it fits:
+
+```veyra
+record Film { coefficient: [W/m^2/K]; conductivity: [W/m/K]; }
+export const film = Film(coefficient: 45 [W/m^2/K], conductivity: 0.026 [W/m/K]);
+export const spring: [N/mm] = 2 [kN/m];     // 2 N/mm
+```
 
 ### What the checker enforces
 
@@ -465,7 +474,7 @@ The snippets in this section are modules that sit inside one root module: the `d
 | `@sim` | Simulation | `std.sim`, `std.scenario` |
 | `@test` | Checks that pass, fail or are unknown | `std.test`, `std.fea`, `std.cfd` |
 | `@electrical` | Power, wiring, connectors | `std.electrical` |
-| `@fabricate(process: cnc \| print3d \| laser)` | Manufacturing jobs | `std.cnc`, `std.print3d`, `std.laser` |
+| `@fabricate(process: cnc \| print3d \| laser)` | Manufacturing jobs | `std.cnc`, `std.lathe`, `std.mill3d`, `std.print3d`, `std.lpbf`, `std.laser` |
 | `@control(rate: ...)` | Controllers that run on a board | `std.control` |
 | `@device` | Drivers, wiring of joints to motors, firmware | `std.driver`, `std.device`, `std.firmware` |
 | `@task`, `@sensor`, `@navigate`, `@measure`, `@optimize`, `@record`, `@teleop` | Behaviour, sensing, maps, calibration, search, logs, teleoperation | their `std.` namespaces |
@@ -484,6 +493,35 @@ export @cad module parts {
 Solids to start from: `cad.box(size: [x, y, z])`, `cad.cylinder(radius:, height:)`, `cad.sphere(radius:)` and
 `cad.sphere_cap(radius:, height:)` (a dome on a flat base at z = 0), besides sketches that are extruded, revolved,
 lofted or swept.
+
+Wings, blades and vanes are lofted through sections. `cad.airfoil(naca: "2412", chord: 40 mm)` is a NACA 4-digit
+airfoil, its leading edge at `x:`, `y:` and its chord along +x, turned anticlockwise by `angle:` about the leading
+edge. `cad.blade_section(chord:, inlet:, outlet:, thickness:)` is a compressor or turbine blade section that turns the
+flow from its inlet to its outlet angle (both measured from +x, the flow's direction), `thickness` its greatest
+thickness per chord and `edge:` an optional trailing-edge thickness. Its centroid sits at `x:`, `y:`, so sections
+stacked at one point make a blade that spinning does not bend:
+
+```veyra
+fn section(r: Length, chord: Length, inlet: Angle, outlet: Angle) -> Sketch =
+    cad.on(cad.blade_section(chord: chord, inlet: inlet, outlet: outlet, thickness: 0.1, edge: 0.3 mm),
+           plane: "xy", at: r);
+const blade = cad.loft([section(20 mm, 11 mm, 45 deg, -58 deg), section(32 mm, 9 mm, 18 deg, -62 deg)]);
+```
+
+A blade's angles can come from its stage's analysis, so the shape follows the cycle. A `jet.axial(...)` stage gives
+its flow angles at the mean radius (`rotor_inlet`, `rotor_outlet`, `vane_inlet`, `vane_outlet`, from the axis and
+positive the way the rotor turns), and `jet.angles(stage, radius: 20 mm)` gives them at any radius by free vortex,
+with the stage's reaction there (it says when the reaction turns negative at the hub). They are flow angles: a
+blade's metal angles differ from them by the incidence and the deviation.
+
+`cad.intersect(a, b)` keeps only what two parts share, such as a row of blades trimmed to the shroud's shape.
+`cad.section(part, y: 0 mm)` cuts a part with the plane y = 0 mm (through its Z axis) and gives the cut's rings as
+`[x, z]` points, such as a turned part's profile; `tolerance:` sets how closely curves are followed (1 µm by default).
+`cad.triangles(part, tolerance: 0.05 mm)` gives the part's surface as triangles, each three `[x, y, z]` corners
+anticlockwise seen from outside, no point of the surface further than the tolerance from them (what std.lpbf reads).
+Volumes, masses and inertias are measured three ways (Open CASCADE's Gauss rule, its adaptive rule, and the
+Gauss rule on a copy split at every knot), each of which is far out on some spline shapes, and the middle one
+kept, so lofted blades and thin spline outlines weigh what they should.
 
 Blades, ribs and fins standing on a base are joined with `cad.root_fillet(base: hub, walls: blades, radius: 1.5 mm)`:
 a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends.
@@ -600,6 +638,12 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
 - **Compiling.** `veyra compile` turns the controller into C++. A number computed on the host, such as a gain from
   `bal.lqr(...)`, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by
   the compiler written in Veyra.
+- **Other targets.** `veyra compile --target java` writes Java (for an FTC robot's code) and `--target js` writes one
+  JavaScript module, for a web page or a simulator. In JavaScript, numbers are plain SI values, an `Int` stays exact
+  (a 64-bit `BigInt`, checked for overflow), and each controller is a class with a `state` and a `step(input)`. A
+  number that goes wrong (an overflow, `sqrt` of a negative) is recorded in `Veyra.lastFault` and the value becomes
+  0, as on a board; it never throws. `--check` runs the output (g++, javac or Node) and compares every value with
+  Veyra's.
 
 ### Wiring and firmware (`@device`)
 
@@ -636,6 +680,275 @@ export @device module board {
 - **Board checks.** `fw.body` checks the board's pins.
 - **Build output.** `veyra build` writes a PlatformIO project for the board and a Python client for the computer
   that sends it commands.
+
+### Machining (`@fabricate`)
+
+A `@fabricate(process: cnc)` module turns parts into G-code and a setup sheet. On a mill (`std.cnc`), each step
+names a feature of the part:
+
+```veyra
+export @fabricate(process: cnc) module mill {
+    import std.cnc as cnc;
+
+    const router = cnc.machine(name: "router", travel: [300 mm, 300 mm, 60 mm],
+                               max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+    const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2);
+    export const job = cnc.job(part: parts.plate, stock: cnc.stock_for(parts.plate, margin: 5 mm,
+        material: "6061"), machine: router, steps: [cnc.face(em6),
+        cnc.pocket(parts.plate.features.tray, em6, finish: 0.2 mm), cnc.flip(), cnc.face(em6)]);
+}
+```
+
+On a lathe (`std.lathe`), a step names an operation, and the passes are worked out from the part's turned profile.
+The part is anything round about its Z axis, usually a `cad.revolve`:
+
+```veyra
+export @fabricate(process: cnc) module make {
+    import std.lathe as lathe;
+
+    const lathe_2axis = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm,
+                                      max_feed: 5000 [mm/min], power: 7.5 kW);
+    const rougher = lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm);
+    const finisher = lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm);
+    export const job = lathe.job(part: parts.spindle,
+        stock: lathe.bar(diameter: 32 mm, length: 100 mm, material: "1018"), machine: lathe_2axis,
+        steps: [lathe.face(tool: rougher), lathe.drill(tool: lathe.drill_bit(number: 5, diameter: 8 mm)),
+                lathe.bore(tool: lathe.boring_bar(number: 6, min_bore: 7 mm)),
+                lathe.rough(tool: rougher), lathe.finish(tool: finisher),
+                lathe.groove(tool: lathe.grooving_tool(number: 3, width: 2 mm)),
+                lathe.thread(tool: lathe.threading_tool(number: 4), diameter: 20 mm, pitch: 1.5 mm,
+                             length: 23 mm, start: 1 mm),
+                lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
+}
+```
+
+- **Coordinates.** Z0 is the faced end, Z is negative toward the chuck, and X is a diameter. Turning and boring
+  paths follow the insert's nose, so set each tool's tip at its imaginary point, with no nose radius compensation.
+  `lathe.profile(part)` gives the part as the lathe sees it: its outside and bore as `[Z, X]` points, its length
+  and the volume its section makes. A part that is not round (a flat, a keyway or a cross hole) is an error:
+  turn the round body and mill the rest.
+- **Inserts.** The insert's shape (`"C"` 80°, `"T"` 60°, `"D"` 55°, `"V"` 35°) limits how steeply it can move
+  toward the chuck while cutting in (2°, 24°, 29° and 49°) and how deep it may cut (4, 3, 3 and 2 mm). Each step
+  cuts only where its tool reaches. A sharper finisher after a blunter rougher takes the rest, and the setup
+  sheet says how deep that cut is. What no turning tool reaches (an undercut, or a groove narrower than the tool)
+  is left for `lathe.groove`, which plunges a blade into it.
+- **Cutting data.** The speed and feed come from the bar's material and the tool, unless a step gives `speed:`,
+  `feed:` or `depth:`. Constant surface speed is clamped to the machine's top spindle speed. The setup sheet lists
+  every default used, the peak cutting power (an error above 80% of the machine's), and the finish each finishing
+  pass leaves (Ra ≈ f²/32r).
+- **Threads.** `lathe.thread` cuts an ISO 60° thread with flank infeed, each pass removing an equal area, then a
+  spring pass. It checks the thread fits on the part, and that the part has a relief or room past the thread's end.
+- **Dialects.** `lathe.machine(..., dialect: "fanuc")` (the default, which Haas also reads) or `"linuxcnc"`.
+- **Checks.** Each job checks that the bar is big and long enough to grip and part off, that no tool number is
+  used twice, and that a drill and a boring bar fit the bore. What a step cannot reach is named on the setup
+  sheet with where it is and what to add.
+
+For curved surfaces on a 3-axis mill, tilted on a 5-axis one, or round a bar on a rotary axis (`std.mill3d`), the steps name strategies and every path is worked out from
+the part's own surface:
+
+```veyra
+export @fabricate(process: cnc) module make {
+    import std.mill3d as mill3d;
+
+    const vmc = mill3d.machine(name: "VMC", travel: [500 mm, 400 mm, 300 mm], max_spindle: 12000 rpm,
+                               max_feed: 8000 [mm/min], power: 7.5 kW);
+    const ball = mill3d.ball_mill(number: 2, diameter: 6 mm);
+    export const job = mill3d.job(part: parts.half,
+        stock: mill3d.block(size: [72 mm, 52 mm, 21 mm], material: "7075-t6"), machine: vmc,
+        steps: [mill3d.rough(tool: mill3d.flat_mill(number: 1, diameter: 10 mm)),
+                mill3d.finish(tool: ball, scallop: 0.02 mm),
+                mill3d.walls(tool: ball, scallop: 0.02 mm)]);
+}
+```
+
+- **Setup.** The part sits in the middle of the block, `top:` (1 mm unless given) below its top face, on the rest
+  of the block, which the vise holds. X0 Y0 is the block's centre and Z0 its top face. Paths are for the tool's
+  tip on its axis.
+- **Roughing** (`mill3d.rough`, a flat end mill) works down in levels at most `stepdown` apart (half the diameter
+  unless given), along lines `stepover` apart (40%), leaving `allowance` (0.3 mm). A line enters from beside the
+  block where it can and ramps in at 3° where it cannot. At each level a waterline pass runs round the walls,
+  where the lines cannot reach (found on lines at most 0.5 mm apart, so a pocket that fits the tool and the
+  allowance by less than that is left for the next tool). Rest levels `fine` apart (a quarter of the stepdown, at most 1 mm) then cut only
+  the steps the levels leave on gentle slopes, so the finish never meets more than about a millimetre. Roughing
+  goes no deeper than the tool's `reach` (less 0.5 mm) below the stock's top, so its wider holder never meets
+  stock; the setup sheet says how much is left below that for a longer tool or another direction. (A tilted step
+  reaches past it: there only the holder's clearance from the part is kept.) A waterline
+  loop shorter than the tool's diameter has no room for a ramp, and the tool goes straight down into it.
+- **Finishing** (`mill3d.finish`, a ball-nose) runs parallel passes spaced for the `scallop` asked for, along x, y
+  or `"both"`. Where a wall faces across the passes the ridges stand higher, and those stretches are finished
+  again across them (`steep: true`, the default). Each pass follows the part within `tolerance` (0.005 mm).
+- **Walls** (`mill3d.walls`) finish everything at least `slope` steep (60°) level by level, with the levels spaced
+  for the scallop and one just over each floor, so the tool reaches into the corner at a wall's foot. Parallel
+  passes leave slivers on a wall that curves round (a pocket's, a boss's); waterline passes follow it.
+- **Tilted steps ("3+2").** On a 5-axis mill with a trunnion table, `mill3d.trunnion(name:, travel:, tilt:
+  [-35 deg, 120 deg], max_spindle:, max_feed:)`, any step can come from a tilted direction:
+  `mill3d.tilted(mill3d.walls(tool: ball), tilt: 90 deg, turn: 90 deg)`. The tool leans `tilt` from vertical (at
+  most 90°) toward the side `turn` names: 0° the front (-y), 90° the right (+x), 180° the back, 270° the left.
+  The step works as it does from the top, on the part as seen from there, so it reaches a side or the underside of
+  an overhang. The program enters a tilted work plane for it (`G68.2 X Y Z I J K0`, Fanuc's Euler form, then
+  `G53.1`) with the tool up, and leaves it the same way (`G69`, then `A0 C0`): the control works out A and C and
+  where the tip goes, so the program does not depend on where the trunnion's axes cross. The block is held from
+  below on a fixture no wider than it; tilted steps keep clear of anything up to 1 mm wider than the block for
+  100 mm under it. A tilted roughing step clears the block as its plane sees it, so where earlier steps already
+  took the stock it cuts air. A tilted step on a 3-axis machine, or tilted further than the table goes, is refused
+  (`MACHINING_SETUP_INVALID`).
+- **A rotary (4th) axis.** `mill3d.rotary(name:, travel:, max_spindle:, max_feed:, chuck: 80 mm, max_turn: 20 rpm)`
+  is a mill with an A axis along x, and `mill3d.bar(diameter: 30 mm, length: 70 mm, material:, grip: 15 mm)` the
+  round bar it holds in its chuck. Model the part round its own x axis (the bar's axis); it sits `top` from the
+  bar's free end. `mill3d.indexed(mill3d.rough(tool: rougher), a: 60 deg)` turns the bar to A60 and mills it from
+  the top there, so six indexes mill a hexagon. `mill3d.wrap(tool: ball, scallop: 0.01 mm)` finishes all the way
+  round: the ball runs along the bar, and the bar turns a little between passes, which lie at most the scallop's
+  stepover apart on its surface. The bar turns only between passes, beyond the part. Where the part meets the
+  wider bar, the ball leaves its own radius in the corner. Program origin: X0 the middle
+  of the milled length, Y0 on the bar's axis, Z0 on its top. A+ turns the part clockwise seen from its free end. The
+  bar between the part and the chuck is never cut, and must be long enough for the tools and their holders to clear
+  the chuck. A bar on a mill without a rotary axis, an index on a block, or a part wider than the bar is refused
+  (`MACHINING_SETUP_INVALID`).
+- **How the paths are found.** `cad.drop(part, from:, to:, radius:, ball:, tolerance:)` lowers a ball-nose (or flat)
+  end mill onto the part's surface along each line from `from[i]` to `to[i]` and gives the tool tip's points
+  `[x, y, z]`. With `spin: [angles]`, one per line, the part is first turned that far about the x axis
+  (anticlockwise seen from +x), as a rotary axis turns it. The tool stops at its first touch with a triangle, an edge or a corner. The part is meshed to a
+  quarter of the tolerance, and the points are refined until a straight move between them stays within it.
+  `cad.bounds(part)` gives the part's exact box, `[[x, y, z] lowest, [x, y, z] highest]`.
+- **Checks.** The part must fit the block, the block must be thick enough, the machine's travel big enough and its
+  power (80% of it) enough for the deepest cut. Each tool's holder must clear the part where the tool goes down.
+  The setup sheet lists every step's passes, the cutting data used, the worst ridge left and what to add for it.
+
+`cnc.program(gcode:, sheet:, minutes:, steps:)` packages G-code and a setup sheet you have worked out yourself, in
+Veyra, so `veyra build` writes them like any job. std.lathe and std.mill3d are written this way, in Veyra
+(`src/veyra/stdlib/lathe.vey` and `src/veyra/stdlib/mill3d.vey`).
+
+### Metal printing (`std.lpbf`)
+
+std.lpbf plans metal parts for laser powder-bed fusion. It is written in Veyra (`src/veyra/stdlib/lpbf.vey`),
+in an `@fabricate(process: print3d)` module:
+
+```veyra
+import std.lpbf as lpbf;
+const m = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+export const plan = lpbf.plan(parts.wheel, machine: m, alloy: "inconel-718");
+export const ok = lpbf.check(plan);      // trapped powder, thin walls, one body
+export const job = lpbf.job(plan);       // veyra build: the part on the plate (3MF) and a build sheet
+```
+
+- **Orientation.** Sixteen ways of standing the part are tried (as modelled, on each side, upside down, and at
+  45°). The one kept fits the machine and needs the least support; among those within a tenth of the least, the
+  shortest wins. `turn: some([90 deg, 0 deg])` stands it as given, turned about X and then Y. A part that fits
+  no way round is `PRINT_TOO_LARGE`.
+- **What it finds.** All of this comes from the part's surface as triangles (`cad.triangles(part, tolerance:)`,
+  0.05 mm):
+  - **support:** faces that lean less than the alloy's limit from horizontal (45°) and face down, with an
+    estimate of the lattice support under them;
+  - **islands:** points lower than everything next to them, where printing would start in mid-air;
+  - **trapped powder:** closed hollows inside the part, with their volume;
+  - **thin walls:** measured by a ray from each triangle into the part to the face opposite (a face turned
+    within 60° of opposite, so a hole's side is not taken for the wall's other face), against the alloy's least
+    wall (0.3 to 0.5 mm).
+- **Time and mass.** The part and its support are fused at the alloy's rate, scaled by the layer and the
+  machine's lasers, and every layer adds its recoat.
+- **Alloys.** `"316l"`, `"inconel-718"`, `"inconel-625"`, `"hastelloy-x"`, `"ti-6al-4v"`, `"alsi10mg"` and
+  `"cucrzr"`, with typical figures for each. `layer:`, `overhang:` and `least_wall:` override them for your
+  machine's parameter set.
+- `p3.build(part:, sheet:, hours:)` packages a build planned in Veyra, the way `cnc.program` packages G-code:
+  `veyra build` writes the part as a 3MF and the sheet beside it.
+
+### Heat exchangers and gas turbines (`std.heat`)
+
+std.heat rates and sizes recuperators and works out recuperated gas turbines. It is written in Veyra
+(`src/veyra/stdlib/heat.vey`) and imported in any module:
+
+```veyra
+import std.heat as heat;
+const core = heat.checkerboard(length: 220 mm, width: 260 mm, height: 260 mm,
+                               channel: 1.6 mm, wall: 0.25 mm, material: "inconel-625");
+const cold = heat.stream(gas: heat.air(), flow: 0.31 [kg/s], temperature: 450 K, pressure: 3.65 bar);
+const hot = heat.stream(gas: heat.products(fuel_air: 0.012), flow: 0.314 [kg/s],
+                        temperature: 880 K, pressure: 1.04 bar);
+export const rated = heat.recuperator(core: core, cold: cold, hot: hot);   // effectiveness 0.72
+export const ok = heat.recuperator_check(rated, effectiveness: 0.7);
+export const engine = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6,
+                                        turbine_inlet: 1120 K, recuperator: some(core));
+```
+
+- **Gases.** `heat.air()` and `heat.products(fuel_air: 0.012, fuel: "kerosene")` (or `"natural gas"`,
+  `"propane"`): cp, enthalpy and entropy from GRI-Mech 3.0's NASA polynomials, frozen composition. Viscosity and
+  conductivity are air's (Incropera, Table A.4, 250 to 1500 K). `heat.properties(gas, temperature, pressure)` gives
+  them, with the density and Prandtl number.
+- **Effectiveness.** `heat.effectiveness(ntu, ratio, flow:)` and its inverse `heat.ntu(effectiveness, ratio,
+  flow:)`, for `"counter"`, `"parallel"`, `"cross"` (both streams unmixed), `"cross, cmax mixed"`,
+  `"cross, cmin mixed"` and `"shell"` (one shell pass, an even number of tube passes). An effectiveness the
+  arrangement cannot give at any size is an error that says the most it can give.
+- **Channels.** `heat.channel(gas:, flow:, area:, temperature:, pressure:, size:, length:, shape:)` gives the
+  Reynolds and Prandtl numbers, the mean Nusselt number and film coefficient, and the Darcy friction factor, for a
+  `"circle"`, `"square"`, `"triangle"` or `"plates"` passage. Laminar flow uses Shah and London's fully developed
+  values with Hausen's entrance term. Turbulent flow (Re above 4000) uses Gnielinski with Petukhov's friction, and
+  between 2300 and 4000 the two are blended.
+- **Recuperators.** `heat.checkerboard(...)` is a core of square channels with hot and cold alternating, as 3D
+  printing makes them, in counterflow. Its alloy is `"316l"`, `"inconel-625"` (the default), `"inconel-718"`,
+  `"hastelloy-x"`, `"ti-6al-4v"`, `"alsi10mg"` or `"copper"`, and walls under 0.15 mm are refused because they don't
+  print gas tight.
+  - `heat.recuperator(core:, cold:, hot:)` rates it between two `heat.stream(gas:, flow:, temperature:, pressure:)`.
+    It gives the effectiveness, NTU, duty, both outlet temperatures and pressure drops, each side's convection, the
+    hottest wall temperature and the stress in a wall between the two pressures.
+  - The heat that runs along the core's walls is counted (Kroeger), so a short, conductive core is not credited
+    with more than it gives.
+  - Pressure drop is the core's friction and the flow's acceleration. The headers that feed the core add their
+    own.
+  - A flow too fast for the core (over a quarter of its pressure lost, or Mach 0.3) is an error.
+  - `heat.sized(cold:, hot:, effectiveness:, width:, height:, channel:, wall:)` finds the shortest core that
+    reaches an effectiveness.
+  - `heat.recuperator_check(r, effectiveness:, pressure_loss: 0.05, safety: 2)` passes when the core reaches the
+    effectiveness, keeps each side's loss under the fraction given, runs below its alloy's temperature limit, and
+    keeps its wall stress under the alloy's yield over the safety factor.
+- **Microturbines.** `heat.microturbine(flow:, pressure_ratio:, turbine_inlet:, recuperator: some(core))` works out
+  a single-shaft engine: compressor, the recuperator's cold side, burner, turbine, the recuperator's hot side. Each
+  state uses the real-gas properties, the fuel comes from the burner's energy balance, and the recuperator is rated
+  at the cycle's own temperatures and pressures until the two agree. It gives the electric power, the efficiency on
+  the fuel's lower heating value, and the efficiency the same engine would have without its recuperator. Component
+  efficiencies, losses, the fuel and the ambient state can be given; the defaults are typical of a small engine.
+- **Flames.** `heat.burnt(inlet:, fuel_air:, pressure:, fuel:)` burns air at the inlet temperature with the fuel
+  entering at 25 °C, to chemical equilibrium with no heat lost. It gives the adiabatic flame temperature and the
+  mole fractions of O2, H2O, CO2, N2, Ar, CO, H2, OH, H, O and NO, found by Gordon and McBride's method (NASA
+  RP-1311) with GRI-Mech 3.0's data. Dissociation is included, so near stoichiometric the flame is some 150 to
+  200 K cooler than complete burning gives, and it lands within a few kelvin of Cantera's equilibrium.
+  `heat.flame(...)` gives the temperature alone. `heat.fuel_air(inlet:, outlet:, fuel:)` is the fuel a burner needs
+  to heat air from one temperature to another, and `heat.stoichiometric(fuel:)` the ratio that burns all the
+  oxygen.
+
+### Combustors (`std.combustor`)
+
+std.combustor sizes a gas turbine's combustor and lays out its liner, by the design method of Lefebvre and Ballal
+(*Gas Turbine Combustion*) as Melconian and Modak set it out for small engines. It is written in Veyra
+(`src/veyra/stdlib/combustor.vey`):
+
+```veyra
+import std.combustor as comb;
+export const burner = comb.can(air: 0.31 [kg/s], inlet: 780 K, pressure: 3.6 bar, outlet: 1150 K,
+                               fuel: "natural gas", loss: 0.03,
+                               low_pressure: some(1.8 bar), low_inlet: some(650 K));
+export const ok = comb.check(burner);
+```
+
+- **Size.** The casing is the larger of two sizes. One is the pressure-loss rule: the pressure lost across the
+  combustor (`loss:`, a share of the inlet pressure) sets how fast the air may flow. The other is the loading rule:
+  the combustion loading parameter must reach 73e6, where combustion is about 99 % complete. The loading rule is
+  applied where burning is hardest, `low_pressure:` and `low_inlet:` (at idle or altitude); leave them out and the
+  design point is used, which gives the smallest combustor that will do. The liner takes 0.7 of the casing's area.
+  `comb.annular(..., mean_diameter:)` does the same for an annular combustor.
+- **Air.** The fuel comes from the burner's energy balance. The primary zone burns at `primary:` (equivalence
+  ratio 1 unless given), part of its air coming through the dome's swirler (`swirler:`, a share of all the air). The
+  secondary zone brings the mixture to 0.8, `cooling:` (a quarter unless given) cools the liner's wall, and the rest
+  dilutes the gas to the outlet temperature.
+- **Holes.** Each zone's row of holes passes its air with Kaddah's discharge coefficient, and its jets reach into
+  the liner by Lefebvre's penetration correlation. Unless `holes: [primary, secondary, dilution]` is given, each
+  row gets the number of holes that sends the primary jets to the middle and the others a third of the way across,
+  keeping every hole at least 1.5 mm and the row within half the liner's circumference.
+- **Length.** The dilution zone is long enough for the outlet's pattern factor asked (`pattern_factor:`, 0.25
+  unless given), by Lefebvre's correlation.
+- **Check.** `comb.check(c)` passes when the loading reaches 73e6, the primary flame (at equilibrium, from
+  std.heat) is at least 1800 K, the primary jets reach 35 to 80 % across and the others 20 to 50 %, and no hole is
+  under 1.5 mm. `comb.report(c)` gives the layout as one line. The time the gas stays in the primary zone and the
+  reference speed are reported, not judged. Lean blowout from the fuel's spray, and NOx, are not modelled.
 
 ## 13. Choosing a value with `choose`
 
@@ -1010,7 +1323,7 @@ module tendon_plugin {
 | `@cad` parts | STEP, STL and 3MF (`--format step,stl,3mf`) |
 | `@fabricate(process: cnc)` jobs | G-code (`.nc`) and a setup sheet (`.setup.md`) |
 | `@fabricate(process: laser)` jobs | SVG and DXF cut files |
-| `@fabricate(process: print3d)` jobs | Print files through a slicer |
+| `@fabricate(process: print3d)` jobs | Print files through a slicer; a powder-bed build (`std.lpbf`) as 3MF and a build sheet |
 | Robots for simulation | MuJoCo MJCF (`.xml`), URDF, and SDF for Gazebo |
 | `std.firmware` | PlatformIO projects for arms, gloves, robot bodies, flight boards and engine ECUs (`pio run -t upload` to flash), and a Python client for the brain |
 | ROS 2 and FTC | A ROS 2 package; Java OpModes for the FTC SDK |

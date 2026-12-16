@@ -1,0 +1,15 @@
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const shaft = cad.revolve(cad.polygon([[0 mm, 0 mm], [15 mm, 0 mm], [15 mm, 20 mm], [10 mm, 20 mm], [10 mm, 50 mm], [0 mm, 50 mm]]));
+        export const bored = cad.revolve(cad.polygon([[5 mm, 0 mm], [15 mm, 0 mm], [15 mm, 40 mm], [5 mm, 40 mm]]));
+        export const block = cad.box([30 mm, 30 mm, 40 mm]);
+    }
+    export @fabricate(process: cnc) module make {
+        import std.lathe as lathe;
+        const m = lathe.machine(name: "lathe", max_spindle: 4000 rpm, max_feed: 5000 [mm/min], power: 7.5 kW);
+        const t1 = lathe.turning_tool(number: 1);
+        export const job = lathe.job(part: parts.bored, stock: lathe.bar(diameter: 32 mm, length: 90 mm, material: "1018"), machine: m,
+            steps: [lathe.face(tool: t1), lathe.drill(tool: lathe.drill_bit(number: 2, diameter: 12 mm))]);
+    }
+}

@@ -82,6 +82,79 @@ class Shapes(unittest.TestCase):
         self.assertTrue(v["s"].shape.val().isValid())
         self.assertGreater(vol(v["s"]), math.pi * 4 * 50)  # longer than its straight-line span
 
+    def test_airfoils_blades_and_intersect(self):
+        from veyra import cad_shapes
+
+        v, codes, _ = build('''
+ export const slab = cad.extrude(cad.airfoil(naca: "0012", chord: 50 mm), 10 mm);
+ export const wing = cad.loft([cad.airfoil(naca: "0012", chord: 40 mm),
+     cad.on(cad.airfoil(naca: "0012", chord: 25 mm, x: 8 mm, angle: -4 deg), plane: "xy", at: 100 mm)]);
+ export const trimmed = cad.intersect(cad.extrude(cad.blade_section(chord: 20 mm, inlet: 40 deg, outlet: -20 deg,
+     thickness: 0.1), 30 mm), cad.cylinder(radius: 30 mm, height: 20 mm));''')
+        self.assertIsNotNone(v, codes)
+        # NACA 0012's area per chord squared: the integral of the thickness equation
+        n = 20000
+        k = sum(2 * 5 * 0.12 * (0.2969 * math.sqrt(x) - 0.1260 * x - 0.3516 * x ** 2 + 0.2843 * x ** 3 - 0.1015 * x ** 4)
+                for x in ((i + 0.5) / n for i in range(n))) / n
+        self.assertAlmostEqual(v["slab"].volume_m3() * 1e9, k * 2500 * 10, delta=k * 2500 * 10 * 2e-3)
+        self.assertAlmostEqual(bbox(v["slab"])[0], 50.0, delta=0.02)
+        # a tapered loft: each section's area goes with its chord squared, so k (c1^2 + c1 c2 + c2^2) / 3 times its length
+        self.assertAlmostEqual(v["wing"].volume_m3() * 1e9, k * (1600 + 1000 + 625) / 3 * 100,
+                               delta=k * 1075 * 100 * 5e-3)
+        # a blade section's centroid is where it was put
+        pts = cad_shapes.blade_points(20.0, math.radians(40), math.radians(-20), 0.08, 3.0, -1.0, None)
+        cx, cy = cad_shapes.polygon_centroid(pts)
+        self.assertAlmostEqual(cx, 3.0, places=9)
+        self.assertAlmostEqual(cy, -1.0, places=9)
+        self.assertAlmostEqual(bbox(v["trimmed"])[2], 10.0, places=3)  # z from 0 (the extrude) to 10 mm (the cylinder)
+
+    def test_spline_volumes_measured_three_ways(self):
+        from veyra.std_cad import volume_props
+
+        # a thin ellipse-like spline outline: Open CASCADE's whole-curve rule is ~16 % low and its adaptive rule ~93 %
+        # high; the outline's area by the adaptive rule (for a plane face it is right) times the height is the truth
+        from OCP.BRepGProp import BRepGProp
+        from OCP.GProp import GProp_GProps
+
+        pts = [(25 * math.cos(t), 3 * math.sin(t)) for t in [math.radians(5 + 350 * i / 20) for i in range(21)]]
+        w = cadquery.Workplane("XY").moveTo(*pts[0]).spline(pts[1:], includeCurrent=True).lineTo(*pts[0]).close()
+        solid = w.extrude(10).val()
+        face = [f for f in solid.Faces() if f.geomType() == "PLANE" and f.Center().z > 5][0]
+        g = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face.wrapped, g, 1e-9)
+        self.assertAlmostEqual(volume_props(solid).Mass(), g.Mass() * 10, delta=g.Mass() * 10 * 1e-3)
+        # a lofted NACA blade (the default rule ~19 % low) against a fine tessellation
+        def naca(t, c, n=40):
+            out = []
+            for i in range(n + 1):
+                x = (1 - math.cos(math.pi * i / n)) / 2
+                out.append((c * x, c * 5 * t * (0.2969 * x**0.5 - 0.126 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4)))
+            return out[::-1] + [(x, -y) for x, y in out[1:]]
+
+        def section(t, c, z, k):
+            p = naca(t, c)
+            e = cadquery.Edge.makeSpline([cadquery.Vector(x * k, y * k, z) for x, y in p[:-1]] + [cadquery.Vector(p[0][0] * k, p[0][1] * k, z)])
+            return cadquery.Wire.assembleEdges([e])
+
+        blade = cadquery.Solid.makeLoft([section(0.12, 30, 0, 1.0), section(0.10, 30, 60, 0.7)])
+        self.assertAlmostEqual(volume_props(blade).Mass(), 3014.0, delta=3014.0 * 1e-3)
+
+    def test_blade_and_airfoil_mistakes(self):
+        for body, code in (('export const a = cad.airfoil(naca: "24120", chord: 40 mm);', "CAD_INVALID"),
+                           ('export const a = cad.airfoil(naca: "2400", chord: 40 mm);', "CAD_INVALID"),
+                           ('export const a = cad.airfoil(naca: "2012", chord: 40 mm);', "CAD_INVALID"),
+                           ('export const b = cad.blade_section(chord: 20 mm, inlet: 95 deg, outlet: 0 deg, thickness: 0.1);',
+                            "CAD_INVALID"),
+                           ('export const b = cad.blade_section(chord: 20 mm, inlet: 30 deg, outlet: 0 deg, thickness: 0.5);',
+                            "CAD_INVALID"),
+                           ('export const i = cad.intersect(cad.box([10 mm, 10 mm, 10 mm]), '
+                            'cad.translate(cad.box([10 mm, 10 mm, 10 mm]), x: 30 mm));', "CAD_OPERATION_FAILED")):
+            r = check_text("module t { export @cad module c {\n import std.cad as cad;\n" + body + "\n} }")
+            self.assertTrue(r.ok, r.diags.codes())
+            ev = evaluate(r)
+            self.assertFalse(ev.ok, body)
+            self.assertIn(code, r.diags.codes(), body)
+
     def test_shell(self):
         v, codes, _ = build('''
  const b = cad.box(size: [40 mm, 40 mm, 40 mm]);

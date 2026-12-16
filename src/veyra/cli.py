@@ -1522,6 +1522,13 @@ def _write_artifact(kind: str, sym, value, out, formats, ev=None) -> list:
         _write_text(written[0], std_laser.svg(value))
         _write_text(written[1], std_laser.dxf(value))
         print(f"{sym.qualified}: laser job, {value.report}")
+    elif isinstance(value, std_print3d.PrintBuildVal):
+        from .std_cad import export as cad_export
+
+        written = [stem.with_name(stem.name + ".3mf"), stem.with_name(stem.name + ".build.md")]
+        cad_export(value.part, stem, ["3mf"], title=sym.qualified)
+        _write_text(written[1], value.sheet)
+        print(f"{sym.qualified}: {value.report}")
     elif isinstance(value, std_print3d.PrintJobVal):
         from .diagnostics import Diagnostic, Severity, VeyraError
         from .std_mechanics import MechError
@@ -1533,10 +1540,14 @@ def _write_artifact(kind: str, sym, value, out, formats, ev=None) -> list:
                                         help=err.help)) from None
         print(f"{sym.qualified}: print job, {summary}; {value.report}")
     else:  # manufacturing
+        from .std_cnc import Program
+
         written = [stem.with_name(stem.name + suffix) for suffix in (".nc", ".setup.md")]
-        _write_text(written[0], value.gcode)
-        _write_text(written[1], value.sheet)
-        print(f"{sym.qualified}: CNC program, {len(value.steps)} steps, about {math.ceil(value.minutes)} min")
+        made = isinstance(value, Program)
+        _write_text(written[0], value.gcode_named(sym.qualified) if made else value.gcode)
+        _write_text(written[1], value.sheet_named(sym.qualified) if made else value.sheet)
+        print(f"{sym.qualified}: CNC program, {value.count if made else len(value.steps)} steps, "
+              f"about {math.ceil(value.minutes)} min")
     for w in written:
         print(f"  wrote {w}")
     return written
@@ -2032,7 +2043,7 @@ def cmd_compile(args) -> int:
         return 0
     if not result.ok or result.checker is None:
         return 1
-    if args.check and _native_eval_wanted(args):
+    if args.check and args.target != "js" and _native_eval_wanted(args):
         # the check written in Veyra (item 178): the device code written, compiled with a program that prints its
         # constants and compared with the evaluator in Veyra; a source either leaves to Python exits 3
         import os
@@ -2092,6 +2103,22 @@ def cmd_compile(args) -> int:
                 return 0 if code == 0 else 1
         except native.NativeUnavailable:
             pass
+    if args.target == "js" and not args.check and not getattr(args, "python", False):
+        # the JavaScript back end written in Veyra; a constant only the host can work out leaves this source to
+        # the Python back end (exit 3)
+        import os
+
+        from . import native
+
+        out = Path(args.out) if args.out else Path(args.path).parent / "build"
+        out.mkdir(parents=True, exist_ok=True)
+        folder = str(out) if str(out).endswith(os.sep) else str(out) + os.sep
+        try:
+            code = native.js(Path(args.path), folder, str(args.path), log=lambda m: print(m, file=sys.stderr))
+            if code != 3:
+                return 0 if code == 0 else 1
+        except native.NativeUnavailable:
+            pass
     syms = [s for s in result.checker.symbols if s.kind in ("fn", "const") and result.in_entry(s)]
     prog = ir.lower(result.checker, syms)
     stem = Path(args.path).stem
@@ -2099,6 +2126,8 @@ def cmd_compile(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     if args.target == "java":
         return _compile_java(args, result, prog, stem, out)
+    if args.target == "js":
+        return _compile_js(args, result, prog, stem, out)
     header = out / f"{stem}.hpp"
     written = [(out / "veyra_runtime.hpp", cpp.RUNTIME), (header, cpp.generate(prog, header.name))]
     if prog.messages:  # the words the device's message numbers stand for, for the host to print
@@ -2233,6 +2262,55 @@ def _compile_java(args, result, prog, stem: str, out) -> int:
     for k in bad:
         print(f"  MISMATCH {k}: Veyra {expected[k]!r}, Java {got.get(k)!r}", file=sys.stderr)
     print(f"check: compiled with javac --release 8 (-Werror); {len(expected) - len(bad)}/{len(expected)} values match Veyra")
+    return 1 if bad else 0
+
+
+def _compile_js(args, result, prog, stem: str, out) -> int:
+    """`veyra compile --target js`: one JavaScript module; --check runs it with Node and compares every value."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from . import js
+
+    text = js.generate(prog, f"{stem}.vey")
+    path = out / f"{stem}.js"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    tmp.replace(path)
+    print(f"wrote {path}")
+    print(f"{len(prog.functions)} function(s), {len(prog.constants)} constant(s) compiled"
+          + (f"; {len(prog.skipped)} host-only declaration(s) left out" if prog.skipped else ""))
+    if not args.check:
+        return 0
+    node = shutil.which("node")
+    if node is None:
+        print("--check needs node on PATH", file=sys.stderr)
+        return 1
+    expected = _expected_values(result, prog, prog.skipped)
+    with tempfile.TemporaryDirectory() as tmpd:
+        (Path(tmpd) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+        (Path(tmpd) / f"{stem}.js").write_text(text, encoding="utf-8")
+        (Path(tmpd) / "check.js").write_text(js.harness(prog, f"{stem}.js"), encoding="utf-8")
+        run = subprocess.run([node, str(Path(tmpd) / "check.js")], capture_output=True, text=True)
+    if run.returncode != 0:
+        print("the generated JavaScript did not run:\n" + run.stderr, file=sys.stderr)
+        return 1
+    got: dict = {}
+    for line in run.stdout.splitlines():
+        k, _, v = line.partition("=")
+        got[k] = int(v) if v.lstrip("-").isdigit() else float(v)
+
+    def same(want, have) -> bool:
+        if isinstance(want, int) and not isinstance(want, bool) and isinstance(have, int):
+            return want == have  # an Int is exact in JavaScript too (a BigInt)
+        return abs(have - want) <= 1e-9 * max(1.0, abs(want))
+
+    bad = [k for k, v in expected.items() if k not in got or not same(v, got[k])]
+    for k in bad:
+        print(f"  MISMATCH {k}: Veyra {expected[k]!r}, JavaScript {got.get(k)!r}", file=sys.stderr)
+    print(f"check: ran with node; {len(expected) - len(bad)}/{len(expected)} values match Veyra")
     return 1 if bad else 0
 
 
@@ -2558,8 +2636,9 @@ def _main(argv: list[str] | None = None) -> int:
 
     cc = sub.add_parser("compile", help="compile core-language functions and constants to C++")
     cc.add_argument("path")
-    cc.add_argument("--target", default="cpp", choices=["cpp", "java"],
-                    help="cpp: a header-only C++ file; java: one Java 8 class (FTC SDK compatible)")
+    cc.add_argument("--target", default="cpp", choices=["cpp", "java", "js"],
+                    help="cpp: a header-only C++ file; java: one Java 8 class (FTC SDK compatible); "
+                         "js: one JavaScript module (web pages, dashboards, simulators)")
     cc.add_argument("--package", help="Java package for --target java, e.g. org.firstinspires.ftc.teamcode")
     cc.add_argument("--out", help="output folder (default: build/ next to the file)")
     cc.add_argument("--check", action="store_true",

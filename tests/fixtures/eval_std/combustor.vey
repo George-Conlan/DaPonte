@@ -1,0 +1,13 @@
+// std.combustor: a can and an annular combustor laid out and checked (both compilers print the same).
+module t {
+    import std.combustor as comb;
+    export const can = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, outlet: 1100 K);
+    export const can_ok = comb.check(can);
+    export const shown = comb.report(can);
+    export const ring = comb.annular(air: 2.5 [kg/s], inlet: 600 K, pressure: 8 bar, outlet: 1300 K,
+                                     mean_diameter: 250 mm, low_pressure: 1.2 bar, low_inlet: 420 K);
+    export const ring_ok = comb.check(ring);
+    export const given = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, outlet: 1100 K, holes: [4, 6, 6],
+                                  fuel: "propane", swirler: 0.0);
+    export const given_ok = comb.check(given);
+}

@@ -176,9 +176,37 @@ module jet {
                            "work", qd(work(s) * (0.0 + s.stages), dims(2, 0, -2))), "blade_speed", q(speed, "m/s", ""));
         const m1 = put(put(put(put(m0, "de_haller", if centrifugal(s) { val.Value.empty } else { num(de_haller(s)) }),
                                "diffusion_factor", if centrifugal(s) { val.Value.empty } else { num(diffusion(s)) }), "efficiency", num(overall(s))), "report", words(rep));
+        const c = if centrifugal(s) { [0.0, 0.0] } else { swirls(s) };
+        const m2 = put(put(put(put(m1, "rotor_inlet", stage_angle(s, c[0] - u(s))), "rotor_outlet", stage_angle(s, c[1] - u(s))),
+                           "vane_inlet", stage_angle(s, c[1])), "vane_outlet", stage_angle(s, c[0]));
         return val.thing("TurboStage", "TurboStage(" + rep + ")",
-                         put(put(put(m1, "@kind", words(s.kind)), "@p", val.Value.seq(items: [num(x) for x in s.p])), "@stages", num(0.0 + s.stages)));
+                         put(put(put(m2, "@kind", words(s.kind)), "@p", val.Value.seq(items: [num(x) for x in s.p])), "@stages", num(0.0 + s.stages)));
     }
+
+    fn swirl_angles(c1: Scalar, c2: Scalar, speed: Scalar, ca: Scalar) -> Array<Scalar> =
+        [val.r_atan2(c1 - speed, ca), val.r_atan2(c2 - speed, ca), val.r_atan2(c2, ca), val.r_atan2(c1, ca)];
+
+    /// jet.angles(stage, radius:): the stage's flow angles at a radius by free vortex (std_jet.AnglesVal).
+    fn angles_at(s: Stage, r: Scalar) -> mech.Out {
+        const c = if centrifugal(s) { [0.0, 0.0] } else { swirls(s) };
+        const k = s.p[1] / r;
+        const an = swirl_angles(c[0] * k, c[1] * k, u(s) / k, s.p[2]);
+        const d = [x * (180.0 / pi) for x in an];
+        const names = ["rotor_inlet", "rotor_outlet", "vane_inlet", "vane_outlet"];
+        var m = val.no_values;
+        for i in 0..4 { m = put(m, names[i], q(an[i], "deg", "angle")); }
+        const reaction = 1.0 - (c[0] * k + c[1] * k) / (2.0 * (u(s) / k));
+        m = put(m, "reaction", num(reaction));
+        const shown = "BladeAngles(at " + val.g_sig(r * 1000.0, 4) + " mm: rotor " + val.g_sig(d[0], 4) + " -> " + val.g_sig(d[1], 4)
+                      + " deg, vane " + val.g_sig(d[2], 4) + " -> " + val.g_sig(d[3], 4) + " deg, reaction " + g3(reaction)
+                      + (if reaction < 0.0 { "; the reaction is negative here: raise the stage's reaction" } else { "" }) + "; free vortex)";
+        return if centrifugal(s) { fail("blade angles at a radius are for an axial stage (jet.axial)") }
+            else if r <= 0.0 { fail("the radius must be positive") }
+            else { mech.gave(val.thing("BladeAngles", shown, m)) };
+    }
+
+    /// A flow angle at the mean radius from its swirl (std_jet._STAGE_ANGLES); none for a centrifugal stage.
+    fn stage_angle(s: Stage, swirl: Scalar) -> val.Value = if centrifugal(s) { val.Value.empty } else { q(val.r_atan2(swirl, s.p[2]), "deg", "angle") };
 
     fn stage_of(v: val.Value) -> Stage =
         Stage(kind: val.text_value(val.member_of(v, "@kind")), p: [val.q_of(x).n for x in val.items_of(val.member_of(v, "@p"))], stages: floor(hidden(v, "@stages")));
@@ -645,6 +673,7 @@ module jet {
                 else if !(pressure_ratio(cf) < 1e300) { fail("the pressure ratio is too large to work out: inlet_temp is too low for this speed") }
                 else { mech.gave(stage_value(cf)) }
             }
+            else if op == "angles" { angles_at(st, n_arg(a, "radius", 0.0)) }
             else if op == "stage_check" { verdict(if len(problems(st)) > 0 { "fail" } else { "pass" }, if len(problems(st)) > 0 { join(problems(st), "; ") } else { stage_report(st) }) }
             else if op == "turbine_check" { turbine_check(a) }
             else if op == "turbojet" { turbojet(a) }

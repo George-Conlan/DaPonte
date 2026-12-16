@@ -1,0 +1,20 @@
+// std.lpbf: a part planned for a metal powder-bed build: its orientation, support, islands, trapped powder,
+// walls and time, and its build (both compilers print the same).
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const slotted = cad.cut(cad.box(size: [40 mm, 30 mm, 20 mm]),
+                                       cad.translate(cad.box(size: [30 mm, 40 mm, 10 mm]), z: -5 mm));
+        export const hollow = cad.cut(cad.box(size: [30 mm, 30 mm, 30 mm]), cad.sphere(radius: 10 mm));
+    }
+    export @fabricate(process: print3d) module make {
+        import std.lpbf as lpbf;
+        const m = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+        export const best = lpbf.plan(part: parts.slotted, machine: m, alloy: "inconel-718");
+        export const as_modelled = lpbf.plan(part: parts.slotted, machine: m, alloy: "316l", turn: some([0 deg, 0 deg]));
+        export const sealed = lpbf.plan(part: parts.hollow, machine: m, alloy: "ti-6al-4v", tolerance: 0.2 mm);
+        export const ok = lpbf.check(best);
+        export const not_ok = lpbf.check(sealed);
+        export const build = lpbf.job(best);
+    }
+}

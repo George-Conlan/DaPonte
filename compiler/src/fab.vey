@@ -92,10 +92,22 @@ module fab {
                      words(t_of(st, "@material")), pr, st]);
     }
 
+    /// p3.build: a build worked out in Veyra (std.lpbf, or your own): the part as it stands on the plate, its build
+    /// sheet and its time.
+    fn built(a: Map<Text, val.Value>) -> mech.Out {
+        const hours = val.q_of(mech.arg(a, "hours")).n / 3600.0;
+        const report = "powder-bed build, about " + val.py_fixed(hours, 1) + " h";
+        return if hours < 0.0 { mech.fail("PRINT_SETUP_INVALID", "a build's time cannot be negative") }
+            else { mech.gave(val.Value.thing(cls: "PrintBuild", shown: "PrintBuild(" + report + ")", names: ["hours", "sheet", "@report", "@part"],
+                fields: [val.number(val.Q(val.scalar(hours * 3600.0), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("h"))),
+                         words(mech.text_arg(a, "sheet", "")), words(report), mech.arg(a, "part")])) };
+    }
+
     export fn print_call(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
         if op == "printer" { printer(a) }
         else if op == "settings" { settings(a) }
         else if op == "job" { job(a, worker) }
+        else if op == "build" { built(a) }
         else { mech.fail("NOT_EVALUATED", "the standard operation std.print3d." + op + " is not worked out by the evaluator in Veyra yet") };
 
     // ---------------------------------------------------------------- the files `veyra build` writes for a print job
@@ -146,6 +158,16 @@ module fab {
             else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + ini) }
             else if !sliced { cad.Written(files: [], code: "BACKEND_FAILED", message: "the slicer failed: " + why) }
             else { cad.Written(files: ["@@said " + said] + [f for f in w.files if !starts_with(f, "@@")] + [ini, gcode], code: "", message: "") };
+    }
+
+    /// A powder-bed build's files: the part as it stands on the plate as 3MF, and its build sheet.
+    export fn build_files(q: Text, b: val.Value, stem: Text, worker: Text, mesher: Text, folder: Text) -> cad.Written {
+        const w = cad.three_mf(cad.part_of(val.member_of(b, "@part")), stem, q, worker, mesher, folder);
+        const sheet = stem + ".build.md";
+        const wrote = w.code == "" && match io.write_text(sheet, t_of(b, "sheet")) { ok(_) => true, err(_) => false };
+        return if w.code != "" { w }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + sheet) }
+            else { cad.Written(files: ["@@said " + q + ": " + t_of(b, "@report")] + [f for f in w.files if !starts_with(f, "@@")] + [sheet], code: "", message: "") };
     }
 
     // ---------------------------------------------------------------- laser cutters and sheets

@@ -1,0 +1,12 @@
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const plate = cad.box([30 mm, 30 mm, 6 mm]);
+    }
+    export @fabricate(process: cnc) module make {
+        import std.mill3d as mill3d;
+        const m = mill3d.machine(name: "VMC", travel: [400 mm, 300 mm, 200 mm], max_spindle: 12000 rpm, max_feed: 6000 [mm/min], power: 5.5 kW);
+        export const job = mill3d.job(part: parts.plate, stock: mill3d.block(size: [36 mm, 36 mm, 12 mm], material: "6061-t6"), machine: m,
+            steps: [mill3d.rough(tool: mill3d.flat_mill(number: 1, diameter: 6 mm), stepover: 5.8 mm)]);
+    }
+}

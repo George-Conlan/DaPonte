@@ -1,0 +1,69 @@
+// A 36 kW recuperated microturbine, start to finish in one file: the cycle worked out with real-gas properties,
+// the 3D-printed recuperator that makes it efficient, the can combustor sized and laid out for the cycle's own
+// temperatures and pressures, its liner drawn from that layout, and the liner planned for a metal powder-bed
+// build. Change the pressure ratio or the turbine inlet and every part follows.
+
+module microturbine {
+    export module cycle {
+        import std.heat as heat;
+        import std.combustor as comb;
+
+        /// The recuperator: an Inconel 625 checkerboard of 1.6 mm square channels and 0.25 mm walls, printed in
+        /// one piece, hot exhaust and cold compressed air side by side in counterflow.
+        export const core = heat.checkerboard(length: 220 mm, width: 260 mm, height: 260 mm, channel: 1.6 mm,
+                                              wall: 0.25 mm, material: "inconel-625");
+
+        /// The engine: 0.31 kg/s of air, a 3.6 pressure ratio, the turbine at 1150 K, burning natural gas.
+        export const engine = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6, turbine_inlet: 1150 K,
+                                                recuperator: some(core));
+
+        /// The same engine with no recuperator: what the core is worth.
+        export const simple = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6, turbine_inlet: 1150 K);
+
+        /// The combustor, for the air leaving the recuperator: it must still burn well at idle, where the
+        /// compressor gives 1.8 bar and the recuperator 650 K.
+        export const burner = comb.can(air: engine.flow, inlet: engine.burner_in, pressure: engine.compressor_pressure,
+                                       outlet: engine.turbine_inlet, fuel: "natural gas", loss: 0.03,
+                                       low_pressure: some(1.8 bar), low_inlet: some(650 K));
+        export const burner_ok = comb.check(burner);
+    }
+
+    export @cad module parts {
+        import std.cad as cad;
+        import std.material as mat;
+
+        // The liner: a cup with a 1 mm wall, closed at the head end (bottom) round an opening for the fuel nozzle
+        // and swirler (a third of its diameter), open at the outlet. Each row of holes sits in the middle of its
+        // zone, as many as the combustor's layout gives, as wide as it gives. Each hole is cut by a rod as long as
+        // the hole is wide: a wide hole's sides reach where the wall curves away, and a shorter rod left slivers there.
+        const wall = 1 mm;
+        const r = cycle.burner.liner / 2;
+        const l = cycle.burner.length;
+        const head = -l / 2;
+        const cup = cad.cut(cad.cut(cad.cylinder(radius: r, height: l),
+                                    cad.translate(cad.cylinder(radius: r - wall, height: l), z: wall)),
+                            cad.translate(cad.cylinder(radius: r / 3, height: 4 * wall), z: head));
+        fn row(part: Part, at: Length, d: Length, n: Int) -> Part =
+            cad.cut(part, cad.circular(cad.translate(cad.rotate(cad.cylinder(radius: d / 2, height: d + 4 * wall),
+                                                                axis: "y", angle: 90 deg), x: r, z: head + at), count: n));
+        const pz = cycle.burner.primary;
+        const sz = cycle.burner.secondary;
+        const dz = cycle.burner.dilution;
+        export const liner = mat.assign(
+            row(row(row(cup, pz.length / 2, pz.diameter, pz.holes), pz.length + sz.length / 2, sz.diameter, sz.holes),
+                pz.length + sz.length + dz.length / 3, dz.diameter, dz.holes),
+            mat.named("inconel-718"));
+    }
+
+    export @fabricate(process: print3d) module make {
+        import std.lpbf as lpbf;
+
+        /// A 250 mm powder-bed machine. The liner stands on its head end, so the closed dome needs nothing under
+        /// it; the holes in its wall are the overhangs.
+        const machine = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+        export const plan = lpbf.plan(part: parts.liner, machine: machine, alloy: "hastelloy-x",
+                                      turn: some([0 deg, 0 deg]), tolerance: 0.2 mm);
+        export const ok = lpbf.check(plan);
+        export const liner_build = lpbf.job(plan);
+    }
+}

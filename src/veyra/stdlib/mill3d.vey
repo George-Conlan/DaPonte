@@ -1,0 +1,1556 @@
+/// std.mill3d: milling a part's curved surfaces on a 3-axis mill, written in Veyra (roadmap item 184). Where
+/// std.cnc mills features (pockets, holes, profiles), std.mill3d mills shapes: a mould cavity, a dome, a blade's
+/// pressure side, a relief. It roughs the block down in level passes with a flat end mill, then finishes the
+/// surface with a ball-nose end mill:
+///
+///     import std.mill3d as mill3d;
+///     const vmc = mill3d.machine(name: "VMC", travel: [400 mm, 300 mm, 200 mm], max_spindle: 12000 rpm,
+///                                max_feed: 6000 [mm/min], power: 5.5 kW);
+///     const block = mill3d.block(size: [80 mm, 80 mm, 30 mm], material: "6061-t6");
+///     const rougher = mill3d.flat_mill(number: 1, diameter: 10 mm);
+///     const finisher = mill3d.ball_mill(number: 2, diameter: 6 mm);
+///     export const job = mill3d.job(part: dome, stock: block, machine: vmc, steps: [
+///         mill3d.rough(tool: rougher), mill3d.finish(tool: finisher, scallop: 0.01 mm)]);
+///
+/// `veyra build` writes the G-code (.nc) and a setup sheet (.setup.md). The part sits in the middle of the block,
+/// `top` below its top face, on the block's remaining stock (its base), which the vise holds. Program origin: X0
+/// Y0 the block's centre, Z0 its top face. Paths are for the tool's tip on its axis (no cutter compensation).
+///
+/// How it is worked out. Every path comes from cad.drop: the tool, lowered straight down at each point of a line,
+/// stops where it first touches the part (its ball, or its flat bottom's rim), so a path never cuts into the part
+/// by more than the tolerance it was asked for. Roughing works down in levels at most a stepdown apart; at each
+/// level the tool runs along parallel lines at its level, rising over the part (plus the allowance left for the
+/// finish) where the part stands higher, so no pass cuts deeper than one stepdown. A line enters the stock from
+/// outside the block where it can, and ramps down (3 degrees) where it cannot. Finishing runs a ball-nose along
+/// parallel lines spaced for the scallop height asked for, and the setup sheet says where steep walls leave a
+/// larger one. Cutting data: surface speeds and chip loads for coated carbide (typical catalogue figures).
+@fabricate(process: cnc) module mill3d {
+    import std.cnc as cnc;
+
+    /// What the mill asks of the part's geometry (std.cad is used in an @cad module).
+    @cad module shape {
+        import std.cad as cad;
+
+        /// The part's box in mm: lowest x, y, z then highest x, y, z.
+        export fn bounds(part: Part) -> Array<Scalar> {
+            const b = cad.bounds(part);
+            return [b[0][0] / 1 mm, b[0][1] / 1 mm, b[0][2] / 1 mm, b[1][0] / 1 mm, b[1][1] / 1 mm, b[1][2] / 1 mm];
+        }
+
+        /// Drop-cutter along lines [x0, y0, x1, y1] (mm): the tool tip's points [x, y, z] in mm.
+        export fn drop(part: Part, lines: Array<Array<Scalar>>, radius: Scalar, ball: Bool, tol: Scalar, step: Scalar, floor: Scalar) -> Array<Array<Array<Scalar>>> =
+            [[[pt[0] / 1 mm, pt[1] / 1 mm, pt[2] / 1 mm] for pt in line]
+             for line in cad.drop(part, from: [[l[0] * 1 mm, l[1] * 1 mm] for l in lines], to: [[l[2] * 1 mm, l[3] * 1 mm] for l in lines],
+                                  radius: radius * 1 mm, ball: ball, tolerance: tol * 1 mm, step: step * 1 mm, floor: floor * 1 mm)];
+
+        /// The part's volume in mm^3.
+        export fn volume(part: Part) -> Scalar = cad.volume(part) / 1 [mm^3];
+
+        /// What a tilted step's tool must keep out of, in its tilted work plane: the part where it sits in the
+        /// block (moved by `at`), the block's base under it (the stock left, from the block's bottom up to
+        /// `base_top`), and the fixture under the block, as wide as the block and 1 mm more each side (100 mm of
+        /// it). All of it turned as the plane is (by `turn` about z, then `tilt` about the turned x: degrees) and
+        /// moved by `shift` (mm, in the plane).
+        export fn tilted(part: Part, at: Array<Scalar>, size: Array<Scalar>, base_top: Scalar, tilt: Scalar, turn: Scalar, shift: Array<Scalar>) -> Part {
+            const placed = cad.translate(part, x: at[0] * 1 mm, y: at[1] * 1 mm, z: at[2] * 1 mm);
+            const base = base_top + size[2];
+            const held = if base > 1.0e-6 { cad.union(placed, cad.translate(cad.box(size: [size[0] * 1 mm, size[1] * 1 mm, base * 1 mm]), z: (base_top - base / 2.0) * 1 mm)) } else { placed };
+            const fixture = cad.translate(cad.box(size: [(size[0] + 2.0) * 1 mm, (size[1] + 2.0) * 1 mm, 100 mm]), z: (-size[2] - 50.0) * 1 mm);
+            const turned = cad.rotate(cad.rotate(cad.union(held, fixture), axis: "z", angle: -turn * 1 deg), axis: "x", angle: -tilt * 1 deg);
+            return cad.translate(turned, x: -shift[0] * 1 mm, y: -shift[1] * 1 mm, z: -shift[2] * 1 mm);
+        }
+
+        /// What an indexed step's tool must keep out of with the bar turned to A = `a` (degrees): the part where it
+        /// sits on the bar (moved by `at`), the bar from the chuck's face (x = `face`) to the part's end (x =
+        /// `start`), radius `r`, and the chuck (diameter `chuck`, 60 mm of it) beyond the face. The bar's axis runs
+        /// along x at y 0, z -r; A turns the part by -a about it.
+        export fn rotary(part: Part, at: Array<Scalar>, r: Scalar, face: Scalar, start: Scalar, chuck: Scalar, a: Scalar) -> Part {
+            const all = on_axis(part, [at[0], at[1], at[2] + r], r, face, start, chuck);
+            return cad.translate(if a == 0.0 { all } else { cad.rotate(all, axis: "x", angle: -a * 1 deg) }, z: -r * 1 mm);
+        }
+
+        /// The same with the bar's axis on the x axis itself (z 0), unturned.
+        export fn on_axis(part: Part, at: Array<Scalar>, r: Scalar, face: Scalar, start: Scalar, chuck: Scalar) -> Part {
+            const placed = cad.translate(part, x: at[0] * 1 mm, y: at[1] * 1 mm, z: at[2] * 1 mm);
+            const stub = cad.translate(cad.rotate(cad.cylinder(radius: r * 1 mm, height: (start - face) * 1 mm), axis: "y", angle: 90 deg), x: (face + start) / 2.0 * 1 mm);
+            const jaws = cad.translate(cad.rotate(cad.cylinder(radius: chuck / 2.0 * 1 mm, height: 60 mm), axis: "y", angle: 90 deg), x: (face - 30.0) * 1 mm);
+            return cad.union(cad.union(placed, stub), jaws);
+        }
+
+        /// Drop-cutter along lines [x0, y0, x1, y1] (mm), the part turned `spins[i]` degrees about the x axis first
+        /// for line i (anticlockwise seen from +x), never below `floor`: the tool tip's points [x, y, z] in mm.
+        export fn spun_drop(part: Part, lines: Array<Array<Scalar>>, spins: Array<Scalar>, radius: Scalar, ball: Bool, tol: Scalar, step: Scalar, floor: Scalar) -> Array<Array<Array<Scalar>>> =
+            [[[pt[0] / 1 mm, pt[1] / 1 mm, pt[2] / 1 mm] for pt in line]
+             for line in cad.drop(part, from: [[l[0] * 1 mm, l[1] * 1 mm] for l in lines], to: [[l[2] * 1 mm, l[3] * 1 mm] for l in lines],
+                                  radius: radius * 1 mm, ball: ball, tolerance: tol * 1 mm, step: step * 1 mm, floor: floor * 1 mm, spin: [a * 1 deg for a in spins])];
+    }
+
+    // ------------------------------------------------------------------------------------------ cutting data
+
+    /// Per material, for coated carbide end mills: surface speed (m/min), chip load per tooth as a fraction of the
+    /// tool's diameter, specific cutting force kc (N/mm^2), and 1 for a material that is hard on tools.
+    const cutting_data: Map<Text, Array<Scalar>> = [
+        "6061-t6": [400.0, 0.008, 800.0, 0.0], "7075-t6": [380.0, 0.008, 850.0, 0.0], "c360": [250.0, 0.007, 780.0, 0.0],
+        "1018": [180.0, 0.005, 1900.0, 0.0], "304": [100.0, 0.004, 2300.0, 1.0], "ti-6al-4v": [50.0, 0.004, 1600.0, 1.0],
+        "inconel-718": [30.0, 0.003, 3300.0, 1.0], "pom": [300.0, 0.01, 300.0, 0.0], "pa12": [250.0, 0.01, 300.0, 0.0],
+        "hdpe": [300.0, 0.012, 150.0, 0.0], "abs": [250.0, 0.01, 250.0, 0.0], "petg": [200.0, 0.01, 250.0, 0.0],
+        "pla": [200.0, 0.01, 250.0, 0.0], "tooling-board": [300.0, 0.015, 100.0, 0.0]];
+
+    const pi = 3.141592653589793;
+
+    fn data(material: Text) -> Array<Scalar> = match get(cutting_data, material) { some(d) => d, none => [200.0, 0.006, 1000.0, 0.0] };
+
+    // ------------------------------------------------------------------------------------------ the machine, the block, the tools
+
+    /// A mill: its travel, its spindle's top speed, its fastest feed (also its rapid rate here) and its spindle
+    /// power (0 W: not checked); for a 5-axis mill with a trunnion table, how far the table tilts (A, degrees).
+    export record Machine { name: Text; travel: Array<Scalar>; max_rpm: Scalar; max_feed: Scalar; power: Scalar; dialect: Text; five: Bool; a_min: Scalar; a_max: Scalar;
+                            four: Bool; chuck: Scalar; a_speed: Scalar; }
+
+    export fn machine(name: Text, travel: Array<Length>, max_spindle: AngularVelocity, max_feed: LinearSpeed, power: Power = 0 W,
+                      dialect: Text = "fanuc") -> Machine {
+        require(len(travel) == 3 && travel[0] > 0 mm && travel[1] > 0 mm && travel[2] > 0 mm, "a mill's travel is three positive lengths [x, y, z]", code: "MACHINING_SETUP_INVALID");
+        require(max_spindle > 0 rpm && max_feed > 0 [mm/min], "a mill's top spindle speed and feed must be positive", code: "MACHINING_SETUP_INVALID");
+        require(power >= 0 W, "a mill's power cannot be negative", code: "MACHINING_SETUP_INVALID");
+        require(dialect == "fanuc" || dialect == "linuxcnc", "a mill's dialect is \"fanuc\" or \"linuxcnc\", not '" + dialect + "'", code: "MACHINING_SETUP_INVALID");
+        return Machine(name: name, travel: [x / 1 mm for x in travel], max_rpm: max_spindle / 1 rpm, max_feed: max_feed / 1 [mm/min], power: power / 1 kW, dialect: dialect,
+                       five: false, a_min: 0.0, a_max: 0.0, four: false, chuck: 0.0, a_speed: 0.0);
+    }
+
+    /// A 5-axis mill with a trunnion table: A tilts the table about x (from tilt[0] to tilt[1]), C turns it all the
+    /// way round. Tilted steps (mill3d.tilted) are written in tilted work planes (Fanuc's G68.2, then G53.1), so the
+    /// control works out A and C and where the tool's tip goes: the program does not depend on where the trunnion's
+    /// axes cross.
+    export fn trunnion(name: Text, travel: Array<Length>, tilt: Array<Angle>, max_spindle: AngularVelocity, max_feed: LinearSpeed, power: Power = 0 W) -> Machine {
+        const m = machine(name: name, travel: travel, max_spindle: max_spindle, max_feed: max_feed, power: power, dialect: "fanuc");
+        require(len(tilt) == 2 && tilt[0] <= 0 deg && tilt[1] >= 0 deg && tilt[1] > tilt[0], "a trunnion's tilt is its A axis's range [lowest, highest], through 0°", code: "MACHINING_SETUP_INVALID");
+        return Machine(m, five: true, a_min: tilt[0] / 1 deg, a_max: tilt[1] / 1 deg);
+    }
+
+    /// A 3-axis mill with a rotary (4th) axis along x: A turns a bar held in its chuck (`chuck`, the chuck's
+    /// diameter) all the way round. Indexed steps (mill3d.indexed) turn the bar to an angle and mill it from the
+    /// top there; A+ turns the part clockwise as seen from its free end, looking toward the chuck (ISO: the tool
+    /// turns anticlockwise round +x relative to the part).
+    export fn rotary(name: Text, travel: Array<Length>, max_spindle: AngularVelocity, max_feed: LinearSpeed, power: Power = 0 W, chuck: Length = 100 mm,
+                     max_turn: AngularVelocity = 20 rpm, dialect: Text = "fanuc") -> Machine {
+        const m = machine(name: name, travel: travel, max_spindle: max_spindle, max_feed: max_feed, power: power, dialect: dialect);
+        require(chuck > 0 mm, "a rotary axis's chuck diameter must be positive", code: "MACHINING_SETUP_INVALID");
+        require(max_turn > 0 rpm, "a rotary axis's top speed must be positive", code: "MACHINING_SETUP_INVALID");
+        return Machine(m, four: true, chuck: chuck / 1 mm, a_speed: max_turn / 1 rpm * 360.0);
+    }
+
+    /// A rectangular block of stock, [x, y, z], or a round bar ([length, diameter, diameter], held `grip` deep in a
+    /// rotary axis's chuck).
+    export record Block { size: Array<Scalar>; material: Text; round: Bool; grip: Scalar; }
+
+    export fn block(size: Array<Length>, material: Text) -> Block {
+        require(len(size) == 3 && size[0] > 0 mm && size[1] > 0 mm && size[2] > 0 mm, "a block's size is three positive lengths [x, y, z]", code: "MACHINING_SETUP_INVALID");
+        require(has(cutting_data, material), "std.mill3d has no cutting data for '" + material + "': it knows " + join(keys(cutting_data), ", "), code: "MACHINING_SETUP_INVALID");
+        return Block(size: [x / 1 mm for x in size], material: material, round: false, grip: 0.0);
+    }
+
+    /// A round bar for a rotary (4th) axis: its diameter and length, its material, and how deep its end sits in the
+    /// chuck. The part is modelled round the x axis (its axis the bar's), and sits `top` from the bar's free end.
+    export fn bar(diameter: Length, length: Length, material: Text, grip: Length = 15 mm) -> Block {
+        require(diameter > 0 mm && length > 0 mm && grip > 0 mm && grip < length, "a bar's diameter and length are positive, and the chuck grips less than its length", code: "MACHINING_SETUP_INVALID");
+        require(has(cutting_data, material), "std.mill3d has no cutting data for '" + material + "': it knows " + join(keys(cutting_data), ", "), code: "MACHINING_SETUP_INVALID");
+        return Block(size: [length / 1 mm, diameter / 1 mm, diameter / 1 mm], material: material, round: true, grip: grip / 1 mm);
+    }
+
+    /// An end mill: "flat" or "ball" (a ball-nose), its diameter, flutes, its reach (how far its tip stands below
+    /// its holder) and its holder's diameter (the collet nut or shrink-fit body that must clear the part).
+    export record Tool { kind: Text; number: Int; diameter: Scalar; flutes: Int; reach: Scalar; holder: Scalar; }
+
+    fn checked_tool(kind: Text, number: Int, diameter: Length, flutes: Int, reach: Length, holder: Length) -> Tool {
+        require(number >= 1 && number <= 99, "a tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        require(diameter > 0 mm && diameter <= 50 mm, "an end mill's diameter is between 0 and 50 mm, not " + text(diameter, unit: "mm"), code: "MACHINING_TOOL_INVALID");
+        require(flutes >= 1 && flutes <= 8, "an end mill has 1 to 8 flutes, not " + text(flutes), code: "MACHINING_TOOL_INVALID");
+        require(reach >= diameter / 2, "an end mill's reach must be at least its radius", code: "MACHINING_TOOL_INVALID");
+        require(holder >= diameter, "a holder is at least as wide as its tool", code: "MACHINING_TOOL_INVALID");
+        return Tool(kind: kind, number: number, diameter: diameter / 1 mm, flutes: flutes, reach: reach / 1 mm, holder: holder / 1 mm);
+    }
+
+    /// A flat end mill. Unless given, its reach is 3 diameters and its holder the larger of 3 diameters and 25 mm
+    /// across: give the real ones, which the job checks against the part.
+    export fn flat_mill(number: Int, diameter: Length, flutes: Int = 3, reach: Length = 0 mm, holder: Length = 0 mm) -> Tool =
+        checked_tool("flat", number, diameter, flutes, if reach > 0 mm { reach } else { 3 * diameter }, if holder > 0 mm { holder } else { max(3 * diameter, 25 mm) });
+
+    /// A ball-nose end mill, with the same defaults.
+    export fn ball_mill(number: Int, diameter: Length, flutes: Int = 2, reach: Length = 0 mm, holder: Length = 0 mm) -> Tool =
+        checked_tool("ball", number, diameter, flutes, if reach > 0 mm { reach } else { 3 * diameter }, if holder > 0 mm { holder } else { max(3 * diameter, 25 mm) });
+
+    fn named(t: Tool) -> Text = (if t.kind == "ball" { "ball-nose end mill" } else { "flat end mill" }) + " ⌀" + f3(t.diameter) + " mm, " + text(t.flutes) + " flutes, reach " + f3(t.reach)
+                                + " mm, holder ⌀" + f3(t.holder) + " mm";
+
+    /// The holder against the part: along each line, how much room the holder has above what it would land on (the
+    /// part grown by `allowance` and 0.5 mm, seen by a flat disc the holder's width) with the tool's tip on the path.
+    /// The least, and where.
+    fn holder_room(j: Plan, t: Tool, lines: Array<Array<Scalar>>, paths: Array<Array<Array<Scalar>>>, allowance: Scalar, along_y: Bool) -> Array<Scalar> {
+        const under = raw_dropped(j, lines, t.holder / 2.0, false, 0.05, allowance + 0.5);
+        var least = 1.0e9;
+        var at: Array<Scalar> = [0.0, 0.0];
+        for li in 0..len(paths) {
+            for p in paths[li] {
+                const room = p[2] + t.reach - height_along(under[li], coord(p, along_y), along_y);
+                if room < least { least = room; at = [p[0], p[1]]; }
+            }
+        }
+        return [least, at[0], at[1]];
+    }
+
+    /// The height of a line's points at c along it (the points run in order along it).
+    fn height_along(pts: Array<Array<Scalar>>, c: Scalar, along_y: Bool) -> Scalar {
+        const i = nearest(pts, c, along_y);
+        const a = if i > 0 && coord(pts[i], along_y) > c { pts[i - 1] } else { pts[i] };
+        const b = if i > 0 && coord(pts[i], along_y) > c { pts[i] } else if i + 1 < len(pts) { pts[i + 1] } else { pts[i] };
+        const span = coord(b, along_y) - coord(a, along_y);
+        return if abs(span) < 1.0e-12 { max(a[2], b[2]) } else { max(a[2] + (b[2] - a[2]) * (c - coord(a, along_y)) / span, min(a[2], b[2])) };
+    }
+
+    fn holder_checked(k: Int, t: Tool, room: Array<Scalar>) -> Bool {
+        require(room[0] >= 0.0, "step " + text(k) + ": T" + text(t.number) + "'s holder (⌀" + f3(t.holder) + " mm, " + f3(t.reach) + " mm above its tip) would hit the part near X" + f3(room[1]) + " Y"
+                + f3(room[2]) + ", by " + f3(-room[0]) + " mm: give the tool's real reach and holder, or use a longer tool", code: "MACHINING_TOOL_INVALID");
+        return true;
+    }
+
+    // ------------------------------------------------------------------------------------------ steps
+
+    /// One step of the job. Zero means "work it out" for every number.
+    export record Step { op: Text; tool: Tool; stepdown: Scalar; stepover: Scalar; allowance: Scalar; scallop: Scalar; direction: Text;
+                         steep: Bool; tolerance: Scalar; speed: Scalar; feed: Scalar; fine: Scalar; slope: Scalar; tilt: Scalar; turn: Scalar; index: Scalar; indexed: Bool; }
+
+    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false);
+
+    fn speeds_given(speed: LinearSpeed, feed: LinearSpeed) -> Bool {
+        require(speed >= 0 [m/min] && feed >= 0 [mm/min], "a step's surface speed and feed cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return true;
+    }
+
+    /// Rough the block down to the part with a flat end mill, leaving `allowance` for the finish: levels at most
+    /// `stepdown` apart (half the diameter unless given), lines `stepover` apart (40% of the diameter). Where the
+    /// part slopes gently the levels leave steps as high as the stepdown; rest levels `fine` apart (a quarter of the
+    /// stepdown, at most 1 mm, unless given; as much as the stepdown for none) take them down, cutting only the
+    /// steps.
+    export fn rough(tool: Tool, stepdown: Length = 0 mm, stepover: Length = 0 mm, allowance: Length = 0.3 mm, speed: LinearSpeed = 0 [m/min],
+                    feed: LinearSpeed = 0 [mm/min], fine: Length = 0 mm) -> Step {
+        require(tool.kind == "flat", "roughing takes a flat end mill (mill3d.flat_mill)", code: "MACHINING_TOOL_INVALID");
+        require(stepdown >= 0 mm && stepover >= 0 mm && allowance >= 0 mm && fine >= 0 mm && speeds_given(speed, feed), "a roughing step's stepdown, stepover, allowance and rest levels cannot be negative", code: "MACHINING_SETUP_INVALID");
+        require(stepover / 1 mm <= 0.9 * tool.diameter, "a stepover of " + text(stepover, unit: "mm") + " leaves ridges between the passes: at most 90% of the tool's diameter", code: "MACHINING_SETUP_INVALID");
+        return Step(step("rough", tool), stepdown: stepdown / 1 mm, stepover: stepover / 1 mm, allowance: allowance / 1 mm, speed: speed / 1 [m/min], feed: feed / 1 [mm/min], fine: fine / 1 mm);
+    }
+
+    /// Finish the surface with a ball-nose end mill along lines in `direction` ("x", "y", or "both": a second set
+    /// across the first over the whole block), spaced so the ridge left between passes is at most `scallop` high
+    /// on level ground. Where the surface is steep across the passes the ridges stand higher; with `steep` (the
+    /// default) those stretches are finished again across. Each pass follows the part within `tolerance`.
+    export fn finish(tool: Tool, scallop: Length = 0.01 mm, direction: Text = "x", steep: Bool = true, tolerance: Length = 0.005 mm,
+                     speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+        require(tool.kind == "ball", "finishing takes a ball-nose end mill (mill3d.ball_mill)", code: "MACHINING_TOOL_INVALID");
+        require(scallop > 0 mm && scallop / 1 mm < tool.diameter / 2, "a scallop height is more than 0 and less than the tool's radius", code: "MACHINING_SETUP_INVALID");
+        require(direction == "x" || direction == "y" || direction == "both", "a finishing direction is \"x\", \"y\" or \"both\", not '" + direction + "'", code: "MACHINING_SETUP_INVALID");
+        require(tolerance >= 0.0005 mm && tolerance <= 0.1 mm && speeds_given(speed, feed), "a finishing tolerance is between 0.0005 and 0.1 mm", code: "MACHINING_SETUP_INVALID");
+        return Step(step("finish", tool), scallop: scallop / 1 mm, direction: direction, steep: steep, tolerance: tolerance / 1 mm, speed: speed / 1 [m/min], feed: feed / 1 [mm/min]);
+    }
+
+    /// Finish the walls level by level (waterline): the tool runs round the part at heights spaced for the scallop
+    /// asked for, on every wall at least `slope` steep. Parallel passes leave thin slivers on walls that curve
+    /// round (a pocket's, a boss's), however close the passes are; level passes follow them.
+    export fn walls(tool: Tool, scallop: Length = 0.01 mm, slope: Angle = 60 deg, tolerance: Length = 0.005 mm,
+                    speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+        require(scallop > 0 mm && scallop / 1 mm < tool.diameter / 2, "a scallop height is more than 0 and less than the tool's radius", code: "MACHINING_SETUP_INVALID");
+        require(slope >= 30 deg && slope <= 89 deg, "walls are finished where at least 30° and at most 89° steep, not " + f3(slope / 1 deg) + "°", code: "MACHINING_SETUP_INVALID");
+        require(tolerance >= 0.0005 mm && tolerance <= 0.1 mm && speeds_given(speed, feed), "a finishing tolerance is between 0.0005 and 0.1 mm", code: "MACHINING_SETUP_INVALID");
+        return Step(step("walls", tool), scallop: scallop / 1 mm, tolerance: tolerance / 1 mm, slope: slope / 1 deg, speed: speed / 1 [m/min], feed: feed / 1 [mm/min]);
+    }
+
+    /// The step from a tilted direction ("3+2", on mill3d.trunnion): the tool leans `tilt` from vertical (at most
+    /// 90°) toward the side `turn` names: 0° the front (-y), 90° the right (+x), 180° the back (+y), 270° the left.
+    /// The step works as it does from the top, on the part as seen from there: what the top cannot reach (a side,
+    /// under an overhang) it can.
+    export fn tilted(step: Step, tilt: Angle, turn: Angle = 0 deg) -> Step {
+        require(tilt > 0 deg && tilt <= 90 deg, "a step tilts more than 0° and at most 90° from vertical, not " + f3(tilt / 1 deg) + "°", code: "MACHINING_SETUP_INVALID");
+        const t = round((turn / 1 deg) * 1000.0) / 1000.0;
+        return Step(step, tilt: round((tilt / 1 deg) * 1000.0) / 1000.0, turn: t - 360.0 * floor(t / 360.0));
+    }
+
+    /// Finishing all the way round a bar on a rotary axis: a ball-nose runs along the bar (x), and the bar turns a
+    /// little between passes, so they lie at most the stepover for `scallop` apart on the bar's surface (closer
+    /// nearer its axis). Each pass is cut at one angle; the bar turns only at their ends, beyond the part.
+    export fn wrap(tool: Tool, scallop: Length = 0.01 mm, tolerance: Length = 0.005 mm, speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+        require(tool.kind == "ball", "wrapped finishing needs a ball-nose end mill", code: "MACHINING_TOOL_INVALID");
+        require(scallop > 0 mm && scallop < tool.diameter * 1 mm / 2.0 && tolerance > 0 mm, "a wrapped finish's scallop is positive and less than the ball's radius, and its tolerance positive",
+                code: "MACHINING_SETUP_INVALID");
+        require(speeds_given(speed, feed), "a step's speed and feed cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return Step(step("wrap", tool), scallop: scallop / 1 mm, tolerance: tolerance / 1 mm, speed: speed / 1 [m/min], feed: feed / 1 [mm/min]);
+    }
+
+    /// A step on a rotary axis with the bar turned to A = `a` (0 to 360°): the bar is milled from the top there.
+    export fn indexed(step: Step, a: Angle) -> Step {
+        const v = round((a / 1 deg) * 1000.0) / 1000.0;
+        return Step(step, index: v - 360.0 * floor(v / 360.0), indexed: true);
+    }
+
+    // ------------------------------------------------------------------------------------------ the plan
+
+    /// The job: the part's placement (an offset from its own coordinates to the program's) and the block.
+    /// A tilted step's plan is in its tilted plane: the part (with what holds it) turned into it, the block's box
+    /// as seen there, and the lines that put the control in the plane (`enter`).
+    record Plan { part: Part; m: Machine; stock: Block; dx: Scalar; dy: Scalar; dz: Scalar; low: Scalar; top: Scalar; box: Array<Scalar>; enter: Array<Text>; guard: Array<Scalar>; }
+
+    /// The program so far: its finished passes (each a block of lines), the pass being written (`cur`, folded in
+    /// once it is done, so the program is not copied line by line), where the tool is, the time, notes and checks.
+    record St { lines: Array<Text>; cur: Array<Text>; x: Scalar; y: Scalar; z: Scalar; tool: Int; feed: Scalar; cut_min: Scalar; rapid: Scalar; notes: Array<Text>;
+                checks: Array<Text>; rows: Array<Text>; peak_kw: Scalar; peak_step: Int; deepest: Scalar; }
+
+    fn line(s: St, t: Text) -> St = St(s, cur: s.cur + [t]);
+
+    fn flushed(s: St) -> St = if len(s.cur) == 0 { s } else { St(s, lines: s.lines + [join(s.cur, "\n")], cur: []) };
+
+    fn f3(x: Scalar) -> Text = text(round(x * 1000.0) / 1000.0);
+
+    fn safe_z(j: Plan) -> Scalar = 5.0;
+
+    fn r3(x: Scalar) -> Scalar = round(x * 1000.0) / 1000.0;
+
+    /// A move, as it is printed: to the nearest thousandth of a millimetre, a word for each axis that changes. The
+    /// tool's position is kept as printed, so moves too small to print are not written at all.
+    fn moved(s: St, g: Text, x: Scalar, y: Scalar, z: Scalar) -> Text {
+        var words = g;
+        if r3(x) != s.x { words = words + " X" + f3(x); }
+        if r3(y) != s.y { words = words + " Y" + f3(y); }
+        if r3(z) != s.z { words = words + " Z" + f3(z); }
+        return words;
+    }
+
+    fn rapid_to(j: Plan, s: St, x: Scalar, y: Scalar, z: Scalar) -> St {
+        const words = moved(s, "G0", x, y, z);
+        const d = sqrt((r3(x) - s.x) * (r3(x) - s.x) + (r3(y) - s.y) * (r3(y) - s.y) + (r3(z) - s.z) * (r3(z) - s.z));
+        return if words == "G0" { s } else { St(line(s, words), x: r3(x), y: r3(y), z: r3(z), rapid: s.rapid + d) };
+    }
+
+    fn cut_to(j: Plan, s: St, x: Scalar, y: Scalar, z: Scalar, f: Scalar) -> St {
+        const words = moved(s, "G1", x, y, z);
+        const d = sqrt((r3(x) - s.x) * (r3(x) - s.x) + (r3(y) - s.y) * (r3(y) - s.y) + (r3(z) - s.z) * (r3(z) - s.z));
+        return if words == "G1" { s } else { St(line(s, words + (if abs(f - s.feed) > 1.0e-9 { " F" + text(round(f)) } else { "" })), x: r3(x), y: r3(y), z: r3(z), feed: f, cut_min: s.cut_min + d / f) };
+    }
+
+    /// Spindle speed (rpm) and feed (mm/min) for a tool in the block's material, from the step or the cutting data.
+    fn speeds(j: Plan, st: Step) -> Array<Scalar> {
+        const d = data(j.stock.material);
+        const vc = if st.speed > 0.0 { st.speed } else { d[0] };
+        const rpm = min(round(1000.0 * vc / (pi * st.tool.diameter)), j.m.max_rpm);
+        const feed = if st.feed > 0.0 { st.feed } else { min(round(rpm * st.tool.flutes * d[1] * st.tool.diameter), j.m.max_feed) };
+        return [vc, rpm, feed];
+    }
+
+    fn load(j: Plan, s: St, k: Int, what: Text, st: Step, sp: Array<Scalar>) -> St {
+        var t = line(line(s, ""), "(STEP " + text(k) + ": " + what + " with T" + text(st.tool.number) + ")");
+        const tilted = len(j.enter) > 0;
+        const lost = lost_at(t);  // after a tilted step: the tool is up, and where it is over the table is not known
+        if tilted && !lost { t = line(line(t, "G91 G28 Z0  (up clear of the part before the table turns)"), "G90"); }
+        if !tilted && !lost { t = rapid_to(j, t, t.x, t.y, safe_z(j)); }
+        if t.tool != st.tool.number {
+            t = line(t, "(T" + text(st.tool.number) + ": " + named(st.tool) + ")");
+            t = line(t, if j.m.dialect == "linuxcnc" { "T" + text(st.tool.number) + " M6 G43" } else { "T" + text(st.tool.number) + " M6" });
+            if j.m.dialect == "fanuc" && !tilted && !lost { t = line(t, "G43 H" + text(st.tool.number) + " Z" + f3(safe_z(j))); }
+        }
+        t = line(t, "S" + text(round(sp[1])) + " M3");
+        for e in j.enter { t = line(t, e); }
+        if tilted || lost {
+            // over the plane's origin first, then down to the safe height with the tool's length (along its axis)
+            t = line(line(t, "G0 X0 Y0"), "G43 H" + text(st.tool.number) + " Z" + f3(safe_z(j)));
+            t = St(t, x: 0.0, y: 0.0, z: safe_z(j));
+        }
+        t = line(t, "M8");
+        return St(t, tool: st.tool.number, feed: -1.0);
+    }
+
+    fn lost_at(s: St) -> Bool = s.x > 1.0e8;
+
+    fn checked_power(j: Plan, s: St, k: Int, ap: Scalar, ae: Scalar, vf: Scalar) -> St {
+        const kw = data(j.stock.material)[2] * ap * ae * vf / 60.0e6;
+        require(j.m.power <= 0.0 || kw <= 0.8 * j.m.power, "step " + text(k) + " needs about " + f3(kw) + " kW (" + f3(ap) + " mm deep, " + f3(ae) + " mm wide at " + text(round(vf))
+                + " mm/min), and " + j.m.name + " has " + f3(j.m.power) + " kW (80% is the limit kept): take a smaller stepdown", code: "MACHINING_SETUP_INVALID");
+        return if kw > s.peak_kw { St(s, peak_kw: kw, peak_step: k) } else { s };
+    }
+
+    // ------------------------------------------------------------------------------------------ lines over the block
+
+    /// Lines across the whole block (and a radius and a millimetre past it each side, so every line starts and
+    /// ends in the air), `over` apart, in program coordinates: along x, or along y.
+    fn rows(j: Plan, over: Scalar, radius: Scalar, along_y: Bool) -> Array<Array<Scalar>> {
+        const w = j.stock.size[0];
+        const h = j.stock.size[1];
+        const across = if along_y { w } else { h };
+        const reach = (if along_y { h } else { w }) / 2.0 + radius + 1.0;
+        const n = max(ceil(across / over - 1.0e-9), 1);
+        return [if along_y { [-across / 2.0 + across * (i + 0.5) / n, -reach, -across / 2.0 + across * (i + 0.5) / n, reach] }
+                else { [-reach, -across / 2.0 + across * (i + 0.5) / n, reach, -across / 2.0 + across * (i + 0.5) / n] } for i in 0..n];
+    }
+
+    /// The tool tip along each line, in program coordinates, from cad.drop on the part where it sits in the block:
+    /// lifted `lift` (the allowance) and never below the block's base.
+    /// In a tilted plane the tool also stops where its holder would strike (the part, the block's base or the
+    /// fixture, 0.5 mm clear of what the path keeps clear, below the holder and beside it): seen from the side, the fixture lies beside the stock,
+    /// and deep corners may be out of the tool's reach. The stock there is left. Each line's points are those of the
+    /// tool's path and of the holder's limit together, each at the higher of the two: both are straight between
+    /// their own points, so the higher is never above a straight move between two of these.
+    fn dropped(j: Plan, lines: Array<Array<Scalar>>, radius: Scalar, ball: Bool, tol: Scalar, lift: Scalar) -> Array<Array<Array<Scalar>>> {
+        const got = raw_dropped(j, lines, radius, ball, tol, lift);
+        const under = if len(j.guard) == 0 { got } else { raw_dropped(j, lines, j.guard[1] + lift + 0.55, false, 0.05, lift + 0.551) };  // 0.5 mm clear, and the mesh's 0.05
+        return if len(j.guard) == 0 { got } else { [guarded(lines[li], got[li], under[li], j.guard[0]) for li in 0..len(got)] };
+    }
+
+    fn guarded(l: Array<Scalar>, path: Array<Array<Scalar>>, under: Array<Array<Scalar>>, reach: Scalar) -> Array<Array<Scalar>> {
+        const ay = along_y_of(l);
+        var out: Array<Array<Scalar>> = [];
+        var i = 0;
+        var k = 0;
+        var last = -1.0e18;
+        for _ in 0..(len(path) + len(under)) {
+            const take_path = k >= len(under) || (i < len(path) && coord(path[i], ay) <= coord(under[k], ay));
+            const c = if take_path { coord(path[i], ay) } else { coord(under[k], ay) };
+            if take_path { i = i + 1; } else { k = k + 1; }
+            if c > last + 1.0e-9 {
+                const z = max(height_along(path, c, ay), height_along(under, c, ay) - reach);
+                out = out + [if ay { [l[0], c, z] } else { [c, l[1], z] }];
+                last = c;
+            }
+        }
+        return out;
+    }
+
+    fn along_y_of(l: Array<Scalar>) -> Bool = abs(l[0] - l[2]) < 1.0e-12;
+
+    fn raw_dropped(j: Plan, lines: Array<Array<Scalar>>, radius: Scalar, ball: Bool, tol: Scalar, lift: Scalar) -> Array<Array<Array<Scalar>>> {
+        const own = [[l[0] - j.dx, l[1] - j.dy, l[2] - j.dx, l[3] - j.dy] for l in lines];
+        const got = shape.drop(j.part, own, radius, ball, tol, max(radius / 2.0, 0.5), max(j.box[2], j.low - j.dz));
+        return [[[pt[0] + j.dx, pt[1] + j.dy, max(pt[2] + j.dz + lift, j.low)] for pt in l] for l in got];
+    }
+
+    /// The point of a line (its points in order along it) nearest the coordinate c along it: a binary search.
+    fn nearest(pts: Array<Array<Scalar>>, c: Scalar, along_y: Bool) -> Int {
+        var lo = 0;
+        var hi = len(pts) - 1;
+        for _ in 0..(ceil(ln(max(len(pts), 2)) / ln(2.0)) + 1) {
+            if hi - lo > 1 {
+                const mid = floor((lo + hi) / 2);
+                if coord(pts[mid], along_y) <= c { lo = mid; } else { hi = mid; }
+            }
+        }
+        return if abs(coord(pts[hi], along_y) - c) < abs(coord(pts[lo], along_y) - c) { hi } else { lo };
+    }
+
+    /// The coordinate that changes along a line: x, or y.
+    fn coord(pt: Array<Scalar>, along_y: Bool) -> Scalar = if along_y { pt[1] } else { pt[0] };
+
+    // ------------------------------------------------------------------------------------------ roughing
+
+    /// One line at one level: the surface's points with where it crosses the level before (`above`) and this
+    /// level added, so that between any two points it lies wholly above or below each.
+    fn crossed(pts: Array<Array<Scalar>>, level: Scalar, above: Scalar) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..len(pts) {
+            const p = pts[i];
+            if i > 0 {
+                const q = pts[i - 1];
+                var us: Array<Scalar> = [];
+                for z in [above, level] { if (q[2] - z) * (p[2] - z) < 0.0 { us = us + [(z - q[2]) / (p[2] - q[2])]; } }
+                for u in (if len(us) == 2 && us[0] > us[1] { [us[1], us[0]] } else { us }) {
+                    out = out + [[q[0] + u * (p[0] - q[0]), q[1] + u * (p[1] - q[1]), q[2] + u * (p[2] - q[2])]];
+                }
+            }
+            out = out + [p];
+        }
+        return out;
+    }
+
+    /// The pieces of a line that cut at a level: runs of its segments whose surface is below the level before
+    /// (stock is still there), as path points (the tool at the level, or riding the surface above it).
+    fn pieces(pts: Array<Array<Scalar>>, level: Scalar, above: Scalar) -> Array<Array<Array<Scalar>>> {
+        const c = crossed(pts, level, above);
+        var out: Array<Array<Array<Scalar>>> = [];
+        var cur: Array<Array<Scalar>> = [];
+        for i in 1..len(c) {
+            const active = (c[i - 1][2] + c[i][2]) / 2.0 < above - 1.0e-9;
+            if active {
+                if len(cur) == 0 { cur = [[c[i - 1][0], c[i - 1][1], max(level, c[i - 1][2])]]; }
+                cur = cur + [[c[i][0], c[i][1], max(level, c[i][2])]];
+            } else if len(cur) > 0 { out = out + [cur]; cur = []; }
+        }
+        if len(cur) > 0 { out = out + [cur]; }
+        return out;
+    }
+
+    fn reversed(ps: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [ps[len(ps) - 1 - q] for q in 0..len(ps)];
+
+    /// The highest the surface comes between two x along a line (what the tool must clear to cross it).
+    fn highest_between(pts: Array<Array<Scalar>>, a: Scalar, b: Scalar) -> Scalar {
+        var h = max(at_x(pts, a), at_x(pts, b));
+        for p in pts { if p[0] >= min(a, b) && p[0] <= max(a, b) { h = max(h, p[2]); } }
+        return h;
+    }
+
+    /// The height of a line's points at x, between the points either side (the points run along x, either way).
+    fn at_x(pts: Array<Array<Scalar>>, x: Scalar) -> Scalar {
+        var h = pts[0][2];
+        for i in 1..len(pts) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            if (x - a[0]) * (x - b[0]) <= 0.0 && abs(b[0] - a[0]) > 1.0e-12 { h = a[2] + (b[2] - a[2]) * (x - a[0]) / (b[0] - a[0]); }
+        }
+        return h;
+    }
+
+    /// Ramping into a closed piece: from `from` (z) at the piece's start, down 3 degrees along it, back and forth
+    /// over at most three diameters, never below the piece's own path, until the tool is on the path. Every point
+    /// where the ramp meets the path is added, so no straight move between the points dips below either.
+    fn ramp(piece: Array<Array<Scalar>>, from: Scalar, leg: Scalar) -> Array<Array<Scalar>> {
+        const slope = tan(3 deg);
+        const x0 = piece[0][0];
+        const dir = if piece[len(piece) - 1][0] >= x0 { 1.0 } else { -1.0 };
+        // the piece's points within one leg, out and back, as distances along the ramp
+        const within = [p for p in piece if abs(p[0] - x0) <= leg + 1.0e-9];
+        const out_pts = within + (if abs(within[len(within) - 1][0] - x0) < leg - 1.0e-9 && len(within) < len(piece) { [[x0 + dir * leg, piece[0][1], at_x(piece, x0 + dir * leg)]] } else { [] });
+        const span = abs(out_pts[len(out_pts) - 1][0] - x0);
+        const legs = max(ceil((from - piece[0][2]) / max(span * slope, 0.05) - 1.0e-9), 1);
+        var pts: Array<Array<Scalar>> = [[x0, piece[0][1], from]];
+        var dist = 0.0;
+        var done = false;
+        for q in 0..(legs + 1) {
+            if !done {
+                const seq = if q % 2 == 0 { out_pts } else { reversed(out_pts) };
+                for i in 1..len(seq) {
+                    if !done {
+                        const a = seq[i - 1];
+                        const b = seq[i];
+                        const d = abs(b[0] - a[0]);
+                        const ra = from - dist * slope;
+                        const rb = from - (dist + d) * slope;
+                        // where the falling ramp meets the path between a and b, if it does
+                        if ra > a[2] && rb <= b[2] && d > 1.0e-12 {
+                            const u = (ra - a[2]) / ((ra - rb) + (b[2] - a[2]));
+                            pts = pts + [[a[0] + u * (b[0] - a[0]), a[1], a[2] + u * (b[2] - a[2])]];
+                            done = true;
+                        } else {
+                            pts = pts + [[b[0], b[1], max(rb, b[2])]];
+                            dist = dist + d;
+                        }
+                    }
+                }
+            }
+        }
+        return pts;
+    }
+
+    // ------------------------------------------------------------------------------------------ waterline
+
+    /// Where a line's surface crosses each level (level lv at z0 + (z1 - z0) * lv / levels, z1 below z0): [lv, the
+    /// crossing's coordinate along the line, +1 when the stock (the surface above the level) lies ahead along the
+    /// line, -1 when behind, how steep the surface is there (rise over run)]. One pass along the line for every
+    /// level: each stretch tries only the levels between its ends.
+    fn level_crossings(pts: Array<Array<Scalar>>, z0: Scalar, z1: Scalar, levels: Int, along_y: Bool) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 1..len(pts) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            // the surface z stands above level lv when lv > (z - z0) * levels / (z1 - z0) (z1 is below z0)
+            const fa = (a[2] - z0) * levels / (z1 - z0);
+            const fb = (b[2] - z0) * levels / (z1 - z0);
+            const k0 = max(floor(min(fa, fb)), 1);
+            const k1 = min(ceil(max(fa, fb)) + 1, levels + 1);
+            for lv in k0..max(k1, k0) {
+                const level = z0 + (z1 - z0) * lv / levels;
+                const sa = a[2] > level + 1.0e-9;
+                const sb = b[2] > level + 1.0e-9;
+                if sa != sb {
+                    const u = (level - a[2]) / (b[2] - a[2]);
+                    const run = abs(coord(b, along_y) - coord(a, along_y));
+                    out = out + [[1.0 * lv, coord(a, along_y) + u * (coord(b, along_y) - coord(a, along_y)), if sb { 1.0 } else { -1.0 },
+                                  if run > 1.0e-12 { abs(b[2] - a[2]) / run } else { 1.0e12 }]];
+                }
+            }
+        }
+        return out;
+    }
+
+    /// A crossing of a level, as the contour (the stock on its right) passes it: where it is, the grid cell it
+    /// enters and the one it leaves (-1 outside the grid), and where it lies around each cell's edge (0 to 4,
+    /// counter-clockwise from the cell's lower left corner).
+    record Cross { x: Scalar; y: Scalar; enter: Int; leave: Int; t_enter: Scalar; t_leave: Scalar; }
+
+    /// The grid the waterline is traced on: lines along x at each ys and along y at each xs, and every level's
+    /// crossings of them (from level_crossings).
+    record Grid { xs: Array<Scalar>; ys: Array<Scalar>; rows: Array<Array<Array<Scalar>>>; cols: Array<Array<Array<Scalar>>>; }
+
+    fn cell_id(g: Grid, ic: Int, jc: Int) -> Int = if ic >= 0 && ic < len(g.xs) - 1 && jc >= 0 && jc < len(g.ys) - 1 { jc * (len(g.xs) - 1) + ic } else { -1 };
+
+    /// Where a point on cell (ic, jc)'s edge lies around it, counter-clockwise from its lower left corner.
+    fn around(g: Grid, ic: Int, jc: Int, x: Scalar, y: Scalar, on_row: Bool) -> Scalar {
+        const x0 = g.xs[max(min(ic, len(g.xs) - 2), 0)];
+        const x1 = g.xs[max(min(ic, len(g.xs) - 2), 0) + 1];
+        const y0 = g.ys[max(min(jc, len(g.ys) - 2), 0)];
+        const y1 = g.ys[max(min(jc, len(g.ys) - 2), 0) + 1];
+        return if on_row { if abs(y - y0) <= abs(y - y1) { (x - x0) / (x1 - x0) } else { 2.0 + (x1 - x) / (x1 - x0) } }
+            else { if abs(x - x1) <= abs(x - x0) { 1.0 + (y - y0) / (y1 - y0) } else { 3.0 + (y1 - y) / (y1 - y0) } };
+    }
+
+    /// Which grid interval a coordinate falls in (the grid is evenly spaced).
+    fn interval(cs: Array<Scalar>, c: Scalar) -> Int = max(min(floor((c - cs[0]) / (cs[1] - cs[0])), len(cs) - 2), 0);
+
+    /// The level's crossings of the grid's lines, each with the cells it passes between: on a line along x the
+    /// contour heads +y where the stock is ahead (+x) and -y where it is behind; on a line along y it heads -x
+    /// where the stock is ahead (+y) and +x where it is behind.
+    /// A rest level's contour runs only where there is a step to cut: where the surface a little way down the
+    /// slope (half the tool's radius) is still above the main level below (`keep_above`), which cut the rest.
+    /// A wall pass runs only where the surface is at least `steep` steep (rise over run; 0 for everywhere).
+    fn crossings_at(g: Grid, rc: Array<Array<Array<Scalar>>>, cc: Array<Array<Array<Scalar>>>, lv: Int, grown: Array<Array<Array<Scalar>>>, keep_above: Scalar, reach: Scalar, steep: Scalar) -> Array<Cross> {
+        var out: Array<Cross> = [];
+        for jj in 0..len(rc) {
+            for c in rc[jj] {
+                if round(c[0]) == lv && c[3] >= steep && height_along(grown[jj], c[1] - c[2] * reach, false) > keep_above + 1.0e-6 {
+                    const i = interval(g.xs, c[1]);
+                    const y = g.ys[jj];
+                    const ahead = c[2] > 0.0;
+                    const into = if ahead { jj } else { jj - 1 };
+                    const from = if ahead { jj - 1 } else { jj };
+                    out = out + [Cross(x: c[1], y: y, enter: cell_id(g, i, into), leave: cell_id(g, i, from),
+                                       t_enter: around(g, i, into, c[1], y, true), t_leave: around(g, i, from, c[1], y, true))];
+                }
+            }
+        }
+        for ii in 0..len(cc) {
+            for c in cc[ii] {
+                if round(c[0]) == lv && c[3] >= steep && height_along(grown[len(rc) + ii], c[1] - c[2] * reach, true) > keep_above + 1.0e-6 {
+                    const jc = interval(g.ys, c[1]);
+                    const x = g.xs[ii];
+                    const ahead = c[2] > 0.0;
+                    const into = if ahead { ii - 1 } else { ii };
+                    const from = if ahead { ii } else { ii - 1 };
+                    out = out + [Cross(x: x, y: c[1], enter: cell_id(g, into, jc), leave: cell_id(g, from, jc),
+                                       t_enter: around(g, into, jc, x, c[1], false), t_leave: around(g, from, jc, x, c[1], false))];
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The level's contours, each [points [x, y], closed (1) or not (0)]: in every cell the contour that enters
+    /// it leaves by the next crossing clockwise around the cell (where two pass through one cell, the stock is
+    /// taken to join between them, keeping the tool out of the middle), and cell by cell the pieces join up.
+    fn contours(xs: Array<Cross>) -> Array<Array<Array<Scalar>>> {
+        var enters: Map<Int, Array<Int>> = [:];
+        var leaves: Map<Int, Array<Int>> = [:];
+        for q in 0..len(xs) {
+            const c = xs[q];
+            if c.enter >= 0 { enters = put(enters, c.enter, (match get(enters, c.enter) { some(v) => v, none => [] }) + [q]); }
+            if c.leave >= 0 { leaves = put(leaves, c.leave, (match get(leaves, c.leave) { some(v) => v, none => [] }) + [q]); }
+        }
+        var next: Map<Int, Int> = [:];
+        var has_before: Map<Int, Bool> = [:];
+        for cell in keys(enters) {
+            const outs = match get(leaves, cell) { some(v) => v, none => [] };
+            for e in (match get(enters, cell) { some(v) => v, none => [] }) {
+                var best = -1;
+                var gap = 5.0;
+                for o in outs {
+                    const d0 = xs[e].t_enter - xs[o].t_leave;
+                    const d = if d0 <= 1.0e-12 { d0 + 4.0 } else { d0 };
+                    if d < gap { gap = d; best = o; }
+                }
+                if best >= 0 && best != e { next = put(next, e, best); has_before = put(has_before, best, true); }
+            }
+        }
+        var seen: Map<Int, Bool> = [:];
+        var out: Array<Array<Array<Scalar>>> = [];
+        // open pieces from their first crossing, then the loops
+        for pass in 0..2 {
+            for q in 0..len(xs) {
+                const starts = !has(seen, q) && has(next, q) && (pass == 1 || !has(has_before, q));
+                if starts {
+                    var pts: Array<Array<Scalar>> = [[xs[q].x, xs[q].y]];
+                    seen = put(seen, q, true);
+                    var at = q;
+                    var closed = 0.0;
+                    var going = true;
+                    for _ in 0..len(xs) {
+                        if going {
+                            const nx = match get(next, at) { some(v) => v, none => -1 };
+                            if nx < 0 { going = false; }
+                            else if nx == q { closed = 1.0; going = false; }
+                            else if has(seen, nx) { going = false; }
+                            else { pts = pts + [[xs[nx].x, xs[nx].y]]; seen = put(seen, nx, true); at = nx; }
+                        }
+                    }
+                    if len(pts) >= 3 || (len(pts) == 2 && closed == 0.0) { out = out + [pts + [[closed, 0.0]]]; }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// One contour cut at its level: from `from` above the level at its start, ramping down along it (3 degrees,
+    /// round and round a loop, back and forth along an open piece), then once more all the way along at the level.
+    /// A lap shorter than the tool's diameter (`least`) has no room to ramp in: the tool goes straight down at its
+    /// start (a ramp over it would be the same plunge, in thousands of moves).
+    fn contour_path(pts: Array<Array<Scalar>>, closed: Bool, from: Scalar, level: Scalar, least: Scalar) -> Array<Array<Scalar>> {
+        const n = len(pts);
+        var length = 0.0;
+        for i in 1..n { length = length + sqrt((pts[i][0] - pts[i - 1][0]) * (pts[i][0] - pts[i - 1][0]) + (pts[i][1] - pts[i - 1][1]) * (pts[i][1] - pts[i - 1][1])); }
+        if closed { length = length + sqrt((pts[0][0] - pts[n - 1][0]) * (pts[0][0] - pts[n - 1][0]) + (pts[0][1] - pts[n - 1][1]) * (pts[0][1] - pts[n - 1][1])); }
+        const lap = if closed { length } else { 2.0 * length };
+        return if lap < least {
+            [[pts[0][0], pts[0][1], from], [pts[0][0], pts[0][1], level]] + [[p[0], p[1], level] for p in pts]
+            + (if closed { [[pts[0][0], pts[0][1], level]] } else { [] })
+        } else { ramped(pts, closed, from, level, lap) };
+    }
+
+    fn ramped(pts: Array<Array<Scalar>>, closed: Bool, from: Scalar, level: Scalar, lap: Scalar) -> Array<Array<Scalar>> {
+        const slope = tan(3 deg);
+        const n = len(pts);
+        const period = if closed { n } else { 2 * (n - 1) };
+        const laps = ceil((from - level) / slope / max(lap, 0.01)) + 1;
+        var out: Array<Array<Scalar>> = [[pts[0][0], pts[0][1], from]];
+        var dist = 0.0;
+        var reached = -1;
+        var stop = -1;
+        for t in 1..(laps * period + period + 1) {
+            if stop < 0 || t <= stop {
+                const ia = index_at(t - 1, n, closed);
+                const ib = index_at(t, n, closed);
+                const a = pts[ia];
+                const b = pts[ib];
+                const d = sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+                const za = max(from - dist * slope, level);
+                const zb = from - (dist + d) * slope;
+                if reached < 0 && zb <= level && d > 1.0e-12 {
+                    // where the ramp reaches the level, then a whole lap (a loop), or on to an end and the whole way
+                    // back (an open piece)
+                    const u = (za - level) / (za - zb);
+                    out = out + [[a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]), level]];
+                    reached = t;
+                    stop = if closed { t + n } else { (floor((t - 1) / (n - 1)) + 2) * (n - 1) };
+                }
+                out = out + [[b[0], b[1], max(zb, level)]];
+                dist = dist + d;
+            }
+        }
+        return out;
+    }
+
+    /// The point of a contour at step t of its walk: round a loop, back and forth along an open piece.
+    fn index_at(t: Int, n: Int, closed: Bool) -> Int {
+        const m = if closed { t % n } else { t % (2 * (n - 1)) };
+        return if closed || m < n { m } else { 2 * (n - 1) - m };
+    }
+
+    /// How high the stock can stand, cell by cell (cells at least the tool's radius across), once the main levels
+    /// are cut: where the grown tool stops at s, the main level just above s (the block's top above the first),
+    /// taken over every cell next to each point of the lines, so a cell's value bounds the stock under a tool
+    /// centred anywhere in it.
+    record Clear { cell: Scalar; x0: Scalar; y0: Scalar; nx: Int; vals: Map<Int, Scalar>; }
+
+    /// With no levels (0), the stock is taken to stand at most `margin` over where the tool stops.
+    fn clearances(g: Grid, grown: Array<Array<Array<Scalar>>>, lowest: Scalar, levels: Int, cell: Scalar, margin: Scalar) -> Clear {
+        const x0 = g.xs[0] - cell;
+        const y0 = g.ys[0] - cell;
+        const nx = ceil((g.xs[len(g.xs) - 1] - x0) / cell) + 2;
+        var vals: Map<Int, Scalar> = [:];
+        for jj in 0..len(g.ys) {
+            var best: Map<Int, Scalar> = [:];
+            for p in grown[jj] {
+                const k = if levels > 0 { floor(p[2] * levels / lowest) } else { 0 };  // the levels above s are 1 .. k
+                const stock = if levels == 0 { p[2] + margin } else if k <= 0 { 0.0 } else { lowest * k / levels };
+                const id = floor((g.ys[jj] - y0) / cell) * nx + floor((p[0] - x0) / cell);
+                best = put(best, id, max(stock, match get(best, id) { some(v) => v, none => -1.0e9 }));
+            }
+            for id in keys(best) {
+                const v = match get(best, id) { some(x) => x, none => 0.0 };
+                for d in [-nx - 1, -nx, -nx + 1, -1, 0, 1, nx - 1, nx, nx + 1] {
+                    vals = put(vals, id + d, max(v, match get(vals, id + d) { some(x) => x, none => -1.0e9 }));
+                }
+            }
+        }
+        return Clear(cell: cell, x0: x0, y0: y0, nx: nx, vals: vals);
+    }
+
+    /// The height to travel at between two points over the stock: the highest the cells under the way stand, and
+    /// 1.5 mm over (the passes between the lines can leave a little more), never above the safe height.
+    fn clear_between(c: Clear, a: Array<Scalar>, b: Array<Scalar>, safe: Scalar) -> Scalar {
+        const d = sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+        const n = max(ceil(d / (c.cell / 2.0)), 1);
+        var h = -1.0e9;
+        for q in 0..(n + 1) {
+            const x = a[0] + (b[0] - a[0]) * q / n;
+            const y = a[1] + (b[1] - a[1]) * q / n;
+            const id = floor((y - c.y0) / c.cell) * c.nx + floor((x - c.x0) / c.cell);
+            h = max(h, match get(c.vals, id) { some(v) => v, none => 0.0 });
+        }
+        return min(h + 1.5, safe);
+    }
+
+    /// To the start of the next pass over the stock: up to the clearance, across, and down to just above `at`.
+    fn linked(j: Plan, s0: St, c: Clear, x: Scalar, y: Scalar, at: Scalar) -> St {
+        const h = clear_between(c, [s0.x, s0.y], [x, y], safe_z(j));
+        var s = rapid_to(j, s0, s0.x, s0.y, max(s0.z, h));
+        s = rapid_to(j, s, x, y, s.z);
+        return rapid_to(j, s, x, y, at + 1.0);
+    }
+
+    /// The stretches of a line where a rest level cuts: the surface between it and the main level below (`below`),
+    /// which left a step there; each stretch's points with the surface's own heights.
+    fn shelf_pieces(pts: Array<Array<Scalar>>, level: Scalar, below: Scalar) -> Array<Array<Array<Scalar>>> {
+        const c = crossed(pts, level, below);
+        var out: Array<Array<Array<Scalar>>> = [];
+        var cur: Array<Array<Scalar>> = [];
+        for i in 1..len(c) {
+            const mid = (c[i - 1][2] + c[i][2]) / 2.0;
+            if mid > below + 1.0e-9 && mid < level - 1.0e-9 {
+                if len(cur) == 0 { cur = [c[i - 1]]; }
+                cur = cur + [c[i]];
+            } else if len(cur) > 0 { out = out + [cur]; cur = []; }
+        }
+        if len(cur) > 0 { out = out + [cur]; }
+        return out;
+    }
+
+    fn plan_rough(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const r = t.diameter / 2.0;
+        const sp = speeds(j, st);
+        const down = if st.stepdown > 0.0 { st.stepdown } else { round(0.5 * t.diameter * 10.0) / 10.0 };
+        const over = if st.stepover > 0.0 { st.stepover } else { round(0.4 * t.diameter * 100.0) / 100.0 };
+        var s = load(j, s0, k, "rough in levels at most " + f3(down) + " mm apart, leaving " + f3(st.allowance) + " mm", st, sp);
+        s = checked_power(j, s, k, down, t.diameter, sp[2]);
+        const lines = rows(j, over, r, false);
+        // a flat tool's footprint grown by the allowance, lifted by it: the stock it leaves is at least the
+        // allowance thick in every direction
+        const tops = dropped(j, lines, r + st.allowance, false, 0.01, st.allowance);
+        var deep = 0.0;
+        for l in tops { for p in l { deep = min(deep, p[2]); } }
+        // no deeper than the tool's reach (less half a millimetre) below the block's top: its holder, wider than the
+        // tool, then never meets stock, which on a slope can stand more than a stepdown over the tool beside it.
+        // What lies deeper is left for a longer tool, or another index. A tilted step reaches past it (seen from
+        // the side, a part's far corners lie deeper than any tool's reach from the near face): there the holder is
+        // kept off the part, and the stock on its slopes is left to the replay's check (tests/mill5_check.py)
+        const lowest = if st.tilt > 0.0 { deep } else { max(deep, 0.5 - t.reach) };
+        const short = deep < lowest - 1.0e-6;
+        const levels = max(ceil(-lowest / down - 1.0e-9), 1);
+        const edge = j.stock.size[0] / 2.0 + r;  // beyond this x the tool is clear of the block
+        // the waterline: the parallel passes cannot reach the stock beside a wall that runs along them (the tool
+        // touches the wall before it is down), so at every level the tool also runs round the edge of where it can
+        // go down that far, on a grid of lines at most half a millimetre (and a sixth of its grown radius) apart,
+        // crossings found exactly on the lines: where the tool fits by less than the spacing (a pocket within half a
+        // millimetre of the tool and the allowance either side) it may not be found, and is left for the next tool
+        const gap = min(0.5, (r + st.allowance) / 6.0);
+        const wx = j.stock.size[0] / 2.0 + r + 1.0;
+        const wy = j.stock.size[1] / 2.0 + r + 1.0;
+        const nx = max(ceil(2.0 * wx / gap), 2);
+        const ny = max(ceil(2.0 * wy / gap), 2);
+        const g = Grid(xs: [-wx + 2.0 * wx * i / nx for i in 0..(nx + 1)], ys: [-wy + 2.0 * wy * i / ny for i in 0..(ny + 1)], rows: [], cols: []);
+        // a contour runs straight between crossings on neighbouring lines (up to a diagonal of the grid apart), where
+        // the tool's true edge round a corner is an arc of its grown radius: the chord cuts inside the arc by up to
+        // (gap sqrt 2)^2 / (8 radius), so the tool is grown by that much more and the chords stay outside the part
+        const sag = gap * gap / (4.0 * (r + st.allowance));
+        const grown = dropped(j, [[-wx, y, wx, y] for y in g.ys] + [[x, -wy, x, wy] for x in g.xs], r + st.allowance + sag, false, 0.01, st.allowance);
+        const rc = [level_crossings(grown[q], 0.0, lowest, levels, false) for q in 0..len(g.ys)];
+        const cc = [level_crossings(grown[len(g.ys) + q], 0.0, lowest, levels, true) for q in 0..len(g.xs)];
+        var deepest = s.deepest;
+        var ramps = 0;
+        var loops = 0;
+        for lv in 1..(levels + 1) {
+            const level = lowest * lv / levels;
+            const above = lowest * (lv - 1) / levels;
+            for li in 0..len(tops) {
+                const pts = tops[li];
+                const ps = pieces(pts, level, above);
+                const order = if li % 2 == 0 { ps } else { [ps[len(ps) - 1 - q] for q in 0..len(ps)] };
+                for piece in order {
+                    const open_start = abs(piece[0][0]) >= edge;
+                    const open_end = abs(piece[len(piece) - 1][0]) >= edge;
+                    // from an open end toward the other; the line's own direction when both are open
+                    const go = if open_start && (li % 2 == 0 || !open_end) { piece } else if open_end { reversed(piece) } else if li % 2 == 0 { piece } else { reversed(piece) };
+                    const p0 = go[0];
+                    const outside = abs(s.x) >= edge && abs(p0[0]) >= edge && s.x * p0[0] > 0.0 && s.z <= safe_z(j) - 1.0e-9;
+                    if outside {
+                        // both ends beside the block: across in the air, at the deeper of the two heights
+                        s = cut_to(j, s, s.x, s.y, max(s.z, p0[2]), sp[2]);
+                        s = cut_to(j, s, p0[0], p0[1], max(s.z, p0[2]), sp[2]);
+                    } else {
+                        const same_line = abs(s.y - p0[1]) < 1.0e-9 && s.z < safe_z(j) - 1.0e-9;
+                        const clear = if same_line { min(highest_between(pts, s.x, p0[0]) + 1.0, safe_z(j)) } else { safe_z(j) };
+                        s = rapid_to(j, s, s.x, s.y, max(s.z, clear));
+                        s = rapid_to(j, s, p0[0], p0[1], s.z);
+                    }
+                    if open_start || open_end {
+                        s = rapid_to(j, s, p0[0], p0[1], max(min(s.z, p0[2] + 1.0), p0[2]));
+                        s = cut_to(j, s, p0[0], p0[1], p0[2], sp[2] / 3.0);
+                    } else {
+                        s = rapid_to(j, s, p0[0], p0[1], max(above, p0[2]) + 1.0);
+                        s = cut_to(j, s, p0[0], p0[1], max(above, p0[2]), sp[2] / 3.0);
+                        for p in ramp(go, max(above, p0[2]), 3.0 * t.diameter) { s = cut_to(j, s, p[0], p[1], p[2], sp[2] / 2.0); }
+                        s = cut_to(j, s, p0[0], p0[1], p0[2], sp[2]);
+                        ramps = ramps + 1;
+                    }
+                    for p in go { s = cut_to(j, s, p[0], p[1], p[2], sp[2]); deepest = max(deepest, -p[2]); }
+                    s = flushed(s);
+                }
+            }
+            for c in contours(crossings_at(g, rc, cc, lv, grown, -1.0e9, 0.0, 0.0)) {
+                const pts = [c[q] for q in 0..(len(c) - 1)];
+                const path = contour_path(pts, c[len(c) - 1][0] > 0.5, above, level, t.diameter);
+                s = rapid_to(j, s, s.x, s.y, safe_z(j));
+                s = rapid_to(j, s, path[0][0], path[0][1], s.z);
+                s = rapid_to(j, s, path[0][0], path[0][1], above + 1.0);
+                s = cut_to(j, s, path[0][0], path[0][1], above, sp[2] / 3.0);
+                for p in path { s = cut_to(j, s, p[0], p[1], p[2], if p[2] > level + 1.0e-9 { sp[2] / 2.0 } else { sp[2] }); }
+                deepest = max(deepest, -level);
+                loops = loops + 1;
+                s = flushed(s);
+            }
+        }
+        // rest levels: between the main levels, where the part slopes gently, the steps left are cut down level by
+        // level, by passes along the lines where the step is (the surface between this level and the main one
+        // below) and round its edge
+        const fine = if st.fine > 0.0 { st.fine } else { min(round(down / 4.0 * 10.0) / 10.0, 1.0) };
+        const rests = if fine < -lowest / levels - 1.0e-9 { max(ceil(-lowest / fine - 1.0e-9), 1) } else { 0 };
+        const rf = [level_crossings(grown[q], 0.0, lowest, max(rests, 1), false) for q in 0..len(g.ys)];
+        const cf = [level_crossings(grown[len(g.ys) + q], 0.0, lowest, max(rests, 1), true) for q in 0..len(g.xs)];
+        const cl = clearances(g, grown, lowest, levels, max(r, 2.0), 0.0);
+        var shelves = 0;
+        var rest_levels = 0;
+        for fm in 1..max(rests, 1) {
+            const level = lowest * fm / rests;
+            const lvb = ceil(level * levels / lowest - 1.0e-9);
+            const below = lowest * lvb / levels;
+            // the stock over a step: the main level above, or the rest level before when it cut the same steps
+            const over_it = min(lowest * (lvb - 1) / levels, lowest * (fm - 1) / rests);
+            if level - below > 1.0e-6 {
+                // the level's passes: each step's stretches along the lines (entered from their lower end, beside
+                // the stock already cut) and its edges; cut nearest first, a loop from its point nearest the tool
+                var shelf_runs: Array<Array<Array<Scalar>>> = [];
+                for li in 0..len(tops) {
+                    for piece in shelf_pieces(tops[li], level, below) {
+                        shelf_runs = shelf_runs + [if piece[len(piece) - 1][2] < piece[0][2] - 1.0e-9 { reversed(piece) } else { piece }];
+                    }
+                }
+                const edges = contours(crossings_at(g, rf, cf, fm, grown, below, r / 2.0, 0.0));
+                const total = len(shelf_runs) + len(edges);
+                var done_set: Map<Int, Bool> = [:];
+                for _ in 0..total {
+                    // the nearest pass not yet cut
+                    var pick = -1;
+                    var best = 1.0e18;
+                    var at = 0;
+                    for q in 0..total {
+                        if !has(done_set, q) {
+                            const run_pts = if q < len(shelf_runs) { [shelf_runs[q][0]] } else { edges[q - len(shelf_runs)] };
+                            const closed = q >= len(shelf_runs) && run_pts[len(run_pts) - 1][0] > 0.5;
+                            const n_pts = if q < len(shelf_runs) { 1 } else if closed { len(run_pts) - 1 } else { 1 };
+                            for v in 0..n_pts {
+                                const d = (run_pts[v][0] - s.x) * (run_pts[v][0] - s.x) + (run_pts[v][1] - s.y) * (run_pts[v][1] - s.y);
+                                if d < best { best = d; pick = q; at = v; }
+                            }
+                        }
+                    }
+                    if pick >= 0 {
+                        done_set = put(done_set, pick, true);
+                        if pick < len(shelf_runs) {
+                            const go = shelf_runs[pick];
+                            s = linked(j, s, cl, go[0][0], go[0][1], over_it);
+                            s = cut_to(j, s, go[0][0], go[0][1], over_it, sp[2] / 3.0);
+                            for p in ramp([[q[0], q[1], level] for q in go], over_it, 3.0 * t.diameter) { s = cut_to(j, s, p[0], p[1], p[2], sp[2] / 2.0); }
+                            for p in go { s = cut_to(j, s, p[0], p[1], level, sp[2]); }
+                        } else {
+                            const c = edges[pick - len(shelf_runs)];
+                            const closed = c[len(c) - 1][0] > 0.5;
+                            const raw = [c[q] for q in 0..(len(c) - 1)];
+                            const pts = if closed { [raw[(at + q) % len(raw)] for q in 0..len(raw)] } else { raw };
+                            const path = contour_path(pts, closed, over_it, level, t.diameter);
+                            s = linked(j, s, cl, path[0][0], path[0][1], over_it);
+                            s = cut_to(j, s, path[0][0], path[0][1], over_it, sp[2] / 3.0);
+                            for p in path { s = cut_to(j, s, p[0], p[1], p[2], if p[2] > level + 1.0e-9 { sp[2] / 2.0 } else { sp[2] }); }
+                        }
+                        s = flushed(s);
+                        shelves = shelves + 1;
+                    }
+                }
+                const cut_here = total > 0;
+                if cut_here { rest_levels = rest_levels + 1; }
+            }
+        }
+        s = rapid_to(j, s, s.x, s.y, safe_z(j));
+        // the holder: above the stock still standing at each level (a stepdown at most, within its reach), and
+        // clear of the part
+        require(down <= t.reach, "step " + text(k) + ": a " + f3(down) + " mm stepdown buries T" + text(t.number) + "'s holder", code: "MACHINING_SETUP_INVALID");
+        const room = holder_room(j, t, lines, tops, st.allowance, false);
+        const ok = holder_checked(k, t, room);
+        const row = "| " + text(k) + " | rough, " + text(levels) + " levels " + f3(-lowest / levels) + " mm apart, " + text(len(lines)) + " lines " + f3(over) + " mm apart, leaving " + f3(st.allowance)
+                    + " mm" + (if ramps > 0 { ", ramping 3° into " + text(ramps) + " closed pockets" } else { "" }) + (if loops > 0 { ", then " + text(loops) + " waterline passes round the walls" } else { "" })
+                    + (if rest_levels > 0 { "; rest levels " + f3(fine) + " mm apart take the steps down (" + text(rest_levels) + " levels, " + text(shelves) + " passes)" } else { "" })
+                    + (if short { "; stops " + f3(-lowest) + " mm down, at the tool's reach: " + f3(lowest - deep) + " mm more is left for a longer tool or another direction" } else { "" }) + " | T" + text(t.number) + " | " + text(round(sp[1])) + " rpm | " + text(round(sp[2])) + " mm/min |";
+        return St(flushed(line(s, "M9")), rows: s.rows + [row], deepest: deepest);
+    }
+
+    // ------------------------------------------------------------------------------------------ finishing
+
+    /// How high the ridge between two neighbouring passes of a ball of radius r is, where the passes are `over`
+    /// apart across and `rise` apart in height (on a slope the ball's paths are further apart along the surface).
+    fn ridge(r: Scalar, over: Scalar, rise: Scalar) -> Scalar {
+        const apart = sqrt(over * over + rise * rise);
+        return if apart >= 2.0 * r { r } else { r - sqrt(r * r - apart * apart / 4.0) };
+    }
+
+    /// Finishing passes along a set of lines, each joined to the next outside the block (lines that run end to
+    /// end across it) or lifted over to (stretches within it).
+    fn passes(j: Plan, s0: St, paths: Array<Array<Array<Scalar>>>, through: Bool, feed: Scalar) -> St {
+        var s = s0;
+        for li in 0..len(paths) {
+            const pts = if li % 2 == 0 { paths[li] } else { reversed(paths[li]) };
+            const p0 = pts[0];
+            if through && li > 0 {
+                // step over at the line's end, beside the block (in the air), rising first if the next starts higher
+                s = cut_to(j, s, s.x, s.y, max(s.z, p0[2]), feed);
+                s = cut_to(j, s, p0[0], p0[1], max(s.z, p0[2]), feed);
+            } else {
+                s = rapid_to(j, s, s.x, s.y, safe_z(j));
+                s = rapid_to(j, s, p0[0], p0[1], safe_z(j));
+                s = rapid_to(j, s, p0[0], p0[1], p0[2] + 1.0);
+            }
+            s = cut_to(j, s, p0[0], p0[1], p0[2], if through && li > 0 { feed } else { feed / 3.0 });
+            for p in pts { s = cut_to(j, s, p[0], p[1], p[2], feed); }
+            s = flushed(s);
+        }
+        return rapid_to(j, s, s.x, s.y, safe_z(j));
+    }
+
+    fn plan_finish(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const r = t.diameter / 2.0;
+        const sp = speeds(j, st);
+        // a ball of radius r leaves ridges h high between passes s apart on level ground: s = 2 sqrt(2 r h - h^2)
+        const over = 2.0 * sqrt(2.0 * r * st.scallop - st.scallop * st.scallop);
+        const main_y = st.direction == "y";
+        var s = load(j, s0, k, "finish along " + (if main_y { "y" } else { "x" }) + ", " + f3(over) + " mm apart for a " + f3(st.scallop) + " mm scallop", st, sp);
+        s = checked_power(j, s, k, min(r, 1.0), over, sp[2]);
+        const lines = rows(j, over, r, main_y);
+        const paths = dropped(j, lines, r, true, st.tolerance, 0.0);
+        var least_room = holder_room(j, t, lines, paths, 0.0, main_y);
+        s = passes(j, s, paths, true, sp[2]);
+        // where the surface slopes steeply across the passes, the ball's paths lie further apart along it and the
+        // ridges stand higher: each pair of neighbouring passes compared every stepover along them (a pass running
+        // level along a wall has few points of its own)
+        var steep: Array<Array<Scalar>> = [];  // [along, from, to] across: stretches left with high ridges
+        var worst = 0.0;
+        var worst_at: Array<Scalar> = [0.0, 0.0];
+        for li in 1..len(paths) {
+            const prev = paths[li - 1];
+            const here = paths[li];
+            const c0 = coord(here[0], main_y);
+            const c1 = coord(here[len(here) - 1], main_y);
+            const n = max(ceil(abs(c1 - c0) / over), 1);
+            for q in 0..(n + 1) {
+                const c = c0 + (c1 - c0) * q / n;
+                const h = ridge(r, over, height_along(here, c, main_y) - height_along(prev, c, main_y));
+                const at = coord(here[0], !main_y);
+                if h > worst { worst = h; worst_at = if main_y { [at, c] } else { [c, at] }; }
+                if h > 2.0 * st.scallop { steep = steep + [[c, coord(prev[0], !main_y), at]]; }
+            }
+        }
+        var crossed = 0;
+        if st.direction == "both" || (st.steep && len(steep) > 0) {
+            // passes across the first: over the whole block, or only over the steep stretches
+            const across = rows(j, over, r, !main_y);
+            var cross_lines: Array<Array<Scalar>> = [];
+            for l in across {
+                const at = if main_y { l[1] } else { l[0] };
+                if st.direction == "both" { cross_lines = cross_lines + [l]; }
+                else {
+                    // the steep stretches this line passes over, merged where they meet, grown by the ball's radius
+                    var spans: Array<Array<Scalar>> = [];
+                    for q in steep { if abs(q[0] - at) <= over { spans = spans + [[min(q[1], q[2]) - r, max(q[1], q[2]) + r]]; } }
+                    for m in merged_spans(spans, over) {
+                        cross_lines = cross_lines + [if main_y { [m[0], at, m[1], at] } else { [at, m[0], at, m[1]] }];
+                    }
+                }
+            }
+            if len(cross_lines) > 0 {
+                const cross = dropped(j, cross_lines, r, true, st.tolerance, 0.0);
+                const room = holder_room(j, t, cross_lines, cross, 0.0, !main_y);
+                if room[0] < least_room[0] { least_room = room; }
+                s = passes(j, s, cross, st.direction == "both", sp[2]);
+                crossed = len(cross_lines);
+            }
+        }
+        var deepest = s.deepest;
+        for l in paths { for p in l { deepest = max(deepest, -p[2]); } }
+        const ok = holder_checked(k, t, least_room);
+        const row = "| " + text(k) + " | finish along " + (if main_y { "y" } else { "x" }) + ", " + f3(over) + " mm apart, scallop " + f3(st.scallop) + " mm, tolerance " + f3(st.tolerance) + " mm"
+                    + (if st.direction == "both" { ", then across along " + (if main_y { "x" } else { "y" }) } else if crossed > 0 { ", then " + text(crossed) + " passes across the steep walls" } else { "" })
+                    + " | T" + text(t.number) + " | " + text(round(sp[1])) + " rpm | " + text(round(sp[2])) + " mm/min |";
+        var notes = s.notes;
+        if worst > 2.0 * st.scallop && crossed == 0 {
+            notes = notes + ["Step " + text(k) + " leaves ridges up to " + f3(worst) + " mm high on walls that face across its passes (at X" + f3(worst_at[0]) + " Y" + f3(worst_at[1])
+                             + "): finish them across (steep: true, or direction: \"both\")."];
+        }
+        return St(flushed(line(s, "M9")), rows: s.rows + [row], notes: notes, deepest: deepest,
+                  checks: s.checks + ["Step " + text(k) + ": scallop " + f3(st.scallop) + " mm on level ground" + (if crossed > 0 { "; walls steeper than that across the first passes are finished across them" }
+                                      else if worst > st.scallop + 1.0e-6 { ", up to " + f3(worst) + " mm on the steepest walls" } else { "" }) + "."]);
+    }
+
+    /// Waterline finishing: the tool's stopping heights on a grid of lines in x and y (close enough that a straight
+    /// move between two crossings strays from the true contour by less than the tolerance where it curves round
+    /// tightest, the tool's own radius), levels spaced for the scallop on the shallowest wall finished, and at each
+    /// level the contour where the surface is that steep, cut in climb (the part on the tool's right), nearest
+    /// first. `margin`: how much stock can stand over the part when this step starts (from the roughing before it).
+    fn plan_walls(j: Plan, s0: St, k: Int, st: Step, margin: Scalar) -> St {
+        const t = st.tool;
+        const r = t.diameter / 2.0;
+        const ball = t.kind == "ball";
+        const sp = speeds(j, st);
+        const steep = tan(st.slope * 1 deg);
+        // a ball's passes dz apart up a wall at the slope lie dz / sin(slope) apart along it; a flat end mill's
+        // stairs stand dz cos(slope) proud of a wall at the slope
+        const dz = if ball { 2.0 * sqrt(2.0 * r * st.scallop - st.scallop * st.scallop) * sin(st.slope * 1 deg) } else { min(st.scallop / cos(st.slope * 1 deg), r) };
+        const gap = min(0.25, sqrt(8.0 * r * st.tolerance) / 1.5);
+        var s = load(j, s0, k, "finish the walls steeper than " + f3(st.slope) + "° level by level, " + f3(dz) + " mm apart", st, sp);
+        s = checked_power(j, s, k, dz, min(margin, r), sp[2]);
+        const wx = j.stock.size[0] / 2.0 + r + 1.0;
+        const wy = j.stock.size[1] / 2.0 + r + 1.0;
+        const nx = max(ceil(2.0 * wx / gap), 2);
+        const ny = max(ceil(2.0 * wy / gap), 2);
+        const g = Grid(xs: [-wx + 2.0 * wx * i / nx for i in 0..(nx + 1)], ys: [-wy + 2.0 * wy * i / ny for i in 0..(ny + 1)], rows: [], cols: []);
+        const row_lines = [[-wx, y, wx, y] for y in g.ys];
+        const grown = dropped(j, row_lines + [[x, -wy, x, wy] for x in g.xs], r, ball, st.tolerance, 0.0);
+        var top = j.low;
+        var bottom = 0.0;
+        for l in grown { for p in l { top = max(top, p[2]); bottom = min(bottom, p[2]); } }
+        const levels = max(ceil((top - bottom) / dz - 1.0e-9), 1);
+        const rc = [level_crossings(grown[q], top, bottom, levels, false) for q in 0..len(g.ys)];
+        const cc = [level_crossings(grown[len(g.ys) + q], top, bottom, levels, true) for q in 0..len(g.xs)];
+        // and a level just over each floor: only there does the tool reach into the corner at a wall's foot
+        const floors = flats(grown, gap);
+        const cl = clearances(g, grown, 0.0, 0, max(r, 2.0), margin);
+        var count = 0;
+        var used = 0;
+        // the levels from the top down, the floors' among the even ones
+        var order: Array<Array<Scalar>> = [];  // [height, even level number, or -1 - the floor's number]
+        for lv in 1..(levels + 1) { order = order + [[top + (bottom - top) * lv / levels, 1.0 * lv]]; }
+        for q in 0..len(floors) {
+            const h = floors[q] + 0.001;
+            order = [o for o in order if o[0] > h] + [[h, -1.0 - q]] + [o for o in order if o[0] <= h];
+        }
+        for o in order {
+            const level = o[0];
+            const lv = round(o[1]);
+            const runs = if lv > 0 { contours(crossings_at(g, rc, cc, lv, grown, -1.0e9, 0.0, steep)) }
+                else { contours(crossings_at(g, [single_crossings(grown[q], level, false) for q in 0..len(g.ys)],
+                                             [single_crossings(grown[len(g.ys) + q], level, true) for q in 0..len(g.xs)], 1, grown, -1.0e9, 0.0, steep)) };
+            if len(runs) > 0 { used = used + 1; }
+            var done_set: Map<Int, Bool> = [:];
+            for _ in 0..len(runs) {
+                var pick = -1;
+                var best = 1.0e18;
+                var at = 0;
+                for q in 0..len(runs) {
+                    if !has(done_set, q) {
+                        const c = runs[q];
+                        const closed = c[len(c) - 1][0] > 0.5;
+                        for v in 0..(if closed { len(c) - 1 } else { 1 }) {
+                            const d = (c[v][0] - s.x) * (c[v][0] - s.x) + (c[v][1] - s.y) * (c[v][1] - s.y);
+                            if d < best { best = d; pick = q; at = v; }
+                        }
+                    }
+                }
+                if pick >= 0 {
+                    done_set = put(done_set, pick, true);
+                    const c = runs[pick];
+                    const closed = c[len(c) - 1][0] > 0.5;
+                    const raw = [c[q] for q in 0..(len(c) - 1)];
+                    const pts = if closed { [raw[(at + q) % len(raw)] for q in 0..len(raw)] + [raw[at]] } else { raw };
+                    s = linked(j, s, cl, pts[0][0], pts[0][1], level);
+                    s = cut_to(j, s, pts[0][0], pts[0][1], level, sp[2] / 3.0);
+                    for p in pts { s = cut_to(j, s, p[0], p[1], level, sp[2]); }
+                    s = flushed(s);
+                    count = count + 1;
+                }
+            }
+        }
+        s = rapid_to(j, s, s.x, s.y, safe_z(j));
+        // the holder: over every point of the grid's lines along x, where the tool may stand
+        const room = holder_room(j, t, row_lines, [grown[q] for q in 0..len(g.ys)], 0.0, false);
+        const ok = holder_checked(k, t, room);
+        const row = "| " + text(k) + " | walls steeper than " + f3(st.slope) + "°: " + text(count) + " waterline passes on " + text(used) + " levels " + f3(dz) + " mm apart and over each floor, scallop " + f3(st.scallop)
+                    + " mm, tolerance " + f3(st.tolerance) + " mm | T" + text(t.number) + " | " + text(round(sp[1])) + " rpm | " + text(round(sp[2])) + " mm/min |";
+        return St(flushed(line(s, "M9")), rows: s.rows + [row], deepest: max(s.deepest, -bottom),
+                  checks: s.checks + ["Step " + text(k) + ": scallop " + f3(st.scallop) + " mm on walls steeper than " + f3(st.slope) + "°" + (if count == 0 { " (the part has none)" } else { "" }) + "."]);
+    }
+
+    /// The heights of the part's floors: where the lines along x run level for at least two grid spacings, at three
+    /// places or more.
+    fn flats(grown: Array<Array<Array<Scalar>>>, gap: Scalar) -> Array<Scalar> {
+        var seen: Map<Int, Int> = [:];
+        for l in grown {
+            for i in 1..len(l) {
+                const a = l[i - 1];
+                const b = l[i];
+                if abs(b[2] - a[2]) < 1.0e-6 && abs(b[0] - a[0]) + abs(b[1] - a[1]) >= 2.0 * gap {
+                    const key = round(a[2] * 1000.0);
+                    seen = put(seen, key, 1 + (match get(seen, key) { some(n) => n, none => 0 }));
+                }
+            }
+        }
+        return [key / 1000.0 for key in sort_ints(keys(seen)) if (match get(seen, key) { some(n) => n, none => 0 }) >= 3];
+    }
+
+    /// Where a line's surface crosses one level, as level_crossings gives it (level number 1).
+    fn single_crossings(pts: Array<Array<Scalar>>, level: Scalar, along_y: Bool) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for i in 1..len(pts) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            const sa = a[2] > level + 1.0e-9;
+            const sb = b[2] > level + 1.0e-9;
+            if sa != sb {
+                const u = (level - a[2]) / (b[2] - a[2]);
+                const run = abs(coord(b, along_y) - coord(a, along_y));
+                out = out + [[1.0, coord(a, along_y) + u * (coord(b, along_y) - coord(a, along_y)), if sb { 1.0 } else { -1.0 },
+                              if run > 1.0e-12 { abs(b[2] - a[2]) / run } else { 1.0e12 }]];
+            }
+        }
+        return out;
+    }
+
+    /// Spans [from, to] merged where they overlap or lie within `gap` of each other, in order.
+    fn merged_spans(spans: Array<Array<Scalar>>, gap: Scalar) -> Array<Array<Scalar>> {
+        var sorted: Array<Array<Scalar>> = [];
+        for q in spans { sorted = [a for a in sorted if a[0] < q[0]] + [q] + [a for a in sorted if a[0] >= q[0]]; }
+        var out: Array<Array<Scalar>> = [];
+        for q in sorted {
+            if len(out) > 0 && q[0] <= out[len(out) - 1][1] + gap {
+                out = [out[i] for i in 0..(len(out) - 1)] + [[out[len(out) - 1][0], max(out[len(out) - 1][1], q[1])]];
+            } else { out = out + [q]; }
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------------------------------ the job
+
+    /// Mill the part from the block on the machine: its G-code and setup sheet, as `veyra build` writes them.
+    /// The part sits centred in the block with its top `top` below the block's top face; the block below the
+    /// part (its base) is held, and is left.
+    export fn job(part: Part, stock: Block, machine: Machine, steps: Array<Step>, top: Length = 1 mm) -> Job {
+        const b = shape.bounds(part);
+        const size = [b[3] - b[0], b[4] - b[1], b[5] - b[2]];
+        const t = top / 1 mm;
+        require(t >= 0.0, "the stock above the part cannot be negative", code: "MACHINING_SETUP_INVALID");
+        require(stock.round || size[0] <= stock.size[0] + 1.0e-6 && size[1] <= stock.size[1] + 1.0e-6, "the part is " + f3(size[0]) + " × " + f3(size[1]) + " mm across and the block only "
+                + f3(stock.size[0]) + " × " + f3(stock.size[1]) + " mm", code: "MACHINING_SETUP_INVALID");
+        const base = if stock.round { 0.0 } else { stock.size[2] - t - size[2] };
+        require(base >= -1.0e-6, "the block is " + f3(stock.size[2]) + " mm thick, and the part (" + f3(size[2]) + " mm) with " + f3(t) + " mm above it needs " + f3(size[2] + t) + " mm",
+                code: "MACHINING_SETUP_INVALID");
+        require(!stock.round || machine.four, "a bar is turned by a rotary axis, and " + machine.name + " has none (mill3d.rotary)", code: "MACHINING_SETUP_INVALID");
+        require(stock.size[0] <= machine.travel[0] && stock.size[1] <= machine.travel[1] && stock.size[2] <= machine.travel[2], "the block does not fit in " + machine.name + "'s travel",
+                code: "MACHINING_SETUP_INVALID");
+        require(len(steps) > 0, "a milling job needs at least one step", code: "MACHINING_SETUP_INVALID");
+        var by_number: Map<Int, Text> = [:];
+        for st in steps {
+            const was = match get(by_number, st.tool.number) { some(x) => x, none => "" };
+            require(was == "" || was == named(st.tool), "tool number T" + text(st.tool.number) + " is used for two different tools (" + was + " and " + named(st.tool) + ")", code: "MACHINING_TOOL_INVALID");
+            by_number = put(by_number, st.tool.number, named(st.tool));
+        }
+        for k in 0..len(steps) {
+            const st = steps[k];
+            require(st.tilt == 0.0 || machine.five, "step " + text(k + 1) + " is tilted " + f3(st.tilt) + "°, and " + machine.name + " is a 3-axis mill: tilted steps need a 5-axis one (mill3d.trunnion)",
+                    code: "MACHINING_SETUP_INVALID");
+            require(!st.indexed || stock.round, "step " + text(k + 1) + " is indexed, and indexed steps turn a bar (mill3d.bar) on a rotary axis", code: "MACHINING_SETUP_INVALID");
+            require(st.op != "wrap" || stock.round, "step " + text(k + 1) + " wraps round a bar, and the stock is a block: a wrapped finish needs a bar (mill3d.bar) on a rotary axis",
+                    code: "MACHINING_SETUP_INVALID");
+            require(st.tilt <= max(machine.a_max, -machine.a_min) + 1.0e-9, "step " + text(k + 1) + " is tilted " + f3(st.tilt) + "°, and " + machine.name + "'s table tilts from " + f3(machine.a_min) + "° to "
+                    + f3(machine.a_max) + "°", code: "MACHINING_SETUP_INVALID");
+        }
+        // a bar: the part round its x axis, its free end `top` from the bar's end; X0 the middle of what is milled (from
+        // 2 mm short of the part to the bar's end), Y0 on the axis, Z0 on the bar's top (the axis at Z = -r)
+        const r = stock.size[1] / 2.0;
+        var need = 0.0;
+        for st in steps { need = max(need, st.tool.diameter / 2.0 + max(st.tool.holder, st.tool.diameter) / 2.0 + 4.0); }
+        const stub = stock.size[0] - stock.grip - t - size[0];
+        const span = t + size[0] + 2.0;
+        if stock.round {
+            const far = max(max(-b[1], b[4]), max(-b[2], b[5]));
+            require(far <= r + 1.0e-6, "the part reaches " + f3(far) + " mm from its x axis (the bar's), and the bar's radius is " + f3(r) + " mm", code: "MACHINING_SETUP_INVALID");
+            require(stub >= need, "the part needs at least " + f3(need) + " mm of bar between it and the chuck, so the tools and their holders clear the chuck; the "
+                    + f3(stock.size[0]) + " mm bar, " + f3(stock.grip) + " mm of it in the chuck, leaves " + f3(stub) + " mm", code: "MACHINING_SETUP_INVALID");
+        }
+        const j = if stock.round {
+            Plan(part: part, m: machine, stock: Block(stock, size: [span, stock.size[1], stock.size[2]]), dx: span / 2.0 - t - b[3], dy: 0.0, dz: -r, low: -stock.size[2], top: t, box: b,
+                 enter: [], guard: [])
+        } else {
+            Plan(part: part, m: machine, stock: stock, dx: -(b[0] + b[3]) / 2.0, dy: -(b[1] + b[4]) / 2.0, dz: -b[5] - t, low: -t - size[2], top: t, box: b, enter: [], guard: [])
+        };
+        var s = St(lines: [], cur: [], x: 0.0, y: 0.0, z: safe_z(j), tool: 0, feed: -1.0, cut_min: 0.0, rapid: 0.0, notes: [], checks: [], rows: [], peak_kw: 0.0, peak_step: 0, deepest: 0.0);
+        for k in 0..len(steps) {
+            const st = steps[k];
+            // the most stock a roughing step leaves over the part: a stepdown (its rest levels take less) and the allowance
+            var margin = 1.0e9;
+            for q in 0..k {
+                const p = steps[q];
+                if p.op == "rough" { margin = min(margin, (if p.stepdown > 0.0 { p.stepdown } else { round(0.5 * p.tool.diameter * 10.0) / 10.0 }) + p.allowance + 0.5); }
+            }
+            const jk = if stock.round { rotary_plan(j, st, stub) } else if st.tilt > 0.0 { tilted_plan(j, st) } else { j };
+            const before = s.deepest;
+            s = if st.op == "wrap" { plan_wrap(j, s, k + 1, st, stub) } else if st.op == "rough" { plan_rough(jk, s, k + 1, st) } else if st.op == "walls" { plan_walls(jk, s, k + 1, st, margin) } else { plan_finish(jk, s, k + 1, st) };
+            if st.tilt > 0.0 {
+                // up, out of the plane and the table level again; where the tool is over the table is then not known
+                s = St(flushed(line(line(line(line(s, "G91 G28 Z0"), "G90"), "G69  (back to the block's own plane)"), "G0 A0 C0  (the table level again)")),
+                       x: 1.0e9, y: 1.0e9, z: 1.0e9, deepest: before,
+                       checks: s.checks + ["Step " + text(k + 1) + " (tilted " + f3(st.tilt) + "° " + side(st.turn) + "): the tool reaches " + f3(s.deepest) + " mm into the block along its own axis."]);
+            }
+            if stock.round {
+                // up before the bar turns for the next step; the next step's A move is its own
+                s = St(flushed(line(line(s, "G91 G28 Z0"), "G90")), x: 1.0e9, y: 1.0e9, z: 1.0e9);
+            }
+        }
+        if !stock.round && base < 3.0 {
+            s = St(s, notes: s.notes + ["The part stands on only " + f3(base) + " mm of the block: once its outline is cut, little holds it. Use a thicker block, or hold the part another way."]);
+        }
+        const minutes = s.cut_min + s.rapid / machine.max_feed + 0.1 * len(steps);
+        return cnc.program(gcode: gcode(j, s), sheet: sheet(j, s, steps, if stock.round { stub } else { base }, minutes), minutes: minutes * 1 min, steps: len(steps));
+    }
+
+    // ------------------------------------------------------------------------------------------ tilted planes
+
+    /// A point in work coordinates as the tilted plane sees it (turned `turn` about z, then `tilt` about the turned
+    /// x, degrees): R^T p, where R = Rz(turn) Rx(tilt), Fanuc's G68.2 Euler form with K0.
+    fn into_plane(p: Array<Scalar>, tilt: Scalar, turn: Scalar) -> Array<Scalar> {
+        const c = cos(turn * 1 deg);
+        const s = sin(turn * 1 deg);
+        const ct = cos(tilt * 1 deg);
+        const st = sin(tilt * 1 deg);
+        const q = [c * p[0] + s * p[1], -s * p[0] + c * p[1], p[2]];
+        return [q[0], ct * q[1] + st * q[2], -st * q[1] + ct * q[2]];
+    }
+
+    /// A point of the tilted plane in work coordinates: R p.
+    fn out_of_plane(p: Array<Scalar>, tilt: Scalar, turn: Scalar) -> Array<Scalar> {
+        const c = cos(turn * 1 deg);
+        const s = sin(turn * 1 deg);
+        const ct = cos(tilt * 1 deg);
+        const st = sin(tilt * 1 deg);
+        const q = [p[0], ct * p[1] - st * p[2], st * p[1] + ct * p[2]];
+        return [c * q[0] - s * q[1], s * q[0] + c * q[1], q[2]];
+    }
+
+    fn side(turn: Scalar) -> Text =
+        if abs(turn) < 1.0e-9 { "toward the front" } else if abs(turn - 90.0) < 1.0e-9 { "toward the right" } else if abs(turn - 180.0) < 1.0e-9 { "toward the back" }
+        else if abs(turn - 270.0) < 1.0e-9 { "toward the left" } else { "turned " + f3(turn) + "°" };
+
+    /// The plane's origin (work coordinates, to the thousandth printed): over the middle of the block as the plane
+    /// sees it, level with its highest corner.
+    fn plane_origin(j: Plan, st: Step) -> Array<Scalar> {
+        var lo = [1.0e18, 1.0e18, 1.0e18];
+        var hi = [-1.0e18, -1.0e18, -1.0e18];
+        for cx in [-j.stock.size[0] / 2.0, j.stock.size[0] / 2.0] {
+            for cy in [-j.stock.size[1] / 2.0, j.stock.size[1] / 2.0] {
+                for cz in [0.0, -j.stock.size[2]] {
+                    const q = into_plane([cx, cy, cz], st.tilt, st.turn);
+                    lo = [min(lo[i], q[i]) for i in 0..3];
+                    hi = [max(hi[i], q[i]) for i in 0..3];
+                }
+            }
+        }
+        return [r3(x) for x in out_of_plane([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2]], st.tilt, st.turn)];
+    }
+
+    fn plane_words(j: Plan, st: Step) -> Text {
+        const o = plane_origin(j, st);
+        return "G68.2 X" + f3(o[0]) + " Y" + f3(o[1]) + " Z" + f3(o[2]) + " I" + f3(st.turn) + " J" + f3(st.tilt) + " K0";
+    }
+
+    /// A tilted step's plan: the part, its base and the fixture turned into the plane, about the plane's origin; the
+    /// block's box as the plane sees it (its top the plane's Z0), below which nothing is cut.
+    fn tilted_plan(j: Plan, st: Step) -> Plan {
+        const o = plane_origin(j, st);
+        const shift = into_plane(o, st.tilt, st.turn);
+        var lo = [1.0e18, 1.0e18, 1.0e18];
+        var hi = [-1.0e18, -1.0e18, -1.0e18];
+        for cx in [-j.stock.size[0] / 2.0, j.stock.size[0] / 2.0] {
+            for cy in [-j.stock.size[1] / 2.0, j.stock.size[1] / 2.0] {
+                for cz in [0.0, -j.stock.size[2]] {
+                    const q = into_plane([cx, cy, cz], st.tilt, st.turn);
+                    lo = [min(lo[i], q[i] - shift[i]) for i in 0..3];
+                    hi = [max(hi[i], q[i] - shift[i]) for i in 0..3];
+                }
+            }
+        }
+        // the box as the plane sees it, centred on its origin (to within the rounding of the origin)
+        const size = [2.0 * max(hi[0], -lo[0]), 2.0 * max(hi[1], -lo[1]), -lo[2]];
+        const part = shape.tilted(j.part, [j.dx, j.dy, j.dz], j.stock.size, j.low, st.tilt, st.turn, shift);
+        return Plan(part: part, m: j.m, stock: Block(j.stock, size: size), dx: 0.0, dy: 0.0, dz: 0.0, low: lo[2], top: 0.0, box: shape.bounds(part),
+                    enter: [plane_words(j, st) + "  (tilted work plane: the tool leans " + f3(st.tilt) + "° " + side(st.turn) + ")", "G53.1  (the table turns the plane square to the tool)"],
+                    guard: [st.tool.reach, st.tool.holder / 2.0]);
+    }
+
+    /// An indexed step's plan: the part, the bar between it and the chuck, and the chuck, turned as A = the step's
+    /// index turns them; the bar's box (its square, as every index sees it) below which nothing is cut.
+    fn rotary_plan(j: Plan, st: Step, stub: Scalar) -> Plan {
+        const r = j.stock.size[1] / 2.0;
+        const start = -j.stock.size[0] / 2.0 + 2.0;
+        const part = shape.rotary(j.part, [j.dx, j.dy, j.dz], r, start - stub, start, j.m.chuck, st.index);
+        return Plan(j, part: part, dx: 0.0, dy: 0.0, dz: 0.0, top: 0.0, box: shape.bounds(part),
+                    enter: ["G0 A" + f3(st.index) + "  (the bar turned to A" + f3(st.index) + "°)"], guard: [st.tool.reach, st.tool.holder / 2.0]);
+    }
+
+    /// Wrapped finishing (mill3d.wrap): passes along x, one every `da` degrees of A, each the ball's path from
+    /// cad.drop with the bar turned to its angle (and stopped short where the holder would strike, as on tilted
+    /// steps). Between passes the tool rises 1 mm and the bar turns, over the bar beside the chuck (round, so turning
+    /// it moves nothing toward the tool) or past the bar's end.
+    fn plan_wrap(j: Plan, s0: St, k: Int, st: Step, stub: Scalar) -> St {
+        const t = st.tool;
+        const r = t.diameter / 2.0;
+        const sp = speeds(j, st);
+        const rad = j.stock.size[1] / 2.0;
+        const over = 2.0 * sqrt(2.0 * r * st.scallop - st.scallop * st.scallop);
+        const n = max(ceil(2.0 * pi * rad / over - 1.0e-9), 3);
+        const da = 360.0 / n;
+        const start = -j.stock.size[0] / 2.0 + 2.0;
+        const x0 = start - r - 0.5;
+        const x1 = j.stock.size[0] / 2.0 + r + 0.5;
+        const on = shape.on_axis(j.part, [j.dx, j.dy, j.dz + rad], rad, start - stub, start, j.m.chuck);
+        const lines = [[x0, 0.0, x1, 0.0] for _ in 0..n];
+        const spins = [-(da * i) for i in 0..n];
+        // never below the bar's axis: past the bar's end the tool runs level with it, and what lies below the axis
+        // at one angle is above it at another
+        const got = shape.spun_drop(on, lines, spins, r, true, st.tolerance, max(r / 2.0, 0.5), 0.0);
+        const under = shape.spun_drop(on, lines, spins, t.holder / 2.0 + 0.55, false, 0.05, 0.5, 0.0);
+        const paths = [guarded(lines[i], [[p[0], p[1], p[2] - rad] for p in got[i]], [[p[0], p[1], p[2] - rad + 0.551] for p in under[i]], t.reach) for i in 0..n];
+        const jw = Plan(j, enter: ["G0 A0  (the bar at its zero)"]);
+        var s = load(jw, s0, k, "wrapped finish, passes along x every " + f3(da) + "° of A", st, sp);
+        s = checked_power(j, s, k, min(r, 1.0), over, sp[2]);
+        for i in 0..n {
+            const pts = if i % 2 == 0 { paths[i] } else { reversed(paths[i]) };
+            const p0 = pts[0];
+            if i == 0 {
+                s = rapid_to(j, s, p0[0], p0[1], safe_z(j));
+                s = rapid_to(j, s, p0[0], p0[1], p0[2] + 1.0);
+                s = cut_to(j, s, p0[0], p0[1], p0[2], sp[2] / 3.0);
+            } else {
+                s = cut_to(j, s, s.x, s.y, max(s.z, p0[2]) + 1.0, sp[2]);
+                s = St(line(s, "G0 A" + f3(da * i)), cut_min: s.cut_min + da / j.m.a_speed);
+                s = cut_to(j, s, p0[0], p0[1], p0[2], sp[2]);
+            }
+            for p in pts { s = cut_to(j, s, p[0], p[1], p[2], sp[2]); }
+            s = flushed(s);
+        }
+        s = rapid_to(j, s, s.x, s.y, safe_z(j));
+        // the ridges between neighbouring passes: their ball centres, at the same x, a chord of the turn apart
+        var worst = 0.0;
+        var worst_at = 0.0;
+        for i in 0..n {
+            const a = paths[i];
+            const b = paths[(i + 1) % n];
+            // along the part only (beyond it the passes run level with the axis), and a ball's radius in from each
+            // end: at a shoulder the ball is held off by the bar beside it, and leaves its own radius in the corner
+            // (a radius away it still touches the shoulder's edge: a stepover more)
+            const e0 = start + r + over;
+            const e1 = j.stock.size[0] / 2.0 - j.top - r - over;
+            const m = max(ceil((e1 - e0) / over), 1);
+            for q in 0..(if e1 > e0 { m + 1 } else { 0 }) {
+                const x = e0 + (e1 - e0) * q / m;
+                const ra = height_along(a, x, false) + rad + r;
+                const rb = height_along(b, x, false) + rad + r;
+                const chord = sqrt(max(ra * ra + rb * rb - 2.0 * ra * rb * cos(da * 1 deg), 0.0));
+                const h = if chord >= 2.0 * r { r } else { r - sqrt(r * r - chord * chord / 4.0) };
+                if h > worst { worst = h; worst_at = x; }
+            }
+        }
+        var deepest = s.deepest;
+        for l in paths { for p in l { deepest = max(deepest, -p[2]); } }
+        const row = "| " + text(k) + " | wrapped finish: " + text(n) + " passes along x, " + f3(da) + "° of A apart (" + f3(over) + " mm on the bar's ⌀" + f3(2.0 * rad)
+                    + " mm surface), tolerance " + f3(st.tolerance) + " mm | T" + text(t.number) + " | " + text(round(sp[1])) + " rpm | " + text(round(sp[2])) + " mm/min |";
+        return St(flushed(line(s, "M9")), rows: s.rows + [row], deepest: deepest,
+                  checks: s.checks + ["Step " + text(k) + ": passes " + f3(da) + "° apart; the highest ridge between two of them, from their ball centres, is " + f3(worst) + " mm (at X" + f3(worst_at)
+                                      + "), for a " + f3(st.scallop) + " mm scallop asked, more than " + f3(r) + " mm (the ball's radius) from either end of the part: "
+                                      + "within that, where the part meets wider bar, the ball leaves its own radius in the corner."]);
+    }
+
+    fn gcode(j: Plan, s: St) -> Text {
+        var out = "(Block: " + f3(j.stock.size[0]) + " x " + f3(j.stock.size[1]) + " x " + f3(j.stock.size[2]) + " mm " + j.stock.material + ")\n"
+                  + (if j.stock.round { "(Origin: X0 at the middle of the bar's milled length, Y0 on its axis, Z0 on its top: A turns about Y0 Z-" + f3(j.stock.size[1] / 2.0) + ")\n" }
+                     else { "(Origin: X0 Y0 at the block's centre, Z0 on its top face)\n" })
+                  + "(Paths are for the tool's tip, no cutter compensation)\n"
+                  + "(Units: millimetres, feeds in mm/min. Generated from Veyra source; edit the .vey file, not this file.)\n\n"
+                  + "G17 G21 G40 G49 G80 G90  (XY plane, mm, compensation and cycles off, absolute)\n"
+                  + (if j.m.dialect == "linuxcnc" { "G54 G64 P0.005  (work offset; path blending within 0.005 mm)\n" } else { "G54  (work offset)\n" })
+                  + (if j.m.five { "G69  (no tilted plane)\nG91 G28 Z0\nG90\nG0 A0 C0  (the table level)\nG0 X0 Y0\n" } else { "" })
+                  + (if j.m.four { "G91 G28 Z0\nG90\nG0 A0  (the bar at its zero)\nG0 X0 Y0\n" } else { "" })
+                  + "G0 Z" + f3(safe_z(j)) + "\n";
+        for l in s.lines { out = out + l + "\n"; }
+        return out + "\n(END)\nM5  (spindle off)\n" + (if j.m.dialect == "linuxcnc" { "G53 G0 Z0  (to the machine's top)\n" } else { "G91 G28 Z0  (to the machine's top)\nG90\n" }) + "M30\n%\n";
+    }
+
+    fn sheet(j: Plan, s: St, steps: Array<Step>, base: Scalar, minutes: Scalar) -> Text {
+        var tools: Map<Int, Text> = [:];
+        for st in steps { tools = put(tools, st.tool.number, named(st.tool)); }
+        const r = j.stock.size[1] / 2.0;
+        const held = if j.stock.round {
+            "## Bar and workholding\n- Bar: ⌀" + f3(j.stock.size[1]) + " × " + f3(j.stock.size[0] - 2.0 + base + j.stock.grip) + " mm, " + j.stock.material + ", held **" + f3(j.stock.grip)
+            + " mm** deep in the rotary axis's chuck (⌀" + f3(j.m.chuck) + " mm)\n"
+            + "- The part runs along the bar's axis, its free end **" + f3(j.top) + " mm** from the bar's end, with **" + f3(base) + " mm** of bar between it and the chuck\n"
+            + "- Work origin: **X0 at the middle of the milled length (" + f3(j.stock.size[0]) + " mm, from 2 mm short of the part to the bar's end), Y0 on the bar's axis, Z0 on its top** "
+            + "(the axis at Z-" + f3(r) + "). Set A0 with the part's +z up\n"
+            + "- A+ turns the part clockwise as seen from its free end, looking toward the chuck: check the sign on your control before the first cut\n"
+        } else {
+            "## Block and workholding\n- Block: " + f3(j.stock.size[0]) + " × " + f3(j.stock.size[1]) + " × " + f3(j.stock.size[2]) + " mm, " + j.stock.material + "\n"
+            + "- The part sits in its middle with its top **" + f3(j.top) + " mm** below the block's top face, standing on **" + f3(base) + " mm** of the block, which the vise holds\n"
+            + "- Work origin: **X0 Y0 at the block's centre, Z0 on its top face**\n"
+        };
+        var out = "Generated by Veyra from the source plan. Check every item before running the machine.\n\n" + held
+                  + "- Machine: " + j.m.name + " (" + j.m.dialect + " G-code, spindle up to " + text(round(j.m.max_rpm)) + " rpm)\n"
+                  + "- Every path is for the tool's tip on its axis: set each tool's length to its tip\n"
+                  + (if j.m.five { "- 5-axis: A tilts the table from " + f3(j.m.a_min) + "° to " + f3(j.m.a_max) + "°, C turns it. Hold the block from below on a fixture no wider than it (a dovetail or a riser): "
+                                   + "tilted steps keep clear of anything up to 1 mm wider than the block each side, for 100 mm under it\n" } else { "" })
+                  + "\n## Tools\n| Tool | Type |\n|---|---|\n";
+        for n in sort_ints(keys(tools)) { out = out + "| T" + text(n) + " | " + (match get(tools, n) { some(x) => x, none => "" }) + " |\n"; }
+        var planes = "";
+        for k in 0..len(steps) {
+            if steps[k].tilt > 0.0 { planes = planes + "- Step " + text(k + 1) + ": the tool leans " + f3(steps[k].tilt) + "° " + side(steps[k].turn) + ": `" + plane_words(j, steps[k]) + "` then `G53.1`; the control sets A and C\n"; }
+        }
+        var turns = "";
+        for k in 0..len(steps) {
+            if j.stock.round {
+                turns = turns + "- Step " + text(k + 1) + ": " + (if steps[k].op == "wrap" { "turns the bar a step between its passes, all the way round" }
+                                                                  else { "`G0 A" + f3(steps[k].index) + "`" }) + "\n";
+            }
+        }
+        if turns != "" { out = out + "\n## Indexed positions\nThe tool goes up (G91 G28 Z0) before every turn of the bar.\n" + turns; }
+        if planes != "" { out = out + "\n## Tilted work planes\nEach is entered with the tool up (G91 G28 Z0) and left the same way, then G69 and the table level (A0 C0).\n" + planes; }
+        out = out + "\n## Steps\n| # | What | Tool | Spindle | Feed |\n|---|---|---|---|---|\n";
+        for row in s.rows { out = out + row + "\n"; }
+        out = out + "\nEstimated run time: about " + text(ceil(minutes)) + " min (cutting at each step's feed, rapids at the machine's top feed, 6 s a tool change).\n\n## Checks\n";
+        out = out + "- Deepest the tools reach: " + f3(s.deepest) + " mm below the block's top; each tool's holder is checked against the part along every pass\n";
+        if j.m.power > 0.0 { out = out + "- Peak cutting power: " + f3(s.peak_kw) + " kW (step " + text(s.peak_step) + "); " + j.m.name + " has " + f3(j.m.power) + " kW\n"; }
+        for c in s.checks { out = out + "- " + c + "\n"; }
+        if len(s.notes) > 0 {
+            out = out + "\n## Notes\n";
+            for n in s.notes { out = out + "- " + n + "\n"; }
+        }
+        return out + "\n## Not checked\n" + (if j.stock.round { "- Only what each index's direction can see is reached: faces hidden from every angle used are left.\n" } else if planes == "" { "- Only what is above the part can be reached from the top: faces under an overhang are left.\n" }
+                                               else { "- Only what each step's direction can see is reached: faces under an overhang from every direction used are left.\n" })
+               + "- Each holder is a cylinder of its diameter from the tool's reach up; the spindle nose above it is not modelled.\n"
+               + "- Chatter, tool deflection and the vise's jaws are not modelled.\n- Cutting data are typical figures for coated carbide: check them against your tool maker's.\n"
+               + (if planes != "" { "- On tilted steps the trunnion's table and the spindle's head are not modelled beyond the fixture; the control checks A and C against their travel.\n"
+                                    + "- A tilted roughing step clears the block as its plane sees it: where earlier steps already took the stock, it cuts air.\n"
+                                    + "- Where its holder would strike the part, the block's base or the fixture, a tilted step's tool stops short (0.5 mm clear) and leaves the stock there.\n" } else { "" })
+               + (if j.stock.round { "- The chuck is modelled as a cylinder of its diameter, 60 mm long; its jaws and the rotary table's body are not modelled.\n"
+                                     + "- Roughing clears the bar's square as each index sees it: the corners outside the round bar are air.\n"
+                                     + "- No tailstock is modelled: a bar standing out more than about four diameters from the chuck bends under the cut.\n"
+                                     + "- Where its holder would strike the part, the bar or the chuck, the tool stops short (0.5 mm clear) and leaves the stock there.\n" } else { "" });
+    }
+
+    fn sort_ints(xs: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for x in xs { out = [y for y in out if y < x] + [x] + [y for y in out if y >= x]; }
+        return out;
+    }
+}

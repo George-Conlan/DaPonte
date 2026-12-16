@@ -68,11 +68,37 @@ class Turbo(unittest.TestCase):
         self.assertIn("compressor needs", v["small"].message)
         self.assertEqual(v["enough"].status, "pass", v["enough"].message)
 
+    def test_blade_angles_by_free_vortex(self):
+        v = values(model("export const s = " + AXIAL.format(n=1).replace("reaction: 0.5", "reaction: 0.6") + ";\n"
+                         "    export const mean = [s.rotor_inlet, s.rotor_outlet, s.vane_inlet, s.vane_outlet];\n"
+                         "    export const hub = jet.angles(s, radius: 200 mm);\n"
+                         "    export const hub_in = hub.rotor_inlet;\n    export const hub_out = hub.rotor_outlet;\n"
+                         "    export const hub_vane = hub.vane_inlet;\n    export const hub_r = hub.reaction;"))
+        u, ca, psi, rx = 12000 * 2 * math.pi / 60 * 0.25, 150.0, 0.3, 0.6
+        c1, c2 = u * (1 - rx - psi / 2), u * (1 - rx + psi / 2)  # swirl entering and leaving the rotor
+        want = [math.atan2(c1 - u, ca), math.atan2(c2 - u, ca), math.atan2(c2, ca), math.atan2(c1, ca)]
+        for got, w in zip(v["mean"], want):
+            self.assertAlmostEqual(got.n, w, places=12)
+        # free vortex: swirl times radius stays, blade speed goes with radius, the axial velocity is the same
+        k = 0.25 / 0.2
+        self.assertAlmostEqual(v["hub_in"].n, math.atan2(c1 * k - u / k, ca), places=12)
+        self.assertAlmostEqual(v["hub_out"].n, math.atan2(c2 * k - u / k, ca), places=12)
+        self.assertAlmostEqual(v["hub_vane"].n, math.atan2(c2 * k, ca), places=12)
+        self.assertAlmostEqual(v["hub_r"].n, 1 - (1 - rx) * k * k, places=12)  # the textbook free-vortex reaction
+        self.assertNotIn("negative", str(v["hub"].veyra_fmt()))
+        low = values(model("const s = " + AXIAL.format(n=1).replace("reaction: 0.5", "reaction: 0.2") + ";\n"
+                           "    export const hub = jet.angles(s, radius: 150 mm);"))
+        self.assertIn("the reaction is negative here", low["hub"].veyra_fmt())
+
     def test_mistakes(self):
         self.assertIn("TYPE_MISMATCH", codes(model("const s = " + AXIAL.format(n=1).replace('"compressor"', '"fan"') + ";")))
         self.assertIn("TYPE_MISMATCH", codes(model(
             'const e = jet.turbojet(name: "x", mass_flow: 1 [kg/s], turbine_inlet: 1100 K);')))
         r = check_text(model("const s = " + AXIAL.format(n=1).replace("loading: 0.3", "loading: -0.2") + ";"))
+        evaluate(r)
+        self.assertEqual(r.diags.codes(), ["JET_INVALID"])
+        r = check_text(model('const c = jet.centrifugal(rpm: 90000 rpm, diameter: 110 mm, blades: 12, inlet_temp: 288 K);\n'
+                             '    export const a = jet.angles(c, radius: 30 mm);'))
         evaluate(r)
         self.assertEqual(r.diags.codes(), ["JET_INVALID"])
 

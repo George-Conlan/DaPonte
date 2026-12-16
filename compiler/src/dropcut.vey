@@ -1,0 +1,223 @@
+/// Drop-cutter (roadmap item 184), as src/veyra/cad_drop.py does it for the Python evaluator: where a ball-nose or
+/// flat end mill, lowered straight down at (x, y), first touches a part's triangulated surface. The tool's tip
+/// height is the highest of its contacts with every triangle's face, edges and corners (the standard method, as in
+/// OpenCAMLib), so a path built from these heights never cuts into the triangulated part.
+///
+/// Along a line the heights are sampled at most `step` apart and then refined: wherever the true height at a
+/// quarter, the middle or three quarters of the way between two neighbouring points is off the straight line
+/// between them by more than 0.8 of the tolerance, the middle is added (where the heights bend at one point between
+/// two, the straight move strays by at most 7/6 of what those three show).
+module dropcut {
+    const big = 1.0e300;
+    // a tool exactly touching (a sample exactly its radius from a corner or an edge) counts as touching: 1e-9 mm^2 of
+    // slack, so the last bit of rounding cannot decide whether the tool holds there or falls
+    const touch = 1.0e-9;
+
+    /// A triangle as the tool meets it: its corners, its unit normal turned up, the plane's offset along it, and
+    /// whether it faces up at all (a vertical face holds the tool by its edges and corners).
+    record Tri { v: Array<Scalar>; nx: Scalar; ny: Scalar; nz: Scalar; off: Scalar; up: Bool; det: Scalar; }
+
+    /// The triangles bucketed on a square grid seen from above, each in every cell its outline (grown by the tool's
+    /// radius) covers: cell (i, j) holds cells[(j - j0) * nx + (i - i0)].
+    export record Index { tris: Array<Tri>; cell: Scalar; i0: Int; j0: Int; nx: Int; ny: Int; cells: Array<Array<Int>>; }
+
+    fn tri_of(v: Array<Scalar>) -> Tri {
+        const ax = v[3] - v[0];
+        const ay = v[4] - v[1];
+        const az = v[5] - v[2];
+        const bx = v[6] - v[0];
+        const by = v[7] - v[1];
+        const bz = v[8] - v[2];
+        const cx = ay * bz - az * by;
+        const cy = az * bx - ax * bz;
+        const cz = ax * by - ay * bx;
+        const norm = sqrt(cx * cx + cy * cy + cz * cz);
+        const d = if norm > 1.0e-24 { norm } else { 1.0 };
+        const s = if cz / d < 0.0 { -1.0 } else { 1.0 };
+        const nx = s * cx / d;
+        const ny = s * cy / d;
+        const nz = s * cz / d;
+        const det = (v[4] - v[7]) * (v[0] - v[6]) + (v[6] - v[3]) * (v[1] - v[7]);
+        return Tri(v: v, nx: nx, ny: ny, nz: nz, off: nx * v[0] + ny * v[1] + nz * v[2], up: norm > 1.0e-24 && nz > 1.0e-12, det: det);
+    }
+
+    fn cell_of(x: Scalar, cell: Scalar) -> Int = floor(x / cell);
+
+    /// The index of the triangles (each nine numbers: the corners' x y z, mm) for a tool of the radius.
+    export fn index(corners: Array<Array<Scalar>>, radius: Scalar, cell: Scalar) -> Index {
+        const tris = [tri_of(v) for v in corners];
+        const lo_i = [cell_of(min(min(t.v[0], t.v[3]), t.v[6]) - radius, cell) for t in tris];
+        const hi_i = [cell_of(max(max(t.v[0], t.v[3]), t.v[6]) + radius, cell) for t in tris];
+        const lo_j = [cell_of(min(min(t.v[1], t.v[4]), t.v[7]) - radius, cell) for t in tris];
+        const hi_j = [cell_of(max(max(t.v[1], t.v[4]), t.v[7]) + radius, cell) for t in tris];
+        var i0 = 0;
+        var i1 = -1;
+        var j0 = 0;
+        var j1 = -1;
+        for k in 0..len(tris) {
+            if k == 0 || lo_i[k] < i0 { i0 = lo_i[k]; }
+            if k == 0 || hi_i[k] > i1 { i1 = hi_i[k]; }
+            if k == 0 || lo_j[k] < j0 { j0 = lo_j[k]; }
+            if k == 0 || hi_j[k] > j1 { j1 = hi_j[k]; }
+        }
+        const nx = i1 - i0 + 1;
+        const ny = j1 - j0 + 1;
+        var cells: Array<Array<Int>> = [];
+        for j in 0..max(ny, 0) {
+            const row = [k for k in 0..len(tris) if lo_j[k] <= j0 + j && j0 + j <= hi_j[k]];
+            for i in 0..max(nx, 0) {
+                const here = [k for k in row if lo_i[k] <= i0 + i && i0 + i <= hi_i[k]];
+                cells = cells + [here];
+            }
+        }
+        return Index(tris: tris, cell: cell, i0: i0, j0: j0, nx: max(nx, 0), ny: max(ny, 0), cells: cells);
+    }
+
+    /// The tip's height where the tool touches one triangle at (x, y), -big where the triangle does not hold it.
+    fn on_tri(t: Tri, x: Scalar, y: Scalar, r: Scalar, ball: Bool) -> Scalar {
+        var best = -big;
+        const r2 = r * r;
+        for i in 0..3 {  // corners
+            const vx = t.v[3 * i];
+            const vy = t.v[3 * i + 1];
+            const d2 = (x - vx) * (x - vx) + (y - vy) * (y - vy);
+            const z = t.v[3 * i + 2] + (if ball { sqrt(max(r2 - d2, 0.0)) - r } else { 0.0 });
+            if d2 <= r2 + touch && z > best { best = z; }
+        }
+        for i in 0..3 {  // edges
+            const e = on_edge(t.v, i, (i + 1) % 3, x, y, r, ball);
+            if e > best { best = e; }
+        }
+        const f = on_facet(t, x, y, r, ball);
+        return if f > best { f } else { best };
+    }
+
+    fn on_edge(v: Array<Scalar>, ia: Int, ib: Int, x: Scalar, y: Scalar, r: Scalar, ball: Bool) -> Scalar {
+        const ax = v[3 * ia];
+        const ay = v[3 * ia + 1];
+        const az = v[3 * ia + 2];
+        const dx = v[3 * ib] - ax;
+        const dy = v[3 * ib + 1] - ay;
+        const dz = v[3 * ib + 2] - az;
+        const dxy2 = dx * dx + dy * dy;
+        const real = dxy2 > 1.0e-24;  // a vertical edge: its ends are the corners
+        const safe = if real { dxy2 } else { 1.0 };
+        const wx = x - ax;
+        const wy = y - ay;
+        const p = wx * dx + wy * dy;
+        return if ball { edge_ball(az, dz, dxy2, real, wx, wy, p, r) } else { edge_flat(az, dz, dxy2, real, safe, wx, wy, p, r) };
+    }
+
+    /// The ball's centre (x, y, c) is r from the edge's line, touching it between its ends: with u = c - a_z,
+    /// |w|^2 - (w.d)^2 / L2 = r^2 is a quadratic in u.
+    fn edge_ball(az: Scalar, dz: Scalar, dxy2: Scalar, real: Bool, wx: Scalar, wy: Scalar, p: Scalar, r: Scalar) -> Scalar {
+        const l2s = if real { dxy2 + dz * dz } else { 1.0 };
+        const qa = 1.0 - dz * dz / l2s;
+        const qb = -2.0 * p * dz / l2s;
+        const qc = wx * wx + wy * wy - p * p / l2s - r * r;
+        const disc = qb * qb - 4.0 * qa * qc;
+        const u = (-qb + sqrt(max(disc, 0.0))) / (2.0 * (if qa > 1.0e-300 { qa } else { 1.0 }));
+        const tt = (p + u * dz) / l2s;
+        return if real && disc >= 0.0 - touch && tt >= 0.0 && tt <= 1.0 { az + u - r } else { -big };
+    }
+
+    /// The flat bottom's rim: the edge's highest point within r of (x, y), seen from above.
+    fn edge_flat(az: Scalar, dz: Scalar, dxy2: Scalar, real: Bool, safe: Scalar, wx: Scalar, wy: Scalar, p: Scalar, r: Scalar) -> Scalar {
+        const tc = p / safe;
+        const h2 = wx * wx + wy * wy - tc * tc * dxy2;
+        const half = sqrt(max(r * r - h2, 0.0) / safe);
+        const t0 = max(tc - half, 0.0);
+        const t1 = min(tc + half, 1.0);
+        return if real && h2 <= r * r + touch && t0 <= t1 { max(az + t0 * dz, az + t1 * dz) } else { -big };
+    }
+
+    fn on_facet(t: Tri, x: Scalar, y: Scalar, r: Scalar, ball: Bool) -> Scalar {
+        const nzs = if t.up { t.nz } else { 1.0 };
+        const g = sqrt(t.nx * t.nx + t.ny * t.ny);
+        const gs = if g > 1.0e-12 { g } else { 1.0 };
+        const ux = if g > 1.0e-12 { -t.nx / gs } else { 0.0 };
+        const uy = if g > 1.0e-12 { -t.ny / gs } else { 0.0 };
+        // a ball's centre is r out from the plane along its normal, the contact r back along it; a flat bottom's
+        // rim touches the plane where the plane is highest, up its slope, r out
+        const qx = if ball { x - r * t.nx } else { x + r * ux };
+        const qy = if ball { y - r * t.ny } else { y + r * uy };
+        const z = if ball { (r + t.off - t.nx * x - t.ny * y) / nzs - r } else { (t.off - t.nx * qx - t.ny * qy) / nzs };
+        const v = t.v;
+        const dets = if abs(t.det) > 1.0e-24 { t.det } else { 1.0 };
+        const l0 = ((v[4] - v[7]) * (qx - v[6]) + (v[6] - v[3]) * (qy - v[7])) / dets;
+        const l1 = ((v[7] - v[1]) * (qx - v[6]) + (v[0] - v[6]) * (qy - v[7])) / dets;
+        const e = -1.0e-12;
+        const inside = abs(t.det) > 1.0e-24 && l0 >= e && l1 >= e && 1.0 - l0 - l1 >= e;
+        return if t.up && inside { z } else { -big };
+    }
+
+    /// The tool tip's height at (x, y): the floor where no triangle holds the tool, and never below it (as
+    /// cad_drop.Index.heights).
+    export fn height(ix: Index, x: Scalar, y: Scalar, r: Scalar, ball: Bool, low: Scalar) -> Scalar {
+        const i = cell_of(x, ix.cell) - ix.i0;
+        const j = cell_of(y, ix.cell) - ix.j0;
+        var best = -big;
+        if i >= 0 && i < ix.nx && j >= 0 && j < ix.ny {
+            for k in ix.cells[j * ix.nx + i] {
+                const z = on_tri(ix.tris[k], x, y, r, ball);
+                if z > best { best = z; }
+            }
+        }
+        return if best <= -big / 2.0 { low } else { max(best, low) };
+    }
+
+    /// The tool tip's points [x, y, z] along the line from (x0, y0) to (x1, y1), adaptively refined.
+    export fn along(ix: Index, x0: Scalar, y0: Scalar, x1: Scalar, y1: Scalar, r: Scalar, ball: Bool, step: Scalar, tol: Scalar, low: Scalar) -> Array<Array<Scalar>> {
+        const length = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        const n = max(ceil(length / step - 1.0e-9), 1);
+        var us = [1.0 * i / n for i in 0..(n + 1)];
+        var zv = [height(ix, x0 + u * (x1 - x0), y0 + u * (y1 - y0), r, ball, low) for u in us];
+        var done = false;
+        for _ in 0..30 {
+            if !done {
+                const m = len(us) - 1;
+                var nu = [us[0]];
+                var nz = [zv[0]];
+                var added = 0;
+                for i in 0..m {
+                    const a = us[i];
+                    const b = us[i + 1];
+                    const za = zv[i];
+                    const zb = zv[i + 1];
+                    const z25 = height(ix, x0 + (a + (b - a) * 0.25) * (x1 - x0), y0 + (a + (b - a) * 0.25) * (y1 - y0), r, ball, low);
+                    const um = a + (b - a) * 0.5;
+                    const z50 = height(ix, x0 + um * (x1 - x0), y0 + um * (y1 - y0), r, ball, low);
+                    const z75 = height(ix, x0 + (a + (b - a) * 0.75) * (x1 - x0), y0 + (a + (b - a) * 0.75) * (y1 - y0), r, ball, low);
+                    const off = max(max(abs(z25 - (za + (zb - za) * 0.25)), abs(z50 - (za + (zb - za) * 0.5))), abs(z75 - (za + (zb - za) * 0.75)));
+                    if length * (b - a) > 1.0e-4 && off > 0.8 * tol {
+                        nu = nu + [um];
+                        nz = nz + [z50];
+                        added = added + 1;
+                    }
+                    nu = nu + [b];
+                    nz = nz + [zb];
+                }
+                if added == 0 { done = true; } else { us = nu; zv = nz; }
+            }
+        }
+        // a point on the straight between the points either side of it adds nothing to the path, and a point
+        // between two others less than 2.5e-4 mm either side (refining stops at about 1.2e-4), its height between
+        // theirs, is on a drop straight down
+        // (where exactly the tool's radius from a face, which triangles hold it is down to rounding)
+        var ku = [us[0]];
+        var kz = [zv[0]];
+        for i in 1..(len(us) - 1) {
+            const au = ku[len(ku) - 1];
+            const az = kz[len(kz) - 1];
+            const drop = length * (us[i] - au) < 2.5e-4 && length * (us[i + 1] - us[i]) < 2.5e-4
+                         && zv[i] >= min(az, zv[i + 1]) - 1.0e-9 && zv[i] <= max(az, zv[i + 1]) + 1.0e-9;
+            if abs(az + (zv[i + 1] - az) * (us[i] - au) / (us[i + 1] - au) - zv[i]) > 1.0e-7 && !drop {
+                ku = ku + [us[i]];
+                kz = kz + [zv[i]];
+            }
+        }
+        ku = ku + [us[len(us) - 1]];
+        kz = kz + [zv[len(zv) - 1]];
+        return [[x0 + ku[k] * (x1 - x0), y0 + ku[k] * (y1 - y0), kz[k]] for k in 0..len(ku)];
+    }
+}

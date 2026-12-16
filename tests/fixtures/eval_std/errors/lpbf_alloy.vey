@@ -1,0 +1,12 @@
+// std.lpbf: an alloy the table does not have (PRINT_SETUP_INVALID).
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const block = cad.box(size: [20 mm, 20 mm, 20 mm]);
+    }
+    export @fabricate(process: print3d) module make {
+        import std.lpbf as lpbf;
+        const m = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+        export const p = lpbf.plan(part: parts.block, machine: m, alloy: "brass");
+    }
+}

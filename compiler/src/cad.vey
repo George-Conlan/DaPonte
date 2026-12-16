@@ -15,6 +15,7 @@ module cad {
     import self.zip as zip;
     import self.json as json;
     import self.checker as checker;
+    import self.dropcut as dropcut;
 
     const pi = 3.141592653589793;
     const length_dim = val.dm(1, 0, 0, 0, 0);
@@ -200,7 +201,9 @@ module cad {
     /// The material stays with the part through edits: a union keeps it when both parts have the same one.
     /// worker: the CAD worker; mesher: the mesh worker; folder: a work folder for the files they pass between them.
     export fn call(op: Text, a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
-        const out = if op == "collision" { collision(a, worker, mesher, folder) } else { work(op, a, worker) };
+        const out = if op == "collision" { collision(a, worker, mesher, folder) } else if op == "section" { cut_section(a, worker, mesher, folder) }
+            else if op == "drop" { dropped(a, worker, mesher, folder) }
+            else if op == "triangles" { triangulated(a, worker, mesher, folder) } else { work(op, a, worker) };
         const src = if has(a, "part") { mech.arg(a, "part") } else { mech.arg(a, "a") };
         const kept = if op == "union" { if same_material(mech.arg(a, "a"), mech.arg(a, "b")) { val.member_of(mech.arg(a, "a"), "@material") } else { val.Value.empty } }
                      else if is_part(src) { val.member_of(src, "@material") } else { val.Value.empty };
@@ -227,10 +230,12 @@ module cad {
         else if op == "circular" || op == "linear" { pattern(op, a, worker) } else if op == "spur_gear" { spur_gear(a, worker) }
         else if op == "extrude" { extrude(a, worker) } else if op == "revolve" { revolve(a, worker) }
         else if op == "loft" { loft(a, worker) } else if op == "sweep" { sweep(a, worker) } else if op == "tube" { tube(a, worker) } else if op == "shell" { shell(a, worker) }
-        else if op == "union" || op == "cut" { combined(op, a, worker) }
+        else if op == "union" || op == "cut" { combined(op, a, worker) } else if op == "intersect" { intersected(a, worker) }
+        else if op == "airfoil" { airfoil(a) } else if op == "blade_section" { blade_section(a) }
         else if op == "hole" { hole_op(a, worker) } else if op == "holes" { holes_op(a, worker) }
         else if op == "pocket" || op == "slot" { cut_feature(op, a, worker) }
         else if op == "fillet" || op == "chamfer" { edged(op, a, worker) } else if op == "fillet_edges" { fillet_edges(a, worker) }
+        else if op == "bounds" { bounded(part_of(mech.arg(a, "part"))) }
         else if op == "volume" { mech.gave(val.number(val.Q(val.scalar(part_of(mech.arg(a, "part")).volume / 1.0e9), dim: volume_dim))) }
         else if op == "mass" { mech.gave(val.number(val.qmul(val.Q(val.scalar(part_of(mech.arg(a, "part")).volume / 1.0e9), dim: volume_dim), val.q_of(mech.arg(a, "density"))))) }
         else { mech.fail("NOT_EVALUATED", "the standard operation std.cad." + op + " is not worked out by the evaluator in Veyra yet") };
@@ -1191,9 +1196,12 @@ module cad {
     /// A part's content revision (spec 7.2): the first 12 hex digits of the SHA-256 of its fingerprint (volume in
     /// m^3, size in mm, features), as Python writes it.
     export fn revision(p: Part) -> Text {
-        const size = tuple_text([py_float(p.high[k] - p.low[k]) for k in 0..3]);
+        // volume to 12 significant digits and size to 1e-6 mm (as cad.bounds), as Python's value_key: the last bits
+        // differ between Open CASCADE versions and processors on spline faces, and a part's revision must not change
+        // with them
+        const size = tuple_text(["'" + val.g_sig(round6(p.high[k] - p.low[k]), 12) + "'" for k in 0..3]);
         const feats = tuple_text([tuple_text([val.py_repr(f.name), feat_key(f)]) for f in feature_dict(p.feats)]);
-        return slice(sha.hex(tuple_text(["'part'", py_float(p.volume / 1.0e9), size, feats])), 0, 12);
+        return slice(sha.hex(tuple_text(["'part'", "'" + val.g_sig(p.volume / 1.0e9, 12) + "'", size, feats])), 0, 12);
     }
 
     fn features_value(feats: Array<Feat>) -> val.Value =
@@ -1265,7 +1273,7 @@ module cad {
     }
 
     /// The version of Veyra its files say made them (src/veyra/__init__.py's __version__).
-    export const veyra_version = "0.5.2";
+    export const veyra_version = "0.6.0";
 
     /// A part as 3MF, as CadQuery's exporter writes it and std_cad._finish_3mf finishes it: the part triangulated
     /// (0.01 mm, 0.1 rad) as one mesh object inside a component, with its title, Veyra's version and a description
@@ -1326,6 +1334,168 @@ module cad {
         return if tol <= 0.0 { mech.fail("CAD_INVALID", "a collision view's tolerance must be positive") }
             else if method == "box" { mech.gave(view_value("collision", rev, rev + "-collision-box", "axis-aligned bounding box: contains the part; no distance bound", [], box, [], "")) }
             else { meshed_view(p, rev, tol, worker, mesher, folder) };
+    }
+
+    /// cad.section: the part cut by the plane y = Y, seen from the front, its cut faces' rings of [x, z] points (each
+    /// curve within the tolerance of its chords, 0.001 mm unless given), as std_cad.section_rings gives them: the
+    /// CAD worker writes the part as BREP, the mesh worker cuts it (vy_occt_section_at), and the rings are put in one
+    /// order and rounded to 1e-9 mm.
+    fn cut_section(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const p = part_of(mech.arg(a, "part"));
+        const at_y = if given(a, "y") { mm(q(a, "y")) } else { 0.0 };
+        const tol = if given(a, "tolerance") { mm(q(a, "tolerance")) } else { 0.001 };
+        const file = folder + "/section.brep";
+        const kept = folder + "/section_kept.brep";
+        const go = tol > 0.0 && mesher != "" && folder != "";
+        const wrote = if go { ask(worker, ["brep " + escaped(file) + " " + p.shape]) } else { Asked(lines: [], code: "", message: "") };
+        const failed = wrote.code == "" && len(wrote.lines) > 0 && slice(wrote.lines[0], 0, min(5, len(wrote.lines[0]))) == "fail ";
+        const ran = io.run(mesher, args: if go && wrote.code == "" && !failed { ["section", file, text(at_y, exact: true), kept, text(tol, exact: true)] } else { [] },
+                           limit: if go { 600 s } else { 1 s });
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n")], err(_) => [] };
+        const head = if len(lines) > 0 { words(lines[0]) } else { [] };
+        const count = if len(head) >= 2 && head[0] == "section" { floor(num(head[1])) } else { -1 };
+        const groups = [[num(w) for w in words(if 1 + k < len(lines) { lines[1 + k] } else { "" })] for k in 0..max(count, 0)];
+        const rings = canonical_rings([[[g[2 * i], g[2 * i + 1]] for i in 0..floor(len(g) / 2)] for g in groups if len(g) >= 6]);
+        return if tol <= 0.0 { mech.fail("CAD_INVALID", "a section's tolerance must be positive") }
+            else if mesher == "" { mech.fail("NOT_EVALUATED", "a part's section needs Open CASCADE's headers set up for Veyra (veyra setup occt)") }
+            else if folder == "" { mech.fail("NOT_EVALUATED", "a part's section needs a work folder (--work) in the evaluator in Veyra") }
+            else if wrote.code != "" { mech.fail(wrote.code, wrote.message) }
+            else if failed { mech.fail(words(wrote.lines[0])[1], join([words(wrote.lines[0])[k] for k in 2..len(words(wrote.lines[0]))], " ")) }
+            else if count < 0 { mech.fail("CAD_OPERATION_FAILED", "the mesh worker could not cut the part") }
+            else if len(rings) == 0 { mech.fail("CAD_INVALID", "the plane y = " + g(at_y) + " mm does not cut the part" + mech.help_mark + "cut it where it has material, e.g. through its middle") }
+            else { mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.Value.seq(items: [val.number(length_q(round9(pt[0]))), val.number(length_q(round9(pt[1])))]) for pt in ring]) for ring in rings])) };
+    }
+
+    /// cad.bounds: the part's exact box (Open CASCADE's optimal box, as the part carries it), [[x, y, z] lowest,
+    /// [x, y, z] highest], rounded to 1e-6 mm as std_cad.part_bounds rounds it.
+    fn bounded(p: Part) -> mech.Out =
+        mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.number(length_q(round6(c))) for c in corner]) for corner in [p.low, p.high]]));
+
+    /// x rounded to 1e-6 (Python's round(x, 6), halves to even).
+    fn round6(x: Scalar) -> Scalar = round_half_even(x * 1.0e6) / 1.0e6;
+
+    /// cad.drop: for each line from[i] to to[i] (seen from above), the tip of a ball-nose (or flat) end mill of the
+    /// radius where it first touches the part, as [x, y, z] points within the tolerance (0.005 mm unless given) of
+    /// the true heights between them (dropcut, as std_cad.drop_lines): the part meshed afresh to a quarter of the
+    /// tolerance, absolute; where nothing is under the tool its tip is at the floor (the part's bottom unless given).
+    fn dropped(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const p = part_of(mech.arg(a, "part"));
+        const starts = [[mm(val.q_of(c)) for c in val.items_of(pt)] for pt in val.items_of(mech.arg(a, "from"))];
+        const ends = [[mm(val.q_of(c)) for c in val.items_of(pt)] for pt in val.items_of(mech.arg(a, "to"))];
+        const r = mm(q(a, "radius"));
+        const ball = !given(a, "ball") || val.bool_of(mech.arg(a, "ball"));
+        const tol = if given(a, "tolerance") { mm(q(a, "tolerance")) } else { 0.005 };
+        const step = if given(a, "step") { mm(q(a, "step")) } else { 0.5 };
+        const spins = if given(a, "spin") { [val.q_of(c).n for c in val.items_of(mech.arg(a, "spin"))] } else { [] };
+        const unspun = len(spins) != 0 && len(spins) != len(starts);
+        const bad = len(starts) != len(ends) || unspun || r <= 0.0 || tol <= 0.0 || step <= 0.0;
+        const t = if bad { Tess(code: "", message: "", nodes: [], tris: []) } else { exact_mesh(p, tol / 4.0, worker, mesher, folder) };
+        const corners = [t.nodes[tr[0]] + t.nodes[tr[1]] + t.nodes[tr[2]] for tr in t.tris];
+        // each distinct spin: the triangles turned, their index and the floor (std_cad.drop_lines)
+        var turns: Array<Scalar> = [];
+        for k in 0..len(starts) { const sp = if len(spins) > 0 { spins[k] } else { 0.0 }; if len([x for x in turns if x == sp]) == 0 { turns = turns + [sp]; } }
+        const turned = [if sp == 0.0 { corners } else { [spun_corner(v, cos(sp * 1 rad), sin(sp * 1 rad)) for v in corners] } for sp in turns];
+        const ixs = [dropcut.index(c, r, max(r, 1.0)) for c in turned];
+        const lows = [if given(a, "floor") { mm(q(a, "floor")) } else if turns[n] == 0.0 { round6(p.low[2]) } else { lowest_corner(turned[n]) } for n in 0..len(turns)];
+        const lines = if bad || t.code != "" { [] }
+            else { [line_dropped(ixs, lows, turns, if len(spins) > 0 { spins[k] } else { 0.0 }, starts[k], ends[k], len(corners) == 0, r, ball, step, tol) for k in 0..len(starts)] };
+        return if len(starts) != len(ends) { mech.fail("CAD_INVALID", "cad.drop needs as many ends as starts (" + text(len(starts)) + " and " + text(len(ends)) + ")") }
+            else if unspun { mech.fail("CAD_INVALID", "cad.drop needs a spin for each line (" + text(len(starts)) + " lines and " + text(len(spins)) + " spins)") }
+            else if bad { mech.fail("CAD_INVALID", "cad.drop's radius, tolerance and step must be positive") }
+            else if t.code != "" { mech.fail(t.code, t.message) }
+            else { mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.Value.seq(items: [val.number(length_q(round6(c))) for c in pt]) for pt in line]) for line in lines])) };
+    }
+
+    fn line_dropped(ixs: Array<dropcut.Index>, lows: Array<Scalar>, turns: Array<Scalar>, sp: Scalar, s: Array<Scalar>, e: Array<Scalar>, empty: Bool,
+                    r: Scalar, ball: Bool, step: Scalar, tol: Scalar) -> Array<Array<Scalar>> {
+        var q = 0;
+        for i in 0..len(turns) { if turns[i] == sp { q = i; } }
+        return if empty { [[s[0], s[1], lows[q]], [e[0], e[1], lows[q]]] } else { dropcut.along(ixs[q], s[0], s[1], e[0], e[1], r, ball, step, tol, lows[q]) };
+    }
+
+    /// A triangle's corners [x, y, z, x, y, z, x, y, z] turned about the x axis (cos c, sin s, anticlockwise seen
+    /// from +x), each coordinate rounded to 1e-9 mm as std_cad.spun rounds it.
+    fn spun_corner(v: Array<Scalar>, c: Scalar, s: Scalar) -> Array<Scalar> =
+        [if i % 3 == 1 { floor((v[i] * c - v[i + 1] * s) * 1.0e9 + 0.5) / 1.0e9 } else if i % 3 == 2 { floor((v[i - 1] * s + v[i] * c) * 1.0e9 + 0.5) / 1.0e9 } else { v[i] }
+         for i in 0..len(v)];
+
+    fn lowest_corner(cs: Array<Array<Scalar>>) -> Scalar {
+        var low = 1.0e300;
+        for v in cs { low = min(low, min(min(v[2], v[5]), v[8])); }
+        return if len(cs) == 0 { 0.0 } else { round6(low) };
+    }
+
+    /// cad.triangles: the part's surface as triangles, each three [x, y, z] corners (mm, rounded to 1e-6)
+    /// anticlockwise seen from outside, no point of a face further than the tolerance from them.
+    fn triangulated(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const p = part_of(mech.arg(a, "part"));
+        const tol = if given(a, "tolerance") { mm(q(a, "tolerance")) } else { 0.05 };
+        const t = if tol <= 0.0 { Tess(code: "", message: "", nodes: [], tris: []) } else { exact_mesh(p, tol, worker, mesher, folder) };
+        return if tol <= 0.0 { mech.fail("CAD_INVALID", "cad.triangles' tolerance must be positive") }
+            else if t.code != "" { mech.fail(t.code, t.message) }
+            else { mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.Value.seq(items: [val.number(length_q(round6(c))) for c in t.nodes[k]]) for k in tr]) for tr in t.tris])) };
+    }
+
+    /// The part meshed afresh with an absolute tolerance (mm) and 0.5 rad, as std_cad.triangles meshes it.
+    fn exact_mesh(p: Part, tol: Scalar, worker: Text, mesher: Text, folder: Text) -> Tess {
+        const file = folder + "/drop.brep";
+        const wrote = if mesher != "" && folder != "" { ask(worker, ["brep " + escaped(file) + " " + p.shape]) } else { Asked(lines: [], code: "", message: "") };
+        const failed = wrote.code == "" && len(wrote.lines) > 0 && slice(wrote.lines[0], 0, min(5, len(wrote.lines[0]))) == "fail ";
+        const go = mesher != "" && folder != "" && wrote.code == "" && !failed;
+        const ran = io.run(mesher, args: if go { ["exact", file, n(tol), n(0.5)] } else { [] }, limit: if go { 1800 s } else { 1 s });
+        return if mesher == "" { Tess(code: "NOT_EVALUATED", message: "dropping a tool on a part needs Open CASCADE's headers set up for Veyra (veyra setup occt)", nodes: [], tris: []) }
+            else if folder == "" { Tess(code: "NOT_EVALUATED", message: "dropping a tool on a part needs a work folder (--work) in the evaluator in Veyra", nodes: [], tris: []) }
+            else if wrote.code != "" { Tess(code: wrote.code, message: wrote.message, nodes: [], tris: []) }
+            else if failed { Tess(code: words(wrote.lines[0])[1], message: join([words(wrote.lines[0])[k] for k in 2..len(words(wrote.lines[0]))], " "), nodes: [], tris: []) }
+            else { match ran {
+                ok(r) => tess_of([trim(x) for x in split(r.output, "\n") if trim(x) != ""]),
+                err(why) => Tess(code: "CAD_OPERATION_FAILED", message: "the mesh worker could not run: " + why, nodes: [], tris: []),
+            } };
+    }
+
+    /// x rounded to 1e-9 (Python's round(x, 9), halves to even).
+    fn round9(x: Scalar) -> Scalar {
+        const s = x * 1.0e9;
+        const f = floor(s);
+        const d = s - f;
+        const r = if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+        return r / 1.0e9;
+    }
+
+    /// A ring in one order whichever way its face's wire runs: from its least point (rounded to 1e-6 mm), the way
+    /// whose second point is the lesser (blueprint.canonical_ring).
+    fn canonical_ring(ring: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(ring);
+        var best = 0;
+        for i in 1..n { if less_ints(pkey(ring[i]), pkey(ring[best])) { best = i; } }
+        const r = [ring[(best + i) % n] for i in 0..n];
+        return if less_ints(pkey(r[n - 1]), pkey(r[1])) { [r[0]] + [r[n - i] for i in 1..n] } else { r };
+    }
+
+    fn pkey(p: Array<Scalar>) -> Array<Int> = [round_half_even(p[0] * 1.0e6), round_half_even(p[1] * 1.0e6)];
+
+    fn round_half_even(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - f;
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    fn less_ints(a: Array<Int>, b: Array<Int>) -> Bool {
+        var r = 0;
+        for i in 0..min(len(a), len(b)) { if r == 0 && a[i] != b[i] { r = if a[i] < b[i] { -1 } else { 1 }; } }
+        return if r != 0 { r < 0 } else { len(a) < len(b) };
+    }
+
+    fn ring_key(r: Array<Array<Scalar>>) -> Array<Int> = pkey(r[0]) + pkey(r[1]) + [len(r)];
+
+    /// The section's rings in one order (blueprint.canonical_rings).
+    export fn canonical_rings(rings: Array<Array<Array<Scalar>>>) -> Array<Array<Array<Scalar>>> {
+        var out: Array<Array<Array<Scalar>>> = [];
+        for r0 in rings {
+            const r = canonical_ring(r0);
+            out = [x for x in out if !less_ints(ring_key(r), ring_key(x))] + [r] + [x for x in out if less_ints(ring_key(r), ring_key(x))];
+        }
+        return out;
     }
 
     fn meshed_view(p: Part, rev: Text, tol: Scalar, worker: Text, mesher: Text, folder: Text) -> mech.Out {
@@ -1739,6 +1909,127 @@ module cad {
         const pb = part_of(mech.arg(a, "b"));
         return edited(op, op + " " + pa.shape + " " + pb.shape, if op == "union" { merged(pa.feats, pb.feats) } else { pa.feats },
                       if op == "union" { [pa, pb] } else { [pa] }, worker);
+    }
+
+    /// Only what both parts share (cad.intersect); its features are dropped.
+    fn intersected(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const shape = "common " + part_of(mech.arg(a, "a")).shape + " " + part_of(mech.arg(a, "b")).shape;
+        const r = ask(worker, ["volume " + shape]);
+        const ws = if r.code == "" && len(r.lines) > 0 { words_of(r.lines[0]) } else { [] };
+        return if r.code != "" { mech.fail(r.code, r.message) } else if len(ws) > 0 && ws[0] == "fail" { fail_out(r.lines[0]) }
+            else if num_at(ws, 1) <= 1.0e-9 { mech.fail_help("CAD_OPERATION_FAILED", "the two parts do not overlap, so they share nothing", "cad.intersect keeps only the space inside both parts") }
+            else { edited("intersect", shape, [], [], worker) };
+    }
+
+    // ---------------------------------------------------------------- airfoils and blade sections (cad_shapes.foil_unit)
+
+    /// Points along each side of an airfoil or blade section, cosine-spaced (closer at the edges).
+    const foil_steps = 40;
+
+    /// NACA 4-digit half-thickness per chord at x (the original equation, with its thin open trailing edge).
+    fn half_thickness(t: Scalar, x: Scalar) -> Scalar =
+        5.0 * t * (0.2969 * sqrt(x) - 0.1260 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1015 * x * x * x * x);
+
+    /// A NACA 4-digit camber line's height and slope at x (per chord).
+    fn naca_camber(m: Scalar, p: Scalar, x: Scalar) -> Array<Scalar> =
+        if m == 0.0 { [0.0, 0.0] }
+        else if x < p { [m / (p * p) * (2.0 * p * x - x * x), 2.0 * m / (p * p) * (p - x)] }
+        else { [m / ((1.0 - p) * (1.0 - p)) * (1.0 - 2.0 * p + 2.0 * p * x - x * x), 2.0 * m / ((1.0 - p) * (1.0 - p)) * (p - x)] };
+
+    /// A circular-arc camber line turning 2h from leading to trailing edge (per chord): its height and slope at x.
+    fn arc_camber(h: Scalar, x: Scalar) -> Array<Scalar> = if abs(h) < 1.0e-12 { [0.0, 0.0] } else { arc_bent(h, x) };
+
+    fn arc_bent(h: Scalar, x: Scalar) -> Array<Scalar> {
+        const r = 1.0 / (2.0 * abs(val.r_sin(h)));
+        const s = if h > 0.0 { 1.0 } else { -1.0 };
+        const root = sqrt(r * r - (x - 0.5) * (x - 0.5));
+        return [s * (root - sqrt(r * r - 0.25)), -s * (x - 0.5) / root];
+    }
+
+    fn foil_xs() -> Array<Scalar> = [(1.0 - val.r_cos(pi * (0.0 + i) / (0.0 + foil_steps))) / 2.0 for i in 0..foil_steps + 1];
+
+    /// One side's point at x: the thickness laid square to the camber line, up (side 1) or down (side -1).
+    fn foil_side(t: Scalar, edge: Scalar, x: Scalar, cam: Array<Scalar>, side: Scalar) -> Array<Scalar> {
+        const yt = half_thickness(t, x) + x * edge / 2.0;
+        const k = sqrt(1.0 + cam[1] * cam[1]);
+        return [x - side * yt * (cam[1] / k), cam[0] + side * yt * (1.0 / k)];
+    }
+
+    /// The outline round a camber line (per chord): from the trailing edge along the upper side to the leading edge
+    /// and back along the lower side.
+    fn foil_unit(t: Scalar, edge: Scalar, xs: Array<Scalar>, cams: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(xs);
+        return [foil_side(t, edge, xs[n - 1 - i], cams[n - 1 - i], 1.0) for i in 0..n] + [foil_side(t, edge, xs[i], cams[i], -1.0) for i in 1..n];
+    }
+
+    /// The sketch through the points: one spline from the first to the last, closed by a line back to the first.
+    fn foil_sketch(kind: Text, pts: Array<Array<Scalar>>) -> mech.Out {
+        const k = len(pts);
+        const profile = "path 1 " + n(pts[0][0]) + " " + n(pts[0][1]) + " S " + text(k - 1) + " " + join([n(pts[i][0]) + " " + n(pts[i][1]) for i in 1..k], " ");
+        return mech.gave(sketch_value(sketch_from(kind, profile, [p[0] for p in pts], [p[1] for p in pts])));
+    }
+
+    fn is_digits(code: Text) -> Bool = len(code) > 0 && all([any([slice(code, i, i + 1) == d for d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]]) for i in 0..len(code)]);
+
+    fn digit_of(code: Text, i: Int) -> Scalar = match parse_number(slice(code, i, i + 1)) { some(x) => x, none => 0.0 };
+
+    fn airfoil(a: Map<Text, val.Value>) -> mech.Out {
+        const code = val.text_value(mech.arg(a, "naca"));
+        const ok = len(code) == 4 && is_digits(code);
+        const m = if ok { digit_of(code, 0) / 100.0 } else { 0.0 };
+        const p = if ok { digit_of(code, 1) / 10.0 } else { 0.0 };
+        const t = if ok { (10.0 * digit_of(code, 2) + digit_of(code, 3)) / 100.0 } else { 0.0 };
+        const chord = mm(q(a, "chord"));
+        const x0 = if given(a, "x") { mm(q(a, "x")) } else { 0.0 };
+        const y0 = if given(a, "y") { mm(q(a, "y")) } else { 0.0 };
+        const ang = if given(a, "angle") { q(a, "angle").n } else { 0.0 };
+        const c = val.r_cos(ang);
+        const s = val.r_sin(ang);
+        return if !ok { mech.fail("CAD_INVALID", "a NACA airfoil here has four digits, such as \"2412\" or \"0012\"; found \"" + code + "\"") }
+            else if t <= 0.0 { mech.fail("CAD_INVALID", "NACA \"" + code + "\" has no thickness: its last two digits are the thickness in percent of the chord") }
+            else if m > 0.0 && p == 0.0 { mech.fail_help("CAD_INVALID", "NACA \"" + code + "\" is cambered but puts the camber's peak at the leading edge", "the second digit is where the camber peaks, in tenths of the chord: 1 to 9 when the first digit is not 0") }
+            else if chord <= 0.0 { mech.fail("CAD_INVALID", "an airfoil's chord must be positive") }
+            else { foil_sketch("airfoil", [[x0 + chord * (u[0] * c - u[1] * s), y0 + chord * (u[0] * s + u[1] * c)]
+                                           for u in foil_unit(t, 0.0, foil_xs(), [naca_camber(m, p, x) for x in foil_xs()])]) };
+    }
+
+    fn blade_section(a: Map<Text, val.Value>) -> mech.Out {
+        const chord = mm(q(a, "chord"));
+        const t = q(a, "thickness").n;
+        const inlet = q(a, "inlet").n;
+        const outlet = q(a, "outlet").n;
+        const lim = 89.0 * (pi / 180.0) + 1.0e-12;
+        const edge = if given(a, "edge") { mm(q(a, "edge")) } else { 0.0 };
+        const x0 = if given(a, "x") { mm(q(a, "x")) } else { 0.0 };
+        const y0 = if given(a, "y") { mm(q(a, "y")) } else { 0.0 };
+        const h = (inlet - outlet) / 2.0;
+        const stagger = (inlet + outlet) / 2.0;
+        const c = val.r_cos(stagger);
+        const s = val.r_sin(stagger);
+        return if chord <= 0.0 { mech.fail("CAD_INVALID", "a blade section's chord must be positive") }
+            else if !(0.0 < t && t <= 0.4) { mech.fail("CAD_INVALID", "a blade section's thickness is its greatest thickness per chord, more than 0 and at most 0.4; found " + g(t)) }
+            else if abs(inlet) > lim || abs(outlet) > lim { mech.fail("CAD_INVALID", "a blade section's inlet and outlet angles are measured from +x (the flow's direction) and must be within 89 deg of it") }
+            else if edge < 0.0 || edge > t * chord { mech.fail("CAD_INVALID", "a blade section's trailing edge (" + g(edge) + " mm) must be from 0 to its greatest thickness (" + g(t * chord) + " mm)") }
+            else { centred("blade_section", [[chord * ((u[0] - 0.5) * c - u[1] * s), chord * ((u[0] - 0.5) * s + u[1] * c)]
+                                             for u in foil_unit(t, edge / chord, foil_xs(), [arc_camber(h, x) for x in foil_xs()])], x0, y0) };
+    }
+
+    /// The section moved so the centroid of the polygon through its points is at (x0, y0) (cad_shapes.polygon_centroid).
+    fn centred(kind: Text, pts: Array<Array<Scalar>>, x0: Scalar, y0: Scalar) -> mech.Out {
+        var a = 0.0;
+        var sx = 0.0;
+        var sy = 0.0;
+        for i in 0..len(pts) {
+            const p1 = pts[i];
+            const p2 = pts[(i + 1) % len(pts)];
+            const cross = p1[0] * p2[1] - p2[0] * p1[1];
+            a = a + cross;
+            sx = sx + (p1[0] + p2[0]) * cross;
+            sy = sy + (p1[1] + p2[1]) * cross;
+        }
+        const cx = sx / (3.0 * a);
+        const cy = sy / (3.0 * a);
+        return foil_sketch(kind, [[x0 + (p[0] - cx), y0 + (p[1] - cy)] for p in pts]);
     }
 
     // ---------------------------------------------------------------- holes

@@ -253,7 +253,9 @@ def meshes(value) -> list[dict]:
         mass = None
         dens = getattr(mat, "density", None)
         if dens is not None:
-            mass = getattr(dens, "n", dens) * part.shape.val().Volume() * 1e-9 * 1000  # g
+            from .std_cad import volume_props
+
+            mass = getattr(dens, "n", dens) * volume_props(part.shape.val()).Mass() * 1e-9 * 1000  # g
         colour, metal, rough, kind = look_of(mat)
         out.append({"name": name, "colour": colour, "metal": metal, "rough": rough, "material": mname or "none",
                     "kind": kind, "tex": texture_of(kind), "mass": mass, "pos": pos, "nor": nor, "edges": edges, "triangles": n, "bbox": box,

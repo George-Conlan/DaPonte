@@ -38,6 +38,11 @@ module fea {
 
     fn n_arg(a: Map<Text, val.Value>, name: Text, d: Scalar) -> Scalar = mech.q_arg(a, name, val.scalar(d)).n;
 
+    /// x to 3 significant figures, or as many more (up to 6) as it takes not to look like the limit it missed
+    /// (std_fea._apart).
+    fn short_of(x: Scalar, need: Scalar) -> Text =
+        match first([g(x, d) for d in [3, 4, 5, 6] if g(x, d) != g(need, 6)]) { some(s) => s, none => g(x, 6) };
+
     fn g(x: Scalar, n: Int) -> Text = val.g_sig(x, n);
 
     fn g9(x: Scalar) -> Text = val.g_sig(x, 9);
@@ -1051,7 +1056,7 @@ module fea {
             else if singular(s) && !hidden_flag(s, "@at_support") { verdict("fail", "no safety factor exists: " + notes_of(s)) }
             else if !converged(s) { verdict("unknown", "safety factor " + g(sf[0], 3) + " on a mesh that has not converged: " + notes_of(s)) }
             else if sf[0] >= need.n { verdict("pass", "safety factor " + g(sf[0], 3) + " >= " + g(need.n, 6) + " (converged; " + g(stress, 4) + " MPa)") }
-            else { verdict("fail", "safety factor " + g(sf[0], 3) + " < " + g(need.n, 6) + ": max von Mises " + g(stress, 4) + " MPa") };
+            else { verdict("fail", "safety factor " + short_of(sf[0], need.n) + " < " + g(need.n, 6) + ": max von Mises " + g(stress, 4) + " MPa") };
     }
 
     /// High-cycle fatigue against a mean-stress criterion, on converged studies only (std_fea.fatigue_check).
@@ -1078,7 +1083,7 @@ module fea {
             else if hidden(alt, "@fat") < 0.0 || su < 0.0 { verdict("unknown", "material " + hidden_text(alt, "@material") + " has no fatigue strength and ultimate strength") }
             else if sa <= 0.0 { verdict("pass", "no alternating stress") }
             else if n >= need { verdict("pass", "fatigue safety factor " + g(n, 3) + " >= " + g(need, 6) + " (" + note + ")") }
-            else { verdict("fail", "fatigue safety factor " + g(n, 3) + " < " + g(need, 6) + " (" + note + ")") };
+            else { verdict("fail", "fatigue safety factor " + short_of(n, need) + " < " + g(need, 6) + " (" + note + ")") };
     }
 
     // ---------------------------------------------------------------- hot-section life (hot.py)

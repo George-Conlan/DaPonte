@@ -67,6 +67,9 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "job": (("part", "part", True), ("stock", "stock", True), ("machine", "machine", True),
             ("steps", "steps", True)),
     "estimated_time": (("job", "job", True),),
+    # a program worked out in Veyra (std.lathe, or your own): its G-code after the title line, its setup sheet after
+    # the title line, its run time and its number of steps; `veyra build` writes it as a job's .nc and .setup.md
+    "program": (("gcode", "text", True), ("sheet", "text", True), ("minutes", "time", True), ("steps", "count", True)),
 }
 
 
@@ -165,6 +168,27 @@ class Job:
     mirror: tuple = (1, 1)  # (x, y) signs: a flip about Y mirrors X
     setup: int = 1
     z_tool: int | None = None  # tool number Z0 was last set with (hand re-zero policy)
+
+
+@dataclass
+class Program:
+    """A machining program worked out by Veyra code (cnc.program): the G-code and setup sheet after their title
+    lines, which `veyra build` writes with the job's name (as a Job's)."""
+
+    body: str
+    sheet_body: str
+    minutes: float
+    count: int
+
+    def gcode_named(self, name: str) -> str:
+        return f"%\n(Veyra machining program: {name})\n" + self.body
+
+    def sheet_named(self, name: str) -> str:
+        return f"# Setup sheet: {name}\n" + self.sheet_body
+
+    def shown(self) -> str:
+        return (f"CNC program: {self.count} steps, about {math.ceil(self.minutes)} min, "
+                f"{self.body.count(chr(10)) + 2} lines of G-code")
 
 
 def _f(x: float) -> str:
@@ -1116,6 +1140,8 @@ from . import typesys as T
 from . import units as _units
 from .syntax import ArrayLit
 
+T.NAMEABLE_OPAQUE.add("Job")  # so a library written in Veyra (std.lathe) can return one
+
 
 def ret_type(ck, fn: str, bound: dict, e):
     if fn in ("end_mill", "drill_bit"):
@@ -1142,6 +1168,8 @@ def ret_type(ck, fn: str, bound: dict, e):
         return T.OpaqueType("Step")
     if fn == "estimated_time":
         return T.QType(_units.dim(T=1))
+    if fn == "program":
+        return T.OpaqueType("Job")
     # job: every hole a step machines must be a feature of the part being made (spec 10.6, 7.3)
     part: T.PartType = bound["part"][1]  # type: ignore[assignment]
     steps_arg = bound["steps"][0]
@@ -1171,6 +1199,13 @@ def call(ev, fn: str, e, env, owner):
             return cnc.plan(cnc.Job(name, a["part"], a["stock"], a["machine"], list(a["steps"])))  # type: ignore[arg-type]
         if fn == "estimated_time":
             return Q(a["job"].minutes * 60.0, units.dim(T=1), None, units.lookup("min"))  # type: ignore[union-attr]
+        if fn == "program":
+            count = a["steps"].n
+            if count != int(count) or count < 0:
+                raise cnc.CncError("MACHINING_SETUP_INVALID", f"a program's steps are a whole number, not {count:g}")
+            if a["minutes"].n < 0:
+                raise cnc.CncError("MACHINING_SETUP_INVALID", "a program's run time cannot be negative")
+            return cnc.Program(a["gcode"], a["sheet"], a["minutes"].n / 60.0, int(count))  # type: ignore[arg-type]
         return cnc.make(fn, a, owner.qualified if owner else "")
     except cnc.CncError as err:
         raise _fail(err.code, str(err), e.span, notes=err.notes, help=err.help) from None

@@ -1,0 +1,46 @@
+// A threaded spindle turned on a 2-axis lathe from 32 mm steel bar.
+//
+// The part is drawn once, as a revolved outline. std.lathe works out every pass from it: facing, a pecked drill
+// and a boring bar for the 10 mm bore, roughing and finishing the outside, grooving what the inserts cannot reach
+// (the thread relief and the oil groove), an M20 x 1.5 thread, and parting off. `veyra build` writes the G-code
+// (make_job.nc) and a setup sheet (make_job.setup.md) with the tools, cutting data, power and surface finish.
+module spindle {
+    export @cad module parts {
+        import std.cad as cad;
+
+        // radius and height of the outline, from the collar (z = 0) to the threaded end (z = 60 mm)
+        export const spindle = cad.revolve(cad.polygon([
+            [5 mm, 0 mm], [15 mm, 0 mm], [15 mm, 18 mm],  // the 30 mm collar
+            [12 mm, 18 mm], [12 mm, 26 mm],  // the 24 mm journal...
+            [11 mm, 26 mm], [11 mm, 28 mm], [12 mm, 28 mm],  // ...with a 2 mm oil groove
+            [12 mm, 33 mm],
+            [8.8 mm, 33 mm], [8.8 mm, 36 mm],  // the thread relief
+            [10 mm, 36 mm], [10 mm, 59 mm], [9 mm, 60 mm],  // the M20 thread, chamfered at its end
+            [5 mm, 60 mm]]));  // bored 10 mm through
+    }
+
+    export @fabricate(process: cnc) module make {
+        import std.lathe as lathe;
+
+        const lathe_2axis = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm, max_feed: 5000 [mm/min], power: 7.5 kW);
+        const bar = lathe.bar(diameter: 32 mm, length: 100 mm, material: "1018");
+
+        const rougher = lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm);
+        const finisher = lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm);
+        const groover = lathe.grooving_tool(number: 3, width: 2 mm);
+        const threader = lathe.threading_tool(number: 4);
+        const drill = lathe.drill_bit(number: 5, diameter: 8 mm);
+        const borer = lathe.boring_bar(number: 6, min_bore: 7 mm);
+        const parter = lathe.parting_tool(number: 7, width: 3 mm);
+
+        export const job = lathe.job(part: parts.spindle, stock: bar, machine: lathe_2axis, steps: [
+            lathe.face(tool: rougher),
+            lathe.drill(tool: drill),
+            lathe.bore(tool: borer),
+            lathe.rough(tool: rougher),
+            lathe.finish(tool: finisher),
+            lathe.groove(tool: groover),
+            lathe.thread(tool: threader, diameter: 20 mm, pitch: 1.5 mm, length: 23 mm, start: 1 mm),
+            lathe.part_off(tool: parter)]);
+    }
+}

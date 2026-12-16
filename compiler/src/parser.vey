@@ -650,7 +650,21 @@ module parser {
         } else { PNames(names: sofar, last: tok(ts, a), at: a) };
     }
 
-    fn type_expr(ts: Array<lexer.Token>, a: At) -> PType {
+    fn type_expr(ts: Array<lexer.Token>, a: At) -> PType = if at_p(ts, a, "[") { unit_type(ts, a) } else { named_type(ts, a) };
+
+    /// A quantity type written as its unit, `[W/m^2/K]`: its unit is kept as a type argument (a quantity of 1).
+    fn unit_type(ts: Array<lexer.Token>, a: At) -> PType {
+        const start = tspan(tok(ts, a));
+        const fs = factors(ts, advance(ts, a), 1, []);
+        const a2 = expect_p(ts, fs.at, "]");
+        const u = units.compose(fs.fs);
+        const span = span_from(ts, a2, start);
+        return PType(t: ast.Type.named(span: span, name: "[" + u.text + "]",
+                                       args: [ast.TypeArg.of_expr(e: ast.Expr.quantity(span: span, value: 1.0, unit: u))],
+                                       named: []), at: a2);
+    }
+
+    fn named_type(ts: Array<lexer.Token>, a: At) -> PType {
         const start = tspan(tok(ts, a));
         const name = qualified(ts, a);
         const has_args = at_p(ts, name.at, "<");

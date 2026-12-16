@@ -487,8 +487,8 @@ def project_poly(solid, view: str):
     return vis, hid
 
 
-def _wire_points(wire) -> list:
-    """A closed wire as one ring of points, in order."""
+def _wire_points(wire, tol: float = 0.01) -> list:
+    """A closed wire as one ring of points, in order, each curve within `tol` mm of its chords."""
     from OCP.BRepTools import BRepTools_WireExplorer
     from OCP.GCPnts import GCPnts_QuasiUniformDeflection
     from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -499,7 +499,7 @@ def _wire_points(wire) -> list:
     while ex.More():
         e = ex.Current()
         c = BRepAdaptor_Curve(e)
-        pts = GCPnts_QuasiUniformDeflection(c, 0.01, c.FirstParameter(), c.LastParameter())
+        pts = GCPnts_QuasiUniformDeflection(c, tol, c.FirstParameter(), c.LastParameter())
         seg = [pts.Value(i + 1) for i in range(pts.NbPoints())] if pts.IsDone() else []
         seg = [(p.X(), p.Y(), p.Z()) for p in seg]
         if e.Orientation() == TopAbs_REVERSED:
@@ -536,9 +536,9 @@ def project_all(jobs: list) -> list:
     return [g if g is not None else project_poly(solid, view) for g, (solid, view) in zip(got, jobs)]
 
 
-def section_cut(solid, at_y: float):
+def section_cut(solid, at_y: float, tol: float = 0.01):
     """The part cut at y = at_y: the half behind the cut, and the cut faces as rings of (x, z) points seen from the
-    front (outer and inner rings alike: they are filled even-odd)."""
+    front (outer and inner rings alike: they are filled even-odd), each curve within `tol` mm of its chords."""
     import cadquery as cq
 
     bb = solid.BoundingBox()
@@ -552,7 +552,7 @@ def section_cut(solid, at_y: float):
         c = f.Center()
         if abs(c.y - at_y) < 1e-4 and abs(abs(n.y) - 1) < 1e-6:
             for w in [f.outerWire()] + f.innerWires():
-                ring = _wire_points(w.wrapped)
+                ring = _wire_points(w.wrapped, tol)
                 if len(ring) >= 3:
                     rings.append([to_view("front", p) for p in ring])
     return kept, canonical_rings(rings)

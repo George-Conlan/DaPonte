@@ -53,6 +53,16 @@ EXTREMES = {"top": (2, 1), "bottom": (2, -1), "+x": (0, 1), "-x": (0, -1), "+y":
 _BAND = re.compile(r"(top|bottom|[+-][xyz])\s+(\d+(?:\.\d+)?)\s*mm")
 
 
+
+def _apart(x: float, need: float) -> str:
+    """x to 3 significant figures, or as many more (up to 6) as it takes not to look like the limit it missed
+    (1.497 against 1.5 is "1.497", not "1.5")."""
+    for d in (3, 4, 5, 6):
+        s = f"{x:.{d}g}"
+        if s != f"{need:g}":
+            return s
+    return f"{x:.6g}"
+
 def _band(selector: str):
     m = _BAND.fullmatch(selector.strip()) if isinstance(selector, str) else None
     return (EXTREMES[m.group(1)], float(m.group(2))) if m and m.group(1) in EXTREMES else None
@@ -1278,7 +1288,7 @@ def call(ev, fn: str, e, env, owner):
             return TestVal("unknown", f"safety factor {sf:.3g} on a mesh that has not converged: " + "; ".join(s.notes))
         if sf >= need:
             return TestVal("pass", f"safety factor {sf:.3g} >= {need:g} (converged; {s.fine.extra['stress']:.4g} MPa)")
-        return TestVal("fail", f"safety factor {sf:.3g} < {need:g}: max von Mises {s.fine.extra['stress']:.4g} MPa")
+        return TestVal("fail", f"safety factor {_apart(sf, need)} < {need:g}: max von Mises {s.fine.extra['stress']:.4g} MPa")
     except FeaError as err:
         raise _fail(err.code, str(err), e.span, help=err.help) from None
 
@@ -1309,7 +1319,7 @@ def fatigue_check(alt: StudyVal, mean, need: float, criterion: str, factor):
                f"Marin factor {factor:g} applied"))
     if n >= need:
         return TestVal("pass", f"fatigue safety factor {n:.3g} >= {need:g} ({note})")
-    return TestVal("fail", f"fatigue safety factor {n:.3g} < {need:g} ({note})")
+    return TestVal("fail", f"fatigue safety factor {_apart(n, need)} < {need:g} ({note})")
 
 
 def _alloy(a: dict, s: "StudyVal | None"):

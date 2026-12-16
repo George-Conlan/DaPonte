@@ -1,6 +1,7 @@
 // A hobby-scale turbojet (roadmap item 100), from cycle to spool, in one file:
 // a centrifugal compressor sets the pressure ratio, the cycle gives thrust and fuel use, a one-stage axial
-// turbine is sized to drive the compressor, the nozzle is checked with 1D theory, a turbine blade is spun in
+// turbine is sized to drive the compressor, the nozzle is checked with 1D theory, a twisted turbine blade
+// (lofted through blade sections) is spun in
 // FEA for stress, creep and start-stop life, and the spool's critical speeds are kept clear of the running range.
 // Every model states its assumptions in its report; see the spec, roadmap items 95-99.
 
@@ -8,11 +9,44 @@ module turbojet {
     export @cad module parts {
         import std.cad as cad;
         import std.material as mat;
+        import std.jet as jet;
 
         export const steel = mat.named("1018");
-        // one turbine blade, 12 mm tall, from 20 mm to 32 mm off the spin axis (a block stands in for the airfoil)
-        export const blade = mat.assign(cad.translate(cad.box(size: [12 mm, 8 mm, 2 mm]), x: 26 mm),
+
+        // one turbine blade, 12 mm tall, from 20 mm to 32 mm off the spin axis: hub, mean and tip sections,
+        // lofted into a twisted airfoil. Each turns the flow through the rotor's relative angles at its radius,
+        // from the turbine stage below by free vortex (jet.angles), so the twist comes from the cycle; the blade
+        // thins toward the tip, which carries least.
+        fn section(r: Length, chord: Length, thickness: Scalar) -> Sketch =
+            cad.on(cad.blade_section(chord: chord, inlet: jet.angles(engine.turbine, radius: r).rotor_inlet,
+                                     outlet: jet.angles(engine.turbine, radius: r).rotor_outlet,
+                                     thickness: thickness, edge: 0.6 mm),
+                   plane: "xy", at: r);
+        const airfoil = cad.loft([section(20 mm, 11 mm, 0.22), section(26 mm, 10 mm, 0.14), section(32 mm, 9 mm, 0.08)]);
+        // stood up so its length runs out along +x from the spin axis (z), the flow along -z, on a platform (the
+        // wheel's rim, 3 mm deep) with a 0.8 mm fillet round its root: a sharp root would put a stress
+        // singularity where the blade is loaded most
+        const platform = cad.translate(cad.box(size: [3 mm, 10 mm, 15 mm]), x: 19 mm, y: -0.6 mm, z: -0.5 mm);
+        export const blade = mat.assign(cad.fillet(cad.union(cad.rotate(airfoil, axis: "y", angle: 90 deg), platform),
+                                                   edges: "concave", radius: 1.0 mm),
                                         mat.named("inconel-718"));
+
+        // the compressor wheel, 66 mm across with 12 backswept blades (engine.compressor below): a revolved hub
+        // (x the radius, y the height), the blades walls trimmed to the shroud line, which narrows from the
+        // 17 mm inducer to 4 mm wide at the tip
+        const hub = cad.revolve(cad.outline(start: [0 mm, 0 mm], segments: [
+            cad.line(to: [33 mm, 0 mm]), cad.line(to: [33 mm, 3 mm]),
+            cad.spline(to: [7 mm, 24 mm], through: [[20 mm, 5 mm], [11 mm, 11 mm]]),
+            cad.line(to: [0 mm, 24 mm])]));
+        const shroud = cad.revolve(cad.outline(start: [0 mm, 0 mm], segments: [
+            cad.line(to: [33 mm, 0 mm]), cad.line(to: [33 mm, 7 mm]),
+            cad.spline(to: [17 mm, 24 mm], through: [[24 mm, 10 mm], [19 mm, 16 mm]]),
+            cad.line(to: [0 mm, 24 mm])]));
+        const wall = cad.extrude(cad.outline(start: [6.5 mm, 0.6 mm], segments: [
+            cad.arc(to: [34 mm, -9.4 mm], through: [20 mm, -2.4 mm]), cad.line(to: [34 mm, -10.6 mm]),
+            cad.arc(to: [6.5 mm, -0.6 mm], through: [20 mm, -3.6 mm])]), 25 mm);
+        export const wheel = mat.assign(cad.union(hub, cad.circular(cad.intersect(wall, shroud), count: 12)),
+                                        mat.named("7075-t6"));
     }
 
     export module engine {
@@ -30,8 +64,10 @@ module turbojet {
         export const thrust = ground.thrust;
         export const fuel = ground.fuel_flow;
 
+        // reaction 0.5 at the mean radius keeps it positive at the hub (jet.angles shows 0.155 there; 0.4 would
+        // leave the hub negative), which the twisted blade above follows
         export const turbine = jet.axial(kind: "turbine", rpm: max_rpm, mean_radius: 26 mm,
-                                         axial_velocity: 180 [m/s], loading: 1.5, reaction: 0.4,
+                                         axial_velocity: 180 [m/s], loading: 1.5, reaction: 0.5,
                                          inlet_temp: 1100 K, efficiency: 0.8);
         export const turbine_drives_compressor = jet.turbine_check(ground, turbine);
 
@@ -45,7 +81,7 @@ module turbojet {
 
         export const spin = fea.static(part: parts.blade, supports: ["-x"],
                                        loads: [fea.spin(rpm: 120000 rpm, axis: [0, 0, 1])],
-                                       mesh: 1.5 mm, levels: 2, tolerance: 0.1);
+                                       mesh: 0.6 mm, levels: 2, tolerance: 0.1);
         export const strong = fea.check(spin, min_safety: 1.5);
         export const creep = fea.creep(spin, temperature: 950 K, hours: 50 h, min_factor: 2);
         export const starts = fea.lcf(spin, cycles: 2000, min_factor: 2);

@@ -33,6 +33,9 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                  ("infill", "scalar", False), ("supports", "bool", False)),
     "job": (("part", "part", True), ("printer", "printer", True), ("settings", "print_settings", True),
             ("max_overhang", "angle", False)),
+    # a build worked out in Veyra (std.lpbf, or your own): the part as it stands on the plate, written as 3MF, and
+    # its build sheet
+    "build": (("part", "part", True), ("sheet", "text", True), ("hours", "time", True)),
 }
 
 # temperatures (°C nozzle, bed) and density (g/cm³): typical starting values, recorded in the config
@@ -78,8 +81,35 @@ class PrintJobVal:
         raise AttributeError(name)
 
 
+@dataclass
+class PrintBuildVal:
+    """p3.build(part:, sheet:, hours:): a build planned by Veyra code, written as the part's 3MF and its sheet."""
+
+    part: object  # PartVal, as it stands on the plate
+    sheet: str
+    hours: float
+
+    @property
+    def report(self) -> str:
+        return f"powder-bed build, about {self.hours:.1f} h"
+
+    def veyra_member(self, name: str):
+        from .evaluator import Q
+
+        if name == "hours":
+            return Q(self.hours * 3600.0, units.dim(T=1), None, units.parse("h"))
+        if name == "sheet":
+            return self.sheet
+        raise AttributeError(name)
+
+    def __str__(self) -> str:
+        return f"PrintBuild({self.report})"
+
+
 def _register_members() -> None:
     T.OPAQUE_MEMBERS["PrintJob"] = {"overhang_area": T.QType(units.dim(L=2)), "fits": T.BOOL, "report": T.TEXT}
+    T.OPAQUE_MEMBERS["PrintBuild"] = {"hours": T.QType(units.dim(T=1)), "sheet": T.TEXT}
+    T.NAMEABLE_OPAQUE.add("PrintBuild")  # so a library written in Veyra (std.lpbf) can return one
 
 
 _register_members()
@@ -207,7 +237,7 @@ def slice_job(job: PrintJobVal, stem: Path) -> tuple[list, str]:
 
 def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
     return {"printer": T.OpaqueType("Printer"), "settings": T.OpaqueType("PrintSettings"),
-            "job": T.OpaqueType("PrintJob")}[fn]
+            "job": T.OpaqueType("PrintJob"), "build": T.OpaqueType("PrintBuild")}[fn]
 
 
 def call(ev, fn: str, e, env, owner):
@@ -230,6 +260,11 @@ def call(ev, fn: str, e, env, owner):
                 raise MechError("PRINT_SETUP_INVALID", "layer must be 0.04 to 1 mm, walls at least 1, and infill a "
                                 "fraction from 0 to 1 (0.2 is 20%)")
             return SettingsVal(a["material"], layer, walls, infill, bool(a.get("supports", False)))
+        if fn == "build":
+            hours = a["hours"].n / 3600.0
+            if hours < 0:
+                raise MechError("PRINT_SETUP_INVALID", "a build's time cannot be negative")
+            return PrintBuildVal(a["part"], a["sheet"], hours)
         part = a["part"]
         if a["settings"].layer > a["printer"].nozzle * 0.8:
             raise MechError("PRINT_SETUP_INVALID", f"{a['settings'].layer:g} mm layers are too thick for a "

@@ -1,0 +1,20 @@
+// std.lathe: a shaft's turned profile, and its job on a 2-axis lathe (both compilers print the same).
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const shaft = cad.revolve(cad.polygon([[4 mm, 0 mm], [15 mm, 0 mm], [15 mm, 20 mm], [10 mm, 22 mm], [10 mm, 50 mm], [4 mm, 50 mm]]));
+        export const cut = cad.section(shaft);
+    }
+    export @fabricate(process: cnc) module make {
+        import std.lathe as lathe;
+        const m = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm, max_feed: 5000 [mm/min], power: 7.5 kW, dialect: "linuxcnc");
+        const bar = lathe.bar(diameter: 32 mm, length: 90 mm, material: "7075-t6");
+        const t1 = lathe.turning_tool(number: 1);
+        const t2 = lathe.turning_tool(number: 2, insert: "D", nose_radius: 0.4 mm);
+        export const profile = lathe.profile(parts.shaft);
+        export const job = lathe.job(part: parts.shaft, stock: bar, machine: m, steps: [
+            lathe.face(tool: t1), lathe.drill(tool: lathe.drill_bit(number: 3, diameter: 8 mm), peck: 10 mm),
+            lathe.rough(tool: t1, depth: 1.5 mm), lathe.finish(tool: t2, feed: 0.1 [mm/rev]),
+            lathe.part_off(tool: lathe.parting_tool(number: 4, width: 2.5 mm))]);
+    }
+}

@@ -58,7 +58,7 @@ Veyra source files end in \texttt{.vey}. The command-line tool is \texttt{veyra}
 \texttt{veyra eval file.vey} & Check, then evaluate and print every exported constant \\
 \texttt{veyra test file.vey -{}v} & Run the file's \texttt{@test} modules: each check is pass, fail or unknown \\
 \texttt{veyra build file.vey} & Write the artifacts: CAD files, G-code, firmware projects, simulation models \\
-\texttt{veyra compile file.vey} & Compile functions and controllers to C++ \\
+\texttt{veyra compile file.vey} & Compile functions and controllers to C++ (\texttt{-{}-{}target java} for Java, \texttt{-{}-{}target js} for JavaScript) \\
 \texttt{veyra resolve file.vey} & Search the candidates of every \texttt{choose} and record the answers \\
 \texttt{veyra explain CODE} & Explain a diagnostic code, such as \texttt{veyra explain TYPE\_UNIT\_MISMATCH} \\
 \texttt{veyra setup gmsh} & Fetch Gmsh, once, for CAD, meshing and FEA, and for \texttt{@native} modules that call its C API (\texttt{std.solid}) \\
@@ -180,6 +180,14 @@ export const stiffness = 25 [N/mm];
 \end{lstlisting}
 
 \texttt{100 km/h} without brackets is an error. Write \texttt{100 [km/h]}. Parentheses are not allowed inside brackets: write \texttt{[kg/kW/h]}, not \texttt{[kg/(kW*h)]}. An exponent is a whole number from -12 to 12 (\texttt{[m\textasciicircum{}2]}, \texttt{[s\textasciicircum{}-{}1]}).
+
+A type can be written as a unit in brackets too, for quantities that have no name of their own. The type is the unit's dimension, so any unit of it fits:
+
+\begin{lstlisting}[style=veyra]
+record Film { coefficient: [W/m^2/K]; conductivity: [W/m/K]; }
+export const film = Film(coefficient: 45 [W/m^2/K], conductivity: 0.026 [W/m/K]);
+export const spring: [N/mm] = 2 [kN/m];     // 2 N/mm
+\end{lstlisting}
 
 \subsection*{What the checker enforces}
 
@@ -446,7 +454,7 @@ The snippets in this section are modules that sit inside one root module: the \t
 \texttt{@sim} & Simulation & \texttt{std.sim}, \texttt{std.scenario} \\
 \texttt{@test} & Checks that pass, fail or are unknown & \texttt{std.test}, \texttt{std.fea}, \texttt{std.cfd} \\
 \texttt{@electrical} & Power, wiring, connectors & \texttt{std.electrical} \\
-\texttt{@fabricate(process: cnc \textbar{} print3d \textbar{} laser)} & Manufacturing jobs & \texttt{std.cnc}, \texttt{std.print3d}, \texttt{std.laser} \\
+\texttt{@fabricate(process: cnc \textbar{} print3d \textbar{} laser)} & Manufacturing jobs & \texttt{std.cnc}, \texttt{std.lathe}, \texttt{std.mill3d}, \texttt{std.print3d}, \texttt{std.lpbf}, \texttt{std.laser} \\
 \texttt{@control(rate: ...)} & Controllers that run on a board & \texttt{std.control} \\
 \texttt{@device} & Drivers, wiring of joints to motors, firmware & \texttt{std.driver}, \texttt{std.device}, \texttt{std.firmware} \\
 \texttt{@task}, \texttt{@sensor}, \texttt{@navigate}, \texttt{@measure}, \texttt{@optimize}, \texttt{@record}, \texttt{@teleop} & Behaviour, sensing, maps, calibration, search, logs, teleoperation & their \texttt{std.} namespaces \\
@@ -466,6 +474,19 @@ export @cad module parts {
 \end{lstlisting}
 
 Solids to start from: \texttt{cad.box(size: [x, y, z])}, \texttt{cad.cylinder(radius:, height:)}, \texttt{cad.sphere(radius:)} and \texttt{cad.sphere\_cap(radius:, height:)} (a dome on a flat base at z = 0), besides sketches that are extruded, revolved, lofted or swept.
+
+Wings, blades and vanes are lofted through sections. \texttt{cad.airfoil(naca: "2412", chord: 40 mm)} is a NACA 4-digit airfoil, its leading edge at \texttt{x:}, \texttt{y:} and its chord along +x, turned anticlockwise by \texttt{angle:} about the leading edge. \texttt{cad.blade\_section(chord:, inlet:, outlet:, thickness:)} is a compressor or turbine blade section that turns the flow from its inlet to its outlet angle (both measured from +x, the flow's direction), \texttt{thickness} its greatest thickness per chord and \texttt{edge:} an optional trailing-edge thickness. Its centroid sits at \texttt{x:}, \texttt{y:}, so sections stacked at one point make a blade that spinning does not bend:
+
+\begin{lstlisting}[style=veyra]
+fn section(r: Length, chord: Length, inlet: Angle, outlet: Angle) -> Sketch =
+    cad.on(cad.blade_section(chord: chord, inlet: inlet, outlet: outlet, thickness: 0.1, edge: 0.3 mm),
+           plane: "xy", at: r);
+const blade = cad.loft([section(20 mm, 11 mm, 45 deg, -58 deg), section(32 mm, 9 mm, 18 deg, -62 deg)]);
+\end{lstlisting}
+
+A blade's angles can come from its stage's analysis, so the shape follows the cycle. A \texttt{jet.axial(...)} stage gives its flow angles at the mean radius (\texttt{rotor\_inlet}, \texttt{rotor\_outlet}, \texttt{vane\_inlet}, \texttt{vane\_outlet}, from the axis and positive the way the rotor turns), and \texttt{jet.angles(stage, radius: 20 mm)} gives them at any radius by free vortex, with the stage's reaction there (it says when the reaction turns negative at the hub). They are flow angles: a blade's metal angles differ from them by the incidence and the deviation.
+
+\texttt{cad.intersect(a, b)} keeps only what two parts share, such as a row of blades trimmed to the shroud's shape. \texttt{cad.section(part, y: 0 mm)} cuts a part with the plane y = 0 mm (through its Z axis) and gives the cut's rings as \texttt{[x, z]} points, such as a turned part's profile; \texttt{tolerance:} sets how closely curves are followed (1 µm by default). \texttt{cad.triangles(part, tolerance: 0.05 mm)} gives the part's surface as triangles, each three \texttt{[x, y, z]} corners anticlockwise seen from outside, no point of the surface further than the tolerance from them (what std.lpbf reads). Volumes, masses and inertias are measured three ways (Open CASCADE's Gauss rule, its adaptive rule, and the Gauss rule on a copy split at every knot), each of which is far out on some spline shapes, and the middle one kept, so lofted blades and thin spline outlines weigh what they should.
 
 Blades, ribs and fins standing on a base are joined with \texttt{cad.root\_fillet(base: hub, walls: blades, radius: 1.5 mm)}: a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends. It is exact on a flat base; on a curved hub each round is the rolling ball for the hub's tightest curvature along that root. Each wall needs two parallel flat sides.
 
@@ -567,6 +588,7 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
 \item \textbf{Stale input.} You must say what happens when input goes stale (\texttt{on\_stale}). There is no silent default.
 \item \textbf{Faults on the board.} Where the host stops with an error, the board calls \texttt{veyra::fault} (define \texttt{VEYRA\_FAULT\_HANDLER} to stop the motors) and carries on with 0: an Int overflow, a division by zero, an index out of range, and a function of a number outside its domain (\texttt{sqrt} or \texttt{ln} of a negative, \texttt{asin(2)}, \texttt{tan(90 deg)}, a power or \texttt{exp} that is not finite). \texttt{sin} and \texttt{cos} come from the board's own maths library, so for angles of millions of turns they can differ from the host's in the last few digits.
 \item \textbf{Compiling.} \texttt{veyra compile} turns the controller into C++. A number computed on the host, such as a gain from \texttt{bal.lqr(...)}, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by the compiler written in Veyra.
+\item \textbf{Other targets.} \texttt{veyra compile -{}-{}target java} writes Java (for an FTC robot's code) and \texttt{-{}-{}target js} writes one JavaScript module, for a web page or a simulator. In JavaScript, numbers are plain SI values, an \texttt{Int} stays exact (a 64-bit \texttt{BigInt}, checked for overflow), and each controller is a class with a \texttt{state} and a \texttt{step(input)}. A number that goes wrong (an overflow, \texttt{sqrt} of a negative) is recorded in \texttt{Veyra.lastFault} and the value becomes 0, as on a board; it never throws. \texttt{-{}-{}check} runs the output (g++, javac or Node) and compares every value with Veyra's.
 \end{itemize}
 
 \subsection*{Wiring and firmware (\texttt{@device})}
@@ -599,6 +621,164 @@ export @device module board {
 \item \textbf{Device checks.} \texttt{device.system} checks that every joint is bound once, that no channel is used twice, and that each joint's limits fit inside its motor's range.
 \item \textbf{Board checks.} \texttt{fw.body} checks the board's pins.
 \item \textbf{Build output.} \texttt{veyra build} writes a PlatformIO project for the board and a Python client for the computer that sends it commands.
+\end{itemize}
+
+\subsection*{Machining (\texttt{@fabricate})}
+
+A \texttt{@fabricate(process: cnc)} module turns parts into G-code and a setup sheet. On a mill (\texttt{std.cnc}), each step names a feature of the part:
+
+\begin{lstlisting}[style=veyra]
+export @fabricate(process: cnc) module mill {
+    import std.cnc as cnc;
+
+    const router = cnc.machine(name: "router", travel: [300 mm, 300 mm, 60 mm],
+                               max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+    const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2);
+    export const job = cnc.job(part: parts.plate, stock: cnc.stock_for(parts.plate, margin: 5 mm,
+        material: "6061"), machine: router, steps: [cnc.face(em6),
+        cnc.pocket(parts.plate.features.tray, em6, finish: 0.2 mm), cnc.flip(), cnc.face(em6)]);
+}
+\end{lstlisting}
+
+On a lathe (\texttt{std.lathe}), a step names an operation, and the passes are worked out from the part's turned profile. The part is anything round about its Z axis, usually a \texttt{cad.revolve}:
+
+\begin{lstlisting}[style=veyra]
+export @fabricate(process: cnc) module make {
+    import std.lathe as lathe;
+
+    const lathe_2axis = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm,
+                                      max_feed: 5000 [mm/min], power: 7.5 kW);
+    const rougher = lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm);
+    const finisher = lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm);
+    export const job = lathe.job(part: parts.spindle,
+        stock: lathe.bar(diameter: 32 mm, length: 100 mm, material: "1018"), machine: lathe_2axis,
+        steps: [lathe.face(tool: rougher), lathe.drill(tool: lathe.drill_bit(number: 5, diameter: 8 mm)),
+                lathe.bore(tool: lathe.boring_bar(number: 6, min_bore: 7 mm)),
+                lathe.rough(tool: rougher), lathe.finish(tool: finisher),
+                lathe.groove(tool: lathe.grooving_tool(number: 3, width: 2 mm)),
+                lathe.thread(tool: lathe.threading_tool(number: 4), diameter: 20 mm, pitch: 1.5 mm,
+                             length: 23 mm, start: 1 mm),
+                lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Coordinates.} Z0 is the faced end, Z is negative toward the chuck, and X is a diameter. Turning and boring paths follow the insert's nose, so set each tool's tip at its imaginary point, with no nose radius compensation. \texttt{lathe.profile(part)} gives the part as the lathe sees it: its outside and bore as \texttt{[Z, X]} points, its length and the volume its section makes. A part that is not round (a flat, a keyway or a cross hole) is an error: turn the round body and mill the rest.
+\item \textbf{Inserts.} The insert's shape (\texttt{"C"} 80°, \texttt{"T"} 60°, \texttt{"D"} 55°, \texttt{"V"} 35°) limits how steeply it can move toward the chuck while cutting in (2°, 24°, 29° and 49°) and how deep it may cut (4, 3, 3 and 2 mm). Each step cuts only where its tool reaches. A sharper finisher after a blunter rougher takes the rest, and the setup sheet says how deep that cut is. What no turning tool reaches (an undercut, or a groove narrower than the tool) is left for \texttt{lathe.groove}, which plunges a blade into it.
+\item \textbf{Cutting data.} The speed and feed come from the bar's material and the tool, unless a step gives \texttt{speed:}, \texttt{feed:} or \texttt{depth:}. Constant surface speed is clamped to the machine's top spindle speed. The setup sheet lists every default used, the peak cutting power (an error above 80\% of the machine's), and the finish each finishing pass leaves (Ra $\approx$ f²/32r).
+\item \textbf{Threads.} \texttt{lathe.thread} cuts an ISO 60° thread with flank infeed, each pass removing an equal area, then a spring pass. It checks the thread fits on the part, and that the part has a relief or room past the thread's end.
+\item \textbf{Dialects.} \texttt{lathe.machine(..., dialect: "fanuc")} (the default, which Haas also reads) or \texttt{"linuxcnc"}.
+\item \textbf{Checks.} Each job checks that the bar is big and long enough to grip and part off, that no tool number is used twice, and that a drill and a boring bar fit the bore. What a step cannot reach is named on the setup sheet with where it is and what to add.
+\end{itemize}
+
+For curved surfaces on a 3-axis mill, tilted on a 5-axis one, or round a bar on a rotary axis (\texttt{std.mill3d}), the steps name strategies and every path is worked out from the part's own surface:
+
+\begin{lstlisting}[style=veyra]
+export @fabricate(process: cnc) module make {
+    import std.mill3d as mill3d;
+
+    const vmc = mill3d.machine(name: "VMC", travel: [500 mm, 400 mm, 300 mm], max_spindle: 12000 rpm,
+                               max_feed: 8000 [mm/min], power: 7.5 kW);
+    const ball = mill3d.ball_mill(number: 2, diameter: 6 mm);
+    export const job = mill3d.job(part: parts.half,
+        stock: mill3d.block(size: [72 mm, 52 mm, 21 mm], material: "7075-t6"), machine: vmc,
+        steps: [mill3d.rough(tool: mill3d.flat_mill(number: 1, diameter: 10 mm)),
+                mill3d.finish(tool: ball, scallop: 0.02 mm),
+                mill3d.walls(tool: ball, scallop: 0.02 mm)]);
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Setup.} The part sits in the middle of the block, \texttt{top:} (1 mm unless given) below its top face, on the rest of the block, which the vise holds. X0 Y0 is the block's centre and Z0 its top face. Paths are for the tool's tip on its axis.
+\item \textbf{Roughing} (\texttt{mill3d.rough}, a flat end mill) works down in levels at most \texttt{stepdown} apart (half the diameter unless given), along lines \texttt{stepover} apart (40\%), leaving \texttt{allowance} (0.3 mm). A line enters from beside the block where it can and ramps in at 3° where it cannot. At each level a waterline pass runs round the walls, where the lines cannot reach (found on lines at most 0.5 mm apart, so a pocket that fits the tool and the allowance by less than that is left for the next tool). Rest levels \texttt{fine} apart (a quarter of the stepdown, at most 1 mm) then cut only the steps the levels leave on gentle slopes, so the finish never meets more than about a millimetre. Roughing goes no deeper than the tool's \texttt{reach} (less 0.5 mm) below the stock's top, so its wider holder never meets stock; the setup sheet says how much is left below that for a longer tool or another direction. (A tilted step reaches past it: there only the holder's clearance from the part is kept.) A waterline loop shorter than the tool's diameter has no room for a ramp, and the tool goes straight down into it.
+\item \textbf{Finishing} (\texttt{mill3d.finish}, a ball-nose) runs parallel passes spaced for the \texttt{scallop} asked for, along x, y or \texttt{"both"}. Where a wall faces across the passes the ridges stand higher, and those stretches are finished again across them (\texttt{steep: true}, the default). Each pass follows the part within \texttt{tolerance} (0.005 mm).
+\item \textbf{Walls} (\texttt{mill3d.walls}) finish everything at least \texttt{slope} steep (60°) level by level, with the levels spaced for the scallop and one just over each floor, so the tool reaches into the corner at a wall's foot. Parallel passes leave slivers on a wall that curves round (a pocket's, a boss's); waterline passes follow it.
+\item \textbf{Tilted steps ("3+2").} On a 5-axis mill with a trunnion table, \texttt{mill3d.trunnion(name:, travel:, tilt: [-{}35 deg, 120 deg], max\_spindle:, max\_feed:)}, any step can come from a tilted direction: \texttt{mill3d.tilted(mill3d.walls(tool: ball), tilt: 90 deg, turn: 90 deg)}. The tool leans \texttt{tilt} from vertical (at most 90°) toward the side \texttt{turn} names: 0° the front (-y), 90° the right (+x), 180° the back, 270° the left. The step works as it does from the top, on the part as seen from there, so it reaches a side or the underside of an overhang. The program enters a tilted work plane for it (\texttt{G68.2 X Y Z I J K0}, Fanuc's Euler form, then \texttt{G53.1}) with the tool up, and leaves it the same way (\texttt{G69}, then \texttt{A0 C0}): the control works out A and C and where the tip goes, so the program does not depend on where the trunnion's axes cross. The block is held from below on a fixture no wider than it; tilted steps keep clear of anything up to 1 mm wider than the block for 100 mm under it. A tilted roughing step clears the block as its plane sees it, so where earlier steps already took the stock it cuts air. A tilted step on a 3-axis machine, or tilted further than the table goes, is refused (\texttt{MACHINING\_SETUP\_INVALID}).
+\item \textbf{A rotary (4th) axis.} \texttt{mill3d.rotary(name:, travel:, max\_spindle:, max\_feed:, chuck: 80 mm, max\_turn: 20 rpm)} is a mill with an A axis along x, and \texttt{mill3d.bar(diameter: 30 mm, length: 70 mm, material:, grip: 15 mm)} the round bar it holds in its chuck. Model the part round its own x axis (the bar's axis); it sits \texttt{top} from the bar's free end. \texttt{mill3d.indexed(mill3d.rough(tool: rougher), a: 60 deg)} turns the bar to A60 and mills it from the top there, so six indexes mill a hexagon. \texttt{mill3d.wrap(tool: ball, scallop: 0.01 mm)} finishes all the way round: the ball runs along the bar, and the bar turns a little between passes, which lie at most the scallop's stepover apart on its surface. The bar turns only between passes, beyond the part. Where the part meets the wider bar, the ball leaves its own radius in the corner. Program origin: X0 the middle of the milled length, Y0 on the bar's axis, Z0 on its top. A+ turns the part clockwise seen from its free end. The bar between the part and the chuck is never cut, and must be long enough for the tools and their holders to clear the chuck. A bar on a mill without a rotary axis, an index on a block, or a part wider than the bar is refused (\texttt{MACHINING\_SETUP\_INVALID}).
+\item \textbf{How the paths are found.} \texttt{cad.drop(part, from:, to:, radius:, ball:, tolerance:)} lowers a ball-nose (or flat) end mill onto the part's surface along each line from \texttt{from[i]} to \texttt{to[i]} and gives the tool tip's points \texttt{[x, y, z]}. With \texttt{spin: [angles]}, one per line, the part is first turned that far about the x axis (anticlockwise seen from +x), as a rotary axis turns it. The tool stops at its first touch with a triangle, an edge or a corner. The part is meshed to a quarter of the tolerance, and the points are refined until a straight move between them stays within it. \texttt{cad.bounds(part)} gives the part's exact box, \texttt{[[x, y, z] lowest, [x, y, z] highest]}.
+\item \textbf{Checks.} The part must fit the block, the block must be thick enough, the machine's travel big enough and its power (80\% of it) enough for the deepest cut. Each tool's holder must clear the part where the tool goes down. The setup sheet lists every step's passes, the cutting data used, the worst ridge left and what to add for it.
+\end{itemize}
+
+\texttt{cnc.program(gcode:, sheet:, minutes:, steps:)} packages G-code and a setup sheet you have worked out yourself, in Veyra, so \texttt{veyra build} writes them like any job. std.lathe and std.mill3d are written this way, in Veyra (\texttt{src/veyra/stdlib/lathe.vey} and \texttt{src/veyra/stdlib/mill3d.vey}).
+
+\subsection*{Metal printing (\texttt{std.lpbf})}
+
+std.lpbf plans metal parts for laser powder-bed fusion. It is written in Veyra (\texttt{src/veyra/stdlib/lpbf.vey}), in an \texttt{@fabricate(process: print3d)} module:
+
+\begin{lstlisting}[style=veyra]
+import std.lpbf as lpbf;
+const m = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+export const plan = lpbf.plan(parts.wheel, machine: m, alloy: "inconel-718");
+export const ok = lpbf.check(plan);      // trapped powder, thin walls, one body
+export const job = lpbf.job(plan);       // veyra build: the part on the plate (3MF) and a build sheet
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Orientation.} Sixteen ways of standing the part are tried (as modelled, on each side, upside down, and at 45°). The one kept fits the machine and needs the least support; among those within a tenth of the least, the shortest wins. \texttt{turn: some([90 deg, 0 deg])} stands it as given, turned about X and then Y. A part that fits no way round is \texttt{PRINT\_TOO\_LARGE}.
+\item \textbf{What it finds.} All of this comes from the part's surface as triangles (\texttt{cad.triangles(part, tolerance:)}, 0.05 mm):
+\begin{itemize}
+\item \textbf{support:} faces that lean less than the alloy's limit from horizontal (45°) and face down, with an estimate of the lattice support under them;
+\item \textbf{islands:} points lower than everything next to them, where printing would start in mid-air;
+\item \textbf{trapped powder:} closed hollows inside the part, with their volume;
+\item \textbf{thin walls:} measured by a ray from each triangle into the part to the face opposite (a face turned within 60° of opposite, so a hole's side is not taken for the wall's other face), against the alloy's least wall (0.3 to 0.5 mm).
+\end{itemize}
+\item \textbf{Time and mass.} The part and its support are fused at the alloy's rate, scaled by the layer and the machine's lasers, and every layer adds its recoat.
+\item \textbf{Alloys.} \texttt{"316l"}, \texttt{"inconel-{}718"}, \texttt{"inconel-{}625"}, \texttt{"hastelloy-{}x"}, \texttt{"ti-{}6al-{}4v"}, \texttt{"alsi10mg"} and \texttt{"cucrzr"}, with typical figures for each. \texttt{layer:}, \texttt{overhang:} and \texttt{least\_wall:} override them for your machine's parameter set.
+\item \texttt{p3.build(part:, sheet:, hours:)} packages a build planned in Veyra, the way \texttt{cnc.program} packages G-code: \texttt{veyra build} writes the part as a 3MF and the sheet beside it.
+\end{itemize}
+
+\subsection*{Heat exchangers and gas turbines (\texttt{std.heat})}
+
+std.heat rates and sizes recuperators and works out recuperated gas turbines. It is written in Veyra (\texttt{src/veyra/stdlib/heat.vey}) and imported in any module:
+
+\begin{lstlisting}[style=veyra]
+import std.heat as heat;
+const core = heat.checkerboard(length: 220 mm, width: 260 mm, height: 260 mm,
+                               channel: 1.6 mm, wall: 0.25 mm, material: "inconel-625");
+const cold = heat.stream(gas: heat.air(), flow: 0.31 [kg/s], temperature: 450 K, pressure: 3.65 bar);
+const hot = heat.stream(gas: heat.products(fuel_air: 0.012), flow: 0.314 [kg/s],
+                        temperature: 880 K, pressure: 1.04 bar);
+export const rated = heat.recuperator(core: core, cold: cold, hot: hot);   // effectiveness 0.72
+export const ok = heat.recuperator_check(rated, effectiveness: 0.7);
+export const engine = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6,
+                                        turbine_inlet: 1120 K, recuperator: some(core));
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Gases.} \texttt{heat.air()} and \texttt{heat.products(fuel\_air: 0.012, fuel: "kerosene")} (or \texttt{"natural gas"}, \texttt{"propane"}): cp, enthalpy and entropy from GRI-Mech 3.0's NASA polynomials, frozen composition. Viscosity and conductivity are air's (Incropera, Table A.4, 250 to 1500 K). \texttt{heat.properties(gas, temperature, pressure)} gives them, with the density and Prandtl number.
+\item \textbf{Effectiveness.} \texttt{heat.effectiveness(ntu, ratio, flow:)} and its inverse \texttt{heat.ntu(effectiveness, ratio, flow:)}, for \texttt{"counter"}, \texttt{"parallel"}, \texttt{"cross"} (both streams unmixed), \texttt{"cross, cmax mixed"}, \texttt{"cross, cmin mixed"} and \texttt{"shell"} (one shell pass, an even number of tube passes). An effectiveness the arrangement cannot give at any size is an error that says the most it can give.
+\item \textbf{Channels.} \texttt{heat.channel(gas:, flow:, area:, temperature:, pressure:, size:, length:, shape:)} gives the Reynolds and Prandtl numbers, the mean Nusselt number and film coefficient, and the Darcy friction factor, for a \texttt{"circle"}, \texttt{"square"}, \texttt{"triangle"} or \texttt{"plates"} passage. Laminar flow uses Shah and London's fully developed values with Hausen's entrance term. Turbulent flow (Re above 4000) uses Gnielinski with Petukhov's friction, and between 2300 and 4000 the two are blended.
+\item \textbf{Recuperators.} \texttt{heat.checkerboard(...)} is a core of square channels with hot and cold alternating, as 3D printing makes them, in counterflow. Its alloy is \texttt{"316l"}, \texttt{"inconel-{}625"} (the default), \texttt{"inconel-{}718"}, \texttt{"hastelloy-{}x"}, \texttt{"ti-{}6al-{}4v"}, \texttt{"alsi10mg"} or \texttt{"copper"}, and walls under 0.15 mm are refused because they don't print gas tight.
+\begin{itemize}
+\item \texttt{heat.recuperator(core:, cold:, hot:)} rates it between two \texttt{heat.stream(gas:, flow:, temperature:, pressure:)}. It gives the effectiveness, NTU, duty, both outlet temperatures and pressure drops, each side's convection, the hottest wall temperature and the stress in a wall between the two pressures.
+\item The heat that runs along the core's walls is counted (Kroeger), so a short, conductive core is not credited with more than it gives.
+\item Pressure drop is the core's friction and the flow's acceleration. The headers that feed the core add their own.
+\item A flow too fast for the core (over a quarter of its pressure lost, or Mach 0.3) is an error.
+\item \texttt{heat.sized(cold:, hot:, effectiveness:, width:, height:, channel:, wall:)} finds the shortest core that reaches an effectiveness.
+\item \texttt{heat.recuperator\_check(r, effectiveness:, pressure\_loss: 0.05, safety: 2)} passes when the core reaches the effectiveness, keeps each side's loss under the fraction given, runs below its alloy's temperature limit, and keeps its wall stress under the alloy's yield over the safety factor.
+\end{itemize}
+\item \textbf{Microturbines.} \texttt{heat.microturbine(flow:, pressure\_ratio:, turbine\_inlet:, recuperator: some(core))} works out a single-shaft engine: compressor, the recuperator's cold side, burner, turbine, the recuperator's hot side. Each state uses the real-gas properties, the fuel comes from the burner's energy balance, and the recuperator is rated at the cycle's own temperatures and pressures until the two agree. It gives the electric power, the efficiency on the fuel's lower heating value, and the efficiency the same engine would have without its recuperator. Component efficiencies, losses, the fuel and the ambient state can be given; the defaults are typical of a small engine.
+\item \textbf{Flames.} \texttt{heat.burnt(inlet:, fuel\_air:, pressure:, fuel:)} burns air at the inlet temperature with the fuel entering at 25 °C, to chemical equilibrium with no heat lost. It gives the adiabatic flame temperature and the mole fractions of O2, H2O, CO2, N2, Ar, CO, H2, OH, H, O and NO, found by Gordon and McBride's method (NASA RP-1311) with GRI-Mech 3.0's data. Dissociation is included, so near stoichiometric the flame is some 150 to 200 K cooler than complete burning gives, and it lands within a few kelvin of Cantera's equilibrium. \texttt{heat.flame(...)} gives the temperature alone. \texttt{heat.fuel\_air(inlet:, outlet:, fuel:)} is the fuel a burner needs to heat air from one temperature to another, and \texttt{heat.stoichiometric(fuel:)} the ratio that burns all the oxygen.
+\end{itemize}
+
+\subsection*{Combustors (\texttt{std.combustor})}
+
+std.combustor sizes a gas turbine's combustor and lays out its liner, by the design method of Lefebvre and Ballal (\emph{Gas Turbine Combustion}) as Melconian and Modak set it out for small engines. It is written in Veyra (\texttt{src/veyra/stdlib/combustor.vey}):
+
+\begin{lstlisting}[style=veyra]
+import std.combustor as comb;
+export const burner = comb.can(air: 0.31 [kg/s], inlet: 780 K, pressure: 3.6 bar, outlet: 1150 K,
+                               fuel: "natural gas", loss: 0.03,
+                               low_pressure: some(1.8 bar), low_inlet: some(650 K));
+export const ok = comb.check(burner);
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Size.} The casing is the larger of two sizes. One is the pressure-loss rule: the pressure lost across the combustor (\texttt{loss:}, a share of the inlet pressure) sets how fast the air may flow. The other is the loading rule: the combustion loading parameter must reach 73e6, where combustion is about 99 \% complete. The loading rule is applied where burning is hardest, \texttt{low\_pressure:} and \texttt{low\_inlet:} (at idle or altitude); leave them out and the design point is used, which gives the smallest combustor that will do. The liner takes 0.7 of the casing's area. \texttt{comb.annular(..., mean\_diameter:)} does the same for an annular combustor.
+\item \textbf{Air.} The fuel comes from the burner's energy balance. The primary zone burns at \texttt{primary:} (equivalence ratio 1 unless given), part of its air coming through the dome's swirler (\texttt{swirler:}, a share of all the air). The secondary zone brings the mixture to 0.8, \texttt{cooling:} (a quarter unless given) cools the liner's wall, and the rest dilutes the gas to the outlet temperature.
+\item \textbf{Holes.} Each zone's row of holes passes its air with Kaddah's discharge coefficient, and its jets reach into the liner by Lefebvre's penetration correlation. Unless \texttt{holes: [primary, secondary, dilution]} is given, each row gets the number of holes that sends the primary jets to the middle and the others a third of the way across, keeping every hole at least 1.5 mm and the row within half the liner's circumference.
+\item \textbf{Length.} The dilution zone is long enough for the outlet's pattern factor asked (\texttt{pattern\_factor:}, 0.25 unless given), by Lefebvre's correlation.
+\item \textbf{Check.} \texttt{comb.check(c)} passes when the loading reaches 73e6, the primary flame (at equilibrium, from std.heat) is at least 1800 K, the primary jets reach 35 to 80 \% across and the others 20 to 50 \%, and no hole is under 1.5 mm. \texttt{comb.report(c)} gives the layout as one line. The time the gas stays in the primary zone and the reference speed are reported, not judged. Lean blowout from the fuel's spray, and NOx, are not modelled.
 \end{itemize}
 
 \needspace{10\baselineskip}
@@ -944,7 +1124,7 @@ module tendon_plugin {
 \texttt{@cad} parts & STEP, STL and 3MF (\texttt{-{}-{}format step,stl,3mf}) \\
 \texttt{@fabricate(process: cnc)} jobs & G-code (\texttt{.nc}) and a setup sheet (\texttt{.setup.md}) \\
 \texttt{@fabricate(process: laser)} jobs & SVG and DXF cut files \\
-\texttt{@fabricate(process: print3d)} jobs & Print files through a slicer \\
+\texttt{@fabricate(process: print3d)} jobs & Print files through a slicer; a powder-bed build (\texttt{std.lpbf}) as 3MF and a build sheet \\
 Robots for simulation & MuJoCo MJCF (\texttt{.xml}), URDF, and SDF for Gazebo \\
 \texttt{std.firmware} & PlatformIO projects for arms, gloves, robot bodies, flight boards and engine ECUs (\texttt{pio run -{}t upload} to flash), and a Python client for the brain \\
 ROS 2 and FTC & A ROS 2 package; Java OpModes for the FTC SDK \\

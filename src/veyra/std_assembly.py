@@ -503,7 +503,9 @@ def _overlap_mm3(a: PartVal, b: PartVal) -> float:
             or ba.zmax < bb.zmin or bb.zmax < ba.zmin):
         vol = 0.0
     else:
-        vol = float(a.shape.val().intersect(b.shape.val()).Volume())
+        from .std_cad import volume_props
+
+        vol = float(volume_props(a.shape.val().intersect(b.shape.val())).Mass())
     try:
         if known is None:
             known = a._overlaps = {}

@@ -159,7 +159,18 @@ def current(header: str) -> bool:
     worker calls; setting the library up again places it afresh)."""
     placed = include() / header
     ours = Path(__file__).resolve().parent / "runtime" / header
-    return placed.is_file() and placed.read_bytes() == ours.read_bytes()
+    if not placed.is_file():
+        return False
+    if placed.read_bytes() != ours.read_bytes():
+        # Set up by an older Veyra: the header is only Veyra's own declarations, so put this Veyra's in its place
+        # rather than leave the worker unbuilt until `veyra setup` is run again.
+        try:
+            tmp = placed.with_name(placed.name + f".{os.getpid()}.new")
+            shutil.copyfile(ours, tmp)
+            os.replace(tmp, placed)
+        except OSError:
+            return False
+    return True
 
 
 def lapack_ready() -> bool:

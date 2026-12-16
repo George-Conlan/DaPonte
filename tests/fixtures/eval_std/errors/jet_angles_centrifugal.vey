@@ -1,0 +1,5 @@
+module t { export @test module c {
+    import std.jet as jet;
+    const cent = jet.centrifugal(rpm: 90000 rpm, diameter: 110 mm, blades: 12, inlet_temp: 288 K);
+    export const a = jet.angles(cent, radius: 30 mm);
+} }

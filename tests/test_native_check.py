@@ -437,7 +437,7 @@ class NativeCheck(unittest.TestCase):
         (folder / "part.step").write_bytes(b"ISO-10303-21;\n")
         (folder / "part.stl").write_bytes(b"solid x\n")
         meta = {"artifact_id": "kit:part@0123456789abcdef", "artifact_type": "cad.step", "schema_version": 1,
-                "producer": {"veyra": "0.5.2", "backend": "cadquery"},
+                "producer": {"veyra": "0.6.0", "backend": "cadquery"},
                 "source": {"declaration": "parts.part", "file": "src/main.vey", "line": 12},
                 "inputs": {"package": {"name": "kit"}, "declarations": {"parts.part": "ab", "parts.w": "cd"}},
                 "created": "2026-12-10T10:00:00+00:00",

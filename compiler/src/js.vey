@@ -1,0 +1,333 @@
+/// The JavaScript back end, written in Veyra: a checked source's device IR (device.vey) as one ES module, for web
+/// pages, dashboards and simulators, byte for byte as src/veyra/js.py writes it.
+///
+/// Records become plain objects, enums frozen objects of numbers, constants `export const` and functions
+/// `export function`; each @control module gets a `<module>_controller` class with `state` and `step(input)`.
+/// Quantities are numbers in SI units; Int is a BigInt kept to 64 bits. A fault (an overflow, a division by zero,
+/// an index out of range, a function of a number outside its domain) is recorded in `Veyra.lastFault`, never
+/// thrown, and the code carries on with a safe value, as the C++ runtime does on a board. JavaScript needs no
+/// types, so generic functions and records, Option, Result and `match` are all translated.
+module js {
+    import self.syntax as ast;
+    import self.types as types;
+    import self.checker as checker;
+    import self.device as device;
+
+    const runtime = join([
+        "// ---- runtime: faults never throw; they are recorded and the code carries on with a safe value",
+        "export const Veyra = { lastFault: null, faults: 0, onFault: null };",
+        "function fault(what) {",
+        "    Veyra.lastFault = what;",
+        "    Veyra.faults += 1;",
+        "    if (Veyra.onFault) Veyra.onFault(what);",
+        "}",
+        "const I_MIN = -(2n ** 63n), I_MAX = 2n ** 63n - 1n;",
+        "function ichk(r) { if (r < I_MIN || r > I_MAX) { fault(\"Int overflow\"); return 0n; } return r; }",
+        "function iadd(a, b) { return ichk(a + b); }",
+        "function isub(a, b) { return ichk(a - b); }",
+        "function imul(a, b) { return ichk(a * b); }",
+        "function ineg(a) { return ichk(-a); }",
+        "function iabs(a) { return a < 0n ? ineg(a) : a; }",
+        "function ipow(a, n) { let r = 1n; for (let k = 0n; k < n; k++) r = imul(r, a); return r; }",
+        "function ishl(a, n) { if (n < 0n || n > 63n) { fault(\"shift out of range\"); return 0n; } let r = a; for (let k = 0n; k < n; k++) r = imul(r, 2n); return r; }",
+        "function ishr(a, n) { if (n < 0n || n > 63n) { fault(\"shift out of range\"); return 0n; } return a >> n; }",
+        "function toInt(x) { if (!(x >= -9223372036854775808 && x < 9223372036854775808)) { fault(\"Int overflow\"); return 0n; } return BigInt(Math.trunc(x)); }",
+        "function iround(x) { const a = Math.abs(x), w = Math.floor(a), r = a - w >= 0.5 ? w + 1 : w; return toInt(x < 0 ? -r : r); }",
+        "function ifloor(x) { return toInt(Math.floor(x)); }",
+        "function iceil(x) { return toInt(Math.ceil(x)); }",
+        "function imod(a, b) { if (b === 0n) { fault(\"remainder of a division by zero\"); return 0n; } const r = a % b; return (r !== 0n && ((r < 0n) !== (b < 0n))) ? r + b : r; }",
+        "function mod(a, b) { if (b === 0) { fault(\"remainder of a division by zero\"); return 0; } const r = a % b; return (r !== 0 && ((r < 0) !== (b < 0))) ? r + b : r; }",
+        "function vmax(a, b) { return a > b ? a : b; }",
+        "function vmin(a, b) { return a < b ? a : b; }",
+        "function div(a, b) { if (b === 0) { fault(\"division by zero\"); return 0; } return a / b; }",
+        "function at(list, i) {",
+        "    if (i < 0n || i >= BigInt(list.length)) { fault(\"list index out of range\"); return list.length > 0 ? list[0] : undefined; }",
+        "    return list[Number(i)];",
+        "}",
+        "function finite(r, what) { if (!Number.isFinite(r)) { fault(what); return 0; } return r; }",
+        "function fsqrt(x) { if (x < 0) { fault(\"sqrt of a negative value\"); return 0; } return Math.sqrt(x); }",
+        "function fpow(x, k) {",
+        "    if ((x === 0 && k < 0) || (x < 0 && k !== Math.floor(k))) { fault(\"power with no finite real result\"); return 0; }",
+        "    return finite(Math.pow(x, k), \"power produced a non-finite result\");",
+        "}",
+        "function ftan(x) { if (Math.abs(Math.cos(x)) < 1e-12) { fault(\"tan of an odd multiple of 90 deg is infinite\"); return 0; } return Math.tan(x); }",
+        "function fasin(x) { if (x < -1 || x > 1) { fault(\"asin of a value outside -1 to 1\"); return 0; } return Math.asin(x); }",
+        "function facos(x) { if (x < -1 || x > 1) { fault(\"acos of a value outside -1 to 1\"); return 0; } return Math.acos(x); }",
+        "function fexp(x) { return finite(Math.exp(x), \"exp produced a non-finite result\"); }",
+        "function fln(x) { if (x <= 0) { fault(\"ln of a value that is not positive\"); return 0; } return Math.log(x); }"], "\n") + "\n";
+
+    /// What writing carries: the counter for loops and matches (shared by the whole file, as js.py's), the type of
+    /// each local defined so far in the function (an Int assigned to a Scalar becomes a Number), and whether the
+    /// lowering failed somewhere, which leaves the source to Python's writer.
+    record J { tmp: Int; locals: Map<Text, types.Type>; defer: Bool; }
+    record JE { code: Text; j: J; }
+    record JS { lines: Array<Text>; j: J; }
+
+    fn jname(q: Text) -> Text = join(split(q, "."), "__");
+
+    fn params(l: device.Low, q: Text) -> Array<types.FieldType> = match get(l.fn_params, q) { some(x) => x, none => [] };
+
+    fn option_elem(t: types.Type) -> types.Type = match t { types.Type.option(elem) => elem, _ => types.Type.error };
+    fn result_part(t: types.Type, ok: Bool) -> types.Type = match t { types.Type.result(ok: o, err: e) => if ok { o } else { e }, _ => types.Type.error };
+    fn rec_q(t: types.Type) -> Text = match t { types.Type.rec(qualified) => qualified, _ => "" };
+
+    fn number(v: Scalar) -> Text {
+        const r = device.float_text(v);
+        return if r == "nan" || r == "-nan" || r == "nan.0" { "NaN" }
+            else if r == "inf" || r == "inf.0" { "Infinity" }
+            else if r == "-inf" || r == "-inf.0" { "-Infinity" }
+            else { r };
+    }
+
+    /// An expression where a value of type `want` is expected: an Int where a Scalar is wanted becomes a Number.
+    fn to(l: device.Low, j: J, x: device.Ir, want: types.Type) -> JE {
+        const r = ex(l, j, x);
+        return if device.is_num(want) && device.is_int(device.ir_type(x)) { JE(code: "Number(" + r.code + ")", j: r.j) } else { r };
+    }
+
+    /// Expressions in turn, each as the type given (none: as it is), joined by ", ".
+    fn args_as(l: device.Low, j0: J, xs: Array<device.Ir>, wants: Array<types.Type>) -> JE {
+        var j = j0;
+        var parts: Array<Text> = [];
+        for i in 0..len(xs) {
+            const r = to(l, j, xs[i], if i < len(wants) { wants[i] } else { types.Type.error });
+            j = r.j;
+            parts = parts + [r.code];
+        }
+        return JE(code: join(parts, ", "), j: j);
+    }
+
+    fn same(t: types.Type, n: Int) -> Array<types.Type> = [t for _ in 0..n];
+
+    /// One expression as JavaScript, and the writer after it.
+    fn ex(l: device.Low, j: J, x: device.Ir) -> JE = match x {
+        device.Ir.lit_bool(b) => JE(code: if b { "true" } else { "false" }, j: j),
+        device.Ir.lit_msg(n) => JE(code: text(n), j: j),
+        device.Ir.lit_int(n) => JE(code: text(n) + "n", j: j),
+        device.Ir.lit_num(t, x: v) => JE(code: if device.is_int(t) { text(round(v)) + "n" } else { number(v) }, j: j),
+        device.Ir.local(name) => JE(code: name, j: j),
+        device.Ir.global(q) => JE(code: jname(q), j: j),
+        device.Ir.call(q, args) => wrap(args_as(l, j, args, if has(l.fn_params, q) { [p.t for p in params(l, q)] } else { [] }), jname(q) + "(", ")"),
+        device.Ir.builtin(t, name, args) => builtin_code(l, j, t, name, args),
+        device.Ir.binop(t, op, left, right) => binop_code(l, j, t, op, left, right),
+        device.Ir.unop(t, op, operand) => wrap(ex(l, j, operand), if op == "-" && device.is_int(t) { "ineg(" } else { "(" + op }, ")"),
+        device.Ir.cond(t, c, then, otherwise) => cond_code(l, j, t, c, then, otherwise),
+        device.Ir.make_record(t, names, values) => record_code(l, j, t, names, values),
+        device.Ir.get_field(obj, field) => wrap(ex(l, j, obj), "", "." + field),
+        device.Ir.make_array(t, items) => wrap(args_as(l, j, items, same(device.list_elem(t), len(items))), "[", "]"),
+        device.Ir.get_index(obj, index) => wrap(args_as(l, j, [obj, index], []), "at(", ")"),
+        device.Ir.variant(t, name) => JE(code: jname(device.enum_q(t)) + "." + name, j: j),
+        device.Ir.make_option(t, values) => if len(values) == 0 { JE(code: "{ has: false, value: undefined }", j: j) }
+            else { wrap(to(l, j, values[0], option_elem(t)), "{ has: true, value: ", " }") },
+        device.Ir.make_result(t, ok, value) => if ok { wrap(to(l, j, value, result_part(t, true)), "{ ok: true, value: ", ", error: undefined }") }
+            else { wrap(to(l, j, value, result_part(t, false)), "{ ok: false, value: undefined, error: ", " }") },
+        device.Ir.match_expr(t, subject, kinds, binds, variants, bodies) => match_code(l, J(j, tmp: j.tmp + 1), t, subject, kinds, binds, variants, bodies),
+        device.Ir.nothing => JE(code: "", j: J(j, defer: true)),
+    };
+
+    fn wrap(r: JE, before: Text, after: Text) -> JE = JE(code: before + r.code + after, j: r.j);
+
+    fn builtin_code(l: device.Low, j: J, t: types.Type, name: Text, args: Array<device.Ir>) -> JE {
+        const nums = ["sqrt", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "round", "floor", "ceil"];
+        const js_names = ["fsqrt", "Math.sin", "Math.cos", "fpow", "ftan", "fasin", "facos", "Math.atan", "Math.atan2", "fexp", "fln", "iround", "ifloor", "iceil"];
+        const found = first([js_names[i] for i in 0..len(nums) if nums[i] == name]);
+        const plain = args_as(l, j, args, []);
+        return if name == "bit_and" || name == "bit_or" || name == "bit_xor" { bits_code(l, j, name, args) }
+            else if name == "ipow" { wrap(plain, "ipow(", ")") }
+            else if name == "shift_left" { wrap(plain, "ishl(", ")") }
+            else if name == "shift_right" { wrap(plain, "ishr(", ")") }
+            else if name == "abs" { if device.is_int(t) { wrap(ex(l, j, args[0]), "iabs(", ")") } else { wrap(to(l, j, args[0], types.scalar), "Math.abs(", ")") } }
+            else if name == "min" || name == "max" { wrap(args_as(l, j, args, same(t, len(args))), "v" + name + "(", ")") }
+            else { match found {
+                some(f) => wrap(args_as(l, j, args, same(types.scalar, len(args))), f + "(", ")"),
+                none => JE(code: "", j: J(j, defer: true)),
+            } };
+    }
+
+    fn bits_code(l: device.Low, j: J, name: Text, args: Array<device.Ir>) -> JE {
+        const a = ex(l, j, args[0]);
+        const b = ex(l, a.j, args[1]);
+        return JE(code: "(" + a.code + (if name == "bit_and" { " & " } else if name == "bit_or" { " | " } else { " ^ " }) + b.code + ")", j: b.j);
+    }
+
+    fn plain_binop(l: device.Low, j: J, op: Text, left: device.Ir, right: device.Ir, mixed: Bool) -> JE {
+        const num = types.scalar;
+        const a = to(l, j, left, if mixed { num } else { types.Type.error });
+        const b = to(l, a.j, right, if mixed { num } else { types.Type.error });
+        return if op == "%" { JE(code: "mod(" + a.code + ", " + b.code + ")", j: b.j) }
+            else { JE(code: "(" + a.code + " " + (if op == "==" { "===" } else if op == "!=" { "!==" } else { op }) + " " + b.code + ")", j: b.j) };
+    }
+
+    fn binop_code(l: device.Low, j: J, t: types.Type, op: Text, left: device.Ir, right: device.Ir) -> JE {
+        const num = types.scalar;
+        const lt = device.ir_type(left);
+        const rt = device.ir_type(right);
+        const mixed = (device.is_int(lt) && device.is_num(rt)) || (device.is_num(lt) && device.is_int(rt)) || device.is_num(t);
+        return if op == "/" { wrap(args_as(l, j, [left, right], [num, num]), "div(", ")") }
+            else if device.is_int(t) && (op == "+" || op == "-" || op == "*" || op == "%") {
+                wrap(args_as(l, j, [left, right], []), (if op == "+" { "iadd" } else if op == "-" { "isub" } else if op == "*" { "imul" } else { "imod" }) + "(", ")") }
+            else { plain_binop(l, j, op, left, right, mixed) };
+    }
+
+    fn cond_code(l: device.Low, j: J, t: types.Type, c: device.Ir, then: device.Ir, otherwise: device.Ir) -> JE {
+        const a = ex(l, j, c);
+        const b = to(l, a.j, then, t);
+        const d = to(l, b.j, otherwise, t);
+        return JE(code: "(" + a.code + " ? " + b.code + " : " + d.code + ")", j: d.j);
+    }
+
+    /// A record as an object literal, each field as the record declares it.
+    fn record_code(l: device.Low, j0: J, t: types.Type, names: Array<Text>, values: Array<device.Ir>) -> JE {
+        const decl = match get(l.record_types, rec_q(t)) { some(fs) => fs, none => [] };
+        var j = j0;
+        var parts: Array<Text> = [];
+        for i in 0..len(values) {
+            const want = first([f.t for f in decl if f.name == names[i]]);
+            const r = to(l, j, values[i], match want { some(w) => w, none => types.Type.error });
+            j = r.j;
+            parts = parts + [names[i] + ": " + r.code];
+        }
+        return JE(code: "{ " + join(parts, ", ") + " }", j: j);
+    }
+
+    /// match -> (() => { const m = subject; if (case) { return arm; } ... })()
+    fn match_code(l: device.Low, j0: J, t: types.Type, subject: device.Ir, kinds: Array<Text>, binds: Array<Text>, variants: Array<Text>, bodies: Array<device.Ir>) -> JE {
+        const m = "veyra_m" + text(j0.tmp);
+        const s = ex(l, j0, subject);
+        var j = s.j;
+        var parts = ["(() => { const " + m + " = " + s.code + ";"];
+        var done = false;
+        for i in 0..len(kinds) {
+            if !done {
+                const bound = if binds[i] != "" { "const " + binds[i] + " = " + m + "." + (if kinds[i] == "err" { "error" } else { "value" }) + "; " } else { "" };
+                const body = to(l, j, bodies[i], t);
+                j = body.j;
+                const ret = bound + "return " + body.code + ";";
+                if i == len(kinds) - 1 || kinds[i] == "wild" {
+                    parts = parts + [ret];  // the match is exhaustive, so the last arm needs no test
+                    done = true;
+                } else {
+                    const c = if kinds[i] == "some" { m + ".has" } else if kinds[i] == "none" { "!" + m + ".has" } else if kinds[i] == "ok" { m + ".ok" }
+                        else if kinds[i] == "err" { "!" + m + ".ok" } else { m + " === " + jname(device.enum_q(device.ir_type(subject))) + "." + variants[i] };
+                    parts = parts + ["if (" + c + ") { " + ret + " }"];
+                }
+            }
+        }
+        return JE(code: join(parts + ["})()"], " "), j: j);
+    }
+
+    /// Statements as JavaScript, each at the indent given.
+    fn statements(l: device.Low, j0: J, sts: Array<device.St>, ind: Text) -> JS {
+        var j = j0;
+        var out: Array<Text> = [];
+        for s in sts {
+            const r = statement(l, j, s, ind);
+            j = r.j;
+            out = out + r.lines;
+        }
+        return JS(lines: out, j: j);
+    }
+
+    fn local_type(j: J, name: Text) -> types.Type = match get(j.locals, name) { some(t) => t, none => types.Type.error };
+
+    fn statement(l: device.Low, j: J, s: device.St, ind: Text) -> JS = match s {
+        device.St.define(name, t, value, mutable) => line(to(l, J(j, locals: put(j.locals, name, t)), value, t), ind + (if mutable { "let " } else { "const " }) + name + " = "),
+        device.St.assign(name, value) => line(to(l, j, value, local_type(j, name)), ind + name + " = "),
+        device.St.range_loop(var_name, low, high, body) => ranged(l, J(j, tmp: j.tmp + 1), var_name, low, high, body, ind),
+        device.St.each_loop(var_name, items, body) => each(l, ex(l, j, items), "for (const " + var_name + " of ", body, ind),
+        device.St.branch(cond, then, otherwise, has_else) => branched(l, ex(l, j, cond), then, otherwise, has_else, ind),
+    };
+
+    fn line(r: JE, head: Text) -> JS = JS(lines: [head + r.code + ";"], j: r.j);
+
+    fn ranged(l: device.Low, j: J, name: Text, low: device.Ir, high: device.Ir, body: Array<device.St>, ind: Text) -> JS {
+        const k = "veyra_i" + text(j.tmp);
+        const a = ex(l, j, low);
+        const b = ex(l, a.j, high);
+        const inner = statements(l, b.j, body, ind + "    ");
+        return JS(lines: [ind + "for (let " + k + " = " + a.code + "; " + k + " < " + b.code + "; ++" + k + ") {", ind + "    const " + name + " = " + k + ";"]
+                         + inner.lines + [ind + "}"], j: inner.j);
+    }
+
+    fn each(l: device.Low, items: JE, head: Text, body: Array<device.St>, ind: Text) -> JS {
+        const inner = statements(l, items.j, body, ind + "    ");
+        return JS(lines: [ind + head + items.code + ") {"] + inner.lines + [ind + "}"], j: inner.j);
+    }
+
+    fn branched(l: device.Low, c: JE, then: Array<device.St>, otherwise: Array<device.St>, has_else: Bool, ind: Text) -> JS {
+        const a = statements(l, c.j, then, ind + "    ");
+        const b = if has_else { statements(l, a.j, otherwise, ind + "    ") } else { JS(lines: [], j: a.j) };
+        return JS(lines: [ind + "if (" + c.code + ") {"] + a.lines + (if has_else { [ind + "} else {"] + b.lines } else { [] }) + [ind + "}"], j: b.j);
+    }
+
+    fn scope(l: device.Low, key: Text) -> checker.Scope = match get(l.ck.scopes, key) {
+        some(s) => s,
+        none => checker.Scope(key: "", name: "", parent: "", decl: ast.Decl.frame(span: ast.Span(start: 0, end: 0), name: "", name_span: ast.Span(start: 0, end: 0), exported: false, kind: "", doc: none),
+                              members: [:], supported: false, annotations: [], process: ""),
+    };
+
+    /// The module, and whether the lowering failed somewhere (Python's writer is needed for this source after all).
+    export record Written { text: Text; defer: Bool; }
+
+    /// The JavaScript module of a lowered source, as js.py's JsGen.generate writes it. `file` is the source's path,
+    /// as the places of the declarations left on the host name it.
+    export fn generated(l: device.Low, title: Text, file: Text) -> Written {
+        const no_locals: Map<Text, types.Type> = [:];
+        var out = ["// " + title + ": generated by Veyra from the .vey source. Edit the source, not this file.",
+                   "// Quantities are numbers in SI units (m, kg, s, rad); Int is a BigInt, kept to 64 bits.", "", runtime];
+        var j = J(tmp: 0, locals: no_locals, defer: false);
+        for q in l.enums {
+            const vs = device.variants_of(l.ck, q);
+            out = out + ["export const " + jname(q) + " = Object.freeze({ " + join([vs[i].name + ": " + text(i) for i in 0..len(vs)], ", ") + " });"];
+        }
+        if len(l.enums) > 0 { out = out + [""]; }
+        for q in l.funcs {
+            const ps = params(l, q);
+            var locals = no_locals;
+            for p in ps { locals = put(locals, p.name, p.t); }
+            const doc = match device.sym(l.ck, q).decl { ast.Decl.function(doc) => match doc { some(d) => d, none => "" }, _ => "" };
+            const body = statements(l, J(j, locals: locals), match get(l.fn_bodies, q) { some(x) => x, none => [] }, "    ");
+            const result = to(l, body.j, match get(l.fn_results, q) { some(x) => x, none => device.Ir.nothing }, device.ret_of(l, q));
+            j = J(result.j, locals: no_locals);
+            out = out + (if doc == "" { [] } else { ["/** " + split(doc, "\n")[0] + " */"] })
+                + ["export function " + jname(q) + "(" + join([p.name for p in ps], ", ") + ") {"]
+                + body.lines + ["    return " + result.code + ";", "}", ""];
+        }
+        for q in l.consts {
+            const t = match get(l.const_types, q) { some(x) => x, none => types.Type.error };
+            const r = to(l, j, match get(l.const_values, q) { some(x) => x, none => device.Ir.nothing }, t);
+            j = r.j;
+            out = out + ["export const " + jname(q) + " = " + r.code + ";"];
+        }
+        out = out + [""];
+        for key in device.control_keys(l) {
+            const sc = scope(l, key);
+            const tick = device.scope_member(sc, "tick");
+            if any([f == tick for f in l.funcs]) {
+                const rate = match device.control_arg(sc, "rate") { some(x) => x, none => 0.0 };
+                const age = device.control_arg(sc, "max_input_age");
+                const cls = sc.name + "_controller";
+                out = out + ["/** Controller " + sc.name + ": declared rate " + device.g_text(rate) + " Hz (a request; the page sets the timing). */",
+                             "export class " + cls + " {",
+                             "    static RATE_HZ = " + device.float_text(rate) + ";",
+                             "    static PERIOD_S = " + device.float_text(1.0 / rate) + ";"]
+                    + (match age { some(a) => ["    static MAX_INPUT_AGE_S = " + device.float_text(a) + ";"], none => [] })
+                    + ["    state = " + jname(device.scope_member(sc, "initial")) + ";", "    step(input) {"]
+                    + (match age {
+                        some(_) => ["        const s = input.age > " + cls + ".MAX_INPUT_AGE_S ? " + jname(device.scope_member(sc, "on_stale")) + "(this.state) : " + jname(tick) + "(this.state, input);"],
+                        none => ["        const s = " + jname(tick) + "(this.state, input);"],
+                    })
+                    + ["        this.state = s.state;", "        return s;", "    }", "}", ""];
+            }
+        }
+        out = out + ["// not compiled (host only): " + q + ": " + device.reason_of(l, q) + " [" + device.place(l, file, device.span_of(l, q)) + "]" for q in l.skipped];
+        const kept = [i for i in 0..len(out) if out[i] != ""];
+        const last = if len(kept) > 0 { kept[len(kept) - 1] + 1 } else { 0 };
+        return Written(text: join([out[i] for i in 0..last], "\n") + "\n", defer: j.defer);
+    }
+
+    /// What was lowered, as `veyra compile --target js` reports it.
+    export fn summary(l: device.Low) -> Text =
+        text(len(l.funcs)) + " function(s), " + text(len(l.consts)) + " constant(s) compiled"
+        + (if len(l.skipped) > 0 { "; " + text(len(l.skipped)) + " host-only declaration(s) left out" } else { "" });
+}

@@ -22,6 +22,43 @@ from . import units
 M_TO_MM = 1000.0
 
 
+def volume_props(shape):
+    """Open CASCADE's volume properties of a shape (a CadQuery shape or a TopoDS_Shape). Open CASCADE's default Gauss rule, over a whole spline, can be tens of percent out (a lofted blade 19% low,
+    a thin spline outline 16%); its adaptive rule fixes the loft but can be far out the other way (the outline
+    93% high); splitting the shape at every knot first fixes both but can spoil a face (a filleted wheel 6%
+    light). Each fails on different shapes, so all three are measured and the middle volume's properties kept.
+    The CAD worker measures the same way (runtime/vy_occt.h, vy_occt_props)."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GeomAbs import GeomAbs_C3
+    from OCP.GProp import GProp_GProps
+    from OCP.ShapeUpgrade import ShapeUpgrade_ShapeDivideContinuity
+
+    s = getattr(shape, "wrapped", shape)
+    plain, adaptive, split = GProp_GProps(), GProp_GProps(), GProp_GProps()
+    BRepGProp.VolumeProperties_s(s, plain)
+    BRepGProp.VolumeProperties_s(s, adaptive, 1.0e-7, False, False)
+    divide = ShapeUpgrade_ShapeDivideContinuity(s)
+    divide.SetBoundaryCriterion(GeomAbs_C3)
+    divide.SetPCurveCriterion(GeomAbs_C3)
+    divide.SetSurfaceCriterion(GeomAbs_C3)
+    divide.Perform()
+    pieces = divide.Result()
+    BRepGProp.VolumeProperties_s(s if pieces.IsNull() else pieces, split)
+    return middle(plain, adaptive, split)
+
+
+def middle(a, b, c):
+    """Of three measurements, the one whose volume lies between the others'; the first (the plain rule, which both
+    compilers compute alike to the last digit) when it agrees with another to 1e-9, so rounding does not choose."""
+    va, vb, vc = a.Mass(), b.Mass(), c.Mass()
+    near = lambda x, y: abs(x - y) <= 1e-9 * max(abs(x), abs(y))  # noqa: E731
+    if near(va, vb) or near(va, vc) or min(vb, vc) <= va <= max(vb, vc):
+        return a
+    if near(vb, vc) or min(va, vc) <= vb <= max(va, vc):
+        return b
+    return c
+
+
 def available() -> bool:
     return importlib.util.find_spec("cadquery") is not None
 
@@ -41,6 +78,8 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # thin walls (blades, ribs, fins) joined to a base with a built root fillet on both sides of each wall
     "root_fillet": (("base", "part", True), ("walls", "part", True), ("radius", "length", True)),
     "cut": (("a", "part", True), ("b", "part", True)),
+    # only what both parts share (a blade row trimmed to its shroud); features are dropped
+    "intersect": (("a", "part", True), ("b", "part", True)),
     "fillet_edges": (("part", "part", True), ("radius", "length", True)),
     # down from the top face: through, or `depth` deep to the full diameter with a 118 degree drill point; with a
     # counterbore (its diameter and depth) or a 90 degree countersink (its diameter at the face) for a screw's head;
@@ -54,6 +93,14 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
               ("depth", "length", False), ("counterbore", "length", False), ("counterbore_depth", "length", False),
               ("countersink", "length", False), ("thread", "text_literal", False), ("face", "face_name", False)),
     "volume": (("part", "part", True),),
+    # the part cut by the plane y = Y, seen from the front: each cut face's rings as [x, z] points
+    "section": (("part", "part", True), ("y", "length", False), ("tolerance", "length", False)),
+    "bounds": (("part", "part", True),),
+    "drop": (("part", "part", True), ("from", "points2", True), ("to", "points2", True), ("radius", "length", True),
+             ("ball", "bool", False), ("tolerance", "length", False), ("step", "length", False), ("floor", "length", False),
+             ("spin", "angles", False)),
+    # the part's surface as triangles, each three [x, y, z] corners anticlockwise seen from outside
+    "triangles": (("part", "part", True), ("tolerance", "length", False)),
     # geometry made elsewhere: a STEP file (a path next to the source, or under the package's asset roots), and a
     # named bore found in it by pointing near its axis
     "import_step": (("path", "text_literal", True),),
@@ -143,7 +190,7 @@ class PartVal:
     _bbox: tuple[float, float, float] | None = field(default=None, repr=False)
 
     def volume_m3(self) -> float:
-        return self.shape.val().Volume() / M_TO_MM**3  # type: ignore[attr-defined]
+        return volume_props(self.shape.val()).Mass() / M_TO_MM**3
 
     def bbox_mm(self) -> tuple[float, float, float]:
         # Measured once, before any meshing: exporting an STL attaches a triangulation that
@@ -388,6 +435,13 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
             if op == "union":
                 feats.update(pb.features)
             return PartVal(shape, feats)
+        if op == "intersect":
+            shape = a["a"].shape.intersect(a["b"].shape)
+            solids = shape.val().Solids() if shape.vals() else []
+            if not solids or sum(s.Volume() for s in solids) <= 1e-9:
+                raise CadError("CAD_OPERATION_FAILED", "the two parts do not overlap, so they share nothing",
+                               help="cad.intersect keeps only the space inside both parts")
+            return PartVal(shape, {})
         if op == "fillet_edges":
             p = a["part"]
             r = _mm(a["radius"])
@@ -465,6 +519,21 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
             return _find_bore(a["part"], [_mm(v) for v in a["near"]], a["name"], a["near"], cq)
         if op == "volume":
             return a["part"].volume_m3()
+        if op == "bounds":
+            return part_bounds(a["part"])
+        if op == "drop":
+            return drop_lines(a["part"], [(_mm(x), _mm(y)) for x, y in a["from"]], [(_mm(x), _mm(y)) for x, y in a["to"]],
+                              _mm(a["radius"]), bool(a.get("ball", True)), _mm(a["tolerance"]) if "tolerance" in a else 0.005,
+                              _mm(a["step"]) if "step" in a else 0.5, _mm(a["floor"]) if "floor" in a else None,
+                              [float(x.n) for x in a["spin"]] if "spin" in a else None)
+        if op == "triangles":
+            tol = _mm(a["tolerance"]) if "tolerance" in a else 0.05
+            if tol <= 0:
+                raise CadError("CAD_INVALID", "cad.triangles' tolerance must be positive")
+            return [[[round(float(c), 6) for c in pt] for pt in tri] for tri in triangles(a["part"], tol)]
+        if op == "section":
+            return section_rings(a["part"], _mm(a["y"]) if "y" in a else 0.0,
+                                 _mm(a["tolerance"]) if "tolerance" in a else 0.001)
         if op == "mass":
             return a["part"].volume_m3()  # multiplied by density by the caller (keeps units/tolerance)
     except CadError:
@@ -472,6 +541,120 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
     except Exception as err:  # pragma: no cover - unexpected kernel failure
         raise CadError("CAD_OPERATION_FAILED", f"cad.{op} failed: {err}") from err
     raise AssertionError(op)
+
+
+def section_rings(p: "PartVal", at_y: float, tol: float) -> list:
+    """The part cut by the plane y = at_y (mm), seen from the front: the cut faces' rings of (x, z) points (outer
+    and inner alike, filled even-odd), each curve within `tol` mm of its chords, in blueprint.canonical_rings' order.
+    The points are rounded to 1e-9 mm, so the two compilers' sums of them agree."""
+    from . import blueprint
+
+    if tol <= 0:
+        raise CadError("CAD_INVALID", "a section's tolerance must be positive")
+    _, rings = blueprint.section_cut(p.shape.val(), at_y, tol)
+    if not rings:
+        raise CadError("CAD_INVALID", f"the plane y = {at_y:g} mm does not cut the part",
+                       help="cut it where it has material, e.g. through its middle")
+    return [[(round(x, 9), round(z, 9)) for x, z in ring] for ring in rings]
+
+
+def part_bounds(p: "PartVal") -> list:
+    """The part's exact box (mm): [[x, y, z] lowest, [x, y, z] highest], from its curves and surfaces themselves
+    rather than the loose box Open CASCADE keeps. Rounded to 1e-6 mm."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(p.shape.val().wrapped, box, False, False)
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return [[round(x0, 6), round(y0, 6), round(z0, 6)], [round(x1, 6), round(y1, 6), round(z1, 6)]]
+
+
+def triangles(p: "PartVal", deflection: float):
+    """The part's surface as triangles (n, 3, 3) in mm, no point of a face further than `deflection` mm from them.
+    A copy of the shape is meshed afresh with an absolute deflection: CadQuery's tessellate() takes its tolerance
+    as relative to each edge, and keeps whatever coarser mesh the shape already carries."""
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    shape = BRepBuilderAPI_Copy(p.shape.val().wrapped, True, False).Shape()
+    BRepMesh_IncrementalMesh(shape, deflection, False, 0.5, False)
+    out = []
+    ex = TopExp_Explorer(shape, TopAbs_FACE)
+    while ex.More():
+        face = TopoDS.Face_s(ex.Current())
+        loc = TopLoc_Location()
+        poly = BRep_Tool.Triangulation_s(face, loc)
+        if poly is not None:
+            trsf = loc.Transformation()
+            nodes = [poly.Node(i).Transformed(trsf) for i in range(1, poly.NbNodes() + 1)]
+            xyz = np.array([[n.X(), n.Y(), n.Z()] for n in nodes])
+            idx = np.array([[t.Value(1), t.Value(2), t.Value(3)] for t in poly.Triangles()], dtype=np.int64) - 1
+            if face.Orientation() == TopAbs_REVERSED:
+                idx = idx[:, [0, 2, 1]]
+            out.append(xyz[idx])
+        ex.Next()
+    return np.concatenate(out) if out else np.zeros((0, 3, 3))
+
+
+def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool, tol: float, step: float, floor, spins=None) -> list:
+    """Drop-cutter along lines (cad_drop): for each line from starts[i] to ends[i] (mm, seen from above), the tip of
+    a ball-nose (or flat) end mill of the radius where it first touches the part, as [x, y, z] points no further
+    than `tol` from the true heights between them. Where nothing is under the tool its tip is at `floor` (the
+    part's bottom by default). The part is triangulated to a quarter of `tol`. Rounded to 1e-6 mm.
+
+    spins[i] (radians, one per line): the part turned that far about the x axis first, as a rotary A axis along x
+    turns it (anticlockwise seen from +x), the tool still lowered straight down; the floor by default is then the
+    lowest corner of the turned triangles. The turned corners are rounded to 1e-9 mm, so both compilers turn them
+    alike."""
+    import numpy as np
+
+    from . import cad_drop
+
+    if len(starts) != len(ends):
+        raise CadError("CAD_INVALID", f"cad.drop needs as many ends as starts ({len(starts)} and {len(ends)})")
+    if spins is not None and len(spins) != len(starts):
+        raise CadError("CAD_INVALID", f"cad.drop needs a spin for each line ({len(starts)} lines and {len(spins)} spins)")
+    if radius <= 0 or tol <= 0 or step <= 0:
+        raise CadError("CAD_INVALID", "cad.drop's radius, tolerance and step must be positive")
+    tris = triangles(p, tol / 4.0)
+    indexes: dict = {}
+
+    def index_for(spin):
+        if spin not in indexes:
+            here = spun(tris, spin) if spin != 0.0 else tris
+            low = (part_bounds(p)[0][2] if spin == 0.0 else (round(float(here[:, :, 2].min()), 6) if len(here) else 0.0)) if floor is None else floor
+            indexes[spin] = (cad_drop.Index(here, radius, max(radius, 1.0)) if len(here) else None, low)
+        return indexes[spin]
+
+    out = []
+    for k, ((x0, y0), (x1, y1)) in enumerate(zip(starts, ends)):
+        index, low = index_for(float(spins[k]) if spins is not None else 0.0)
+        if index is None:
+            pts = [[x0, y0, low], [x1, y1, low]]
+        else:
+            pts = cad_drop.along(index, (x0, y0, x1, y1), radius, ball, step, tol, low)
+        out.append([[round(x, 6), round(y, 6), round(z, 6)] for x, y, z in pts])
+    return out
+
+
+def spun(tris, a: float):
+    """Triangles (n, 3, 3) turned a radians about the x axis (anticlockwise seen from +x), each coordinate rounded
+    to 1e-9 mm as floor(v * 1e9 + 0.5) / 1e9 (as compiler/src/cad.vey turns them)."""
+    import numpy as np
+
+    c, s = math.cos(a), math.sin(a)
+    y, z = tris[:, :, 1], tris[:, :, 2]
+    out = tris.copy()
+    out[:, :, 1] = np.floor((y * c - z * s) * 1e9 + 0.5) / 1e9
+    out[:, :, 2] = np.floor((y * s + z * c) * 1e9 + 0.5) / 1e9
+    return out
 
 
 def _find_bore(p: PartVal, near: list, name: str, near_q: list, cq) -> PartVal:
@@ -1020,6 +1203,10 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         return T.PartType(frozenset())
     if fn == "volume":
         return T.QType(_units.dim(L=3))
+    if fn == "bounds":
+        return T.ArrayType(T.ArrayType(T.QType(_units.dim(L=1))))
+    if fn in ("section", "drop", "triangles"):
+        return T.ArrayType(T.ArrayType(T.ArrayType(T.QType(_units.dim(L=1)))))
     if fn == "mass":
         return T.QType(_units.dim(M=1))
     if fn in ("box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"):
@@ -1075,6 +1262,8 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         return part_t
     if fn == "cut":
         return bound["a"][1]
+    if fn == "intersect":
+        return T.PartType(frozenset())
     if fn in ("union", "root_fillet"):
         ka, kb = ("a", "b") if fn == "union" else ("base", "walls")
         fa, fb = bound[ka][1].features, bound[kb][1].features  # type: ignore[attr-defined]
@@ -1135,6 +1324,13 @@ def call(ev, fn: str, e, env, owner):
         raise _fail(err.code, str(err), e.span, help=err.help) from None
     if fn == "volume":
         return Q(out, units.dim(L=3))  # type: ignore[arg-type]
+    if fn == "section":
+        return [[[Q(x / 1000.0, units.dim(L=1)), Q(z / 1000.0, units.dim(L=1))] for x, z in ring]
+                for ring in out]  # type: ignore[union-attr]
+    if fn == "bounds":
+        return [[Q(c / 1000.0, units.dim(L=1)) for c in corner] for corner in out]  # type: ignore[union-attr]
+    if fn in ("drop", "triangles"):
+        return [[[Q(c / 1000.0, units.dim(L=1)) for c in pt] for pt in line] for line in out]  # type: ignore[union-attr]
     if fn == "mass":
         return qmul(Q(out, units.dim(L=3)), args["density"])  # type: ignore[arg-type]
     return out  # type: ignore[return-value]

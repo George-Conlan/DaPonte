@@ -8,6 +8,7 @@
 /// The answer is "tess NODES TRIANGLES", then each node "X Y Z" (mm) and each triangle "A B C" (node indices from
 /// 0), every number written exactly; or "fail CODE message".
 ///
+///     meshwork exact BREP_FILE TOLERANCE ANGULAR       the same, the tolerance absolute (mm) (cad.drop's triangles)
 ///     meshwork stl BREP_FILE OUT TOLERANCE ANGULAR     the part as binary STL, as CadQuery exports it: "stl TRIANGLES"
 ///     meshwork step BREP_FILE OUT                      the part as STEP, as CadQuery exports it: "step"
 ///     meshwork laser BREP_FILE KERF                    a flat part's kerf-compensated cut paths: "laser PATHS", then
@@ -20,7 +21,8 @@
 ///                                                      then each answer's numbers
 ///     meshwork view BREP_FILE THREADS OUT [TOL ANG]  the part meshed for `veyra view` (see vy_occt_view; 0.02 mm and
 ///                                                      0.1 rad unless given): "view TRIANGLES" and its exact box
-///     meshwork section BREP_FILE Y OUT                 the part cut at y, the half behind written to OUT: "section N",
+///     meshwork section BREP_FILE Y OUT [TOL]           the part cut at y (curves within TOL mm, 0.01 unless given), the
+///                                                      half behind written to OUT: "section N",
 ///                                                      then each cut ring's point count and x z points
 module meshwork {
     import std.io as io;
@@ -30,6 +32,7 @@ module meshwork {
         export record Tess { triangles: Int; xyz: Array<Scalar>; tris: Array<Int>; }
 
         export fn vy_occt_tessellate(path: Text, tolerance: Scalar, angular: Scalar) -> Tess;
+        export fn vy_occt_tessellate_exact(path: Text, tolerance: Scalar, angular: Scalar) -> Tess;
         export fn vy_occt_write_stl(path: Text, out: Text, tolerance: Scalar, angular: Scalar) -> Int;
         export fn vy_occt_write_step(path: Text, out: Text) -> Int;
 
@@ -39,6 +42,7 @@ module meshwork {
         export fn vy_occt_faces(path: Text) -> Cuts;
         export fn vy_occt_probe(path: Text, questions: Text) -> Cuts;
         export fn vy_occt_section(path: Text, at_y: Scalar, out: Text) -> Cuts;
+        export fn vy_occt_section_at(path: Text, at_y: Scalar, out: Text, tol: Scalar) -> Cuts;
         export fn vy_occt_hlr(path: Text, dx: Scalar, dy: Scalar, dz: Scalar, xx: Scalar, xy: Scalar, xz: Scalar, hidden: Int) -> Cuts;
         export fn vy_occt_view(path: Text, threads: Text, out: Text, tolerance: Scalar, angular: Scalar) -> Cuts;
     }
@@ -110,16 +114,20 @@ module meshwork {
     fn asked(args: Array<Text>) -> Int =
         if args[0] == "faces" { grouped("faces", occt.vy_occt_faces(arg(args, 1)), "the part's BREP file could not be read") }
         else if args[0] == "probe" { grouped("probe", occt.vy_occt_probe(arg(args, 1), arg(args, 2)), "the part's BREP file or the questions could not be read") }
+        else if len(args) > 4 { grouped("section", occt.vy_occt_section_at(arg(args, 1), num_at(args, 2), arg(args, 3), num_at(args, 4)), "the part could not be cut") }
         else { grouped("section", occt.vy_occt_section(arg(args, 1), num_at(args, 2), arg(args, 3)), "the part could not be cut") };
 
     export fn main(args: Array<Text>) -> Int =
         if len(args) > 0 && (args[0] == "stl" || args[0] == "step") { written(args) } else if len(args) > 0 && args[0] == "laser" { traced(args) }
         else if len(args) > 0 && args[0] == "hlr" { viewed(args) }
         else if len(args) > 0 && args[0] == "view" { for_viewing(args) }
-        else if len(args) > 0 && (args[0] == "faces" || args[0] == "probe" || args[0] == "section") { asked(args) } else { tessellated(args) };
+        else if len(args) > 0 && (args[0] == "faces" || args[0] == "probe" || args[0] == "section") { asked(args) }
+        else if len(args) > 0 && args[0] == "exact" { printed(occt.vy_occt_tessellate_exact(arg(args, 1), num_at(args, 2), num_at(args, 3))) }
+        else { tessellated(args) };
 
-    fn tessellated(args: Array<Text>) -> Int {
-        const t = occt.vy_occt_tessellate(if len(args) > 0 { args[0] } else { "" }, num_at(args, 1), num_at(args, 2));
+    fn tessellated(args: Array<Text>) -> Int = printed(occt.vy_occt_tessellate(if len(args) > 0 { args[0] } else { "" }, num_at(args, 1), num_at(args, 2)));
+
+    fn printed(t: occt.Tess) -> Int {
         const nodes = floor(len(t.xyz) / 3);
         const lines = if t.triangles < 0 { ["fail CAD_OPERATION_FAILED the part's BREP file could not be read"] }
             else { ["tess " + text(nodes) + " " + text(t.triangles)]

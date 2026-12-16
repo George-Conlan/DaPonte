@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const a = cad.airfoil(naca: "24120", chord: 40 mm);
+} }

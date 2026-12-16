@@ -1,0 +1,4 @@
+module t { export @cad module c {
+    import std.cad as cad;
+    export const i = cad.intersect(cad.box([10 mm, 10 mm, 10 mm]), cad.translate(cad.box([10 mm, 10 mm, 10 mm]), x: 30 mm));
+} }

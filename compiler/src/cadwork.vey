@@ -65,6 +65,7 @@ module cadwork {
         export record Bores { count: Int; nums: Array<Scalar>; }
 
         export fn vy_occt_bores(x: Scalar, y: Scalar, z: Scalar) -> Bores;
+        export fn vy_occt_props() -> Bores;
         export fn vy_occt_root_fillet(r: Scalar, solids: Array<Scalar>, nbase: Int) -> Hollowed;
     }
 
@@ -1127,8 +1128,54 @@ module cadwork {
 
     fn fresh() -> Int = occ.gmshClear() + occ.gmshModelAdd(model_name);
 
+    /// The model's stray entities removed (dimension 2, then 1, then 0): a surface, curve or point that bounds nothing
+    /// higher, such as a spline's through-points, which Gmsh keeps after the faces they drew are gone. Left in, they
+    /// were written into the part's file beside the solid (a lofted blade's STEP carried 240 loose points) and meshed.
+    fn strays_removed() -> Int {
+        var ierr = 0;
+        const solids = len(occ.gmshModelGetEntities(3).dim_tags) > 0;  // a part with no solid keeps everything
+        const dims: Array<Int> = if solids { [2, 1, 0] } else { [] };
+        for d in dims {
+            const all = occ.gmshModelGetEntities(d);
+            for k in 0..floor(len(all.dim_tags) / 2) {
+                const tag = all.dim_tags[2 * k + 1];
+                if len(occ.gmshModelGetAdjacencies(d, tag).upward) == 0 { ierr = ierr + occ.gmshModelOccRemove([d, tag], 1); }
+            }
+            ierr = ierr + all.ierr + occ.gmshModelOccSynchronize();
+        }
+        return ierr;
+    }
+
     fn kernel_failure(b: Built) -> Text =
         if failed(b) { "fail " + b.fail } else if b.ierr != 0 || len(b.tags) == 0 { "fail CAD_OPERATION_FAILED OpenCascade (through Gmsh) could not make the shape" } else { "" };
+
+    /// A solid's volume, its centre and its matrix of inertia about the centre (mm^3, mm, mm^5).
+    record Props { v: Scalar; c: Array<Scalar>; m: Array<Scalar>; ierr: Int; }
+
+    /// The solids' volume properties as std_cad.volume_props measures them, by adaptive integration (see
+    /// vy_occt_props): each tag is matched by Gmsh's own volume and centre, which are Open CASCADE's plain ones;
+    /// Gmsh's own are kept for a tag no solid matches and when the plain rule is the one kept.
+    fn props_of(tags: Array<Int>) -> Array<Props> {
+        const got = if len(tags) > 0 { occt.vy_occt_props() } else { occt.Bores(count: 0, nums: []) };
+        return [props_one(tag, got) for tag in tags];
+    }
+
+    fn props_one(tag: Int, got: occt.Bores) -> Props {
+        const m = occ.gmshModelOccGetMass(3, tag);
+        const c = occ.gmshModelOccGetCenterOfMass(3, tag);
+        const i = occ.gmshModelOccGetMatrixOfInertia(3, tag);
+        const scale = max(1.0, abs(m.value));
+        const near = max(1.0, abs(c.x) + abs(c.y) + abs(c.z)) * 1.0e-6;
+        const hits = [k for k in 0..max(got.count, 0) if len(got.nums) >= 17 * (k + 1) && abs(got.nums[17 * k] - m.value) <= 1.0e-6 * scale
+                      && dist([got.nums[17 * k + 1], got.nums[17 * k + 2], got.nums[17 * k + 3]], [c.x, c.y, c.z]) <= near];
+        const b = if len(hits) > 0 { 17 * hits[0] } else { -1 };
+        // the plain rule kept (the three measurements agree): Gmsh's own numbers, which are Python's to the last digit
+        // (the worker's are of a copy read back from a file, a rounding step apart)
+        const plain = b >= 0 && abs(got.nums[b + 4] - got.nums[b]) <= 1.0e-9 * scale;
+        return if b < 0 || plain { Props(v: m.value, c: [c.x, c.y, c.z], m: i.values, ierr: m.ierr + c.ierr + i.ierr) }
+            else { Props(v: got.nums[b + 4], c: [got.nums[b + 5], got.nums[b + 6], got.nums[b + 7]], m: [got.nums[b + 8 + k] for k in 0..9],
+                         ierr: m.ierr + c.ierr + i.ierr) };
+    }
 
     fn measure(t: Array<Text>) -> Text {
         const cleared = fresh();
@@ -1136,10 +1183,9 @@ module cadwork {
         const synced = occ.gmshModelOccSynchronize();
         var v = 0.0;
         var ierr = cleared + synced;
-        for tag in b.tags {
-            const m = occ.gmshModelOccGetMass(3, tag);
-            v = v + m.value;
-            ierr = ierr + m.ierr;
+        for p in props_of(b.tags) {
+            v = v + p.v;
+            ierr = ierr + p.ierr;
         }
         const bb = tight_bounds(b.tags);
         const why = kernel_failure(Built(b, ierr: b.ierr + ierr + bb.ierr));
@@ -1152,7 +1198,7 @@ module cadwork {
         const b = build(t, 1);
         const synced = occ.gmshModelOccSynchronize();
         var v = 0.0;
-        for tag in b.tags { v = v + occ.gmshModelOccGetMass(3, tag).value; }
+        for p in props_of(b.tags) { v = v + p.v; }
         return if failed(b) { "fail " + b.fail } else if len(b.tags) == 0 { "volume 0" }
             else if b.ierr + cleared + synced != 0 { "fail CAD_OPERATION_FAILED OpenCascade (through Gmsh) could not make the shape" }
             else { "volume " + text(v, exact: true) };
@@ -1231,14 +1277,11 @@ module cadwork {
         var vols: Array<Scalar> = [];
         var cs: Array<Array<Scalar>> = [];
         var ms: Array<Array<Scalar>> = [];
-        for tag in b.tags {
-            const m = occ.gmshModelOccGetMass(3, tag);
-            const c = occ.gmshModelOccGetCenterOfMass(3, tag);
-            const i = occ.gmshModelOccGetMatrixOfInertia(3, tag);
-            vols = vols + [m.value];
-            cs = cs + [[c.x, c.y, c.z]];
-            ms = ms + [i.values];
-            ierr = ierr + m.ierr + c.ierr + i.ierr;
+        for p in props_of(b.tags) {
+            vols = vols + [p.v];
+            cs = cs + [p.c];
+            ms = ms + [p.m];
+            ierr = ierr + p.ierr;
         }
         var v = 0.0;
         for x in vols { v = v + x; }
@@ -1603,7 +1646,8 @@ module cadwork {
         const cleared = fresh();
         const b = build(t, at);
         const synced = occ.gmshModelOccSynchronize();
-        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const bare = if failed(b) { 0 } else { strays_removed() };
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced + bare));
         const wrote = if why == "" { occ.gmshWrite(path) } else { 0 };
         const first = if why == "" && wrote == 0 { meshed(path, size, 0.0) } else { 1 };
         const second = if why == "" && wrote == 0 && first != 0 { meshed(path, size, 12.0) } else { 0 };
@@ -1619,7 +1663,8 @@ module cadwork {
         const cleared = fresh();
         const b = build(t, 2);
         const synced = occ.gmshModelOccSynchronize();
-        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const bare = if failed(b) { 0 } else { strays_removed() };
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced + bare));
         const wrote = if why == "" { occ.gmshWrite(path) } else { 0 };
         return if why != "" { why } else if wrote != 0 { "fail CAD_OPERATION_FAILED could not write the part to " + path } else { "brep " + path };
     }

@@ -7,7 +7,7 @@ from pathlib import Path
 src, out = Path(sys.argv[1]), Path(sys.argv[2])
 lines = src.read_text(encoding="utf-8").splitlines()
 
-UNI = {"±": r"$\pm$", "·": r"$\cdot$", "…": r"\ldots{}"}
+UNI = {"±": r"$\pm$", "≈": r"$\approx$", "·": r"$\cdot$", "…": r"\ldots{}"}
 
 
 def esc(t: str) -> str:

@@ -218,6 +218,8 @@ CODES: dict[str, str] = {
     "DRAWING_INVALID": "A drawing or GD&T control is not well formed (a datum letter that is not one capital or is I, O or Q, a letter used twice, a control on a feature of another part, a non-positive tolerance).",
     "FLEET_INVALID": "A fleet plan cannot be made as written (a job to a place that is not declared, no dock, a unit that cannot reach a dock above its reserve, a job bigger than a battery).",
     "FRC_INVALID": "An FRC mechanism is not physical (a non-positive ratio, mass or radius, an efficiency above 1, an arm inertia below m r^2, a battery at or below brownout, a Constants class name Java cannot use).",
+    "COMBUSTOR_INVALID": "A combustor cannot be laid out as asked (a pressure loss, equivalence ratio, cooling share or pattern factor out of range, an outlet too hot for its primary and secondary zones, or no air left to dilute the gas).",
+    "HEAT_INVALID": "A heat exchanger, gas stream or gas turbine is not physical or out of reach (a wall too thin to print, an effectiveness its flow arrangement cannot give, a temperature outside the gas data, a fuel-air ratio richer than stoichiometric).",
     "HUMANOID_INVALID": "A humanoid computation is not well formed (a height outside 0.3 to 3 m, a joint vector of the wrong length, a stance branch the robot does not have, a centre of mass not above the soles).",
     "MEDICAL_INVALID": "A medical mechanism's values are not physical (a positive height and mass, a tip away from its port, an assist share up to 1).",
     "NAVAL_INVALID": "A housing, tether or hull has dimensions that are not physical (positive sizes, a wall thinner than the tube).",

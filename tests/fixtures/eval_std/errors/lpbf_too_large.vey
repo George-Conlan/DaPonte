@@ -1,0 +1,12 @@
+// std.lpbf: a bar stood upright is taller than the machine builds (PRINT_TOO_LARGE).
+module t {
+    export @cad module parts {
+        import std.cad as cad;
+        export const bar = cad.box(size: [20 mm, 20 mm, 120 mm]);
+    }
+    export @fabricate(process: print3d) module make {
+        import std.lpbf as lpbf;
+        const small = lpbf.machine(name: "small machine", plate: [130 mm, 130 mm], height: 100 mm);
+        export const p = lpbf.plan(part: parts.bar, machine: small, alloy: "316l", turn: some([0 deg, 0 deg]));
+    }
+}

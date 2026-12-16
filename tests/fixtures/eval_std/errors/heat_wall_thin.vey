@@ -1,0 +1,5 @@
+// std.heat: a printed core's walls thinner than 0.15 mm do not print gas tight (HEAT_INVALID).
+module t {
+    import std.heat as heat;
+    export const core = heat.checkerboard(length: 100 mm, width: 60 mm, height: 60 mm, channel: 1.5 mm, wall: 0.1 mm);
+}

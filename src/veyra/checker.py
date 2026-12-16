@@ -913,6 +913,9 @@ class Checker:
                 self.diags.error("TYPE_INVALID", f"type parameter '{name}' takes no type arguments", te.span)
                 return T.ERROR
             return tp
+        if name.startswith("[") and len(te.args) == 1 and isinstance(te.args[0], QuantityLit):  # [W/m^2/K]
+            u = te.args[0].unit
+            return T.QType(u.dim, u.kind)
         if name in units.QUANTITY_TYPES and not te.args:
             d, k = units.QUANTITY_TYPES[name]
             return T.QType(d, k)

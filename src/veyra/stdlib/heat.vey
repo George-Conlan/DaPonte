@@ -1,0 +1,750 @@
+/// std.heat: heat exchangers and recuperated gas turbines, written in Veyra (roadmap item 185).
+///
+///     import std.heat as heat;
+///     const core = heat.checkerboard(length: 150 mm, width: 90 mm, height: 90 mm, channel: 1.5 mm, wall: 0.3 mm,
+///                                    material: "inconel-625");
+///     const cold = heat.stream(gas: heat.air(), flow: 0.3 [kg/s], temperature: 440 K, pressure: 3.8 bar);
+///     const hot = heat.stream(gas: heat.products(fuel_air: 0.013), flow: 0.304 [kg/s], temperature: 900 K,
+///                             pressure: 1.06 bar);
+///     export const r = heat.recuperator(core: core, cold: cold, hot: hot);       // rated: effectiveness, drops
+///     export const engine = heat.microturbine(flow: 0.3 [kg/s], pressure_ratio: 3.8, turbine_inlet: 1150 K,
+///                                             recuperator: some(core));
+///
+/// Gases. Air (N2, O2, Ar, CO2 by mole 0.7809, 0.2095, 0.0093, 0.0004) and the products of burning a fuel CHn in
+/// it completely: cp, enthalpy and entropy from the NASA polynomials of GRI-Mech 3.0 (as std.jet's real-gas
+/// cycle), frozen composition (no dissociation: good below about 1700 K; `burnt` and `flame` work out the
+/// equilibrium with dissociation). Viscosity and conductivity are air's
+/// (Incropera, Table A.4, 250-1500 K, interpolated); lean products are within a few per cent of air's.
+///
+/// Effectiveness. The epsilon-NTU relations for counterflow, parallel flow, crossflow (both unmixed; one mixed)
+/// and a shell with an even number of tube passes (Incropera, Table 11.3), and their inverses.
+///
+/// Channels. Fully developed laminar flow in square, round, triangular and parallel-plate passages (Shah and
+/// London: Nusselt number at uniform heat flux, friction factor times Reynolds number), the thermal entrance
+/// added by Hausen's correlation; turbulent flow by Gnielinski with Petukhov's friction factor (Re above 4000),
+/// and between 2300 and 4000 a linear blend of the two.
+///
+/// Recuperator. A checkerboard core, the kind 3D printing makes: square channels side by side in a grid, hot and
+/// cold alternating, so every wall between two channels has hot gas on one side and cold on the other, in
+/// counterflow. Rating works out each side's Reynolds number, film coefficient and friction from its properties
+/// at its mean temperature, then the overall conductance (both films and the wall), NTU and the effectiveness,
+/// cut by the heat that runs along the core's solid (Kroeger's balanced-flow result, applied as a reduction,
+/// which overstates it for unbalanced flows); the outlet temperatures come from the enthalpy balance, and it is
+/// repeated until the mean temperatures settle. Pressure drop is the core's friction and the flow's acceleration
+/// as it heats or cools: the headers and manifolds that feed the core add their own and are not included. The
+/// wall between a high-pressure cold channel and a low-pressure hot one bends as a long plate clamped at its
+/// edges: stress dp (a / t)^2 / 2.
+///
+/// Microturbine. A recuperated single-shaft gas turbine: compressor, the recuperator's cold side, burner,
+/// turbine, the recuperator's hot side, exhaust. Each state is worked out with the real-gas properties, the
+/// burner's fuel from its energy balance (sensible enthalpies, the fuel's lower heating value), and the
+/// recuperator rated at the cycle's own temperatures and pressures, until both agree.
+module heat {
+    // ------------------------------------------------------------------------------------------ gases
+
+    const r_universal = 8314.46261815324;  // J/(kmol K)
+
+    // O2, H2O, CO2, N2, Ar: molecular weight, then NASA polynomial coefficients a0..a6 below and above 1000 K
+    // (GRI-Mech 3.0)
+    const weights = [31.998, 18.015, 44.009, 28.014, 39.948];
+    const low = [[3.78245636, -0.00299673416, 9.84730201e-06, -9.68129509e-09, 3.24372837e-12, -1063.94356, 3.65767573],
+                 [4.19864056, -0.0020364341, 6.52040211e-06, -5.48797062e-09, 1.77197817e-12, -30293.7267, -0.849032208],
+                 [2.35677352, 0.00898459677, -7.12356269e-06, 2.45919022e-09, -1.43699548e-13, -48371.9697, 9.90105222],
+                 [3.298677, 0.0014082404, -3.963222e-06, 5.641515e-09, -2.444854e-12, -1020.8999, 3.950372],
+                 [2.5, 0.0, 0.0, 0.0, 0.0, -745.375, 4.366]];
+    const high = [[3.28253784, 0.00148308754, -7.57966669e-07, 2.09470555e-10, -2.16717794e-14, -1088.45772, 5.45323129],
+                  [3.03399249, 0.00217691804, -1.64072518e-07, -9.7041987e-11, 1.68200992e-14, -30004.2971, 4.9667701],
+                  [3.85746029, 0.00441437026, -2.21481404e-06, 5.23490188e-10, -4.72084164e-14, -48759.166, 2.27163806],
+                  [2.92664, 0.0014879768, -5.68476e-07, 1.0097038e-10, -6.753351e-15, -922.7977, 5.980528],
+                  [2.5, 0.0, 0.0, 0.0, 0.0, -745.375, 4.366]];
+    const air_moles = [0.2095, 0.0, 0.0004, 0.7809, 0.0093];
+    const carbon = 12.011;
+    const hydrogen = 1.008;
+
+    /// A gas of frozen composition: mass fractions of O2, H2O, CO2, N2 and Ar.
+    export record Gas { name: Text; fractions: Array<Scalar>; }
+
+    fn air_fractions() -> Array<Scalar> {
+        const total = sum([air_moles[i] * weights[i] for i in 0..5]);
+        return [air_moles[i] * weights[i] / total for i in 0..5];
+    }
+
+    /// Dry air.
+    export fn air() -> Gas = Gas(name: "air", fractions: air_fractions());
+
+    /// Hydrogen atoms per carbon atom of a fuel, and its lower heating value in J/kg.
+    fn fuel_data(fuel: Text) -> Array<Scalar> {
+        require(fuel == "kerosene" || fuel == "natural gas" || fuel == "propane",
+                "the fuel is \"kerosene\", \"natural gas\" or \"propane\", not \"" + fuel + "\"", code: "HEAT_INVALID");
+        return if fuel == "kerosene" { [1.917, 43.1e6] } else { if fuel == "natural gas" { [4.0, 50.0e6] } else { [2.667, 46.35e6] } };
+    }
+
+    /// The products of burning `fuel_air` kg of fuel in each kg of air, completely (lean: oxygen left over).
+    export fn products(fuel_air: Scalar, fuel: Text = "kerosene") -> Gas {
+        const n_h = fuel_data(fuel)[0];
+        const unit = carbon + n_h * hydrogen;  // kg per kmol of CHn
+        const n = fuel_air / unit;             // kmol of fuel per kg of air
+        const y = air_fractions();
+        const o2 = y[0] - n * (1 + n_h / 4) * weights[0];
+        require(fuel_air >= 0, "the fuel-air ratio is not negative", code: "HEAT_INVALID");
+        require(o2 >= 0, "a fuel-air ratio of " + text(fuel_air, significant: 4) + " is richer than stoichiometric: "
+                + "the air cannot burn it all", code: "HEAT_INVALID");
+        const total = 1 + fuel_air;
+        return Gas(name: "products of " + fuel + " at a fuel-air ratio of " + text(fuel_air, significant: 4),
+                   fractions: [o2 / total, n * n_h / 2 * weights[1] / total, (y[2] + n * weights[2]) / total,
+                               y[3] / total, y[4] / total]);
+    }
+
+    fn coeffs(k: Int, t: Scalar) -> Array<Scalar> = if t < 1000 { low[k] } else { high[k] };
+
+    /// Per species at temperature t (K): cp / R, h / (R T) and s0 / R.
+    fn cp_r(a: Array<Scalar>, t: Scalar) -> Scalar = a[0] + t * (a[1] + t * (a[2] + t * (a[3] + t * a[4])));
+    fn h_rt(a: Array<Scalar>, t: Scalar) -> Scalar =
+        a[0] + t * (a[1] / 2 + t * (a[2] / 3 + t * (a[3] / 4 + t * a[4] / 5))) + a[5] / t;
+    fn s_r(a: Array<Scalar>, t: Scalar) -> Scalar =
+        a[0] * ln(t) + t * (a[1] + t * (a[2] / 2 + t * (a[3] / 3 + t * a[4] / 4))) + a[6];
+
+    /// Specific gas constant, J/(kg K).
+    fn gas_r(g: Gas) -> Scalar = sum([g.fractions[i] * r_universal / weights[i] for i in 0..5]);
+    /// cp in J/(kg K), h in J/kg (formation included), s0 in J/(kg K) at 1 bar: of the mixture at t (K).
+    fn cp_of(g: Gas, t: Scalar) -> Scalar = sum([g.fractions[i] * r_universal / weights[i] * cp_r(coeffs(i, t), t) for i in 0..5]);
+    fn h_of(g: Gas, t: Scalar) -> Scalar = sum([g.fractions[i] * r_universal / weights[i] * h_rt(coeffs(i, t), t) * t for i in 0..5]);
+    fn s0_of(g: Gas, t: Scalar) -> Scalar = sum([g.fractions[i] * r_universal / weights[i] * s_r(coeffs(i, t), t) for i in 0..5]);
+
+    /// The temperature (K) at which the gas's enthalpy is h (J/kg): Newton's method from 800 K.
+    fn t_of_h(g: Gas, h: Scalar) -> Scalar {
+        var t = 800.0;
+        for i in 0..30 {
+            t = t - (h_of(g, t) - h) / cp_of(g, t);
+        }
+        return t;
+    }
+
+    /// The temperature (K) reached going from t1 (K) and p1 to p2 at constant entropy.
+    fn t_isentropic(g: Gas, t1: Scalar, p1: Scalar, p2: Scalar) -> Scalar {
+        const target = s0_of(g, t1) + gas_r(g) * ln(p2 / p1);
+        var t = t1 * (p2 / p1) ^ 0.28;
+        for i in 0..30 {
+            t = t - (s0_of(g, t) - target) * t / cp_of(g, t);
+        }
+        return t;
+    }
+
+    // Air's viscosity (1e-7 N s/m^2) and conductivity (1e-3 W/(m K)) from 250 to 1500 K (Incropera, Table A.4).
+    const table_t = [250.0, 300.0, 350.0, 400.0, 450.0, 500.0, 550.0, 600.0, 650.0, 700.0, 750.0, 800.0, 850.0,
+                     900.0, 950.0, 1000.0, 1100.0, 1200.0, 1300.0, 1400.0, 1500.0];
+    const table_mu = [159.6, 184.6, 208.2, 230.1, 250.7, 270.1, 288.4, 305.8, 322.5, 338.8, 354.6, 369.8, 384.3,
+                      398.1, 411.3, 424.4, 449.0, 473.0, 496.0, 530.0, 557.0];
+    const table_k = [22.3, 26.3, 30.0, 33.8, 37.3, 40.7, 43.9, 46.9, 49.7, 52.4, 54.9, 57.3, 59.6, 62.0, 64.3,
+                     66.7, 71.5, 76.3, 82.0, 91.0, 100.0];
+
+    fn interpolated(ys: Array<Scalar>, t: Scalar) -> Scalar {
+        var y = if t <= table_t[0] { ys[0] } else { ys[len(ys) - 1] };
+        for i in 0..len(table_t) - 1 {
+            if t > table_t[i] && t <= table_t[i + 1] {
+                y = ys[i] + (ys[i + 1] - ys[i]) * (t - table_t[i]) / (table_t[i + 1] - table_t[i]);
+            }
+        }
+        return y;
+    }
+
+    fn in_table(t: Scalar, what: Text) -> Bool {
+        require(t >= 200 && t <= 1600, what + " is " + text(t, digits: 0) + " K: the gas properties cover 250 to "
+                + "1500 K (to 200 and 1600 K at a stretch)", code: "HEAT_INVALID");
+        return true;
+    }
+
+    fn viscosity_of(t: Scalar) -> Scalar = interpolated(table_mu, t) * 1e-7;
+    fn conductivity_of(t: Scalar) -> Scalar = interpolated(table_k, t) * 1e-3;
+
+    /// A gas's properties at a temperature and pressure.
+    export record Properties {
+        temperature: Temperature; cp: [J/kg/K]; density: Density; viscosity: [Pa*s]; conductivity: [W/m/K];
+        prandtl: Scalar;
+    }
+
+    /// The gas's properties at a temperature and pressure (ideal gas; transport properties are air's).
+    export fn properties(gas: Gas, temperature: Temperature, pressure: Pressure) -> Properties {
+        const t = temperature / 1 K;
+        const ok = in_table(t, "the temperature");
+        const cp = cp_of(gas, t);
+        const mu = viscosity_of(t);
+        const k = conductivity_of(t);
+        return Properties(temperature: temperature, cp: cp * 1 [J/kg/K], density: (pressure / 1 Pa) / (gas_r(gas) * t) * 1 [kg/m^3],
+                          viscosity: mu * 1 [Pa*s], conductivity: k * 1 [W/m/K], prandtl: mu * cp / k);
+    }
+
+    // ------------------------------------------------------------------------------------------ effectiveness
+
+    const flows = ["counter", "parallel", "cross", "cross, cmax mixed", "cross, cmin mixed", "shell"];
+
+    fn flow_known(flow: Text) -> Bool {
+        require(any([f == flow for f in flows]), "the flow arrangement is one of \"counter\", \"parallel\", \"cross\" (both "
+                + "unmixed), \"cross, cmax mixed\", \"cross, cmin mixed\" or \"shell\" (one shell pass, an even number "
+                + "of tube passes), not \"" + flow + "\"", code: "HEAT_INVALID");
+        return true;
+    }
+
+    fn eps(n: Scalar, c: Scalar, flow: Text) -> Scalar =
+        if c < 1e-9 { 1 - exp(-n) }
+        else { if flow == "counter" { if abs(1 - c) < 1e-9 { n / (1 + n) } else { (1 - exp(-n * (1 - c))) / (1 - c * exp(-n * (1 - c))) } }
+        else { if flow == "parallel" { (1 - exp(-n * (1 + c))) / (1 + c) }
+        else { if flow == "cross" { 1 - exp((1 / c) * n ^ 0.22 * (exp(-c * n ^ 0.78) - 1)) }
+        else { if flow == "cross, cmax mixed" { (1 / c) * (1 - exp(-c * (1 - exp(-n)))) }
+        else { if flow == "cross, cmin mixed" { 1 - exp(-(1 / c) * (1 - exp(-c * n))) }
+        else { 2 / (1 + c + sqrt(1 + c * c) * (1 + exp(-n * sqrt(1 + c * c))) / (1 - exp(-n * sqrt(1 + c * c)))) } } } } } };
+
+    /// The most any length can give: NTU without limit.
+    fn eps_max(c: Scalar, flow: Text) -> Scalar =
+        if c < 1e-9 || flow == "counter" || flow == "cross" { 1.0 }
+        else { if flow == "parallel" { 1 / (1 + c) }
+        else { if flow == "cross, cmax mixed" { (1 / c) * (1 - exp(-c)) }
+        else { if flow == "cross, cmin mixed" { 1 - exp(-1 / c) }
+        else { 2 / (1 + c + sqrt(1 + c * c)) } } } };
+
+    /// A heat exchanger's effectiveness (heat moved over the most the flows allow) from its NTU (UA / Cmin) and
+    /// capacity ratio (Cmin / Cmax).
+    export fn effectiveness(ntu: Scalar, ratio: Scalar, flow: Text = "counter") -> Scalar {
+        const ok = flow_known(flow);
+        require(ntu >= 0, "NTU is not negative", code: "HEAT_INVALID");
+        require(ratio >= 0 && ratio <= 1, "the capacity ratio Cmin / Cmax is from 0 to 1, not " + text(ratio, significant: 4),
+                code: "HEAT_INVALID");
+        return eps(ntu, ratio, flow);
+    }
+
+    /// The NTU that gives an effectiveness (bisection on the relation above).
+    export fn ntu(effectiveness: Scalar, ratio: Scalar, flow: Text = "counter") -> Scalar {
+        const ok = flow_known(flow);
+        require(ratio >= 0 && ratio <= 1, "the capacity ratio Cmin / Cmax is from 0 to 1, not " + text(ratio, significant: 4),
+                code: "HEAT_INVALID");
+        const most = eps_max(ratio, flow);
+        require(effectiveness > 0 && effectiveness < most, "an effectiveness of " + text(effectiveness, significant: 4)
+                + " is out of reach: " + flow + " flow at a capacity ratio of " + text(ratio, significant: 4)
+                + " gives less than " + text(most, significant: 4) + " however large it is", code: "HEAT_INVALID");
+        var lo = 0.0;
+        var hi = 1.0;
+        for i in 0..60 {
+            if eps(hi, ratio, flow) < effectiveness { hi = hi * 2; }
+        }
+        for i in 0..100 {
+            const mid = (lo + hi) / 2;
+            if eps(mid, ratio, flow) < effectiveness { lo = mid; } else { hi = mid; }
+        }
+        return (lo + hi) / 2;
+    }
+
+    // ------------------------------------------------------------------------------------------ channels
+
+    const shapes = ["square", "circle", "triangle", "plates"];
+
+    /// Fully developed laminar flow: Nusselt number at uniform heat flux (H1) and the Darcy friction factor times
+    /// Reynolds number (Shah and London).
+    fn laminar_nu(shape: Text) -> Scalar =
+        if shape == "square" { 3.608 } else { if shape == "circle" { 4.364 } else { if shape == "triangle" { 3.111 } else { 8.235 } } };
+    fn laminar_fre(shape: Text) -> Scalar =
+        if shape == "square" { 56.91 } else { if shape == "circle" { 64.0 } else { if shape == "triangle" { 53.33 } else { 96.0 } } };
+
+    /// A flow through a channel: Reynolds and Prandtl numbers, the mean Nusselt number and film coefficient
+    /// along its length, and the Darcy friction factor.
+    export record Convection {
+        reynolds: Scalar; prandtl: Scalar; nusselt: Scalar; film: [W/m^2/K]; friction: Scalar; speed: LinearSpeed;
+        regime: Text;
+    }
+
+    fn turbulent_f(re: Scalar) -> Scalar = 1 / (0.790 * ln(re) - 1.64) ^ 2;
+    fn gnielinski(re: Scalar, pr: Scalar) -> Scalar {
+        const f = turbulent_f(re);
+        return (f / 8) * (re - 1000) * pr / (1 + 12.7 * sqrt(f / 8) * (pr ^ (2.0 / 3.0) - 1));
+    }
+
+    fn convection_at(p: Properties, flux: Scalar, dh: Scalar, length: Scalar, shape: Text) -> Convection {
+        // flux: mass flow per flow area, kg/(m^2 s); dh and length in m
+        const mu = p.viscosity / 1 [Pa*s];
+        const k = p.conductivity / 1 [W/m/K];
+        const re = flux * dh / mu;
+        const pr = p.prandtl;
+        const gz = dh * re * pr / length;
+        const lam_nu = laminar_nu(shape) + 0.0668 * gz / (1 + 0.04 * gz ^ (2.0 / 3.0));
+        const lam_f = laminar_fre(shape) / re;
+        const w = if re <= 2300 { 0.0 } else { if re >= 4000 { 1.0 } else { (re - 2300) / 1700 } };
+        const tu_nu = if re > 2300 { gnielinski(if re > 4000 { re } else { 4000.0 }, pr) } else { 0.0 };
+        const tu_f = if re > 2300 { turbulent_f(if re > 4000 { re } else { 4000.0 }) } else { 0.0 };
+        const nu = (1 - w) * lam_nu + w * tu_nu;
+        return Convection(reynolds: re, prandtl: pr, nusselt: nu, film: nu * k / dh * 1 [W/m^2/K],
+                          friction: (1 - w) * lam_f + w * tu_f, speed: flux / (p.density / 1 [kg/m^3]) * 1 [m/s],
+                          regime: if re <= 2300 { "laminar" } else { if re >= 4000 { "turbulent" } else { "transitional" } });
+    }
+
+    /// Convection in a channel of hydraulic diameter `size` (its own diameter for a round one, the side of a
+    /// square, twice the gap between plates) and `length`, a gas flowing at `flow` through a total flow area `area`.
+    export fn channel(gas: Gas, flow: MassFlow, area: Area, temperature: Temperature, pressure: Pressure, size: Length,
+                      length: Length, shape: Text = "circle") -> Convection {
+        require(any([s == shape for s in shapes]), "the channel is \"square\", \"circle\", \"triangle\" or \"plates\", not \""
+                + shape + "\"", code: "HEAT_INVALID");
+        require(flow > 0 [kg/s] && area > 0 [m^2] && size > 0 mm && length > 0 mm,
+                "the flow, area, size and length are positive", code: "HEAT_INVALID");
+        return convection_at(properties(gas, temperature, pressure), (flow / area) / 1 [kg/m^2/s], size / 1 m,
+                             length / 1 m, shape);
+    }
+
+    // ------------------------------------------------------------------------------------------ materials
+
+    /// Per printable alloy: conductivity near 500 C (W/(m K)), density (kg/m^3), the highest temperature a lightly
+    /// loaded core should see (K), and yield strength at that temperature (MPa). Typical figures for parts printed
+    /// by laser powder bed fusion and heat treated: check your powder maker's data.
+    const alloys: Map<Text, Array<Scalar>> = [
+        "316l": [21.5, 7990.0, 973.0, 110.0], "inconel-625": [16.0, 8440.0, 1173.0, 300.0],
+        "inconel-718": [18.0, 8190.0, 923.0, 900.0], "hastelloy-x": [18.0, 8220.0, 1173.0, 180.0],
+        "ti-6al-4v": [12.0, 4430.0, 673.0, 500.0], "alsi10mg": [130.0, 2670.0, 473.0, 120.0],
+        "copper": [370.0, 8930.0, 573.0, 40.0]];
+
+    fn alloy(name: Text) -> Array<Scalar> {
+        require(has(alloys, name), "the core's material is one of 316l, inconel-625, inconel-718, hastelloy-x, "
+                + "ti-6al-4v, alsi10mg or copper, not \"" + name + "\"", code: "HEAT_INVALID");
+        return match get(alloys, name) { some(a) => a, none => [0.0, 0.0, 0.0, 0.0] };
+    }
+
+    // ------------------------------------------------------------------------------------------ the core
+
+    /// A checkerboard counterflow core: square channels of side `channel` between walls `wall` thick, filling a
+    /// `width` by `height` face, `length` long, hot and cold channels alternating.
+    export record Core {
+        length: Length; width: Length; height: Length; channel: Length; wall: Length; material: Text;
+        columns: Int; rows: Int; cold_channels: Int; hot_channels: Int; area: Area; flow_area: Area; solid_area: Area;
+        mass: Mass; conductivity: [W/m/K]; max_temperature: Temperature; strength: Pressure;
+    }
+
+    export fn checkerboard(length: Length, width: Length, height: Length, channel: Length, wall: Length,
+                           material: Text = "inconel-625") -> Core {
+        require(length > 0 mm && width > 0 mm && height > 0 mm, "the core's length, width and height are positive",
+                code: "HEAT_INVALID");
+        require(channel > 0 mm && wall > 0 mm, "the channel and wall are positive", code: "HEAT_INVALID");
+        require(wall >= 0.15 mm, "a " + text(wall, unit: "mm", digits: 2) + " wall is thinner than powder-bed printing "
+                + "makes reliably gas tight (0.15 mm at the least; 0.25 mm or more is usual)", code: "HEAT_INVALID");
+        const a = alloy(material);
+        const pitch = channel + wall;
+        const cols = floor((width - wall) / pitch);
+        const rows = floor((height - wall) / pitch);
+        require(cols >= 2 && rows >= 2, "a " + text(width, unit: "mm", digits: 1) + " by " + text(height, unit: "mm", digits: 1)
+                + " face holds fewer than 2 by 2 channels of " + text(channel, unit: "mm", digits: 2), code: "HEAT_INVALID");
+        const total = cols * rows;
+        const cold = floor((total + 1) / 2);
+        const shared = (cols - 1) * rows + cols * (rows - 1);  // walls between a hot channel and a cold one
+        const solid = width * height - total * channel * channel;
+        return Core(length: length, width: width, height: height, channel: channel, wall: wall, material: material,
+                    columns: cols, rows: rows, cold_channels: cold, hot_channels: total - cold,
+                    area: shared * channel * length, flow_area: channel * channel * 1.0, solid_area: solid,
+                    mass: solid * length * a[1] * 1 [kg/m^3], conductivity: a[0] * 1 [W/m/K],
+                    max_temperature: a[2] * 1 K, strength: a[3] * 1 MPa);
+    }
+
+    // ------------------------------------------------------------------------------------------ rating
+
+    /// A gas stream entering a heat exchanger.
+    export record Stream { gas: Gas; flow: MassFlow; temperature: Temperature; pressure: Pressure; }
+
+    export fn stream(gas: Gas, flow: MassFlow, temperature: Temperature, pressure: Pressure) -> Stream {
+        require(flow > 0 [kg/s], "the stream's flow is positive", code: "HEAT_INVALID");
+        require(pressure > 0 Pa, "the stream's pressure is positive", code: "HEAT_INVALID");
+        const ok = in_table(temperature / 1 K, "the stream's temperature");
+        return Stream(gas: gas, flow: flow, temperature: temperature, pressure: pressure);
+    }
+
+    /// A rated recuperator: what it does to the two streams, and how it does it.
+    export record Recuperator {
+        core: Core; cold: Stream; hot: Stream;
+        effectiveness: Scalar; ntu: Scalar; ratio: Scalar; conduction: Scalar; duty: Power; conductance: [W/K];
+        cold_out: Temperature; hot_out: Temperature; cold_drop: Pressure; hot_drop: Pressure;
+        cold_side: Convection; hot_side: Convection; wall_stress: Pressure; wall_temperature: Temperature;
+    }
+
+    /// One side's pressure drop (Pa): friction along the core and the acceleration as its density changes.
+    fn drop(flux: Scalar, f: Scalar, length: Scalar, dh: Scalar, rho_in: Scalar, rho_out: Scalar) -> Scalar =
+        flux * flux / 2 * (f * length / dh * (1 / rho_in + 1 / rho_out) / 2 + 2 * (1 / rho_out - 1 / rho_in));
+
+    /// Kroeger's effectiveness for balanced counterflow with conduction lambda along the wall: his large-NTU result,
+    /// which at an NTU under about 1 comes out above the effectiveness without conduction (it is then not used).
+    fn kroeger(n: Scalar, lam: Scalar) -> Scalar {
+        const phi = sqrt(lam * n / (1 + lam * n));
+        return 1 - 1 / (1 + n * (1 + lam * phi) / (1 + lam * n));
+    }
+
+    fn rate(core: Core, cold: Stream, hot: Stream) -> Recuperator {
+        const tc = cold.temperature / 1 K;
+        const th = hot.temperature / 1 K;
+        require(th > tc, "the hot stream (" + text(th, digits: 0) + " K) is hotter than the cold one ("
+                + text(tc, digits: 0) + " K)", code: "HEAT_INVALID");
+        const mc = cold.flow / 1 [kg/s];
+        const mh = hot.flow / 1 [kg/s];
+        const l = core.length / 1 m;
+        const dh = core.channel / 1 m;
+        const fc = mc / (core.cold_channels * (core.flow_area / 1 [m^2]));
+        const fh = mh / (core.hot_channels * (core.flow_area / 1 [m^2]));
+        const area = core.area / 1 [m^2];
+        const kw = core.conductivity / 1 [W/m/K];
+        const t_wall = core.wall / 1 m;
+        // the most heat either stream could take: the cold one heated to the hot inlet, or the hot cooled to the cold
+        const q_max = min(mc * (h_of(cold.gas, th) - h_of(cold.gas, tc)), mh * (h_of(hot.gas, th) - h_of(hot.gas, tc)));
+        var e = 0.8;
+        var tco = tc;
+        var tho = th;
+        var n = 0.0;
+        var cr = 1.0;
+        var lam = 0.0;
+        var ua = 0.0;
+        var sc = convection_at(properties(cold.gas, cold.temperature, cold.pressure), fc, dh, l, "square");
+        var sh = convection_at(properties(hot.gas, hot.temperature, hot.pressure), fh, dh, l, "square");
+        for i in 0..12 {
+            const q = e * q_max;
+            tco = t_of_h(cold.gas, h_of(cold.gas, tc) + q / mc);
+            tho = t_of_h(hot.gas, h_of(hot.gas, th) - q / mh);
+            const tcm = (tc + tco) / 2;
+            const thm = (th + tho) / 2;
+            sc = convection_at(properties(cold.gas, tcm * 1 K, cold.pressure), fc, dh, l, "square");
+            sh = convection_at(properties(hot.gas, thm * 1 K, hot.pressure), fh, dh, l, "square");
+            const hc = sc.film / 1 [W/m^2/K];
+            const hh = sh.film / 1 [W/m^2/K];
+            ua = 1 / (1 / (hc * area) + t_wall / (kw * area) + 1 / (hh * area));
+            // capacity rates from the enthalpy change across each side (mean cp)
+            const cc = mc * (h_of(cold.gas, th) - h_of(cold.gas, tc)) / (th - tc);
+            const ch = mh * (h_of(hot.gas, th) - h_of(hot.gas, tc)) / (th - tc);
+            const cmin = min(cc, ch);
+            cr = cmin / max(cc, ch);
+            n = ua / cmin;
+            lam = kw * (core.solid_area / 1 [m^2]) / (l * cmin);
+            e = eps(n, cr, "counter") - max(0.0, eps(n, 1.0, "counter") - kroeger(n, lam));
+        }
+        const q = e * q_max;
+        const rc_in = (cold.pressure / 1 Pa) / (gas_r(cold.gas) * tc);
+        const rc_out = (cold.pressure / 1 Pa) / (gas_r(cold.gas) * tco);
+        const rh_in = (hot.pressure / 1 Pa) / (gas_r(hot.gas) * th);
+        const rh_out = (hot.pressure / 1 Pa) / (gas_r(hot.gas) * tho);
+        const dpc = drop(fc, sc.friction, l, dh, rc_in, rc_out);
+        const dph = drop(fh, sh.friction, l, dh, rh_in, rh_out);
+        const pc = cold.pressure / 1 Pa;
+        const ph = hot.pressure / 1 Pa;
+        const mach_c = (sc.speed / 1 [m/s]) * (rc_in / rc_out) / sqrt(1.4 * gas_r(cold.gas) * tco);
+        const mach_h = (sh.speed / 1 [m/s]) * (rh_in / rh_out) / sqrt(1.33 * gas_r(hot.gas) * th);
+        require(dpc < 0.25 * pc && dph < 0.25 * ph && mach_c < 0.3 && mach_h < 0.3,
+                "this flow is too much for the core: the cold side loses " + text(100 * dpc / pc, digits: 1)
+                + " % of its pressure at Mach " + text(mach_c, digits: 2) + ", the hot side "
+                + text(100 * dph / ph, digits: 1) + " % at Mach " + text(mach_h, digits: 2)
+                + " (the friction model holds below a quarter of the pressure and Mach 0.3; a recuperator is usually "
+                + "under 5 %): give it a larger face or wider channels", code: "HEAT_INVALID");
+        const dp_wall = abs(pc - ph);
+        const hc = sc.film / 1 [W/m^2/K];
+        const hh = sh.film / 1 [W/m^2/K];
+        // the wall's hottest point: at the hot inlet, between the hot gas and the cold outlet
+        const tw = (hh * th + hc * tco) / (hh + hc);
+        return Recuperator(core: core, cold: cold, hot: hot, effectiveness: e, ntu: n, ratio: cr, conduction: lam,
+                           duty: q * 1 W, conductance: ua * 1 [W/K], cold_out: tco * 1 K, hot_out: tho * 1 K,
+                           cold_drop: dpc * 1 Pa, hot_drop: dph * 1 Pa, cold_side: sc, hot_side: sh,
+                           wall_stress: dp_wall * ((core.channel / core.wall) ^ 2) / 2 * 1 Pa, wall_temperature: tw * 1 K);
+    }
+
+    /// Rate a checkerboard core between a cold stream (in its cold channels) and a hot one, in counterflow.
+    export fn recuperator(core: Core, cold: Stream, hot: Stream) -> Recuperator = rate(core, cold, hot);
+
+    /// The shortest checkerboard core of a given face and channels that reaches an effectiveness.
+    export fn sized(cold: Stream, hot: Stream, effectiveness: Scalar, width: Length, height: Length, channel: Length,
+                    wall: Length, material: Text = "inconel-625") -> Recuperator {
+        require(effectiveness > 0 && effectiveness < 0.98, "the effectiveness asked for is between 0 and 0.98, not "
+                + text(effectiveness, significant: 4), code: "HEAT_INVALID");
+        var lo = 1.0;
+        var hi = 2000.0;
+        const longest = rate(checkerboard(length: hi * 1 mm, width: width, height: height, channel: channel, wall: wall,
+                                          material: material), cold, hot);
+        require(longest.effectiveness >= effectiveness, "even a 2 m core reaches only "
+                + text(longest.effectiveness, significant: 3) + ": the heat running along its walls caps it below "
+                + text(effectiveness, significant: 3) + " (use a larger face, thinner walls or a less conductive alloy)",
+                code: "HEAT_INVALID");
+        for i in 0..40 {
+            const mid = (lo + hi) / 2;
+            const r = rate(checkerboard(length: mid * 1 mm, width: width, height: height, channel: channel, wall: wall,
+                                        material: material), cold, hot);
+            if r.effectiveness < effectiveness { lo = mid; } else { hi = mid; }
+        }
+        return rate(checkerboard(length: ceil(hi) * 1 mm, width: width, height: height, channel: channel, wall: wall,
+                                 material: material), cold, hot);
+    }
+
+    /// Whether a recuperator reaches an effectiveness and keeps its pressure losses (each side's, as a fraction of
+    /// its inlet pressure), its hottest wall below its alloy's limit, and its wall stress below the alloy's yield
+    /// strength there over a safety factor.
+    export fn recuperator_check(r: Recuperator, effectiveness: Scalar, pressure_loss: Scalar = 0.05,
+                                safety: Scalar = 2.0) -> TestResult {
+        const lc = r.cold_drop / r.cold.pressure;
+        const lh = r.hot_drop / r.hot.pressure;
+        const e_ok = r.effectiveness >= effectiveness;
+        const p_ok = lc <= pressure_loss && lh <= pressure_loss;
+        const t_ok = r.hot.temperature <= r.core.max_temperature;
+        const s_ok = r.wall_stress * safety <= r.core.strength;
+        const ok = e_ok && p_ok && t_ok && s_ok;
+        return verdict(ok, "recuperator, " + r.core.material + " " + text(r.core.length, unit: "mm", digits: 0) + " x "
+                       + text(r.core.width, unit: "mm", digits: 0) + " x " + text(r.core.height, unit: "mm", digits: 0)
+                       + ": " + (if ok { "pass" } else { "fail" })
+                       + "\n  - effectiveness " + text(r.effectiveness, digits: 3) + " (at least " + text(effectiveness, digits: 3)
+                       + "; NTU " + text(r.ntu, digits: 2) + ", " + text(r.cold_side.regime) + " cold side at Re "
+                       + text(r.cold_side.reynolds, digits: 0) + ", hot side at Re " + text(r.hot_side.reynolds, digits: 0) + ")"
+                       + "\n  - pressure loss " + text(100 * lc, digits: 2) + " % cold, " + text(100 * lh, digits: 2)
+                       + " % hot (at most " + text(100 * pressure_loss, digits: 1) + " %; the headers add their own)"
+                       + "\n  - hot inlet " + text(r.hot.temperature, unit: "K", digits: 0) + " (the alloy's limit "
+                       + text(r.core.max_temperature, unit: "K", digits: 0) + ")"
+                       + "\n  - wall stress " + text(r.wall_stress, unit: "MPa", digits: 1) + " x " + text(safety, digits: 1)
+                       + " against " + text(r.core.strength, unit: "MPa", digits: 0) + " yield");
+    }
+
+    // ------------------------------------------------------------------------------------------ microturbine
+
+    /// A recuperated (or simple) single-shaft gas turbine at one operating point.
+    export record Microturbine {
+        flow: MassFlow; pressure_ratio: Scalar; fuel: Text; fuel_air: Scalar; fuel_flow: MassFlow;
+        power: Power; shaft_power: Power; efficiency: Scalar; simple_efficiency: Scalar;
+        compressor_out: Temperature; burner_in: Temperature; turbine_inlet: Temperature; turbine_out: Temperature;
+        exhaust: Temperature; compressor_pressure: Pressure; turbine_pressure: Pressure;
+        recuperator: Option<Recuperator>;
+    }
+
+    record State { far: Scalar; t3: Scalar; t5: Scalar; t6: Scalar; dpc: Scalar; dph: Scalar; }
+
+    fn burner_far(t3: Scalar, t4: Scalar, fuel: Text, eta_b: Scalar) -> Scalar {
+        const lhv = fuel_data(fuel)[1];
+        const a = air();
+        var far = 0.015;
+        for i in 0..8 {
+            const g = products(fuel_air: far, fuel: fuel);
+            const rise = h_of(g, t4) - h_of(g, 298.15);
+            far = (rise - (h_of(a, t3) - h_of(a, 298.15))) / (lhv * eta_b - rise);
+        }
+        return far;
+    }
+
+    fn recuperated(c: Core, far: Scalar, g: Gas, flow: Scalar, t2: Scalar, p2: Scalar, t5: Scalar, p5: Scalar,
+                   pr: Scalar) -> State {
+        require(t5 > t2 + 20, "at a pressure ratio of " + text(pr, significant: 3) + " the turbine exhaust ("
+                + text(t5, digits: 0) + " K) is not hotter than the compressor delivery (" + text(t2, digits: 0)
+                + " K): a recuperator has nothing to give", code: "HEAT_INVALID");
+        const r = rate(c, stream(gas: air(), flow: flow * 1 [kg/s], temperature: t2 * 1 K, pressure: p2 * 1 Pa),
+                       stream(gas: g, flow: flow * (1 + far) * 1 [kg/s], temperature: t5 * 1 K, pressure: p5 * 1 Pa));
+        return State(far: far, t3: r.cold_out / 1 K, t5: t5, t6: r.hot_out / 1 K, dpc: r.cold_drop / 1 Pa,
+                     dph: r.hot_drop / 1 Pa);
+    }
+
+    /// The fuel each kg of air at `inlet` needs to reach `outlet` (a lean burner's energy balance: sensible
+    /// enthalpies, the fuel's lower heating value times the combustion efficiency).
+    export fn fuel_air(inlet: Temperature, outlet: Temperature, fuel: Text = "kerosene", efficiency: Scalar = 0.99) -> Scalar {
+        const t3 = inlet / 1 K;
+        const t4 = outlet / 1 K;
+        const ok = in_table(t3, "the inlet");
+        const ok2 = in_table(t4, "the outlet");
+        require(t4 > t3, "the outlet is hotter than the inlet", code: "HEAT_INVALID");
+        require(efficiency > 0.5 && efficiency <= 1, "the combustion efficiency is a fraction between 0.5 and 1", code: "HEAT_INVALID");
+        return burner_far(t3, t4, fuel, efficiency);
+    }
+
+    // ------------------------------------------------------------------------------------------ flames
+
+    // The burnt gas in chemical equilibrium: O2, H2O, CO2, N2, Ar (above) and CO, H2, OH, H, O, NO (GRI-Mech 3.0).
+    const eq_low = [low[0], low[1], low[2], low[3], low[4],
+        [3.57953347, -0.00061035368, 1.01681433e-06, 9.07005884e-10, -9.04424499e-13, -14344.086, 3.50840928],
+        [2.34433112, 0.00798052075, -1.9478151e-05, 2.01572094e-08, -7.37611761e-12, -917.935173, 0.683010238],
+        [3.99201543, -0.00240131752, 4.61793841e-06, -3.88113333e-09, 1.3641147e-12, 3615.08056, -0.103925458],
+        [2.5, 7.05332819e-13, -1.99591964e-15, 2.30081632e-18, -9.27732332e-22, 25473.6599, -0.446682853],
+        [3.1682671, -0.00327931884, 6.64306396e-06, -6.12806624e-09, 2.11265971e-12, 29122.2592, 2.05193346],
+        [4.2184763, -0.004638976, 1.1041022e-05, -9.3361354e-09, 2.803577e-12, 9844.623, 2.2808464]];
+    const eq_high = [high[0], high[1], high[2], high[3], high[4],
+        [2.71518561, 0.00206252743, -9.98825771e-07, 2.30053008e-10, -2.03647716e-14, -14151.8724, 7.81868772],
+        [3.3372792, -4.94024731e-05, 4.99456778e-07, -1.79566394e-10, 2.00255376e-14, -950.158922, -3.20502331],
+        [3.09288767, 0.000548429716, 1.26505228e-07, -8.79461556e-11, 1.17412376e-14, 3858.657, 4.4766961],
+        [2.50000001, -2.30842973e-11, 1.61561948e-14, -4.73515235e-18, 4.98197357e-22, 25473.6599, -0.446682914],
+        [2.56942078, -8.59741137e-05, 4.19484589e-08, -1.00177799e-11, 1.22833691e-15, 29217.5791, 4.78433864],
+        [3.2606056, 0.0011911043, -4.2917048e-07, 6.9457669e-11, -4.0336099e-15, 9920.9746, 6.3693027]];
+    // atoms of C, H, O, N and Ar in each species
+    const eq_atoms = [[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                      [0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 0.0, 0.0],
+                      [2.0, 1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+                      [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                      [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+    const eq_names = ["O2", "H2O", "CO2", "N2", "Ar", "CO", "H2", "OH", "H", "O", "NO"];
+    const eq_weights = [31.998, 18.015, 44.009, 28.014, 39.948, 28.01, 2.016, 17.007, 1.008, 15.999, 30.006];
+
+    fn eq_coeffs(j: Int, t: Scalar) -> Array<Scalar> = if t < 1000 { eq_low[j] } else { eq_high[j] };
+
+    /// The solution of the linear system m x = b, by Gaussian elimination with partial pivoting.
+    fn solved(m: Array<Array<Scalar>>, b: Array<Scalar>) -> Array<Scalar> {
+        const n = len(b);
+        var a = [m[i] + [b[i]] for i in 0..n];
+        for p in 0..n {
+            var q = p;
+            for i in p..n {
+                if abs(a[i][p]) > abs(a[q][p]) { q = i; }
+            }
+            const top = a[q];
+            const was = a[p];
+            a = [if i == p { top } else { if i == q { was } else { a[i] } } for i in 0..n];
+            const pivot = a[p];
+            a = [if i <= p { a[i] } else { [a[i][k] - a[i][p] / pivot[p] * pivot[k] for k in 0..n + 1] } for i in 0..n];
+        }
+        var x = [0.0 for i in 0..n];
+        for r in 0..n {
+            const i = n - 1 - r;
+            const v = (a[i][n] - sum([a[i][k] * x[k] for k in (i + 1)..n])) / a[i][i];
+            x = [if k == i { v } else { x[k] } for k in 0..n];
+        }
+        return x;
+    }
+
+    /// A gas burnt to chemical equilibrium: its temperature, pressure and the mole fractions of O2, H2O, CO2, N2,
+    /// Ar, CO, H2, OH, H, O and NO.
+    export record Burnt {
+        temperature: Temperature; pressure: Pressure; species: Array<Text>; moles: Array<Scalar>; molar_mass: Scalar;
+    }
+
+    /// The equilibrium at enthalpy h0 (J per kg of air) and pressure p (Pa) of a mixture holding b (kmol per kg of
+    /// air) of C, H, O, N and Ar: Gordon and McBride's method (NASA RP-1311), the free energy minimized with the
+    /// temperature found in the same Newton iteration.
+    fn equilibrium(b: Array<Scalar>, h0: Scalar, p: Scalar) -> Burnt {
+        const ns = 11;
+        var nj = [0.1 / ns for j in 0..ns];
+        var total = 0.1;
+        var t = 2000.0;
+        for it in 0..30 {
+            const hs = [h_rt(eq_coeffs(j, t), t) for j in 0..ns];
+            const cps = [cp_r(eq_coeffs(j, t), t) for j in 0..ns];
+            const mu = [hs[j] - s_r(eq_coeffs(j, t), t) + ln(max(nj[j], 1e-300) / total) + ln(p / 1.0e5) for j in 0..ns];
+            const an = [[eq_atoms[k][j] * nj[j] for j in 0..ns] for k in 0..5];
+            const rows = [[sum([an[k][j] * eq_atoms[i][j] for j in 0..ns]) for i in 0..5]
+                          + [sum(an[k]), sum([an[k][j] * hs[j] for j in 0..ns])] for k in 0..5];
+            const nh = sum([nj[j] * hs[j] for j in 0..ns]);
+            const row_n = [sum(an[i]) for i in 0..5] + [sum(nj) - total, nh];
+            const row_t = [sum([an[i][j] * hs[j] for j in 0..ns]) for i in 0..5]
+                          + [nh, sum([nj[j] * (cps[j] + hs[j] * hs[j]) for j in 0..ns])];
+            const rhs = [b[k] - sum(an[k]) + sum([an[k][j] * mu[j] for j in 0..ns]) for k in 0..5]
+                        + [total - sum(nj) + sum([nj[j] * mu[j] for j in 0..ns]),
+                           h0 / (r_universal * t) - nh + sum([nj[j] * hs[j] * mu[j] for j in 0..ns])];
+            const x = solved(rows + [row_n, row_t], rhs);
+            const d = [-mu[j] + sum([eq_atoms[i][j] * x[i] for i in 0..5]) + x[5] + hs[j] * x[6] for j in 0..ns];
+            const big = max(5 * max(abs(x[5]), abs(x[6])), max([if nj[j] / total > 1e-8 { abs(d[j]) } else { 0.0 } for j in 0..ns]));
+            const step = if big > 2 { 2 / big } else { 1.0 };
+            nj = [nj[j] * exp(min(step * d[j], 30.0)) for j in 0..ns];
+            total = total * exp(step * x[5]);
+            t = t * exp(step * x[6]);
+        }
+        const all_moles = sum(nj);
+        const x = [n / all_moles for n in nj];
+        return Burnt(temperature: t * 1 K, pressure: p * 1 Pa, species: eq_names, moles: x,
+                     molar_mass: sum([x[j] * eq_weights[j] for j in 0..ns]));
+    }
+
+    /// J per kg of the fuel at 298.15 K, formation included, from its lower heating value.
+    fn fuel_enthalpy(fuel: Text) -> Scalar {
+        const n_h = fuel_data(fuel)[0];
+        const n = 1 / (carbon + n_h * hydrogen);
+        const t = 298.15;
+        const molar = [r_universal * t * h_rt(coeffs(i, t), t) for i in 0..3];
+        return n * (molar[2] + n_h / 2 * molar[1] - (1 + n_h / 4) * molar[0]) + fuel_data(fuel)[1];
+    }
+
+    /// Air at `inlet` burning `fuel_air` kg of the fuel (entering at 25 degC) in each kg of it, at `pressure`, to
+    /// chemical equilibrium with no heat lost: the adiabatic flame. Dissociation into CO, H2, OH, H and O and the
+    /// NO formed are included, so near stoichiometric it is some 200 K cooler than complete combustion would give;
+    /// within about 1 K of Cantera's equilibrium with the full GRI-Mech 3.0 set.
+    export fn burnt(inlet: Temperature, fuel_air: Scalar, pressure: Pressure, fuel: Text = "kerosene") -> Burnt {
+        const t3 = inlet / 1 K;
+        const ok = in_table(t3, "the inlet");
+        const n_h = fuel_data(fuel)[0];
+        require(fuel_air > 0 && fuel_air <= 0.2, "the fuel-air ratio is from 0 to 0.2 (about three times "
+                + "stoichiometric), not " + text(fuel_air, significant: 3), code: "HEAT_INVALID");
+        require(pressure > 0 Pa, "the pressure is positive", code: "HEAT_INVALID");
+        const m_air = sum([air_moles[i] * weights[i] for i in 0..5]);
+        const n_fuel = fuel_air / (carbon + n_h * hydrogen);
+        const b = [n_fuel + air_moles[2] / m_air, n_fuel * n_h, (2 * air_moles[0] + 2 * air_moles[2]) / m_air,
+                   2 * air_moles[3] / m_air, air_moles[4] / m_air];
+        const h0 = h_of(air(), t3) + fuel_air * fuel_enthalpy(fuel);
+        return equilibrium(b, h0, pressure / 1 Pa);
+    }
+
+    /// The adiabatic flame temperature: `burnt`'s temperature.
+    export fn flame(inlet: Temperature, fuel_air: Scalar, pressure: Pressure, fuel: Text = "kerosene") -> Temperature
+        = burnt(inlet: inlet, fuel_air: fuel_air, pressure: pressure, fuel: fuel).temperature;
+
+    /// The fuel-air ratio that burns all the air's oxygen: a fuel CHn needs 1 + n / 4 kmol of O2 for each kmol
+    /// of CHn.
+    export fn stoichiometric(fuel: Text = "kerosene") -> Scalar {
+        const n_h = fuel_data(fuel)[0];
+        return (carbon + n_h * hydrogen) / ((1 + n_h / 4) * weights[0] / air_fractions()[0]);
+    }
+
+    fn turbine(flow: Scalar, pr: Scalar, t4: Scalar, eta_c: Scalar, eta_t: Scalar, core: Option<Core>, t1: Scalar,
+               p1: Scalar, burner_loss: Scalar, exhaust_loss: Scalar, mech: Scalar, gen: Scalar, fuel: Text,
+               eta_b: Scalar) -> Microturbine {
+        const a = air();
+        const p2 = p1 * pr;
+        const h1 = h_of(a, t1);
+        const h2 = h1 + (h_of(a, t_isentropic(a, t1, p1, p2)) - h1) / eta_c;
+        const t2 = t_of_h(a, h2);
+        require(t4 > t2 + 100, "the turbine inlet (" + text(t4, digits: 0) + " K) is not well above the compressor "
+                + "delivery (" + text(t2, digits: 0) + " K)", code: "HEAT_INVALID");
+        var s = State(far: 0.0, t3: t2, t5: t4, t6: t4, dpc: 0.0, dph: 0.0);
+        for i in 0..14 {
+            const far = burner_far(s.t3, t4, fuel, eta_b);
+            const g = products(fuel_air: far, fuel: fuel);
+            const p4 = (p2 - s.dpc) * (1 - burner_loss);
+            const p5 = p1 + exhaust_loss + s.dph;
+            const h4 = h_of(g, t4);
+            const t5 = t_of_h(g, h4 - eta_t * (h4 - h_of(g, t_isentropic(g, t4, p4, p5))));
+            s = match core {
+                some(c) => recuperated(c, far, g, flow, t2, p2, t5, p5, pr),
+                none => State(far: far, t3: t2, t5: t5, t6: t5, dpc: 0.0, dph: 0.0)
+            };
+        }
+        const g = products(fuel_air: s.far, fuel: fuel);
+        const rec = match core {
+            some(c) => some(rate(c, stream(gas: a, flow: flow * 1 [kg/s], temperature: t2 * 1 K, pressure: p2 * 1 Pa),
+                                 stream(gas: g, flow: flow * (1 + s.far) * 1 [kg/s], temperature: s.t5 * 1 K,
+                                        pressure: (p1 + exhaust_loss + s.dph) * 1 Pa))),
+            none => none
+        };
+        const turbine_work = flow * (1 + s.far) * (h_of(g, t4) - h_of(g, s.t5));
+        const shaft = (turbine_work - flow * (h2 - h1)) * mech;
+        require(shaft > 0, "the turbine gives less than the compressor takes: no power at a turbine inlet of "
+                + text(t4, digits: 0) + " K with these efficiencies", code: "HEAT_INVALID");
+        const fuel_power = flow * s.far * fuel_data(fuel)[1];
+        return Microturbine(flow: flow * 1 [kg/s], pressure_ratio: pr, fuel: fuel, fuel_air: s.far,
+                            fuel_flow: flow * s.far * 1 [kg/s], power: shaft * gen * 1 W, shaft_power: shaft * 1 W,
+                            efficiency: shaft * gen / fuel_power, simple_efficiency: 0.0,
+                            compressor_out: t2 * 1 K, burner_in: s.t3 * 1 K,
+                            turbine_inlet: t4 * 1 K, turbine_out: s.t5 * 1 K, exhaust: s.t6 * 1 K,
+                            compressor_pressure: p2 * 1 Pa, turbine_pressure: (p2 - s.dpc) * (1 - burner_loss) * 1 Pa,
+                            recuperator: rec);
+    }
+
+    /// A single-shaft microturbine: `flow` of air compressed by `pressure_ratio`, heated by the recuperator (if
+    /// given) and the burner to `turbine_inlet`, expanded through the turbine and the recuperator's hot side. Its
+    /// electric power and efficiency (on the fuel's lower heating value) and, beside it, the efficiency the same
+    /// engine would have without the recuperator.
+    export fn microturbine(flow: MassFlow, pressure_ratio: Scalar, turbine_inlet: Temperature,
+                           compressor_efficiency: Scalar = 0.78, turbine_efficiency: Scalar = 0.82,
+                           recuperator: Option<Core> = none, ambient: Temperature = 288.15 K,
+                           ambient_pressure: Pressure = 101325 Pa, burner_loss: Scalar = 0.03,
+                           exhaust_loss: Pressure = 1 kPa, mechanical: Scalar = 0.98, generator: Scalar = 0.95,
+                           fuel: Text = "natural gas", combustion: Scalar = 0.99) -> Microturbine {
+        require(flow > 0 [kg/s], "the air flow is positive", code: "HEAT_INVALID");
+        require(pressure_ratio > 1.2 && pressure_ratio < 40, "the pressure ratio is between 1.2 and 40", code: "HEAT_INVALID");
+        require(compressor_efficiency > 0.3 && compressor_efficiency <= 1 && turbine_efficiency > 0.3 && turbine_efficiency <= 1
+                && mechanical > 0.5 && mechanical <= 1 && generator > 0.5 && generator <= 1 && combustion > 0.5 && combustion <= 1,
+                "efficiencies are fractions between 0.3 and 1", code: "HEAT_INVALID");
+        require(burner_loss >= 0 && burner_loss < 0.2, "the burner's pressure loss is a fraction under 0.2", code: "HEAT_INVALID");
+        const t4 = turbine_inlet / 1 K;
+        const ok = in_table(t4, "the turbine inlet");
+        const ok2 = fuel_data(fuel);
+        const m = flow / 1 [kg/s];
+        const t1 = ambient / 1 K;
+        const p1 = ambient_pressure / 1 Pa;
+        const done = turbine(m, pressure_ratio, t4, compressor_efficiency, turbine_efficiency, recuperator, t1, p1,
+                             burner_loss, exhaust_loss / 1 Pa, mechanical, generator, fuel, combustion);
+        const simple = turbine(m, pressure_ratio, t4, compressor_efficiency, turbine_efficiency, none, t1, p1,
+                               burner_loss, exhaust_loss / 1 Pa, mechanical, generator, fuel, combustion);
+        return Microturbine(done, simple_efficiency: simple.efficiency);
+    }
+}
