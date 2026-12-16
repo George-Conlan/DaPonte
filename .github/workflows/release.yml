@@ -1,5 +1,6 @@
 # Publishing a GitHub release builds Veyra on its own for each system (roadmap item 180) and attaches it:
-#   veyra-VERSION-windows-x64.zip, veyra-VERSION-linux-x64.zip, veyra-VERSION-macos-arm64.zip
+#   veyra-VERSION-windows-x64.zip, veyra-VERSION-linux-x64.zip, veyra-VERSION-macos-arm64.zip (and each without its
+#   VERSION, for a link that always gives the newest)
 # each the compiler written in Veyra with its standard library, runtime and workers, which runs with no Python; and
 # the VS Code extension for each system with that Veyra inside it.
 # Python is stage 0 here, on the build machine only: it builds the compiler, which then builds itself.
@@ -63,7 +64,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.zip dist/*.vsix --clobber
+        run: |
+          # and each zip again without its version, so a link to releases/latest/download/veyra-<system>.zip always
+          # gives the newest (the installers pick the versioned names)
+          for z in dist/veyra-*.zip; do cp "$z" "dist/$(basename "$z" | sed -E 's/^veyra-[0-9][^-]*-/veyra-/')"; done
+          gh release upload "${{ github.event.release.tag_name }}" dist/*.zip dist/*.vsix --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: veyra-${{ matrix.vscode }}

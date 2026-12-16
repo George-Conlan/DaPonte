@@ -932,7 +932,7 @@ module checker {
                            "review it, then run: veyra extension activate " + info.name,
                            ["its host code (" + file_name(plugin) + ") " + join([manifest.effect_said(e) for e in manifest.extension_effects(info)], "; "),
                             "depending on a package never runs its plugin (spec 14.4)"], []) }
-            else if !manifest.language_met(info) { error(ck, "EXTENSION_INCOMPATIBLE", span, "extension " + info.name + " needs Veyra " + manifest.extension_text(info, "language") + "; this is 0.5.0") }
+            else if !manifest.language_met(info) { error(ck, "EXTENSION_INCOMPATIBLE", span, "extension " + info.name + " needs Veyra " + manifest.extension_text(info, "language") + "; this is 0.5.2") }
             else { plugin_checked(load_file(Ck(ck, unit_state: put(put(put(ck.unit_state, owner_key, info.root), "@namespace " + q, info.root), "@needs " + q, annotation)), span, plugin, "@plugin " + path[0], info.source_root, [path[0]], trail),
                                   span, q, ns, info.name, file_name(plugin), annotation) };
     }
