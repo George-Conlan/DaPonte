@@ -306,12 +306,16 @@ module heat {
 
     // ------------------------------------------------------------------------------------------ the core
 
-    /// A checkerboard counterflow core: square channels of side `channel` between walls `wall` thick, filling a
-    /// `width` by `height` face, `length` long, hot and cold channels alternating.
+    /// A counterflow core, `length` long with a `width` by `height` face. `kind` is "checkerboard" (square channels
+    /// of side `channel`, hot and cold alternating) or "gyroid" (a gyroid sheet `wall` thick in cubic cells of side
+    /// `cell`, hot gas on one side of the sheet and cold on the other; `channel` is then each side's hydraulic
+    /// diameter and each side counts as one channel of area `flow_area`). `area` is the wall between the streams
+    /// (its mid-surface), `wetted` the surface each stream touches, `solid_area` the solid in a cross-section.
     export record Core {
         length: Length; width: Length; height: Length; channel: Length; wall: Length; material: Text;
         columns: Int; rows: Int; cold_channels: Int; hot_channels: Int; area: Area; flow_area: Area; solid_area: Area;
         mass: Mass; conductivity: [W/m/K]; max_temperature: Temperature; strength: Pressure;
+        kind: Text; cell: Length; level: Scalar; wetted: Area;
     }
 
     export fn checkerboard(length: Length, width: Length, height: Length, channel: Length, wall: Length,
@@ -335,7 +339,148 @@ module heat {
                     columns: cols, rows: rows, cold_channels: cold, hot_channels: total - cold,
                     area: shared * channel * length, flow_area: channel * channel * 1.0, solid_area: solid,
                     mass: solid * length * a[1] * 1 [kg/m^3], conductivity: a[0] * 1 [W/m/K],
-                    max_temperature: a[2] * 1 K, strength: a[3] * 1 MPa);
+                    max_temperature: a[2] * 1 K, strength: a[3] * 1 MPa,
+                    kind: "checkerboard", cell: channel + wall, level: 0.0, wetted: shared * channel * length);
+    }
+
+    // ------------------------------------------------------------------------------------------ gyroid cores
+
+    // One gyroid-sheet cell of side 1: the sheet is the solid where |g| <= level, g = sin x cos y + sin y cos z +
+    // sin z cos x (x, y, z in turns of 2 pi). Per level: the solid fraction, the surface both streams touch
+    // together (each touches half), measured on the exact surface (marching cubes, 240^3 samples). The sheet's mean
+    // thickness is the solid over the mid-surface's area, 3.0919 per cell; its thinnest point is 0.881 of the mean.
+    const gyroid_levels = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60];
+    const gyroid_solid = [0.03205, 0.06429, 0.09643, 0.12863, 0.16089, 0.19334, 0.22563, 0.25826, 0.29087, 0.32346,
+                          0.35624, 0.38915];
+    const gyroid_wetted = [6.1807, 6.1723, 6.1581, 6.1382, 6.1125, 6.0807, 6.0428, 5.9985, 5.9476, 5.8897, 5.8245,
+                           5.7516];
+    const gyroid_mid = 3.0919;
+    const gyroid_thinnest = 0.881;
+
+    fn along(xs: Array<Scalar>, ys: Array<Scalar>, x: Scalar) -> Scalar {
+        var y = if x <= xs[0] { ys[0] } else { ys[len(ys) - 1] };
+        for i in 0..len(xs) - 1 {
+            if x > xs[i] && x <= xs[i + 1] { y = ys[i] + (ys[i + 1] - ys[i]) * (x - xs[i]) / (xs[i + 1] - xs[i]); }
+        }
+        return y;
+    }
+
+    // Flow along a cell's edge through one side of the sheet (CFD of one periodic cell in OpenFOAM, laminar,
+    // Pr 0.7): per level, Reynolds numbers on the hydraulic diameter and mean speed in the channel, and at each,
+    // the Fanning friction factor times Re and the Nusselt number (the wall at one temperature round it, heat
+    // flux even along the flow). To about Re 70 the flow is steady (48 and 96 cells a side agree to 0.5 %).
+    // Above, it is unsteady: those figures are time averages of 21 snapshots over the second half of a
+    // time-accurate run, and single snapshots vary by up to 10 %. On a finer mesh at Re 223, f Re moves 0.1 %
+    // and Nu 3.5 %: take the unsteady Nusselt numbers as good to about 5 %.
+    const flow_levels = [0.1, 0.2, 0.3, 0.4, 0.5];
+    const flow_re = [[0.0, 6.903, 19.405, 44.009, 73.073, 152.61, 280.26, 498.79],
+                     [0.0, 5.788, 16.813, 38.178, 63.130, 132.11, 252.24, 446.31],
+                     [0.0, 4.816, 14.434, 33.065, 54.193, 115.49, 222.93, 396.80],
+                     [0.0, 3.959, 12.228, 28.648, 46.857, 102.12, 193.35, 351.36],
+                     [0.0, 3.176, 10.072, 24.472, 40.093, 90.03, 165.58, 296.15]];
+    const flow_fre = [[46.879, 48.396, 57.385, 75.908, 91.433, 145.988, 238.708, 380.044],
+                      [46.392, 47.413, 54.409, 71.881, 86.940, 138.527, 217.718, 348.986],
+                      [45.871, 46.557, 51.782, 67.812, 82.750, 129.506, 201.339, 320.849],
+                      [45.435, 45.877, 49.508, 63.393, 77.517, 118.655, 188.053, 293.354],
+                      [45.464, 45.736, 48.080, 59.365, 72.469, 107.598, 175.558, 278.280]];
+    const flow_nu = [[6.179, 6.158, 6.152, 6.855, 7.954, 11.440, 16.907, 24.105],
+                     [5.973, 5.956, 5.919, 6.459, 7.555, 10.598, 15.409, 22.358],
+                     [5.745, 5.730, 5.676, 6.052, 7.034, 9.908, 14.724, 20.936],
+                     [5.549, 5.537, 5.481, 5.709, 6.528, 9.335, 13.524, 19.671],
+                     [5.397, 5.388, 5.337, 5.429, 6.041, 8.970, 12.687, 17.883]];
+
+    /// The highest Reynolds number the gyroid data covers at a level (the lower of the two levels around it).
+    fn gyroid_top(level: Scalar) -> Scalar {
+        var top = 1.0e9;
+        for i in 0..len(flow_levels) {
+            const near = (i < len(flow_levels) - 1 && level >= flow_levels[i] && level <= flow_levels[i + 1])
+                         || (i > 0 && level >= flow_levels[i - 1] && level <= flow_levels[i]);
+            if near { top = min(top, flow_re[i][len(flow_re[i]) - 1]); }
+        }
+        return top;
+    }
+
+    /// A gyroid figure (Fanning f Re, or Nu) at a level and Reynolds number: along Re at the two levels around it,
+    /// then between them.
+    fn gyroid_figure(table: Array<Array<Scalar>>, level: Scalar, re: Scalar) -> Scalar {
+        var y = along(flow_re[0], table[0], re);
+        for i in 0..len(flow_levels) - 1 {
+            if level >= flow_levels[i] && level <= flow_levels[i + 1] {
+                const lo = along(flow_re[i], table[i], re);
+                const hi = along(flow_re[i + 1], table[i + 1], re);
+                y = lo + (hi - lo) * (level - flow_levels[i]) / (flow_levels[i + 1] - flow_levels[i]);
+            }
+        }
+        return y;
+    }
+
+    fn gyroid_convection(p: Properties, flux: Scalar, dh: Scalar, level: Scalar) -> Convection {
+        const mu = p.viscosity / 1 [Pa*s];
+        const k = p.conductivity / 1 [W/m/K];
+        const re = flux * dh / mu;
+        const top = gyroid_top(level);
+        require(re <= top, "the flow through this gyroid core is at Re " + text(re, digits: 0) + ", past the "
+                + text(top, digits: 0) + " Veyra's gyroid data reaches at this wall and cell: give it a larger face "
+                + "or smaller cells", code: "HEAT_INVALID");
+        const nu = gyroid_figure(flow_nu, level, re);
+        const fre = gyroid_figure(flow_fre, level, re);
+        return Convection(reynolds: re, prandtl: p.prandtl, nusselt: nu, film: nu * k / dh * 1 [W/m^2/K],
+                          friction: 4 * fre / re, speed: flux / (p.density / 1 [kg/m^3]) * 1 [m/s],
+                          regime: if re <= 70 { "laminar" } else { "unsteady laminar" });
+    }
+
+    /// A gyroid-sheet counterflow core: a gyroid sheet `wall` thick (its mean thickness) in cubic cells of side
+    /// `cell`, filling a `width` by `height` face, `length` long, the hot gas on one side of the sheet and the cold
+    /// on the other. Its walls are curved everywhere, so the flow mixes as it winds through; per area it carries
+    /// more heat than straight channels of the same hydraulic diameter.
+    export fn gyroid(length: Length, width: Length, height: Length, cell: Length, wall: Length,
+                     material: Text = "inconel-625") -> Core {
+        require(length > 0 mm && width > 0 mm && height > 0 mm, "the core's length, width and height are positive",
+                code: "HEAT_INVALID");
+        require(cell > 0 mm && wall > 0 mm, "the cell and wall are positive", code: "HEAT_INVALID");
+        require(wall * gyroid_thinnest >= 0.15 mm, "a gyroid sheet " + text(wall, unit: "mm", digits: 2) + " thick is "
+                + text(wall * gyroid_thinnest, unit: "mm", digits: 2) + " at its thinnest, thinner than powder-bed "
+                + "printing makes reliably gas tight (0.15 mm at the least)", code: "HEAT_INVALID");
+        const a = alloy(material);
+        const share = wall / cell;
+        const thin = [s / gyroid_mid for s in gyroid_solid];
+        require(share >= thin[1] - 1e-9 && share <= thin[9] + 1e-9, "a " + text(wall, unit: "mm", digits: 2)
+                + " sheet in " + text(cell, unit: "mm", digits: 1) + " cells is " + text(100 * share, digits: 1)
+                + " % of the cell; Veyra's gyroid flow data covers " + text(100 * thin[1], digits: 1) + " to "
+                + text(100 * thin[9], digits: 1) + " % (a wall from " + text(cell * thin[1], unit: "mm", digits: 2)
+                + " to " + text(cell * thin[9], unit: "mm", digits: 2) + " in these cells)", code: "HEAT_INVALID");
+        const level = along(thin, gyroid_levels, share);
+        const phi = along(gyroid_levels, gyroid_solid, level);
+        const s = along(gyroid_levels, gyroid_wetted, level);
+        const cols = floor(width / cell);
+        const rows = floor(height / cell);
+        require(cols >= 2 && rows >= 2, "a " + text(width, unit: "mm", digits: 1) + " by " + text(height, unit: "mm", digits: 1)
+                + " face holds fewer than 2 by 2 gyroid cells of " + text(cell, unit: "mm", digits: 1), code: "HEAT_INVALID");
+        const volume = length * width * height;
+        return Core(length: length, width: width, height: height, channel: cell * (4 * (1 - phi) / s), wall: wall,
+                    material: material, columns: cols, rows: rows, cold_channels: 1, hot_channels: 1,
+                    area: volume * (gyroid_mid / cell), flow_area: width * height * ((1 - phi) / 2),
+                    solid_area: width * height * phi, mass: volume * phi * a[1] * 1 [kg/m^3],
+                    conductivity: a[0] * 1 [W/m/K], max_temperature: a[2] * 1 K, strength: a[3] * 1 MPa,
+                    kind: "gyroid", cell: cell, level: level, wetted: volume * (s / 2 / cell));
+    }
+
+    /// Whether a gyroid core can be printed without supports and emptied of powder, by what has been built:
+    /// gyroid cells of 2, 5 and 8 mm in 316L by selective laser melting, none deformed, loose powder all removed
+    /// (Hao, Raymont, Yan, Hussein and Young, 2011). Cells outside 2 to 8 mm have not been shown either way, so the
+    /// check is unknown there.
+    export fn gyroid_check(core: Core) -> TestResult {
+        require(core.kind == "gyroid", "gyroid_check takes a gyroid core (heat.gyroid), not a " + core.kind,
+                code: "HEAT_INVALID");
+        const inside = core.cell >= 2 mm && core.cell <= 8 mm;
+        return verdict(if inside { some(true) } else { none },
+                       "gyroid core, " + text(core.cell, unit: "mm", digits: 1) + " cells, sheet "
+                       + text(core.wall, unit: "mm", digits: 2) + " (" + text(core.wall * gyroid_thinnest, unit: "mm", digits: 2)
+                       + " at its thinnest): " + (if inside { "pass" } else { "unknown" })
+                       + "\n  - gyroid cells of 2 to 8 mm have been printed without supports and emptied of powder "
+                       + "(Hao et al. 2011, 316L by selective laser melting)"
+                       + (if inside { "" } else { "; " + text(core.cell, unit: "mm", digits: 1) + " cells have not been shown "
+                          + "either way: print a test coupon" }));
     }
 
     // ------------------------------------------------------------------------------------------ rating
@@ -369,6 +514,10 @@ module heat {
         return 1 - 1 / (1 + n * (1 + lam * phi) / (1 + lam * n));
     }
 
+    /// One side's convection: square channels with their entry, or the gyroid's measured figures.
+    fn side(core: Core, p: Properties, flux: Scalar, dh: Scalar, l: Scalar) -> Convection =
+        if core.kind == "gyroid" { gyroid_convection(p, flux, dh, core.level) } else { convection_at(p, flux, dh, l, "square") };
+
     fn rate(core: Core, cold: Stream, hot: Stream) -> Recuperator {
         const tc = cold.temperature / 1 K;
         const th = hot.temperature / 1 K;
@@ -381,6 +530,7 @@ module heat {
         const fc = mc / (core.cold_channels * (core.flow_area / 1 [m^2]));
         const fh = mh / (core.hot_channels * (core.flow_area / 1 [m^2]));
         const area = core.area / 1 [m^2];
+        const wet = core.wetted / 1 [m^2];
         const kw = core.conductivity / 1 [W/m/K];
         const t_wall = core.wall / 1 m;
         // the most heat either stream could take: the cold one heated to the hot inlet, or the hot cooled to the cold
@@ -392,19 +542,19 @@ module heat {
         var cr = 1.0;
         var lam = 0.0;
         var ua = 0.0;
-        var sc = convection_at(properties(cold.gas, cold.temperature, cold.pressure), fc, dh, l, "square");
-        var sh = convection_at(properties(hot.gas, hot.temperature, hot.pressure), fh, dh, l, "square");
+        var sc = side(core, properties(cold.gas, cold.temperature, cold.pressure), fc, dh, l);
+        var sh = side(core, properties(hot.gas, hot.temperature, hot.pressure), fh, dh, l);
         for i in 0..12 {
             const q = e * q_max;
             tco = t_of_h(cold.gas, h_of(cold.gas, tc) + q / mc);
             tho = t_of_h(hot.gas, h_of(hot.gas, th) - q / mh);
             const tcm = (tc + tco) / 2;
             const thm = (th + tho) / 2;
-            sc = convection_at(properties(cold.gas, tcm * 1 K, cold.pressure), fc, dh, l, "square");
-            sh = convection_at(properties(hot.gas, thm * 1 K, hot.pressure), fh, dh, l, "square");
+            sc = side(core, properties(cold.gas, tcm * 1 K, cold.pressure), fc, dh, l);
+            sh = side(core, properties(hot.gas, thm * 1 K, hot.pressure), fh, dh, l);
             const hc = sc.film / 1 [W/m^2/K];
             const hh = sh.film / 1 [W/m^2/K];
-            ua = 1 / (1 / (hc * area) + t_wall / (kw * area) + 1 / (hh * area));
+            ua = 1 / (1 / (hc * wet) + t_wall / (kw * area) + 1 / (hh * wet));
             // capacity rates from the enthalpy change across each side (mean cp)
             const cc = mc * (h_of(cold.gas, th) - h_of(cold.gas, tc)) / (th - tc);
             const ch = mh * (h_of(hot.gas, th) - h_of(hot.gas, tc)) / (th - tc);

@@ -220,6 +220,8 @@ CODES: dict[str, str] = {
     "FRC_INVALID": "An FRC mechanism is not physical (a non-positive ratio, mass or radius, an efficiency above 1, an arm inertia below m r^2, a battery at or below brownout, a Constants class name Java cannot use).",
     "COMBUSTOR_INVALID": "A combustor cannot be laid out as asked (a pressure loss, equivalence ratio, cooling share or pattern factor out of range, an outlet too hot for its primary and secondary zones, or no air left to dilute the gas).",
     "HEAT_INVALID": "A heat exchanger, gas stream or gas turbine is not physical or out of reach (a wall too thin to print, an effectiveness its flow arrangement cannot give, a temperature outside the gas data, a fuel-air ratio richer than stoichiometric).",
+    "LATTICE_INVALID": "A lattice cannot be meshed as asked (an unknown surface or strut kind, a wall or strut too thick for its cell, a grid coarser than the wall, a box with a side not positive).",
+    "LATTICE_TOO_LARGE": "A lattice would be too many grid cubes to mesh (a whole core at a fine grid): mesh a coupon of a few cells, or raise most: on a machine with the memory.",
     "HUMANOID_INVALID": "A humanoid computation is not well formed (a height outside 0.3 to 3 m, a joint vector of the wrong length, a stance branch the robot does not have, a centre of mass not above the soles).",
     "MEDICAL_INVALID": "A medical mechanism's values are not physical (a positive height and mass, a tip away from its port, an assist share up to 1).",
     "NAVAL_INVALID": "A housing, tether or hull has dimensions that are not physical (positive sizes, a wall thinner than the tube).",

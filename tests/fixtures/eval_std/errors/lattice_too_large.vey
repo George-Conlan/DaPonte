@@ -1,0 +1,5 @@
+// std.lattice: a whole core at 16 steps a cell is far too many grid cubes (LATTICE_TOO_LARGE).
+module t {
+    import std.lattice as lattice;
+    export const s = lattice.sheet("gyroid", x: 300 mm, y: 300 mm, z: 150 mm, cell: 3 mm, wall: 0.3 mm);
+}

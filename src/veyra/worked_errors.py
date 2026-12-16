@@ -1315,6 +1315,14 @@ EXAMPLES.update({
               'channel: 1.5 mm, wall: 0.1 mm);'),
         _mech("heat", 'export const core = heat.checkerboard(length: 100 mm, width: 60 mm, height: 60 mm, '
               'channel: 1.5 mm, wall: 0.3 mm);')),
+    "LATTICE_INVALID": (
+        "keep the wall under a quarter of the cell, so the channels stay open",
+        _mech("lattice", 'export const s = lattice.sheet("gyroid", x: 10 mm, y: 10 mm, z: 10 mm, cell: 5 mm, wall: 2 mm);'),
+        _mech("lattice", 'export const s = lattice.sheet("gyroid", x: 10 mm, y: 10 mm, z: 10 mm, cell: 5 mm, wall: 0.5 mm);')),
+    "LATTICE_TOO_LARGE": (
+        "mesh a coupon of a few cells: the whole core is far more triangles than a printer's software takes as one file",
+        _mech("lattice", 'export const s = lattice.sheet("gyroid", x: 300 mm, y: 300 mm, z: 150 mm, cell: 3 mm, wall: 0.3 mm);'),
+        _mech("lattice", 'export const s = lattice.sheet("gyroid", x: 15 mm, y: 15 mm, z: 15 mm, cell: 3 mm, wall: 0.3 mm);')),
     "HUMANOID_INVALID": (
         "give one angle for each of the humanoid's 20 joints",
         _mech("humanoid as hum", "export const body = hum.humanoid(base: pelvis, height: 1.6 m, mass: 55 kg);\n"

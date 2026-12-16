@@ -581,7 +581,7 @@ module checker {
     fn imported_path(d: ast.Decl) -> Array<Text> = match d { ast.Decl.imported(path) => path, _ => [] };
 
     /// The standard modules written in Veyra (src/veyra/stdlib): importing one loads it.
-    const veyra_stdlib = ["std.chip", "std.combustor", "std.elastic", "std.gantry", "std.grip", "std.ground", "std.hardware", "std.heat", "std.lathe", "std.linkage", "std.lpbf",
+    const veyra_stdlib = ["std.chip", "std.combustor", "std.elastic", "std.gantry", "std.grip", "std.ground", "std.hardware", "std.heat", "std.lathe", "std.lattice", "std.linkage", "std.lpbf",
                           "std.mill3d", "std.naval", "std.safety", "std.solid", "std.space", "std.wiring"];
 
     /// Each folder and the file named exactly as written (item 179d-4): Windows and macOS find `e.vey` for

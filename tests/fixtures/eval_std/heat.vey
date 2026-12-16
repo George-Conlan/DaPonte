@@ -1,5 +1,5 @@
-// std.heat: air and burnt gas, effectiveness, a printed recuperator rated and sized, a recuperated microturbine,
-// and flames at chemical equilibrium (both compilers print the same).
+// std.heat: air and burnt gas, effectiveness, a printed recuperator rated and sized, a gyroid core rated and
+// checked, a recuperated microturbine, and flames at chemical equilibrium (both compilers print the same).
 module t {
     import std.heat as heat;
     export const air = heat.properties(heat.air(), 600 K, 1 bar);
@@ -19,6 +19,13 @@ module t {
                                     channel: 1.6 mm, wall: 0.25 mm);
     export const engine = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6, turbine_inlet: 1150 K,
                                             recuperator: some(core));
+    const gyro = heat.gyroid(length: 150 mm, width: 300 mm, height: 300 mm, cell: 3 mm, wall: 0.3 mm);
+    const cold2 = heat.stream(gas: heat.air(), flow: 0.08 [kg/s], temperature: 470 K, pressure: 3.6 bar);
+    const hot2 = heat.stream(gas: heat.products(fuel_air: 0.012), flow: 0.081 [kg/s], temperature: 900 K,
+                             pressure: 1.05 bar);
+    export const gyro_core = gyro;
+    export const gyro_rated = heat.recuperator(core: gyro, cold: cold2, hot: hot2);
+    export const gyro_ok = heat.gyroid_check(gyro);
     export const far = heat.fuel_air(inlet: 450 K, outlet: 1100 K);
     export const stoich = heat.stoichiometric();
     export const flame = heat.burnt(inlet: 450 K, fuel_air: 0.0583, pressure: 3 bar, fuel: "natural gas");

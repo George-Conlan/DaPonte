@@ -1,0 +1,5 @@
+// std.lattice: a sheet's wall a quarter of its cell or more closes the channels (LATTICE_INVALID).
+module t {
+    import std.lattice as lattice;
+    export const s = lattice.sheet("gyroid", x: 4 mm, y: 4 mm, z: 4 mm, cell: 4 mm, wall: 1.2 mm);
+}

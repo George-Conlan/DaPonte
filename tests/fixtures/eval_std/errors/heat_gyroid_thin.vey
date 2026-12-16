@@ -1,0 +1,5 @@
+// std.heat: a gyroid wall thinner than 0.15 mm does not print gas tight (HEAT_INVALID).
+module t {
+    import std.heat as heat;
+    export const core = heat.gyroid(length: 100 mm, width: 60 mm, height: 60 mm, cell: 3 mm, wall: 0.1 mm);
+}

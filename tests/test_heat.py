@@ -265,6 +265,143 @@ class Recuperators(unittest.TestCase):
                                             'wall: 0.3 mm), cold: cold, hot: hot);'))
 
 
+
+# The gyroid flow data as the CFD runs printed it (Fanning f Re; Nu already at Pr 0.7), written out again here.
+GY_LEVELS = [0.1, 0.2, 0.3, 0.4, 0.5]
+GY_RE = [[0.0, 6.903, 19.405, 44.009, 73.073, 152.61, 280.26, 498.79],
+         [0.0, 5.788, 16.813, 38.178, 63.130, 132.11, 252.24, 446.31],
+         [0.0, 4.816, 14.434, 33.065, 54.193, 115.49, 222.93, 396.80],
+         [0.0, 3.959, 12.228, 28.648, 46.857, 102.12, 193.35, 351.36],
+         [0.0, 3.176, 10.072, 24.472, 40.093, 90.03, 165.58, 296.15]]
+GY_FRE = [[46.879, 48.396, 57.385, 75.908, 91.433, 145.988, 238.708, 380.044],
+          [46.392, 47.413, 54.409, 71.881, 86.940, 138.527, 217.718, 348.986],
+          [45.871, 46.557, 51.782, 67.812, 82.750, 129.506, 201.339, 320.849],
+          [45.435, 45.877, 49.508, 63.393, 77.517, 118.655, 188.053, 293.354],
+          [45.464, 45.736, 48.080, 59.365, 72.469, 107.598, 175.558, 278.280]]
+GY_NU = [[6.179, 6.158, 6.152, 6.855, 7.954, 11.440, 16.907, 24.105],
+         [5.973, 5.956, 5.919, 6.459, 7.555, 10.598, 15.409, 22.358],
+         [5.745, 5.730, 5.676, 6.052, 7.034, 9.908, 14.724, 20.936],
+         [5.549, 5.537, 5.481, 5.709, 6.528, 9.335, 13.524, 19.671],
+         [5.397, 5.388, 5.337, 5.429, 6.041, 8.970, 12.687, 17.883]]
+
+
+def lerp(xs, ys, x):
+    if x <= xs[0]:
+        return ys[0]
+    for i in range(len(xs) - 1):
+        if xs[i] < x <= xs[i + 1]:
+            return ys[i] + (ys[i + 1] - ys[i]) * (x - xs[i]) / (xs[i + 1] - xs[i])
+    return ys[-1]
+
+
+def gy_figure(table, level, re):
+    for i in range(len(GY_LEVELS) - 1):
+        if GY_LEVELS[i] <= level <= GY_LEVELS[i + 1]:
+            lo, hi = lerp(GY_RE[i], table[i], re), lerp(GY_RE[i + 1], table[i + 1], re)
+            return lo + (hi - lo) * (level - GY_LEVELS[i]) / (GY_LEVELS[i + 1] - GY_LEVELS[i])
+    raise ValueError(level)
+
+
+def gyroid_cell(level, n=192):
+    """Solid share and wetted area (both faces) of the sheet |g| <= level in a unit cell, measured on an n^3 grid:
+    the area as the integral of |grad g| over a thin shell either side of each face, divided by its thickness.
+    With a shell of 0.08 on a 192^3 grid this agrees with finer grids to about 0.2%; thinner shells are noisier."""
+    import numpy as np
+    x = (np.arange(n) + 0.5) / n * 2 * np.pi
+    X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
+    g = np.sin(X) * np.cos(Y) + np.sin(Y) * np.cos(Z) + np.sin(Z) * np.cos(X)
+    gx = np.cos(X) * np.cos(Y) - np.sin(Z) * np.sin(X)
+    gy = -np.sin(X) * np.sin(Y) + np.cos(Y) * np.cos(Z)
+    gz = -np.sin(Y) * np.sin(Z) + np.cos(Z) * np.cos(X)
+    grad = 2 * np.pi * np.sqrt(gx * gx + gy * gy + gz * gz)    # per unit length of the cell
+    eps, dv = 0.08, 1.0 / n ** 3
+    area = sum(float((grad * (np.abs(g - c) < eps)).sum()) * dv / (2 * eps) for c in (level, -level))
+    mid = float((grad * (np.abs(g) < eps)).sum()) * dv / (2 * eps)
+    return float((np.abs(g) <= level).mean()), area, mid
+
+
+GY_STREAMS = ('const cold = heat.stream(gas: heat.air(), flow: 0.08 [kg/s], temperature: 470 K, pressure: 3.6 bar);\n'
+              'const hot = heat.stream(gas: heat.products(fuel_air: 0.012), flow: 0.081 [kg/s], temperature: 900 K, '
+              'pressure: 1.05 bar);\n')
+GY_CORE = 'const core = heat.gyroid(length: 150 mm, width: 300 mm, height: 300 mm, cell: 3 mm, wall: 0.3 mm);\n'
+
+
+class Gyroids(unittest.TestCase):
+    """A gyroid-sheet core (roadmap item 189): its geometry measured again from the gyroid's own equation, and a
+    rating worked out again from the CFD data."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.got = v(GY_CORE + GY_STREAMS + "export const core_out = core;\n"
+                    "export const r = heat.recuperator(core: core, cold: cold, hot: hot);\n"
+                    "export const ok = heat.gyroid_check(core);\n"
+                    "export const big = heat.gyroid_check(heat.gyroid(length: 150 mm, width: 300 mm, height: 300 mm, "
+                    "cell: 10 mm, wall: 1.0 mm));")
+
+    def test_sheet_geometry_against_the_equation(self):
+        for level, solid, wetted in ((0.1, 0.06429, 6.1723), (0.3, 0.19334, 6.0807), (0.5, 0.32346, 5.8897)):
+            s, a, mid = gyroid_cell(level)
+            self.assertAlmostEqual(s, solid, delta=2e-3)
+            self.assertAlmostEqual(a / wetted, 1, delta=4e-3)
+            self.assertAlmostEqual(mid / 3.0919, 1, delta=4e-3)
+
+    def test_core_geometry(self):
+        core = self.got["core_out"]
+        share = 0.3 / 3
+        thin = [s / 3.0919 for s in [0.03205, 0.06429, 0.09643, 0.12863, 0.16089, 0.19334, 0.22563, 0.25826,
+                                     0.29087, 0.32346, 0.35624, 0.38915]]
+        levels = [0.05 * (i + 1) for i in range(12)]
+        level = lerp(thin, levels, share)
+        phi, _, _ = gyroid_cell(level)
+        self.assertAlmostEqual(f(core, "level"), level, places=9)
+        volume = 0.15 * 0.3 * 0.3
+        self.assertAlmostEqual(f(core, "mass") / (volume * phi * 8440), 1, delta=1e-2)    # Inconel 625
+        self.assertAlmostEqual(f(core, "area"), volume * 3.0919 / 3e-3, places=6)
+        self.assertAlmostEqual(f(core, "flow_area") / (0.09 * (1 - phi) / 2), 1, delta=1e-2)
+
+    def test_rating_from_the_cfd(self):
+        r, core = self.got["r"], self.got["core_out"]
+        level, dh, wet, area = f(core, "level"), f(core, "channel"), f(core, "wetted"), f(core, "area")
+        films = []
+        for side, flow, t_in, t_out, comp in (("cold_side", 0.08, 470, f(r, "cold_out"), realgas.AIR_Y),
+                                              ("hot_side", 0.081, 900, f(r, "hot_out"), realgas.products(0.012))):
+            t = (t_in + t_out) / 2
+            mu, k = table(MU_TAB, t) * 1e-7, table(K_TAB, t) * 1e-3
+            re = flow / f(core, "flow_area") * dh / mu
+            self.assertGreater(re, 70)                       # in the unsteady range the time-accurate runs cover
+            nu = gy_figure(GY_NU, level, re)
+            got = f(r, side)
+            self.assertAlmostEqual(f(got, "reynolds") / re, 1, delta=2e-3)
+            self.assertAlmostEqual(f(got, "nusselt") / nu, 1, delta=3e-3)
+            self.assertAlmostEqual(f(got, "friction") / (4 * gy_figure(GY_FRE, level, re) / re), 1, delta=3e-3)
+            self.assertEqual(f(got, "regime"), "unsteady laminar")
+            films.append(nu * k / dh)
+        kw = f(core, "conductivity")
+        ua = 1 / (1 / (films[0] * wet) + 0.3e-3 / (kw * area) + 1 / (films[1] * wet))
+        self.assertAlmostEqual(f(r, "conductance") / ua, 1, delta=4e-3)
+        q, tco = f(r, "duty"), f(r, "cold_out")
+        self.assertAlmostEqual(0.08 * (realgas.h(realgas.AIR_Y, tco) - realgas.h(realgas.AIR_Y, 470)) / q, 1, delta=2e-4)
+
+    def test_printability(self):
+        self.assertEqual(self.got["ok"].status, "pass")
+        self.assertIn("Hao", self.got["ok"].message)
+        self.assertEqual(self.got["big"].status, "unknown")        # 10 mm cells: not shown either way
+
+    def test_mistakes(self):
+        # a sheet 0.15 mm thick is 0.13 mm at its thinnest
+        self.assertIn("HEAT_INVALID", codes('export const c = heat.gyroid(length: 100 mm, width: 60 mm, '
+                                            'height: 60 mm, cell: 2 mm, wall: 0.15 mm);'))
+        # a 1.5 mm sheet in 3 mm cells is past the thickest wall the flow data covers
+        self.assertIn("HEAT_INVALID", codes('export const c = heat.gyroid(length: 100 mm, width: 60 mm, '
+                                            'height: 60 mm, cell: 3 mm, wall: 1.5 mm);'))
+        # 0.3 kg/s through 4 mm cells: Re near 900, past the data
+        self.assertIn("HEAT_INVALID", codes(GY_STREAMS.replace("0.08 [kg/s]", "0.3 [kg/s]").replace("0.081", "0.303")
+                                            + 'export const r = heat.recuperator(core: heat.gyroid(length: 150 mm, '
+                                            'width: 260 mm, height: 260 mm, cell: 4 mm, wall: 0.4 mm), cold: cold, '
+                                            'hot: hot);'))
+        # gyroid_check takes only a gyroid core
+        self.assertIn("HEAT_INVALID", codes(CORE + 'export const c = heat.gyroid_check(core);'))
+
 def reference_cycle(m, pr, t4, ec=0.78, et=0.82, t1=288.15, p1=101325.0, bl=0.03, ex=1000.0, mech=0.98, gen=0.95,
                     lhv=43.1e6, eb=0.99):
     """A simple-cycle (no recuperator) gas turbine with realgas.py's properties, burning kerosene."""

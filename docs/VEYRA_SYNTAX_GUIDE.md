@@ -852,6 +852,36 @@ export const job = lpbf.job(plan);       // veyra build: the part on the plate (
 - `p3.build(part:, sheet:, hours:)` packages a build planned in Veyra, the way `cnc.program` packages G-code:
   `veyra build` writes the part as a 3MF and the sheet beside it.
 
+### Lattices (`std.lattice`)
+
+std.lattice fills a box with a repeating cell and gives a closed triangle mesh, ready to write as an STL for a
+printer's software. It is written in Veyra (`src/veyra/stdlib/lattice.vey`):
+
+```veyra
+import std.lattice as lattice;
+const sample = lattice.sheet("gyroid", x: 15 mm, y: 15 mm, z: 15 mm, cell: 5 mm, wall: 0.4 mm);
+export const ok = lattice.check(sample);
+// in a program: io.write_bytes("gyroid.stl", lattice.stl(sample));
+```
+
+- **Sheets.** `lattice.sheet(kind, x:, y:, z:, cell:, wall:)` is a `"gyroid"`, `"diamond"` or `"primitive"`
+  surface, thickened by half the wall on each side. Each sheet splits the cell into two networks of channels that
+  never meet, which is what a heat exchanger wants.
+- **A heat-exchanger core.** `lattice.core(core)` meshes exactly the sheet a `heat.gyroid` core was rated on. A
+  whole core is far too many triangles, so give `x:`, `y:` and `z:` for a test coupon of its cells.
+- **Struts.** `lattice.struts(kind, x:, y:, z:, cell:, diameter:)` is `"cubic"`, `"bcc"` (corners to the cell's
+  centre), `"bccz"` (bcc plus vertical struts) or `"octet"` (each node joined to its twelve nearest).
+- **The mesh.** It is closed, every triangle faces outwards, and the box's faces come out flat and exactly on the
+  box. A wall thinner than the grid is still found. `steps:` (16 by default) sets the grid points per cell; at 16
+  a gyroid sheet's volume is within about 2 %, and 1 % at 24. `count`, `volume`, `area` and `solid` (the share of
+  the box) are measured from the mesh.
+- **Too large.** More than `most:` grid cubes (4 million by default) is `LATTICE_TOO_LARGE`.
+- **Checks.** `lattice.check(l, least: 0.15 mm, overhang: 45 deg)` fails a wall or strut thinner than `least` or
+  a mesh that does not close. Gyroid cells of 2 to 8 mm pass: they have been printed without supports and
+  emptied of powder (316L, selective laser melting). Other cells, and struts flatter than `overhang`, are unknown:
+  print a coupon.
+- `lattice.stl(l)` is a binary STL's bytes (millimetres), for `io.write_bytes`.
+
 ### Heat exchangers and gas turbines (`std.heat`)
 
 std.heat rates and sizes recuperators and works out recuperated gas turbines. It is written in Veyra
@@ -900,6 +930,19 @@ export const engine = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6,
   - `heat.recuperator_check(r, effectiveness:, pressure_loss: 0.05, safety: 2)` passes when the core reaches the
     effectiveness, keeps each side's loss under the fraction given, runs below its alloy's temperature limit, and
     keeps its wall stress under the alloy's yield over the safety factor.
+- **Gyroid cores.** `heat.gyroid(length:, width:, height:, cell:, wall:, material:)` is a core made of a gyroid
+  sheet: hot gas on one side, cold on the other, in cubic cells of side `cell`. Rate and check it with the same
+  `heat.recuperator` and `heat.recuperator_check`.
+  - Its geometry comes from the gyroid's equation: 3.0919 cell² of sheet per cell, and the solid share and
+    hydraulic diameter for the wall given. `wall` is the sheet's mean thickness; at its thinnest it is 0.881 of
+    that, and that is what has to clear 0.15 mm.
+  - Its friction and Nusselt number come from Veyra's own simulations of flow through one periodic cell
+    (OpenFOAM), steady to Re about 70 and averaged over time above that, up to Re about 500. A finer mesh moved
+    friction by 0.1% and Nu by 3.5%, so Nu is good to about 5%. Faster flow than the data covers is an error, not a
+    guess.
+  - Walls from 2.1% to 10.5% of the cell are covered (0.06 to 0.31 mm in 3 mm cells).
+  - `heat.gyroid_check(core)` passes cells of 2 to 8 mm, which have been printed without supports and emptied of
+    powder (316L, selective laser melting); other cell sizes are unknown.
 - **Microturbines.** `heat.microturbine(flow:, pressure_ratio:, turbine_inlet:, recuperator: some(core))` works out
   a single-shaft engine: compressor, the recuperator's cold side, burner, turbine, the recuperator's hot side. Each
   state uses the real-gas properties, the fuel comes from the burner's energy balance, and the recuperator is rated

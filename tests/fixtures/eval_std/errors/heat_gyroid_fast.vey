@@ -1,0 +1,9 @@
+// std.heat: flow through a gyroid core faster than the simulations reached (HEAT_INVALID).
+module t {
+    import std.heat as heat;
+    const core = heat.gyroid(length: 150 mm, width: 100 mm, height: 100 mm, cell: 4 mm, wall: 0.3 mm);
+    const cold = heat.stream(gas: heat.air(), flow: 0.3 [kg/s], temperature: 470 K, pressure: 3.6 bar);
+    const hot = heat.stream(gas: heat.products(fuel_air: 0.012), flow: 0.3 [kg/s], temperature: 900 K,
+                            pressure: 1.05 bar);
+    export const rated = heat.recuperator(core: core, cold: cold, hot: hot);
+}

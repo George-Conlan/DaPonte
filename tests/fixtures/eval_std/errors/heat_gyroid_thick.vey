@@ -1,0 +1,5 @@
+// std.heat: a 1.5 mm wall fills half a 3 mm gyroid cell, past the measured sheets (HEAT_INVALID).
+module t {
+    import std.heat as heat;
+    export const core = heat.gyroid(length: 100 mm, width: 60 mm, height: 60 mm, cell: 3 mm, wall: 1.5 mm);
+}

@@ -1,0 +1,24 @@
+// std.lattice: a gyroid sheet, bcc and octet struts and a std.heat core's coupon, meshed (both compilers print the
+// same counts and volumes).
+module t {
+    import std.lattice as lattice;
+    import std.heat as heat;
+    const g = lattice.sheet("gyroid", x: 4 mm, y: 3 mm, z: 3 mm, cell: 4 mm, wall: 0.3 mm, steps: 6);
+    export const g_count = g.count;
+    export const g_volume = g.volume;
+    export const g_area = g.area;
+    export const g_ok = lattice.check(g);
+    const d = lattice.sheet("diamond", x: 3 mm, y: 3 mm, z: 3 mm, cell: 3 mm, wall: 0.3 mm, steps: 6);
+    export const d_volume = d.volume;
+    const p = lattice.sheet("primitive", x: 3 mm, y: 3 mm, z: 3 mm, cell: 3 mm, wall: 0.3 mm, steps: 6);
+    export const p_volume = p.volume;
+    const b = lattice.struts("bcc", x: 3 mm, y: 3 mm, z: 3 mm, cell: 3 mm, diameter: 0.9 mm, steps: 7);
+    export const b_volume = b.volume;
+    export const b_ok = lattice.check(b);
+    const o = lattice.struts("octet", x: 3 mm, y: 3 mm, z: 3 mm, cell: 3 mm, diameter: 0.6 mm, steps: 11);
+    export const o_volume = o.volume;
+    const core = heat.gyroid(length: 150 mm, width: 300 mm, height: 300 mm, cell: 3 mm, wall: 0.3 mm);
+    const c = lattice.core(core, x: some(3 mm), y: some(3 mm), z: some(2 mm), steps: 6);
+    export const c_solid = c.solid;
+    export const bytes = len(lattice.stl(b));
+}

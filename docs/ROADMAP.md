@@ -36,7 +36,8 @@ Python stage 0.
 
 ## Next
 
-- Simultaneous 5-axis milling (impellers and blades), then lattice and gyroid walls for printed heat exchangers.
+- Simultaneous 5-axis milling (impellers and blades).
+- Done: lattice and gyroid walls for printed parts and heat exchangers (`std.lattice`), written as watertight STL.
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 
