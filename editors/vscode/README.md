@@ -31,7 +31,7 @@ The test reads the CAD part directly, so changing the rod's size re-runs the str
 
 ## What you can design with it
 
-- **Robots:** arms (up to seven axes), legged robots, humanoids, drones, wheeled and tracked robots, grippers, parallel and cable robots, and FTC and FRC robots. Covers kinematics, inverse kinematics, dynamics and gaits, with MuJoCo simulation, URDF and SDF export, and ROS 2 packages.
+- **Robots:** industrial arms (up to seven axes) and cobots checked against ISO/TS 15066, legged robots and humanoids, medical robots (surgical arms, exoskeletons), marine robots (ROV housings, tethers, survey boats), drones, wheeled and tracked robots and warehouse fleets, grippers and hands, parallel, cable, snake and continuum robots, gantries, and FTC and FRC robots. Covers kinematics, inverse kinematics, dynamics and gaits, with MuJoCo simulation, URDF and SDF export, and ROS 2 packages.
 - **CAD:** parametric parts whose named features survive edits, plus assemblies, materials and mass properties. Exports STEP, STL and 3MF, native SolidWorks parts, and shop drawings with GD&T.
 - **Manufacturing:** CNC G-code with setup sheets, 3D printing through PrusaSlicer, and laser cutting.
 - **Analysis:** structural FEA (static, thermal, modal, fatigue), CFD, motors, engines, vehicles, aircraft and battery packs.
