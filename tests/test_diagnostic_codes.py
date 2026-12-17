@@ -11,7 +11,7 @@ from veyra.diagnostic_codes import CODES, PLANNED
 ROOT = Path(__file__).resolve().parents[1]
 CODE = r"[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+"
 # quoted UPPER_SNAKE names that are not diagnostics: environment variables, a tool's end-of-run marker, cell names
-NOT_CODES = {"EDGE_SETS", "VEYRA_CACHE", "VEYRA_SLICER", "VEYRA_HOME", "VEYRA_DONE", "VEYRA_EVAL", "VEYRA_RUN", "VEYRA_NO_GUI", "VEYRA_HLR_INLINE", "VEYRA_BACKENDS", "CLKBUF_X2", "CLKBUF_X3",
+NOT_CODES = {"EDGE_SETS", "VEYRA_CACHE", "VEYRA_SLICER", "VEYRA_HOME", "VEYRA_DONE", "VEYRA_EVAL", "VEYRA_PROFILE", "VEYRA_RUN", "VEYRA_NO_GUI", "VEYRA_HLR_INLINE", "VEYRA_BACKENDS", "CLKBUF_X2", "CLKBUF_X3",
              "PWR_FLAG"}  # KiCad's power-flag symbol
 
 

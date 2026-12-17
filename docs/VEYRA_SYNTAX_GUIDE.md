@@ -819,6 +819,22 @@ export @fabricate(process: cnc) module make {
   that would hit the part (`MACHINING_GOUGE`); a ball-nose, or a wall longer than the tool reaches
   (`MACHINING_TOOL_INVALID`); a 3-axis machine, or a wall leaning further than the table tilts
   (`MACHINING_SETUP_INVALID`).
+- **Point milling (simultaneous 5-axis).** `mill3d.point(tool: ball, low: 0 mm, high: 16 mm, tilt: 15 deg,
+  lead: 10 deg, scallop: 0.01 mm, slope: 45 deg, passes: 1, stepover: 0.3 mm, tolerance: 0.01 mm)` finishes curved
+  walls with a ball-nose, level by level, the five axes moving together. At each point the ball sits where it
+  touches the surface and comes no nearer anywhere (in a hollow tighter than the ball, it rests on both sides). The
+  tool leans `tilt` from vertical out along the wall's normal (seen from above) and `lead` back from the way it
+  travels, so the ball cuts on its side, not at its tip, where it barely moves. Leaning reaches what a tool standing
+  upright cannot: under an overhang, a waist, a blade leaning over its neighbour. Where the ball would touch the wall
+  above its middle, its shank cut into the part, or its holder come within 0.5 mm, the step leans that level's tool
+  further, 5° at a time, up to what the table tilts, and the setup sheet says where. Levels are spaced for `scallop`
+  on walls at least `slope` steep; flatter stretches get a larger scallop, and the sheet says so. `passes`, `stepover`
+  apart and outermost first, take down stock that earlier steps left thicker than one pass should cut (3-axis
+  roughing leaves the whole overhang). It cuts in climb from the top level down, and goes from one level to the next
+  without leaving the wall where the way is clear. Tool centre point control, on and off, works as in flank milling.
+  Refused: a wall no lean up to the table's limit clears, or a ball that would cut in beyond the tolerance
+  (`MACHINING_GOUGE`); a flat end mill (`MACHINING_TOOL_INVALID`); a 3-axis machine, or a tilt beyond the table's
+  (`MACHINING_SETUP_INVALID`).
 - **How the paths are found.** `cad.drop(part, from:, to:, radius:, ball:, tolerance:)` lowers a ball-nose (or flat)
   end mill onto the part's surface along each line from `from[i]` to `to[i]` and gives the tool tip's points
   `[x, y, z]`. With `spin: [angles]`, one per line, the part is first turned that far about the x axis

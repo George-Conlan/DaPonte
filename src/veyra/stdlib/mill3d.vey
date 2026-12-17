@@ -222,9 +222,9 @@
     /// One step of the job. Zero means "work it out" for every number.
     export record Step { op: Text; tool: Tool; stepdown: Scalar; stepover: Scalar; allowance: Scalar; scallop: Scalar; direction: Text;
                          steep: Bool; tolerance: Scalar; speed: Scalar; feed: Scalar; fine: Scalar; slope: Scalar; tilt: Scalar; turn: Scalar; index: Scalar; indexed: Bool;
-                         low: Scalar; high: Scalar; passes: Int; }
+                         low: Scalar; high: Scalar; passes: Int; lead: Scalar; lean: Scalar; }
 
-    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false, low: 0.0, high: 0.0, passes: 1);
+    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false, low: 0.0, high: 0.0, passes: 1, lead: 0.0, lean: 0.0);
 
     fn speeds_given(speed: LinearSpeed, feed: LinearSpeed) -> Bool {
         require(speed >= 0 [m/min] && feed >= 0 [mm/min], "a step's surface speed and feed cannot be negative", code: "MACHINING_SETUP_INVALID");
@@ -292,6 +292,30 @@
                 code: "MACHINING_SETUP_INVALID");
         require(tolerance >= 0.002 mm && tolerance <= 0.2 mm && speeds_given(speed, feed), "a flank step's tolerance is between 0.002 and 0.2 mm", code: "MACHINING_SETUP_INVALID");
         return Step(step("swarf", tool), low: low / 1 mm, high: high / 1 mm, passes: passes, stepover: stepover / 1 mm, tolerance: tolerance / 1 mm, speed: speed / 1 [m/min], feed: feed / 1 [mm/min]);
+    }
+
+    /// Point milling (simultaneous 5-axis, on mill3d.trunnion): a ball-nose finishes the curved walls of the part
+    /// between `low` and `high` (heights in the part's own coordinates) level by level, its ball always touching
+    /// the surface, its axis leaning `tilt` from vertical away from the wall (out along the wall's normal, seen from
+    /// above) and `lead` back from the way it travels, so the ball cuts on its side, not on its tip where it barely
+    /// moves. Leaning lets the ball reach under an overhang (a waisted shaft, a blade that leans over its
+    /// neighbour) that a tool standing upright cannot: where the tool's shank or holder would strike the part, or
+    /// the ball would touch the wall above its middle, the step leans the tool further, 5° at a time, up to what the
+    /// table tilts; where no lean clears, it is refused. The levels are spaced for `scallop` on walls at least
+    /// `slope` steep; `passes` (`stepover` apart, outermost first) take down stock earlier steps left thicker than
+    /// one pass should cut.
+    export fn point(tool: Tool, low: Length, high: Length, tilt: Angle = 15 deg, lead: Angle = 10 deg, scallop: Length = 0.01 mm, slope: Angle = 45 deg,
+                    passes: Int = 1, stepover: Length = 0.3 mm, tolerance: Length = 0.01 mm, speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+        require(tool.kind == "ball", "point milling takes a ball-nose end mill (mill3d.ball_mill): its ball touches the surface whichever way the tool leans", code: "MACHINING_TOOL_INVALID");
+        require(high > low, "a point-milled wall runs from `low` up to a higher `high`", code: "MACHINING_SETUP_INVALID");
+        require(tilt >= 0 deg && tilt <= 80 deg && lead >= 0 deg && lead <= 45 deg, "a point milling step's tilt is 0° to 80° and its lead 0° to 45°", code: "MACHINING_SETUP_INVALID");
+        require(scallop > 0 mm && scallop / 1 mm < tool.diameter / 2.0, "a scallop height is more than 0 and less than the tool's radius", code: "MACHINING_SETUP_INVALID");
+        require(slope >= 20 deg && slope <= 89 deg, "levels are spaced for walls at least 20° and at most 89° steep, not " + f3(slope / 1 deg) + "°", code: "MACHINING_SETUP_INVALID");
+        require(passes >= 1 && passes <= 20 && stepover > 0 mm && stepover / 1 mm < tool.diameter / 2.0, "a point milling step takes 1 to 20 passes, a stepover more than 0 and less than the tool's radius",
+                code: "MACHINING_SETUP_INVALID");
+        require(tolerance >= 0.002 mm && tolerance <= 0.1 mm && speeds_given(speed, feed), "a point milling step's tolerance is between 0.002 and 0.1 mm", code: "MACHINING_SETUP_INVALID");
+        return Step(step("point", tool), low: low / 1 mm, high: high / 1 mm, lean: tilt / 1 deg, lead: lead / 1 deg, scallop: scallop / 1 mm, slope: slope / 1 deg, passes: passes,
+                    stepover: stepover / 1 mm, tolerance: tolerance / 1 mm, speed: speed / 1 [m/min], feed: feed / 1 [mm/min]);
     }
 
     /// Finishing all the way round a bar on a rotary axis: a ball-nose runs along the bar (x), and the bar turns a
@@ -1286,6 +1310,10 @@
                     + " is a " + (if machine.four { "4" } else { "3" }) + "-axis mill: flank milling needs a 5-axis one (mill3d.trunnion)", code: "MACHINING_SETUP_INVALID");
             require(st.op != "swarf" || (st.tilt == 0.0 && !stock.round), "step " + text(k + 1) + ": a flank step sets the tool's lean itself, on a block: it is not tilted or indexed",
                     code: "MACHINING_SETUP_INVALID");
+            require(st.op != "point" || machine.five, "step " + text(k + 1) + " point-mills with the tool leaning as it goes, and " + machine.name
+                    + " is a " + (if machine.four { "4" } else { "3" }) + "-axis mill: point milling needs a 5-axis one (mill3d.trunnion)", code: "MACHINING_SETUP_INVALID");
+            require(st.op != "point" || (st.tilt == 0.0 && !stock.round), "step " + text(k + 1) + ": a point milling step sets the tool's lean itself, on a block: it is not tilted or indexed",
+                    code: "MACHINING_SETUP_INVALID");
             require(st.tilt == 0.0 || machine.five, "step " + text(k + 1) + " is tilted " + f3(st.tilt) + "°, and " + machine.name + " is a 3-axis mill: tilted steps need a 5-axis one (mill3d.trunnion)",
                     code: "MACHINING_SETUP_INVALID");
             require(!st.indexed || stock.round, "step " + text(k + 1) + " is indexed, and indexed steps turn a bar (mill3d.bar) on a rotary axis", code: "MACHINING_SETUP_INVALID");
@@ -1324,7 +1352,7 @@
             }
             const jk = if stock.round { rotary_plan(j, st, stub) } else if st.tilt > 0.0 { tilted_plan(j, st) } else { j };
             const before = s.deepest;
-            s = if st.op == "swarf" { plan_swarf(j, s, k + 1, st) } else if st.op == "wrap" { plan_wrap(j, s, k + 1, st, stub) } else if st.op == "rough" { plan_rough(jk, s, k + 1, st) } else if st.op == "walls" { plan_walls(jk, s, k + 1, st, margin) } else { plan_finish(jk, s, k + 1, st) };
+            s = if st.op == "swarf" { plan_swarf(j, s, k + 1, st) } else if st.op == "point" { plan_point(j, s, k + 1, st) } else if st.op == "wrap" { plan_wrap(j, s, k + 1, st, stub) } else if st.op == "rough" { plan_rough(jk, s, k + 1, st) } else if st.op == "walls" { plan_walls(jk, s, k + 1, st, margin) } else { plan_finish(jk, s, k + 1, st) };
             if st.tilt > 0.0 {
                 // up, out of the plane and the table level again; where the tool is over the table is then not known
                 s = St(flushed(line(line(line(line(s, "G91 G28 Z0"), "G90"), "G69  (back to the block's own plane)"), "G0 A0 C0  (the table level again)")),
@@ -1639,28 +1667,29 @@
     fn gap_within(c: Cloud, q: Array<Scalar>, reach: Scalar) -> Array<Scalar> {
         var least = reach;
         var got = [reach, -1.0, q[0], q[1], q[2]];
-        var seen: Map<Int, Bool> = [:];
         const i0 = [max(floor((q[k] - reach - c.lo[k]) / 1.0), 0) for k in 0..3];
         const i1 = [min(floor((q[k] + reach - c.lo[k]) / 1.0), c.tn[k] - 1) for k in 0..3];
         for iz in i0[2]..(i1[2] + 1) {
             for iy in i0[1]..(i1[1] + 1) {
                 for ix in i0[0]..(i1[0] + 1) {
-                    for ti in (match get(c.tcubes, ix + c.tn[0] * (iy + c.tn[1] * iz)) { some(xs) => xs, none => [] }) {
-                        if !has(seen, ti) {
-                            seen = put(seen, ti, true);
-                            const b = c.boxes[ti];
-                            // the box no nearer than the best so far: the triangle cannot be
-                            const dx = max(max(b[0] - q[0], q[0] - b[3]), 0.0);
-                            const dy = max(max(b[1] - q[1], q[1] - b[4]), 0.0);
-                            const dz = max(max(b[2] - q[2], q[2] - b[5]), 0.0);
-                            if dx * dx + dy * dy + dz * dz < least * least {
-                                const tri = c.tris[ti];
-                                const f = nearest_on(q, tri[0], tri[1], tri[2]);
-                                const d = vlen(vsub(q, f));
-                                if d < least {
-                                    least = d;
-                                    got = [if vdot(vsub(q, f), c.normals[ti]) < 0.0 { -d } else { d }, ti * 1.0, f[0], f[1], f[2]];
-                                }
+                    // a cube no nearer than the best so far holds nothing nearer
+                    const cx = max(max(c.lo[0] + ix - q[0], q[0] - c.lo[0] - ix - 1.0), 0.0);
+                    const cy = max(max(c.lo[1] + iy - q[1], q[1] - c.lo[1] - iy - 1.0), 0.0);
+                    const cz = max(max(c.lo[2] + iz - q[2], q[2] - c.lo[2] - iz - 1.0), 0.0);
+                    for ti in (if cx * cx + cy * cy + cz * cz >= least * least { [] } else { match get(c.tcubes, ix + c.tn[0] * (iy + c.tn[1] * iz)) { some(xs) => xs, none => [] } }) {
+                        // a triangle in several cubes is tested again: harmless, only a strictly nearer point counts
+                        const b = c.boxes[ti];
+                        // the box no nearer than the best so far: the triangle cannot be
+                        const dx = max(max(b[0] - q[0], q[0] - b[3]), 0.0);
+                        const dy = max(max(b[1] - q[1], q[1] - b[4]), 0.0);
+                        const dz = max(max(b[2] - q[2], q[2] - b[5]), 0.0);
+                        if dx * dx + dy * dy + dz * dz < least * least {
+                            const tri = c.tris[ti];
+                            const f = nearest_on(q, tri[0], tri[1], tri[2]);
+                            const d = vlen(vsub(q, f));
+                            if d < least {
+                                least = d;
+                                got = [if vdot(vsub(q, f), c.normals[ti]) < 0.0 { -d } else { d }, ti * 1.0, f[0], f[1], f[2]];
                             }
                         }
                     }
@@ -2191,6 +2220,333 @@
                   checks: s.checks + ["Step " + text(k) + " (5-axis, simultaneous): the tool leans " + f3(tilt_lo) + "° to " + f3(tilt_hi) + "° from vertical (the table tilts to " + f3(tilt_max)
                                       + "°); straight lines fit the walls within " + f3(bend) + " mm; the tool's side cuts into them at most " + f3(worst_in) + " mm and leaves at most " + f3(max(worst_left, 0.0))
                                       + " mm where they twist; " + (if room > 1.0e8 { "nothing of the part comes within reach of its holder." } else { "its holder stays " + f3(room) + " mm clear." })]);
+    }
+
+    // ------------------------------------------------------------------------------------------ point milling
+
+    /// Where a ball of radius `off` touching the surface near p (whose normal there is about n0) has its middle: out
+    /// along the normal, then pushed again and again to the distance `off` from its nearest point of the surface,
+    /// so it touches there and comes no nearer anywhere (in a hollow tighter than the ball it rests on both sides).
+    /// [its middle, the surface's normal at the point it touches, that point].
+    fn ball_at(c: Cloud, p: Array<Scalar>, n0: Array<Scalar>, off: Scalar) -> Array<Array<Scalar>> {
+        var ctr = vadd(p, vmul(n0, off));
+        var n = n0;
+        var f = p;
+        var dist = -1.0e9;
+        var settled = false;
+        for it in 0..8 {
+            if !settled {
+                // ctr is off from a point on the surface (p, then each nearest point found), so nothing nearer than
+                // off + a hair need be searched; wider only if that finds nothing
+                const g0 = gap_within(c, ctr, off + 0.001);
+                const g = if g0[1] >= 0.0 { g0 } else { gap_within(c, ctr, off + 1.0) };
+                if g[1] >= 0.0 {
+                    const q = [g[2], g[3], g[4]];
+                    const d = vlen(vsub(ctr, q));
+                    dist = g[0];
+                    if abs(g[0] - off) < 1.0e-6 { settled = true; }
+                    else if d > 1.0e-9 {
+                        n = vmul(vsub(ctr, q), (if g[0] < 0.0 { -1.0 } else { 1.0 }) / d);
+                        f = q;
+                        ctr = vadd(q, vmul(n, off));
+                    }
+                }
+            }
+        }
+        if !settled { dist = gap_within(c, ctr, off + 0.001)[0]; }
+        return [ctr, n, f, [dist]];
+    }
+
+    /// The tool's axis at a point: leaning `lean` degrees from vertical out along the surface's normal as seen from
+    /// above (less where the surface is nearly level, none where it is level), then `lead` degrees back from `dir`,
+    /// the way the tool travels (its tip leading).
+    fn axis_for(n: Array<Scalar>, dir: Array<Scalar>, lean: Scalar, lead: Scalar) -> Array<Scalar> {
+        const h = sqrt(n[0] * n[0] + n[1] * n[1]);
+        const w = if h <= 0.05 { 0.0 } else if h >= 0.3 { 1.0 } else { (h - 0.05) / 0.25 };
+        const l = lean * w * (3.0 - 2.0 * w) * w;
+        const a0 = if h > 1.0e-9 { [sin(l * 1 deg) * n[0] / h, sin(l * 1 deg) * n[1] / h, cos(l * 1 deg)] } else { [0.0, 0.0, 1.0] };
+        const back = vsub(dir, vmul(a0, vdot(dir, a0)));
+        return if vlen(back) < 1.0e-9 { a0 } else { vunit(vsub(vmul(a0, cos(lead * 1 deg)), vmul(vunit(back), sin(lead * 1 deg)))) };
+    }
+
+    /// How far a ball-nose's shank (radius r, from the ball's middle `ctr` up its axis a for `length`) goes into the
+    /// part: the most any point of the surface lies inside it. The ball itself is measured exactly by ball_at.
+    fn into_shank(c: Cloud, ctr: Array<Scalar>, a: Array<Scalar>, r: Scalar, length: Scalar) -> Array<Scalar> {
+        // above the part's highest point the shank meets nothing: stop it there
+        const above = c.lo[2] + c.n[2] * c.cell - ctr[2] + r;
+        const long = if a[2] > 1.0e-6 { min(length, max(above / a[2], 0.0)) } else { length };
+        const top = vadd(ctr, vmul(a, long));
+        var worst = [-1.0e9, 0.0, 0.0, 0.0];
+        // the cubes the shank's box touches, their points read in place (no list of them built)
+        const i0 = [max(floor((min(ctr[q], top[q]) - r - c.lo[q]) / c.cell), 0) for q in 0..3];
+        const i1 = [min(floor((max(ctr[q], top[q]) + r - c.lo[q]) / c.cell), c.n[q] - 1) for q in 0..3];
+        for iz in i0[2]..(i1[2] + 1) {
+            for iy in i0[1]..(i1[1] + 1) {
+                for ix in i0[0]..(i1[0] + 1) {
+                    for i in (match get(c.cubes, ix + c.n[0] * (iy + c.n[1] * iz)) { some(xs) => xs, none => [] }) {
+                        const p = c.pts[i];
+                        const w = [p[0] - ctr[0], p[1] - ctr[1], p[2] - ctr[2]];
+                        const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
+                        if up >= 0.0 && up <= long {
+                            const sx = w[0] - a[0] * up;
+                            const sy = w[1] - a[1] * up;
+                            const sz = w[2] - a[2] * up;
+                            const d = r - sqrt(sx * sx + sy * sy + sz * sz);
+                            if d > worst[0] { worst = [d, p[0], p[1], p[2]]; }
+                        }
+                    }
+                }
+            }
+        }
+        return worst;
+    }
+
+    /// The ring started where it crosses the ray from its middle along +x (a point put there, with the normal of the
+    /// piece it lies on): where a slice's ring starts then follows from its shape, not from the order its triangles
+    /// came in, so two meshes of the same surface give the tool the same stations.
+    fn from_ray(ring: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(ring);
+        var cx = 0.0;
+        var cy = 0.0;
+        for v in ring { cx = cx + v[0] / n; cy = cy + v[1] / n; }
+        var at = -1;
+        var best = -1.0e18;
+        var cross = [0.0, 0.0];
+        for i in 0..n {
+            const a = ring[i];
+            const b = ring[(i + 1) % n];
+            if (a[1] < cy && b[1] >= cy) || (a[1] >= cy && b[1] < cy) {
+                const w = (cy - a[1]) / (b[1] - a[1]);
+                const x = a[0] + (b[0] - a[0]) * w;
+                if x > cx && x > best { best = x; at = i; cross = [x, cy]; }
+            }
+        }
+        return if at < 0 { ring } else {
+            [[cross[0], cross[1], ring[at][2], ring[at][3], ring[at][4]]] + [ring[(at + 1 + q) % n] for q in 0..n]
+        };
+    }
+
+    /// How far the shank goes into the part, measured as the replay measures it: the point cloud finds where the
+    /// shank comes nearest (its points 0.7 mm apart, so it can be wrong by a few hundredths there), then balls of
+    /// the shank's radius up its axis about that height, each measured to the part's triangles exactly.
+    fn shank_depth(c: Cloud, ctr: Array<Scalar>, a: Array<Scalar>, r: Scalar, length: Scalar) -> Array<Scalar> {
+        const near = into_shank(c, ctr, a, r, length);
+        var worst = near;
+        if near[0] > -0.3 {
+            const up = (near[1] - ctr[0]) * a[0] + (near[2] - ctr[1]) * a[1] + (near[3] - ctr[2]) * a[2];
+            worst = [-1.0e9, near[1], near[2], near[3]];
+            for k in 0..9 {
+                const u = min(max(up + (k - 4) * 0.2, 0.0), length);
+                const g = gap_within(c, vadd(ctr, vmul(a, u)), r + 0.001);
+                if g[1] >= 0.0 && r - g[0] > worst[0] { worst = [r - g[0], g[2], g[3], g[4]]; }
+            }
+            if worst[0] < -1.0e8 { worst = [-0.001, near[1], near[2], near[3]]; }
+        }
+        return worst;
+    }
+
+    /// Point milling (mill3d.point): the surface sliced into levels spaced for the scallop asked for; round each
+    /// slice, the ball's middle where it touches the surface (ball_at), the tool's axis leaning as asked; each
+    /// slice's lean raised (5° at a time) until the ball touches below its middle, its shank stays out of the part
+    /// and its holder 0.5 mm clear. Cut in climb (the part on the tool's right), from the top level down; each
+    /// slice's passes outermost first; from one level to the next without leaving the wall where the way is clear.
+    fn plan_point(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const r = t.diameter / 2.0;
+        const sp = speeds(j, st);
+        const tol = st.tolerance;
+        const zl = st.low + j.dz;
+        const zh = st.high + j.dz;
+        const tris = [[[p[0] + j.dx, p[1] + j.dy, p[2] + j.dz] for p in tri] for tri in shape.triangles(j.part, tol / 4.0)];
+        const c = cloud(tris, 0.7, 0.5);
+        const tilt_max = max(j.m.a_max, -j.m.a_min);
+        require(st.lean <= tilt_max + 1.0e-9, "step " + text(k) + " leans the tool " + f3(st.lean) + "°, and " + j.m.name + "'s table tilts at most " + f3(tilt_max) + "°", code: "MACHINING_SETUP_INVALID");
+        // levels a ball's passes dz apart: on a wall at the slope they lie dz / sin(slope) apart along it
+        const along = 2.0 * sqrt(2.0 * r * st.scallop - st.scallop * st.scallop);
+        const dz = along * sin(st.slope * 1 deg);
+        const e = min(0.05, (zh - zl) / 20.0) + 1.234e-7;
+        const count = max(ceil((zh - zl - 2.0 * e) / dz - 1.0e-9), 1);
+        const levels = [zh - e - (zh - zl - 2.0 * e) * i / count for i in 0..(count + 1)];
+        var s = load(j, s0, k, "point-mill the walls from " + f3(st.low) + " to " + f3(st.high) + " mm high, " + text(count + 1) + " levels " + f3((zh - zl - 2.0 * e) / count) + " mm apart", st, sp);
+        s = flushed(line(line(s, "G49"), "G43.5 H" + text(t.number) + "  (tool centre point control: X Y Z the tool's tip, I J K its axis toward the spindle)"));
+        s = checked_power(j, s, k, if st.passes > 1 { st.stepover } else { 0.3 }, along, sp[2]);
+        var lean_lo = 1.0e9;
+        var lean_hi = 0.0;
+        var raised = 0;
+        var tip_least = 90.0;
+        var ball_in = 0.0;
+        var shank_in = -1.0e9;
+        var room = 1.0e9;
+        var rings = 0;
+        var flat_pts = 0;
+        var scallop_most = 0.0;
+        var links = 0;
+        var lifts = 0;
+        var down = false;
+        var last_out = [0.0, 0.0, 1.0];
+        var last_axis = [0.0, 0.0, 1.0];
+        var deepest = s.deepest;
+        for z in levels {
+            const slices = rings_at(tris, z);
+            var done_set: Map<Int, Bool> = [:];
+            for _ in 0..len(slices) {
+                // the slice nearest where the tool is
+                var pick = -1;
+                var best = 1.0e18;
+                for q in 0..len(slices) {
+                    if !has(done_set, q) {
+                        for v in slices[q] {
+                            const d = (v[0] - s.x) * (v[0] - s.x) + (v[1] - s.y) * (v[1] - s.y);
+                            if d < best { best = d; pick = q; }
+                        }
+                    }
+                }
+                done_set = put(done_set, pick, true);
+                const ring0 = stations(from_ray(slices[pick]), r, tol);
+                const n = len(ring0);
+                // round it backward (climb: the part on the tool's right)
+                const ring = [ring0[n - 1 - q] for q in 0..n];
+                rings = rings + 1;
+                // where the ball sits on this slice's final pass
+                var balls: Array<Array<Array<Scalar>>> = [];
+                for v in ring {
+                    const n0 = vunit([v[2], v[3], v[4]]);
+                    // the wall's own normal here as a fifth entry: the lean follows the wall, even where the ball rests on
+                    // a floor beside it
+                    balls = balls + [ball_at(c, [v[0], v[1], z], n0, r) + [n0]];
+                }
+                // the lean that clears, raised 5° at a time
+                var lean = st.lean;
+                var ok = false;
+                var axes: Array<Array<Scalar>> = [];
+                var why = "";
+                var whys: Array<Text> = [];
+                for attempt in 0..18 {
+                    if !ok && lean <= tilt_max + 1.0e-9 {
+                        axes = [];
+                        var good = true;
+                        for q in 0..n {
+                            const b = balls[q];
+                            const dir = vsub(balls[(q + 1) % n][0], balls[(q + n - 1) % n][0]);
+                            const a = axis_for(b[4], dir, lean, st.lead);
+                            axes = axes + [a];
+                            if good {
+                                // the ball touches below its middle (above it the shank is)
+                                if vdot(b[1], a) < 0.05 { good = false; why = "the ball would touch the wall above its middle"; }
+                                else if q % 2 == 0 {
+                                    const sh = shank_depth(c, b[0], a, r, t.reach - r);
+                                    if sh[0] > tol / 2.0 { good = false; why = "the tool's shank would cut " + f3(sh[0]) + " mm into the part at X" + f3(sh[1] - j.dx) + " Y" + f3(sh[2] - j.dy) + " Z" + f3(sh[3] - j.dz); }
+                                    else if q % 6 == 0 {
+                                        const h = holder_gap(c, vsub(b[0], vmul(a, r)), a, t.holder / 2.0, t.reach);
+                                        if h[0] < 0.5 { good = false; why = "T" + text(t.number) + "'s holder would come within " + f3(h[0]) + " mm of the part at X" + f3(h[1] - j.dx) + " Y" + f3(h[2] - j.dy) + " Z" + f3(h[3] - j.dz); }
+                                    }
+                                }
+                            }
+                        }
+                        if good { ok = true; } else { whys = whys + [why]; lean = lean + 5.0; }
+                    }
+                }
+                require(ok, "step " + text(k) + ": point-milling the wall at X" + f3(ring[0][0] - j.dx) + " Y" + f3(ring[0][1] - j.dy) + " Z" + f3(z - j.dz) + " (the part's coordinates), " + why
+                        + ", however far up to " + j.m.name + "'s " + f3(tilt_max) + "° the tool leans" + (if len(whys) > 1 && whys[0] != why { " (at the " + f3(st.lean) + "° asked, " + whys[0] + ")" } else { "" }) + ". Use a smaller or longer tool, or reach the wall another way", code: "MACHINING_GOUGE");
+                if lean > st.lean + 1.0e-9 { raised = raised + 1; }
+                // what the checks found on the final pass
+                for q in 0..n {
+                    const b = balls[q];
+                    const a = axes[q];
+                    ball_in = max(ball_in, r - b[3][0]);
+                    const tipang = acos(min(max(vdot(b[1], a), -1.0), 1.0)) / 1 deg;
+                    tip_least = min(tip_least, tipang);
+                    const tl = acos(min(a[2], 1.0)) / 1 deg;
+                    lean_lo = min(lean_lo, tl);
+                    lean_hi = max(lean_hi, tl);
+                    const hn = sqrt(b[1][0] * b[1][0] + b[1][1] * b[1][1]);
+                    if hn < sin(st.slope * 1 deg) - 1.0e-9 { flat_pts = flat_pts + 1; }
+                    else { const sp_on = dz / hn; scallop_most = max(scallop_most, r - sqrt(max(r * r - sp_on * sp_on / 4.0, 0.0))); }
+                    if q % 4 == 0 { shank_in = max(shank_in, shank_depth(c, b[0], a, r, t.reach - r)[0]); }
+                    if q % 12 == 0 { room = min(room, holder_gap(c, vsub(b[0], vmul(a, r)), a, t.holder / 2.0, t.reach)[0]); }
+                    deepest = max(deepest, -(b[0][2] - r * a[2]));
+                }
+                require(ball_in <= tol, "step " + text(k) + ": the ball would cut " + f3(ball_in) + " mm into the part (the tolerance is " + f3(tol) + " mm)", code: "MACHINING_GOUGE");
+                require(shank_in <= tol, "step " + text(k) + ": the tool's shank would cut " + f3(shank_in) + " mm into the part on the slice at Z" + f3(z - j.dz)
+                        + " (the tolerance is " + f3(tol) + " mm). Use a longer or thinner tool, or reach the wall another way", code: "MACHINING_GOUGE");
+                // start where the tool is nearest
+                var at = 0;
+                var near = 1.0e18;
+                for q in 0..n {
+                    const tp = vsub(balls[q][0], vmul(axes[q], r));
+                    const d = (tp[0] - s.x) * (tp[0] - s.x) + (tp[1] - s.y) * (tp[1] - s.y) + (tp[2] - s.z) * (tp[2] - s.z);
+                    if d < near { near = d; at = q; }
+                }
+                for pass in 0..st.passes {
+                    const extra = (st.passes - 1 - pass) * st.stepover;
+                    var tips: Array<Array<Scalar>> = [];
+                    var outs: Array<Array<Scalar>> = [];
+                    for q0 in 0..(n + 1) {
+                        const q = (at + q0) % n;
+                        const b = if extra > 0.0 { ball_at(c, balls[q][2], balls[q][1], r + extra) } else { balls[q] };
+                        tips = tips + [vsub(b[0], vmul(axes[q], r))];
+                        outs = outs + [b[1]];
+                    }
+                    const first = tips[0];
+                    const a0 = axes[at];
+                    const linked_ok = down && pass == 0 && vlen(vsub(first, [s.x, s.y, s.z])) <= max(3.0 * dz, 1.0)
+                                      && gap(c, vmul(vadd(vadd(first, vmul(a0, r)), vadd([s.x, s.y, s.z], vmul(a0, r))), 0.5), r + 1.0)[0] >= r - tol;
+                    if pass == 0 && !linked_ok {
+                        if down {
+                            // off the wall and up along the tool's axis, clear of everything
+                            const out = vadd([s.x, s.y, s.z], last_out);
+                            s = five_to(s, "G1", out, last_axis, sp[2]);
+                            s = flushed(five_to(s, "G0", vadd(out, vmul(last_axis, (safe_z(j) - out[2]) / last_axis[2])), last_axis, 0.0));
+                            lifts = lifts + 1;
+                        }
+                        // in along the tool's axis from above the block to 1 mm off the wall, then onto it
+                        const out = vadd(first, outs[0]);
+                        s = five_to(s, "G0", vadd(out, vmul(a0, (safe_z(j) - out[2]) / a0[2])), a0, 0.0);
+                        s = five_to(s, "G1", out, a0, sp[2]);
+                        s = five_to(s, "G1", first, a0, sp[2] / 2.0);
+                    } else {
+                        if pass == 0 { links = links + 1; }
+                        s = five_to(s, "G1", first, a0, sp[2] / 2.0);
+                    }
+                    for q0 in 1..(n + 1) { s = five_to(s, "G1", tips[q0], axes[(at + q0) % n], sp[2]); }
+                    s = flushed(s);
+                    last_out = outs[n];
+                    last_axis = axes[at];
+                    down = true;
+                }
+            }
+        }
+        require(rings > 0, "step " + text(k) + " point-mills the walls from " + f3(st.low) + " to " + f3(st.high) + " mm high, and the part has no wall between them", code: "MACHINING_SETUP_INVALID");
+        // off the wall, up, the tool centre point control off and the table level again
+        if down {
+            const out = vadd([s.x, s.y, s.z], last_out);
+            s = five_to(s, "G1", out, last_axis, sp[2]);
+            s = flushed(five_to(s, "G0", vadd(out, vmul(last_axis, (safe_z(j) - out[2]) / last_axis[2])), last_axis, 0.0));
+        }
+        s = St(flushed(line(line(line(line(line(s, "M9"), "G49  (tool centre point control off)"), "G91 G28 Z0"), "G90"), "G0 A0 C0  (the table level again)")),
+               x: 1.0e9, y: 1.0e9, z: 1.0e9, deepest: deepest);
+        const row = "| " + text(k) + " | point-mill the walls from " + f3(st.low) + " to " + f3(st.high) + " mm high: " + text(rings) + " slices on " + text(count + 1) + " levels, tilt "
+                    + f3(st.lean) + "°, lead " + f3(st.lead) + "°" + (if st.passes > 1 { ", " + text(st.passes) + " passes " + f3(st.stepover) + " mm apart" } else { "" })
+                    + ", scallop " + f3(st.scallop) + " mm, tolerance " + f3(tol) + " mm | T" + text(t.number) + " | " + text(round(sp[1])) + " rpm | " + text(round(sp[2])) + " mm/min |";
+        var notes = s.notes;
+        if raised > 0 {
+            notes = notes + ["Step " + text(k) + ": on " + text(raised) + " of its " + text(rings) + " slices the tool leans further than the " + f3(st.lean) + "° asked (up to " + f3(lean_hi)
+                             + "° from vertical), where its shank or holder would otherwise strike the part."];
+        }
+        if flat_pts > 0 {
+            notes = notes + ["Step " + text(k) + ": " + text(flat_pts) + " of its points lie where the surface is less than " + f3(st.slope) + "° steep; the levels pass further apart there, "
+                             + "so the scallop is larger: finish those stretches with mill3d.finish."];
+        }
+        if tip_least < 10.0 {
+            notes = notes + ["Step " + text(k) + ": in places the ball cuts within " + f3(tip_least) + "° of its tip, where it barely moves: give a larger lead."];
+        }
+        return St(s, rows: s.rows + [row], notes: notes,
+                  checks: s.checks + ["Step " + text(k) + " (5-axis, simultaneous): the tool leans " + f3(lean_lo) + "° to " + f3(lean_hi) + "° from vertical (the table tilts to " + f3(tilt_max)
+                                      + "°); the ball cuts at least " + f3(tip_least) + "° from its tip (a cutting diameter of at least " + f3(t.diameter * sin(tip_least * 1 deg))
+                                      + " mm) and comes at most " + f3(max(ball_in, 0.0)) + " mm into the part; its shank " + (if shank_in < 0.0005 { "stays clear of it" } else { "comes " + f3(shank_in) + " mm in" })
+                                      + "; " + (if room > 1.0e8 { "nothing of the part comes within reach of its holder" } else { "its holder stays " + f3(room) + " mm clear" })
+                                      + "; the scallop on walls steeper than " + f3(st.slope) + "° is at most " + f3(scallop_most) + " mm; " + text(links) + " moves from level to level stay on the wall, "
+                                      + text(lifts) + " lift off it."]);
     }
 
     /// A 5-axis move with tool centre point control: the tip to p, the tool's axis along a (from its tip toward the

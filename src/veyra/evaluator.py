@@ -31,8 +31,38 @@ from .typesys import INT_MAX, INT_MIN, QType
 MAX_CALL_DEPTH = 200
 MAX_LOOP_STEPS = 1_000_000
 
+# VEYRA_PROFILE=1: time spent in each Veyra function (inclusive), printed to stderr at exit; a tool for
+# finding slow library code, not part of any result.
+import os as _os
+_PROF = {} if _os.environ.get("VEYRA_PROFILE") else None
+from time import perf_counter as _PROF_CLOCK
+
+
+def _prof_add(name, dt):
+    c = _PROF.get(name)
+    if c is None:
+        _PROF[name] = [1, dt]
+    else:
+        c[0] += 1
+        c[1] += dt
+
+
+def _prof_dump():
+    import sys as _sys
+    rows = sorted(_PROF.items(), key=lambda kv: -kv[1][1])[:40]
+    _sys.stderr.write("VEYRA_PROFILE (inclusive seconds, calls)\n")
+    for name, (n, s) in rows:
+        _sys.stderr.write(f"{s:10.2f} s {n:10d}  {name}\n")
+
+
+if _PROF is not None:
+    import atexit as _atexit
+    _atexit.register(_prof_dump)
+
 
 @dataclass
+
+
 class Q:
     n: float  # SI value
     dim: units.Dim
@@ -1155,6 +1185,7 @@ class Evaluator:
             raise _fail("EVAL_BUDGET_EXCEEDED", f"call depth exceeded {limit:,} (unbounded recursion?)", e.span,
                         notes=["the result is incomplete, not wrong: evaluation stopped at the budget (spec 20.4)"],
                         help="if the recursion is intended, raise call_depth under [limits] in veyra.toml")
+        t0 = _PROF_CLOCK() if _PROF is not None else 0.0
         try:
             if isinstance(node.body, Block):
                 self._exec(node.body.stmts, call_env, fn_sym, keep=True)
@@ -1164,6 +1195,8 @@ class Evaluator:
         finally:
             self._depth -= 1
             self._calls.pop()
+            if _PROF is not None:
+                _prof_add(fn_sym.name, _PROF_CLOCK() - t0)
         if isinstance(result, Q) and isinstance(fn_sym.ret, QType) and fn_sym.ret.kind:
             result = replace(result, kind=fn_sym.ret.kind)
         return result

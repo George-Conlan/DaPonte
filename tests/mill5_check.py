@@ -421,8 +421,14 @@ def five_run(st: dict, got: dict, sdf, centres: np.ndarray, solid: np.ndarray, r
         w = centres[cand][None, :, :] - T[:, None, :]
         along = np.einsum("ijk,ik->ij", w, U)
         side = np.linalg.norm(w - along[:, :, None] * U[:, None, :], axis=2)
-        inside = (along >= 0.0) & (along <= reach) & (side <= r)
-        depth = np.where(inside, np.minimum(r - side, along), -1e9) - voxel * 0.87
+        if ball:
+            # a ball-nose: below its ball's middle only the ball cuts
+            to_mid = np.sqrt(np.maximum(side * side + (r - along) ** 2, 0.0))
+            inside = (along >= 0.0) & (along <= reach) & (side <= r) & ((along >= r) | (to_mid <= r))
+            depth = np.where(inside, np.where(along >= r, r - side, r - to_mid), -1e9) - voxel * 0.87
+        else:
+            inside = (along >= 0.0) & (along <= reach) & (side <= r)
+            depth = np.where(inside, np.minimum(r - side, along), -1e9) - voxel * 0.87
         if F.any():
             took = depth[F].max(initial=-1e9)
             if took > got["rapid"]:

@@ -23,6 +23,8 @@ python tests/test_diagnostic_codes.py   # or one file
 - Every diagnostic has a code registered in `src/veyra/diagnostic_codes.py` and an explanation `veyra explain` can show.
 - Write messages for the person reading them: say what is wrong, where, and what to do.
 - Add a test with the change. A new language feature also needs a line in `docs/VEYRA_SYNTAX_GUIDE.md`.
+- Standard-library code slow? `VEYRA_PROFILE=1 veyra build --python FILE` prints, at the end, the seconds spent in each
+  Veyra function (time inside the functions it calls included) and how often it ran.
 
 ## Licence
 

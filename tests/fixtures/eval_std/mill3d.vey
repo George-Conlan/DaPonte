@@ -1,6 +1,6 @@
 // std.mill3d: a dome milled from a block on a 3-axis mill, a hexagon milled round a bar on a rotary axis, with a
-// wrapped finish, and a twisted post's wall flanked on a 5-axis mill (both compilers write the same G-code and setup
-// sheets). Small and coarse, so it builds quickly.
+// wrapped finish, a twisted post's wall flanked on a 5-axis mill, and point-milled with a leaning ball-nose
+// (both compilers write the same G-code and setup sheets). Small and coarse, so it builds quickly.
 module t {
     export @cad module parts {
         import std.cad as cad;
@@ -38,5 +38,7 @@ module t {
         const side = mill3d.flat_mill(number: 3, diameter: 3 mm, reach: 16 mm, holder: 10 mm);
         export const post_job = mill3d.job(part: parts.post, stock: mill3d.block(size: [22 mm, 22 mm, 14 mm], material: "6061-t6"), machine: umc,
             steps: [mill3d.swarf(tool: side, low: 0 mm, high: 8 mm, passes: 2, stepover: 0.3 mm)]);
+        export const post_point_job = mill3d.job(part: parts.post, stock: mill3d.block(size: [22 mm, 22 mm, 14 mm], material: "6061-t6"), machine: umc,
+            steps: [mill3d.point(tool: ball, low: 0 mm, high: 8 mm, scallop: 0.3 mm, tolerance: 0.02 mm)]);
     }
 }
