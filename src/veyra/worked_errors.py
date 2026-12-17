@@ -1554,6 +1554,9 @@ def _mill(step: str, stock: str = "[110 mm, 40 mm, 6 mm]") -> str:
 
 _BORE = ("cnc.helical_bore(hole: parts.plate.features.bore, tool: em6, spindle: 18000 rpm, feed: 600 [mm/min],\n"
          "        pitch: 0.5 mm)")
+_SWARF = '@cad module parts {\n    import std.cad as cad;\n    fn pt(x: Length, y: Length, turn: Angle) -> Array<Length> = [x * cos(turn) - y * sin(turn), x * sin(turn) + y * cos(turn)];\n    fn section(h: Length, rc: Length, turn: Angle, z: Length) -> Sketch {\n        const e = h - rc;\n        const m = rc * 0.7071067811865476;\n        return cad.on(cad.outline(start: pt(h, -e, turn), segments: [\n            cad.line(to: pt(h, e, turn)), cad.arc(to: pt(e, h, turn), through: pt(e + m, e + m, turn)),\n            cad.line(to: pt(-e, h, turn)), cad.arc(to: pt(-h, e, turn), through: pt(-e - m, e + m, turn)),\n            cad.line(to: pt(-h, -e, turn)), cad.arc(to: pt(-e, -h, turn), through: pt(-e - m, -e - m, turn)),\n            cad.line(to: pt(e, -h, turn)), cad.arc(to: pt(h, -e, turn), through: pt(e + m, -e - m, turn))]), plane: "xy", at: z);\n    }\n    export const post = cad.union(cad.translate(cad.box([20 mm, 20 mm, 3 mm]), z: -1.5 mm),\n        cad.loft([section(6 mm, 2 mm, 0 deg, 0 mm), section(4 mm, 1.5 mm, 20 deg, 8 mm)], ruled: true));\n}\n@fabricate(process: cnc) module mill {\n    import std.mill3d as mill3d;\n    const umc = mill3d.trunnion(name: "UMC", travel: [500 mm, 400 mm, 400 mm], tilt: [-35 deg, 120 deg],\n        max_spindle: 12000 rpm, max_feed: 6000 [mm/min]);\n    const side = mill3d.flat_mill(number: 1, diameter: DIA, reach: 16 mm, holder: 12 mm);\n    export const job = mill3d.job(part: parts.post, stock: mill3d.block(size: [22 mm, 22 mm, 14 mm], material: "6061-t6"),\n        machine: umc, steps: [mill3d.swarf(tool: side, low: 0 mm, high: 8 mm)]);\n}'
+
+
 _DRILL = "cnc.drill(hole: parts.plate.features.bore, tool: TOOL, spindle: 3000 rpm, feed: 100 [mm/min], peck: 2 mm)"
 
 
@@ -1578,6 +1581,10 @@ EXAMPLES.update({
         "give the cut its spindle speed and feed",
         _mill("cnc.helical_bore(hole: parts.plate.features.bore, tool: em6, pitch: 0.5 mm)"),
         _mill(_BORE)),
+    "MACHINING_GOUGE": (
+        "flank a wall that twists with a smaller tool: a 6 mm one's side cannot follow the twist within the tolerance",
+        _SWARF.replace("DIA", "6 mm"),
+        _SWARF.replace("DIA", "3 mm")),
     "MACHINING_TOOL_INVALID": (
         "drill with a drill bit the hole's size, not an end mill",
         _mill(_DRILL.replace("TOOL", "em6")),

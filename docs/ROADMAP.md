@@ -33,11 +33,14 @@ Python stage 0.
 - JavaScript target (`veyra compile --target js`): functions, constants and controllers as one ES module for a web
   page or a simulator, written the same by both compilers; Ints stay exact (BigInt); faults are recorded, never
   thrown. The arm on veyra.georgeconlan.com runs `examples/cursor_arm.vey` this way.
+- Lattice and gyroid walls for printed parts and heat exchangers (`std.lattice`), written as watertight STL.
+- Flank milling (simultaneous 5-axis): `mill3d.swarf` finishes ruled walls with the side of a flat end mill under
+  tool centre point control (G43.5), the tool pushed out where a wall twists; checked by replaying the G-code
+  against the part's exact surface.
 
 ## Next
 
-- Simultaneous 5-axis milling (impellers and blades).
-- Done: lattice and gyroid walls for printed parts and heat exchangers (`std.lattice`), written as watertight STL.
+- Point milling with lead and tilt for impellers and blades.
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 

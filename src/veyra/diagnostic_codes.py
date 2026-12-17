@@ -312,6 +312,7 @@ CODES: dict[str, str] = {
     # ---- CNC
     "MACHINING_SETUP_INVALID": "The part, stock, machine or speeds are incompatible; no G-code is written.",
     "MACHINING_SETUP_INCOMPLETE": "A machining step is missing information, such as spindle speed or feed.",
+    "MACHINING_GOUGE": "The tool would cut into the part or its holder strike it, or a wall twists more than a flank-milled tool's side can follow within the tolerance.",
     "MACHINING_TOOL_INVALID": "The tool cannot do this operation (wrong type, too big, or a reused tool number).",
     # ---- electrical
     "ELEC_PIN_INVALID": "A pin is declared incorrectly (unknown kind, wrong fields, duplicate name).",

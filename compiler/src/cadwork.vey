@@ -541,36 +541,13 @@ module cadwork {
         Frame(o: [num(t, k), num(t, k + 1), num(t, k + 2)], x: [num(t, k + 3), num(t, k + 4), num(t, k + 5)], y: [num(t, k + 6), num(t, k + 7), num(t, k + 8)]);
 
     /// "loft RULED N", then N sections, each its plane (origin, x and y) and a profile: a solid through the
-    /// profiles' outlines in order (Open CASCADE's ThruSections, as CadQuery's makeLoft).
-    fn lofted(t: Array<Text>, at: Int) -> Built {
-        var next = at + 3;
-        var wires: Array<Int> = [];
-        var ierr = 0;
-        var fail = "";
-        var edges: Array<Int> = [];
-        var faces: Array<Int> = [];
-        for k in 0..floor(num(t, at + 2)) {
-            const f = profile(t, next + 9, frame_at(t, next));
-            if !failed(f) { faces = faces + [2, f.tags[0]]; }
-            if failed(f) && fail == "" { fail = f.fail; }
-            const loops = if failed(f) { occ.Loops(loops: [], curves: [], ierr: 0) } else { occ.gmshModelOccGetCurveLoops(f.tags[0]) };
-            wires = wires + [loops.loops[j] for j in 0..min(len(loops.loops), 1)];
-            edges = edges + [len(loops.curves[j]) for j in 0..min(len(loops.curves), 1)];
-            ierr = ierr + f.ierr + loops.ierr;
-            next = f.next;
-        }
-        const matched = all([e == edges[0] for e in edges]);
-        const out = if fail != "" || !matched { occ.Shapes(dim_tags: [], ierr: 0) }
-                    else { occ.gmshModelOccAddThruSections(wires, -1, 1, floor(num(t, at + 1)), -1, "", "", 0) };
-        const cleared = if fail != "" || len(faces) == 0 { 0 } else { occ.gmshModelOccRemove(faces, 1) };  // only the solid stays in the model
-        return if fail == "" && !matched { loft_apart(t, at) }
-            else { Built(tags: volumes(out.dim_tags), next: next, ierr: ierr + out.ierr + cleared,
-                         fail: if fail != "" { fail } else if out.ierr != 0 || len(volumes(out.dim_tags)) != 1 { "CAD_OPERATION_FAILED the loft failed" } else { "" }) };
-    }
+    /// profiles' outlines in order, as CadQuery's makeLoft makes it. Always through runtime/vy_occt.h: Gmsh's
+    /// ThruSections leaves out Open CASCADE's check of the wires' compatibility, which also lines up where each
+    /// outline starts, so two circles whose seams are turned apart came out twisted here and as a cone in CadQuery.
+    fn lofted(t: Array<Text>, at: Int) -> Built = loft_apart(t, at);
 
-    /// A loft between outlines of different numbers of edges: Gmsh's ThruSections leaves out Open CASCADE's check of
-    /// the wires' compatibility (which splits edges to match), so each section is drawn in a scratch model and kept,
-    /// and runtime/vy_occt.h lofts them as CadQuery's makeLoft does.
+    /// A loft: each section drawn in a scratch model and kept, and runtime/vy_occt.h lofts them as CadQuery's makeLoft
+    /// does (with Open CASCADE's check of the wires' compatibility, which splits edges to match and lines up starts).
     fn loft_apart(t: Array<Text>, at: Int) -> Built {
         const count = floor(num(t, at + 2));
         var next = at + 3;

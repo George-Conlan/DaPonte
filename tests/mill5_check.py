@@ -9,6 +9,10 @@ the stock, a rapid move through stock, or stock left where it should not be.
 Tilted work planes: `G68.2 X Y Z I J K` (Fanuc's Euler form, Z-X-Z: the plane's axes are the columns of
 Rz(I) Rx(J) Rz(K), its origin X Y Z in work coordinates), made the tool's direction by `G53.1`, cancelled by `G69`.
 After any of these, and after `G28`, where the tool is in the new frame is unknown until a move names each axis.
+Simultaneous 5-axis (std.mill3d's flank steps): `G43.5` turns on tool centre point control, under which a move's
+X Y Z is the tool's tip in work coordinates and I J K its axis (from the tip toward the spindle), both interpolated
+along the move (the axis along the great circle between its ends); `G49` turns it off, and the tool's position is
+then unknown until a move names each axis.
 A rotary axis (std.mill3d's bars): `G0 A<a>` turns the bar about its axis (Y0, Z = -r, from the program's
 "(Origin: ... A turns about Y0 Z-r)" line) by -a, so a point p of the program is Rx(a)(p - c) + c of the bar at A0,
 c the axis's point (0, 0, -r); the bar is round (bar=True), its square's corners empty from the start.
@@ -57,6 +61,7 @@ def moves(text: str):
     after a move named every axis) comes as (step, tool, "turn", position, position, origin, frame, (the turn's
     starting angle, its end, degrees)), in the frame it ends in."""
     tool, step, mode = 0, 0, None
+    tcp, vec = False, np.array([0.0, 0.0, 1.0])
     origin, frame = np.zeros(3), np.eye(3)
     pos: list = [None, None, None]
     about = re.search(r"A turns about Y0 Z(-?[\d.]+)", text)
@@ -79,6 +84,29 @@ def moves(text: str):
         if "G69" in words:
             origin, frame = np.zeros(3), np.eye(3)
             pos = [None, None, None]
+            continue
+        if "G43.5" in words:
+            tcp, pos = True, list(pos)
+            continue
+        if "G49" in words and tcp:
+            tcp, pos = False, [None, None, None]
+            continue
+        if tcp:
+            new = list(pos)
+            got = {w[0]: float(w[1:]) for w in words if w[0] in "XYZIJK"}
+            for w in words:
+                if w in ("G0", "G00"):
+                    mode = "G0"
+                elif w in ("G1", "G01"):
+                    mode = "G1"
+            for q, axis_name in enumerate("XYZ"):
+                if axis_name in got:
+                    new[q] = got[axis_name]
+            nvec = np.array([got.get("I", vec[0]), got.get("J", vec[1]), got.get("K", vec[2])])
+            nvec = nvec / np.linalg.norm(nvec)
+            if None not in pos and None not in new and mode in ("G0", "G1") and (new != pos or not np.allclose(nvec, vec)):
+                yield step, tool, mode == "G0", np.array(pos, dtype=float), np.array(new, dtype=float), np.zeros(3), np.eye(3), ("five", vec.copy(), nvec.copy())
+            pos, vec = new, nvec
             continue
         if "G28" in words or "G53" in words:
             pos = [None, None, None]
@@ -139,10 +167,28 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
         if rapid == "turn":
             runs.append({"turn": turn, "step": step, "tool": tool, "at": a})
             continue
+        if turn is not None and turn[0] == "five":
+            # the tip along the move, the axis along the great circle between its ends, every sample length and
+            # every quarter of a degree
+            u0, u1 = turn[1], turn[2]
+            ang = math.acos(float(np.clip(u0 @ u1, -1.0, 1.0)))
+            n = max(int(math.ceil(np.linalg.norm(b - a) / sample)), int(math.ceil(math.degrees(ang) / 0.25)), 1)
+            f = np.arange(n + 1) / n
+            pts = a + (b - a) * f[:, None]
+            us = (np.repeat(u0[None, :], n + 1, axis=0) if ang < 1e-9
+                  else (np.sin((1.0 - f) * ang)[:, None] * u0 + np.sin(f * ang)[:, None] * u1) / math.sin(ang))
+            last = runs[-1] if runs else None
+            if not last or last.get("kind") != "five" or last["step"] != step or last["tool"] != tool:
+                last = {"kind": "five", "step": step, "tool": tool, "pts": [], "axes": [], "rapid": []}
+                runs.append(last)
+            last["pts"].append(pts)
+            last["axes"].append(us)
+            last["rapid"].append(np.full(len(pts), rapid))
+            continue
         n = max(int(math.ceil(np.linalg.norm(b - a) / sample)), 1)
         pts = a + (b - a) * (np.arange(n + 1) / n)[:, None]
         last = runs[-1] if runs else None
-        if (not last or "turn" in last or last["step"] != step or last["tool"] != tool or not np.allclose(last["frame"], frame)
+        if (not last or "turn" in last or last.get("kind") == "five" or last["step"] != step or last["tool"] != tool or not np.allclose(last["frame"], frame)
                 or not np.allclose(last["origin"], origin)):
             last = {"step": step, "tool": tool, "origin": origin, "frame": frame, "pts": [], "rapid": []}
             runs.append(last)
@@ -193,6 +239,9 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
                 took = float(inside.max())
                 if took > got["rapid"]:
                     got["rapid"], got["rapid_at"] = took, tuple(tip)
+            continue
+        if st.get("kind") == "five":
+            five_run(st, got, sdf, centres, solid, r, reach, hr, ball, voxel, holder_length, batch)
             continue
         R, o = st["frame"], st["origin"]
         u = R[:, 2]
@@ -311,3 +360,78 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
     out["left"] = dist[left]
     out["left_at"] = centres[left]
     return out
+
+
+def five_run(st: dict, got: dict, sdf, centres: np.ndarray, solid: np.ndarray, r: float, reach: float, hr: float, ball: bool,
+             voxel: float, holder_length: float, batch: int) -> None:
+    """A run of simultaneous 5-axis moves, every sample with its own axis: against the part as in a tilted run
+    (inscribed balls up the axis, a flat end mill's bottom as small balls, the holder), and against the stock
+    voxel by voxel: what lies inside the tool's cutting length is cut away, a rapid must find none, and the holder
+    (from the reach up) none either."""
+    tips = np.concatenate(st["pts"])
+    us = np.concatenate(st["axes"])
+    rapid = np.concatenate(st["rapid"])
+    helper = np.where(np.abs(us[:, 2:3]) < 0.9, np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]))
+    e1 = np.cross(us, helper)
+    e1 /= np.linalg.norm(e1, axis=1)[:, None]
+    e2 = np.cross(us, e1)
+    axis = np.arange(r, reach + 1e-9, 0.2)
+    rho = min(0.5, r / 3.0)
+    rings = [(rr, a) for rr in sorted({0.0, (r - rho) / 2.0, r - rho}) for a in np.linspace(0, 2 * math.pi, max(int(2 * math.pi * rr / 0.4), 1), endpoint=False)]
+    lift = np.arange(reach + hr, reach + holder_length, 1.0)
+    face = [(rr, a) for rr in np.arange(1.0, hr + 1e-9, 1.0) for a in np.linspace(0, 2 * math.pi, max(int(2 * math.pi * rr), 6), endpoint=False)]
+    per = len(axis) + len(rings) + len(lift) + len(face) + 1
+    chunk = max(batch // per, 1)
+    for k0 in range(0, len(tips), chunk):
+        T, U, E1, E2 = tips[k0:k0 + chunk], us[k0:k0 + chunk], e1[k0:k0 + chunk], e2[k0:k0 + chunk]
+        deep = r - sdf((T[:, None, :] + axis[None, :, None] * U[:, None, :]).reshape(-1, 3)).reshape(len(T), len(axis))
+        into = deep.max(axis=1)
+        if not ball:
+            rr = np.array([q[0] for q in rings])
+            aa = np.array([q[1] for q in rings])
+            pts = (T[:, None, :] + (rr * np.cos(aa))[None, :, None] * E1[:, None, :] + (rr * np.sin(aa))[None, :, None] * E2[:, None, :] + rho * U[:, None, :])
+            into = np.maximum(into, (rho - sdf(pts.reshape(-1, 3))).reshape(len(T), len(rings)).max(axis=1))
+        q = int(np.argmax(into))
+        if into[q] > got["gouge"]:
+            got["gouge"], got["gouge_at"] = float(into[q]), tuple(T[q])
+        room = sdf((T[:, None, :] + lift[None, :, None] * U[:, None, :]).reshape(-1, 3)).reshape(len(T), len(lift)).min(axis=1) - hr
+        if face:
+            rr = np.array([f[0] for f in face])
+            aa = np.array([f[1] for f in face])
+            pts = (T[:, None, :] + reach * U[:, None, :] + (rr * np.cos(aa))[None, :, None] * E1[:, None, :] + (rr * np.sin(aa))[None, :, None] * E2[:, None, :])
+            room = np.minimum(room, sdf(pts.reshape(-1, 3)).reshape(len(T), len(face)).min(axis=1))
+        q = int(np.argmin(room))
+        if room[q] < got["holder"]:
+            got["holder"], got["holder_at"] = float(room[q]), tuple(T[q])
+    # the stock: the voxels still standing near the run, taken in order, a few samples at a time
+    top = tips + (reach + holder_length) * us
+    pad = max(r, hr) + voxel
+    lo = np.minimum(tips.min(axis=0), top.min(axis=0)) - pad
+    hi = np.maximum(tips.max(axis=0), top.max(axis=0)) + pad
+    live = np.nonzero(solid & np.all((centres >= lo) & (centres <= hi), axis=1))[0]
+    step = 32
+    for k0 in range(0, len(tips), step):
+        T, U, F = tips[k0:k0 + step], us[k0:k0 + step], rapid[k0:k0 + step]
+        cut_lo = np.minimum(T.min(axis=0), (T + (reach + holder_length) * U).min(axis=0)) - pad
+        cut_hi = np.maximum(T.max(axis=0), (T + (reach + holder_length) * U).max(axis=0)) + pad
+        cand = live[solid[live]]
+        cand = cand[np.all((centres[cand] >= cut_lo) & (centres[cand] <= cut_hi), axis=1)]
+        if not len(cand):
+            continue
+        w = centres[cand][None, :, :] - T[:, None, :]
+        along = np.einsum("ijk,ik->ij", w, U)
+        side = np.linalg.norm(w - along[:, :, None] * U[:, None, :], axis=2)
+        inside = (along >= 0.0) & (along <= reach) & (side <= r)
+        depth = np.where(inside, np.minimum(r - side, along), -1e9) - voxel * 0.87
+        if F.any():
+            took = depth[F].max(initial=-1e9)
+            if took > got["rapid"]:
+                i, jv = np.unravel_index(int(np.argmax(np.where(F[:, None], depth, -1e9))), depth.shape)
+                got["rapid"], got["rapid_at"] = float(took), tuple(T[i])
+        held = (along > reach) & (along <= reach + holder_length) & (side <= hr)
+        hdepth = np.where(held, np.minimum(hr - side, along - reach), -1e9) - voxel * 0.87
+        took = float(hdepth.max(initial=-1e9))
+        if took > got["holder_stock"]:
+            i, jv = np.unravel_index(int(np.argmax(hdepth)), hdepth.shape)
+            got["holder_stock"], got["holder_stock_at"] = (took, (tuple(T[i]), tuple(centres[cand][jv])))
+        solid[cand[inside.any(axis=0)]] = False

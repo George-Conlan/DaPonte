@@ -743,7 +743,7 @@ export @fabricate(process: cnc) module make {
   used twice, and that a drill and a boring bar fit the bore. What a step cannot reach is named on the setup
   sheet with where it is and what to add.
 
-For curved surfaces on a 3-axis mill, tilted on a 5-axis one, or round a bar on a rotary axis (`std.mill3d`), the steps name strategies and every path is worked out from
+For curved surfaces on a 3-axis mill, tilted or flanked on a 5-axis one, or round a bar on a rotary axis (`std.mill3d`), the steps name strategies and every path is worked out from
 the part's own surface:
 
 ```veyra
@@ -803,6 +803,21 @@ export @fabricate(process: cnc) module make {
   of the milled length, Y0 on the bar's axis, Z0 on its top. A+ turns the part clockwise seen from its free end. The
   bar between the part and the chuck is never cut, and must be long enough for the tools and their holders to clear
   the chuck. A bar on a mill without a rotary axis, an index on a block, or a part wider than the bar is refused
+  (`MACHINING_SETUP_INVALID`).
+- **Flank milling (simultaneous 5-axis).** `mill3d.swarf(tool: side, low: 0 mm, high: 25 mm, passes: 1,
+  stepover: 0.5 mm, tolerance: 0.02 mm)` finishes ruled walls (walls made of straight lines: a cone, an extrusion,
+  `cad.loft([...], ruled: true)`) with the side of a flat end mill, the five axes moving together. For each wall that
+  crosses both heights it finds the wall's straight lines and leans the tool along each. Where the wall twists, no
+  line's offset fits exactly: the tool cuts in round its own line and leaves some along it, so it is pushed out
+  until the two are even, cutting in at most half the tolerance. What it cuts and leaves is measured against the
+  part's surface, not against the lines found. Passes go `stepover` apart, outermost first, in climb. The program
+  turns on tool centre point control (`G43.5 H`, Fanuc's TCP type 2: X Y Z is the tool tip in work coordinates,
+  I J K the tool's axis toward the spindle), so it does not depend on where the trunnion's axes cross, and turns
+  it off after (`G49`, then `A0 C0`). The rim of the tool's end stays above `low`, so where a wall leans, a thin
+  strip at its foot is left for the floor's finish; the setup sheet says how high. Refused: a wall not made of
+  straight lines, or one that twists more than the tool's side can follow within the tolerance, or a tool or holder
+  that would hit the part (`MACHINING_GOUGE`); a ball-nose, or a wall longer than the tool reaches
+  (`MACHINING_TOOL_INVALID`); a 3-axis machine, or a wall leaning further than the table tilts
   (`MACHINING_SETUP_INVALID`).
 - **How the paths are found.** `cad.drop(part, from:, to:, radius:, ball:, tolerance:)` lowers a ball-nose (or flat)
   end mill onto the part's surface along each line from `from[i]` to `to[i]` and gives the tool tip's points

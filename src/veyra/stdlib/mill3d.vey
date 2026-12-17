@@ -46,6 +46,10 @@
         /// The part's volume in mm^3.
         export fn volume(part: Part) -> Scalar = cad.volume(part) / 1 [mm^3];
 
+        /// The part's surface as triangles (mm), none of it further than `tol` mm from them.
+        export fn triangles(part: Part, tol: Scalar) -> Array<Array<Array<Scalar>>> =
+            [[[pt[0] / 1 mm, pt[1] / 1 mm, pt[2] / 1 mm] for pt in tri] for tri in cad.triangles(part, tolerance: tol * 1 mm)];
+
         /// What a tilted step's tool must keep out of, in its tilted work plane: the part where it sits in the
         /// block (moved by `at`), the block's base under it (the stock left, from the block's bottom up to
         /// `base_top`), and the fixture under the block, as wide as the block and 1 mm more each side (100 mm of
@@ -217,9 +221,10 @@
 
     /// One step of the job. Zero means "work it out" for every number.
     export record Step { op: Text; tool: Tool; stepdown: Scalar; stepover: Scalar; allowance: Scalar; scallop: Scalar; direction: Text;
-                         steep: Bool; tolerance: Scalar; speed: Scalar; feed: Scalar; fine: Scalar; slope: Scalar; tilt: Scalar; turn: Scalar; index: Scalar; indexed: Bool; }
+                         steep: Bool; tolerance: Scalar; speed: Scalar; feed: Scalar; fine: Scalar; slope: Scalar; tilt: Scalar; turn: Scalar; index: Scalar; indexed: Bool;
+                         low: Scalar; high: Scalar; passes: Int; }
 
-    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false);
+    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false, low: 0.0, high: 0.0, passes: 1);
 
     fn speeds_given(speed: LinearSpeed, feed: LinearSpeed) -> Bool {
         require(speed >= 0 [m/min] && feed >= 0 [mm/min], "a step's surface speed and feed cannot be negative", code: "MACHINING_SETUP_INVALID");
@@ -271,6 +276,22 @@
         require(tilt > 0 deg && tilt <= 90 deg, "a step tilts more than 0° and at most 90° from vertical, not " + f3(tilt / 1 deg) + "°", code: "MACHINING_SETUP_INVALID");
         const t = round((turn / 1 deg) * 1000.0) / 1000.0;
         return Step(step, tilt: round((tilt / 1 deg) * 1000.0) / 1000.0, turn: t - 360.0 * floor(t / 360.0));
+    }
+
+    /// Flank milling ("swarf", simultaneous 5-axis, on mill3d.trunnion): the side of a flat end mill runs along
+    /// every wall of the part that rises from `low` to `high` (heights in the part's own coordinates), leaning as
+    /// the wall leans, in one or more `passes` `stepover` apart. A wall made of straight lines from bottom to top
+    /// (a ruled wall: cad.loft(ruled: true) makes one) is cut in one pass round it, however its lean changes. Where
+    /// the wall twists (its normal turns along those lines) a straight tool cannot lie flat on it: the step measures
+    /// how far the tool cuts in or leaves, keeps both within `tolerance`, and is refused where it cannot.
+    export fn swarf(tool: Tool, low: Length, high: Length, passes: Int = 1, stepover: Length = 0.5 mm, tolerance: Length = 0.02 mm,
+                    speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+        require(tool.kind == "flat", "flank milling takes a flat end mill (mill3d.flat_mill): its side does the cutting", code: "MACHINING_TOOL_INVALID");
+        require(high > low, "a flanked wall runs from `low` up to a higher `high`", code: "MACHINING_SETUP_INVALID");
+        require(passes >= 1 && passes <= 20 && stepover > 0 mm && stepover / 1 mm < tool.diameter / 2.0, "a flank step takes 1 to 20 passes, a stepover more than 0 and less than the tool's radius",
+                code: "MACHINING_SETUP_INVALID");
+        require(tolerance >= 0.002 mm && tolerance <= 0.2 mm && speeds_given(speed, feed), "a flank step's tolerance is between 0.002 and 0.2 mm", code: "MACHINING_SETUP_INVALID");
+        return Step(step("swarf", tool), low: low / 1 mm, high: high / 1 mm, passes: passes, stepover: stepover / 1 mm, tolerance: tolerance / 1 mm, speed: speed / 1 [m/min], feed: feed / 1 [mm/min]);
     }
 
     /// Finishing all the way round a bar on a rotary axis: a ball-nose runs along the bar (x), and the bar turns a
@@ -1261,6 +1282,10 @@
         }
         for k in 0..len(steps) {
             const st = steps[k];
+            require(st.op != "swarf" || machine.five, "step " + text(k + 1) + " flanks walls with the tool leaning as they do, and " + machine.name
+                    + " is a " + (if machine.four { "4" } else { "3" }) + "-axis mill: flank milling needs a 5-axis one (mill3d.trunnion)", code: "MACHINING_SETUP_INVALID");
+            require(st.op != "swarf" || (st.tilt == 0.0 && !stock.round), "step " + text(k + 1) + ": a flank step sets the tool's lean itself, on a block: it is not tilted or indexed",
+                    code: "MACHINING_SETUP_INVALID");
             require(st.tilt == 0.0 || machine.five, "step " + text(k + 1) + " is tilted " + f3(st.tilt) + "°, and " + machine.name + " is a 3-axis mill: tilted steps need a 5-axis one (mill3d.trunnion)",
                     code: "MACHINING_SETUP_INVALID");
             require(!st.indexed || stock.round, "step " + text(k + 1) + " is indexed, and indexed steps turn a bar (mill3d.bar) on a rotary axis", code: "MACHINING_SETUP_INVALID");
@@ -1299,7 +1324,7 @@
             }
             const jk = if stock.round { rotary_plan(j, st, stub) } else if st.tilt > 0.0 { tilted_plan(j, st) } else { j };
             const before = s.deepest;
-            s = if st.op == "wrap" { plan_wrap(j, s, k + 1, st, stub) } else if st.op == "rough" { plan_rough(jk, s, k + 1, st) } else if st.op == "walls" { plan_walls(jk, s, k + 1, st, margin) } else { plan_finish(jk, s, k + 1, st) };
+            s = if st.op == "swarf" { plan_swarf(j, s, k + 1, st) } else if st.op == "wrap" { plan_wrap(j, s, k + 1, st, stub) } else if st.op == "rough" { plan_rough(jk, s, k + 1, st) } else if st.op == "walls" { plan_walls(jk, s, k + 1, st, margin) } else { plan_finish(jk, s, k + 1, st) };
             if st.tilt > 0.0 {
                 // up, out of the plane and the table level again; where the tool is over the table is then not known
                 s = St(flushed(line(line(line(line(s, "G91 G28 Z0"), "G90"), "G69  (back to the block's own plane)"), "G0 A0 C0  (the table level again)")),
@@ -1472,6 +1497,710 @@
                   checks: s.checks + ["Step " + text(k) + ": passes " + f3(da) + "° apart; the highest ridge between two of them, from their ball centres, is " + f3(worst) + " mm (at X" + f3(worst_at)
                                       + "), for a " + f3(st.scallop) + " mm scallop asked, more than " + f3(r) + " mm (the ball's radius) from either end of the part: "
                                       + "within that, where the part meets wider bar, the ball leaves its own radius in the corner."]);
+    }
+
+    // ------------------------------------------------------------------------------------------ flank milling (swarf)
+
+    fn vsub(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    fn vadd(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    fn vmul(a: Array<Scalar>, k: Scalar) -> Array<Scalar> = [a[0] * k, a[1] * k, a[2] * k];
+    fn vdot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    fn vcross(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    fn vlen(a: Array<Scalar>) -> Scalar = sqrt(vdot(a, a));
+    fn vunit(a: Array<Scalar>) -> Array<Scalar> = vmul(a, 1.0 / max(vlen(a), 1.0e-300));
+
+    /// The part's surface as points at most `h` apart, each [x, y, z, nx, ny, nz, its triangle] with its triangle's
+    /// outward normal, the triangles themselves, and a grid of cubes `cell` wide over them: the points in each cube, by the cube's number.
+    record Cloud { pts: Array<Array<Scalar>>; tris: Array<Array<Array<Scalar>>>; normals: Array<Array<Scalar>>; boxes: Array<Array<Scalar>>; cell: Scalar; lo: Array<Scalar>; n: Array<Int>;
+                   cubes: Map<Int, Array<Int>>; tn: Array<Int>; tcubes: Map<Int, Array<Int>>; }
+
+    /// Points over each triangle: strips parallel to its longest edge, at most `h` wide, toward its third corner,
+    /// each cut into pieces at most `h` long, a point in the middle of each (so a long thin triangle gets about as
+    /// many points as its area needs, and no point of it is further than about h / 2 from one).
+    fn sampled(tris: Array<Array<Array<Scalar>>>, h: Scalar) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for ti in 0..len(tris) {
+            const t = tris[ti];
+            const n0 = vcross(vsub(t[1], t[0]), vsub(t[2], t[0]));
+            const twice = vlen(n0);
+            if twice > 1.0e-12 {
+                const nn = vmul(n0, 1.0 / twice);
+                const l0 = vlen(vsub(t[1], t[0]));
+                const l1 = vlen(vsub(t[2], t[1]));
+                const l2 = vlen(vsub(t[0], t[2]));
+                const e = if l0 >= l1 && l0 >= l2 { 0 } else if l1 >= l2 { 1 } else { 2 };
+                const a = t[e];
+                const b = t[(e + 1) % 3];
+                const c = t[(e + 2) % 3];
+                const rows = max(ceil(twice / vlen(vsub(b, a)) / h), 1);
+                if vlen(vsub(b, a)) <= h {
+                    // smaller than the spacing: its middle stands for it
+                    out = out + [[(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0, nn[0], nn[1], nn[2], ti * 1.0]];
+                } else { for i in 0..rows {
+                    const w = (i + 0.5) / rows;
+                    const p = vadd(a, vmul(vsub(c, a), w));
+                    const q = vadd(b, vmul(vsub(c, b), w));
+                    const m = max(ceil(vlen(vsub(q, p)) / h), 1);
+                    for jj in 0..m {
+                        const x = vadd(p, vmul(vsub(q, p), (jj + 0.5) / m));
+                        out = out + [[x[0], x[1], x[2], nn[0], nn[1], nn[2], ti * 1.0]];
+                    }
+                } }
+            }
+        }
+        return out;
+    }
+
+    fn cloud(tris: Array<Array<Array<Scalar>>>, h: Scalar, cell: Scalar) -> Cloud {
+        const pts = sampled(tris, h);
+        var lo = [1.0e18, 1.0e18, 1.0e18];
+        var hi = [-1.0e18, -1.0e18, -1.0e18];
+        for p in pts { lo = [min(lo[q], p[q]) for q in 0..3]; hi = [max(hi[q], p[q]) for q in 0..3]; }
+        lo = [x - cell for x in lo];
+        const n = [floor((hi[q] - lo[q]) / cell) + 2 for q in 0..3];
+        var cubes: Map<Int, Array<Int>> = [:];
+        for i in 0..len(pts) {
+            const p = pts[i];
+            const key = floor((p[0] - lo[0]) / cell) + n[0] * (floor((p[1] - lo[1]) / cell) + n[1] * floor((p[2] - lo[2]) / cell));
+            cubes = put(cubes, key, (match get(cubes, key) { some(xs) => xs, none => [] }) + [i]);
+        }
+        // and each triangle in every cube (1 mm) its box touches, with its box and outward normal
+        const tn = [floor((hi[q] - lo[q]) / 1.0) + 2 for q in 0..3];
+        var tcubes: Map<Int, Array<Int>> = [:];
+        var normals: Array<Array<Scalar>> = [];
+        var boxes: Array<Array<Scalar>> = [];
+        for ti in 0..len(tris) {
+            const t = tris[ti];
+            normals = normals + [vunit(vcross(vsub(t[1], t[0]), vsub(t[2], t[0])))];
+            const b = [min(min(t[0][q], t[1][q]), t[2][q]) for q in 0..3] + [max(max(t[0][q], t[1][q]), t[2][q]) for q in 0..3];
+            boxes = boxes + [b];
+            for iz in max(floor((b[2] - lo[2]) / 1.0), 0)..(min(floor((b[5] - lo[2]) / 1.0), tn[2] - 1) + 1) {
+                for iy in max(floor((b[1] - lo[1]) / 1.0), 0)..(min(floor((b[4] - lo[1]) / 1.0), tn[1] - 1) + 1) {
+                    for ix in max(floor((b[0] - lo[0]) / 1.0), 0)..(min(floor((b[3] - lo[0]) / 1.0), tn[0] - 1) + 1) {
+                        const key = ix + tn[0] * (iy + tn[1] * iz);
+                        tcubes = put(tcubes, key, (match get(tcubes, key) { some(xs) => xs, none => [] }) + [ti]);
+                    }
+                }
+            }
+        }
+        return Cloud(pts: pts, tris: tris, normals: normals, boxes: boxes, cell: cell, lo: lo, n: n, cubes: cubes, tn: tn, tcubes: tcubes);
+    }
+
+    /// The points in the cubes that a box (lowest corner, highest) touches.
+    fn in_box(c: Cloud, a: Array<Scalar>, b: Array<Scalar>) -> Array<Int> {
+        const i0 = [max(floor((a[q] - c.lo[q]) / c.cell), 0) for q in 0..3];
+        const i1 = [min(floor((b[q] - c.lo[q]) / c.cell), c.n[q] - 1) for q in 0..3];
+        var out: Array<Int> = [];
+        for iz in i0[2]..(i1[2] + 1) {
+            for iy in i0[1]..(i1[1] + 1) {
+                for ix in i0[0]..(i1[0] + 1) {
+                    out = out + (match get(c.cubes, ix + c.n[0] * (iy + c.n[1] * iz)) { some(xs) => xs, none => [] });
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The point of triangle (a, b, c) nearest p (Ericson, Real-Time Collision Detection, 5.1.5).
+    fn nearest_on(p: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>) -> Array<Scalar> {
+        const ab = vsub(b, a);
+        const ac = vsub(c, a);
+        const ap = vsub(p, a);
+        const d1 = vdot(ab, ap);
+        const d2 = vdot(ac, ap);
+        const bp = vsub(p, b);
+        const d3 = vdot(ab, bp);
+        const d4 = vdot(ac, bp);
+        const cp = vsub(p, c);
+        const d5 = vdot(ab, cp);
+        const d6 = vdot(ac, cp);
+        const vc = d1 * d4 - d3 * d2;
+        const vb = d5 * d2 - d1 * d6;
+        const va = d3 * d6 - d5 * d4;
+        return if d1 <= 0.0 && d2 <= 0.0 { a }
+               else if d3 >= 0.0 && d4 <= d3 { b }
+               else if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { vadd(a, vmul(ab, d1 / (d1 - d3))) }
+               else if d6 >= 0.0 && d5 <= d6 { c }
+               else if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { vadd(a, vmul(ac, d2 / (d2 - d6))) }
+               else if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { vadd(b, vmul(vsub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)))) }
+               else { vadd(a, vadd(vmul(ab, vb / (va + vb + vc)), vmul(ac, vc / (va + vb + vc)))) };
+    }
+
+    /// How far q stands off the surface (positive outside the part): its distance from the nearest triangle within
+    /// `reach`, signed by that triangle's normal; `reach` where none is. [gap, the triangle's number (-1 where none),
+    /// and the nearest point of the surface (q itself where none is within reach)].
+    fn gap(c: Cloud, q: Array<Scalar>, reach: Scalar) -> Array<Scalar> {
+        // most lookups are near the surface: a small box first (exact as far as it goes: every triangle is in each
+        // cube its box touches)
+        const first = gap_within(c, q, min(reach, 0.3));
+        return if first[1] >= 0.0 || reach <= 0.3 { first } else { gap_within(c, q, reach) };
+    }
+
+    fn gap_within(c: Cloud, q: Array<Scalar>, reach: Scalar) -> Array<Scalar> {
+        var least = reach;
+        var got = [reach, -1.0, q[0], q[1], q[2]];
+        var seen: Map<Int, Bool> = [:];
+        const i0 = [max(floor((q[k] - reach - c.lo[k]) / 1.0), 0) for k in 0..3];
+        const i1 = [min(floor((q[k] + reach - c.lo[k]) / 1.0), c.tn[k] - 1) for k in 0..3];
+        for iz in i0[2]..(i1[2] + 1) {
+            for iy in i0[1]..(i1[1] + 1) {
+                for ix in i0[0]..(i1[0] + 1) {
+                    for ti in (match get(c.tcubes, ix + c.tn[0] * (iy + c.tn[1] * iz)) { some(xs) => xs, none => [] }) {
+                        if !has(seen, ti) {
+                            seen = put(seen, ti, true);
+                            const b = c.boxes[ti];
+                            // the box no nearer than the best so far: the triangle cannot be
+                            const dx = max(max(b[0] - q[0], q[0] - b[3]), 0.0);
+                            const dy = max(max(b[1] - q[1], q[1] - b[4]), 0.0);
+                            const dz = max(max(b[2] - q[2], q[2] - b[5]), 0.0);
+                            if dx * dx + dy * dy + dz * dz < least * least {
+                                const tri = c.tris[ti];
+                                const f = nearest_on(q, tri[0], tri[1], tri[2]);
+                                const d = vlen(vsub(q, f));
+                                if d < least {
+                                    least = d;
+                                    got = [if vdot(vsub(q, f), c.normals[ti]) < 0.0 { -d } else { d }, ti * 1.0, f[0], f[1], f[2]];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return got;
+    }
+
+    /// The surface cut by the plane z = level: closed rings of points [x, y, nx, ny, nz] (the surface's outward
+    /// normal there), each turned so the part lies on its left: anticlockwise round an outside, clockwise round a
+    /// hole, seen from above. Each edge's crossing is worked out from its corners in one order, so the two
+    /// triangles that share it meet at exactly the same point.
+    fn rings_at(tris: Array<Array<Array<Scalar>>>, level: Scalar) -> Array<Array<Array<Scalar>>> {
+        var segs: Array<Array<Scalar>> = [];
+        for t in tris {
+            const d = [p[2] - level for p in t];
+            var cut: Array<Array<Scalar>> = [];
+            for e in 0..3 {
+                const a0 = t[e];
+                const b0 = t[(e + 1) % 3];
+                const da0 = d[e];
+                const db0 = d[(e + 1) % 3];
+                if (da0 < 0.0 && db0 > 0.0) || (da0 > 0.0 && db0 < 0.0) {
+                    const first = a0[0] < b0[0] || (a0[0] == b0[0] && (a0[1] < b0[1] || (a0[1] == b0[1] && a0[2] < b0[2])));
+                    const a = if first { a0 } else { b0 };
+                    const b = if first { b0 } else { a0 };
+                    const f = (level - a[2]) / (b[2] - a[2]);
+                    cut = cut + [[a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]];
+                }
+            }
+            if len(cut) == 2 {
+                const nn = vunit(vcross(vsub(t[1], t[0]), vsub(t[2], t[0])));
+                // the part on the left: along (-ny, nx), the normal turned a quarter anticlockwise
+                const fwd = (cut[1][0] - cut[0][0]) * -nn[1] + (cut[1][1] - cut[0][1]) * nn[0] >= 0.0;
+                const p = if fwd { cut[0] } else { cut[1] };
+                const q = if fwd { cut[1] } else { cut[0] };
+                if abs(p[0] - q[0]) + abs(p[1] - q[1]) > 1.0e-12 { segs = segs + [[p[0], p[1], q[0], q[1], nn[0], nn[1], nn[2]]]; }
+            }
+        }
+        var starts: Map<Text, Int> = [:];
+        for i in 0..len(segs) { starts = put(starts, text(round(segs[i][0] * 1.0e7)) + ":" + text(round(segs[i][1] * 1.0e7)), i); }
+        var used: Map<Int, Bool> = [:];
+        var rings: Array<Array<Array<Scalar>>> = [];
+        for s0 in 0..len(segs) {
+            if !has(used, s0) {
+                var ring: Array<Array<Scalar>> = [];
+                var cur = s0;
+                var open = true;
+                for step in 0..len(segs) {
+                    if open {
+                        used = put(used, cur, true);
+                        const g = segs[cur];
+                        ring = ring + [[g[0], g[1], g[4], g[5], g[6]]];
+                        const next = match get(starts, text(round(g[2] * 1.0e7)) + ":" + text(round(g[3] * 1.0e7))) { some(x) => x, none => -1 };
+                        if next < 0 || next == s0 || has(used, next) { open = false; } else { cur = next; }
+                    }
+                }
+                if len(ring) >= 3 { rings = rings + [ring]; }
+            }
+        }
+        return rings;
+    }
+
+    /// A ring's lengths: [the length from its first point to each point, then its whole length].
+    fn ring_lengths(ring: Array<Array<Scalar>>) -> Array<Scalar> {
+        var out: Array<Scalar> = [0.0];
+        for i in 0..len(ring) {
+            const a = ring[i];
+            const b = ring[(i + 1) % len(ring)];
+            out = out + [out[i] + sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]))];
+        }
+        return out;
+    }
+
+    /// The point a fraction f (of its length, any number, taken round and round) along a ring, at height z.
+    fn along_ring(ring: Array<Array<Scalar>>, lengths: Array<Scalar>, f: Scalar, z: Scalar) -> Array<Scalar> {
+        const total = lengths[len(lengths) - 1];
+        const at = (f - floor(f)) * total;
+        var lo = 0;
+        var hi = len(ring);
+        for step in 0..40 {
+            if hi - lo > 1 {
+                const mid = floor((lo + hi) / 2);
+                if lengths[mid] <= at { lo = mid; } else { hi = mid; }
+            }
+        }
+        const a = ring[lo];
+        const b = ring[(lo + 1) % len(ring)];
+        const w = if lengths[lo + 1] - lengths[lo] > 1.0e-12 { (at - lengths[lo]) / (lengths[lo + 1] - lengths[lo]) } else { 0.0 };
+        return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, z];
+    }
+
+    /// How far the middle of a straight line from p to q stands off the surface (inside it below zero).
+    fn mid_gap(c: Cloud, p: Array<Scalar>, q: Array<Scalar>, reach: Scalar) -> Scalar = gap(c, vmul(vadd(p, q), 0.5), reach)[0];
+
+    /// How far a straight line from p to q strays from the surface: its quarter points' gaps, added up.
+    fn line_gap(c: Cloud, p: Array<Scalar>, q: Array<Scalar>, reach: Scalar) -> Scalar {
+        var sum = 0.0;
+        for s in [0.25, 0.5, 0.75] { sum = sum + abs(gap(c, vadd(p, vmul(vsub(q, p), s)), reach)[0]); }
+        return sum;
+    }
+
+    /// The wall's lines (rulings) from a ring at the bottom to one at the top: for each point of the bottom ring
+    /// (points kept at most `ds` apart), the fraction along the top ring where a straight line from it lies on the
+    /// surface. First one offset for the whole ring (tried every 1/90 of the way round, on 15 of its points), then
+    /// each point's own, followed on from the one before; never going back round the ring.
+    fn rulings(c: Cloud, bottom: Array<Array<Scalar>>, zb: Scalar, top: Array<Array<Scalar>>, zt: Scalar, reach: Scalar) -> Array<Scalar> {
+        const lb = ring_lengths(bottom);
+        const lt = ring_lengths(top);
+        const n = len(bottom);
+        const fb = [lb[i] / lb[n] for i in 0..n];
+        const few = [floor(i * n / 15) for i in 0..15];
+        var best = 1.0e18;
+        var off = 0.0;
+        for k in 0..90 {
+            var cost = 0.0;
+            for i in few {
+                const p = [bottom[i][0], bottom[i][1], zb];
+                cost = cost + abs(gap(c, vmul(vadd(p, along_ring(top, lt, fb[i] + k / 90, zt)), 0.5), min(reach, 0.5))[0]);
+            }
+            if cost < best { best = cost; off = k / 90; }
+        }
+        // the offset to within a thousandth of the way round
+        var lo = off - 1.0 / 90.0;
+        var hi = off + 1.0 / 90.0;
+        for step in 0..12 {
+            const m1 = lo + (hi - lo) / 3.0;
+            const m2 = hi - (hi - lo) / 3.0;
+            var c1 = 0.0;
+            var c2 = 0.0;
+            for i in few {
+                const p = [bottom[i][0], bottom[i][1], zb];
+                c1 = c1 + line_gap(c, p, along_ring(top, lt, fb[i] + m1, zt), 0.3);
+                c2 = c2 + line_gap(c, p, along_ring(top, lt, fb[i] + m2, zt), 0.3);
+            }
+            if c1 < c2 { hi = m2; } else { lo = m1; }
+        }
+        off = (lo + hi) / 2.0;
+        // then each point's own, followed round the ring from the one before (its line's far end moves on as much
+        // as the last one's did): where the line's middle crosses the surface (a line too far round passes one side
+        // of a twisting wall, too short the other), found within 0.2% of the way round either side of that, or 0.6%,
+        // or 2%, and halved down to a fiftieth of a thousandth. Where the middle stays on the surface (a flat face)
+        // the guess stands; where it crosses nowhere near, the line straying least.
+        var out: Array<Scalar> = [];
+        for i in 0..n {
+            const p = [bottom[i][0], bottom[i][1], zb];
+            const m = len(out);
+            // the last step's rate (far end per bottom fraction), within reason: the positions are not evenly spaced
+            const rate = if m < 2 { 1.0 } else { min(max((out[m - 1] - out[m - 2]) / max(fb[i - 1] - fb[i - 2], 1.0e-9), 0.2), 5.0) };
+            const guess = if m == 0 { fb[0] + off } else { out[m - 1] + (fb[i] - fb[i - 1]) * rate };
+            const g0 = mid_gap(c, p, along_ring(top, lt, guess, zt), 2.0);
+            var a = guess;
+            var b = guess;
+            var ga = g0;
+            var gb = g0;
+            var found = abs(g0) <= 1.0e-4;
+            for w in [0.002, 0.006, 0.02] {
+                if !found {
+                    const below = mid_gap(c, p, along_ring(top, lt, guess - w, zt), 2.0);
+                    const above = mid_gap(c, p, along_ring(top, lt, guess + w, zt), 2.0);
+                    if below * g0 < 0.0 { a = guess - w; ga = below; b = guess; gb = g0; found = true; }
+                    else if above * g0 < 0.0 { a = guess; ga = g0; b = guess + w; gb = above; found = true; }
+                }
+            }
+            var f = guess;
+            if found && a < b {
+                for step in 0..16 {
+                    if b - a > 2.0e-5 {
+                        const x = (a + b) / 2.0;
+                        const gx = mid_gap(c, p, along_ring(top, lt, x, zt), 2.0);
+                        if gx * ga <= 0.0 { b = x; gb = gx; } else { a = x; ga = gx; }
+                    }
+                }
+                f = (a + b) / 2.0;
+            } else if !found {
+                a = guess - 0.02;
+                b = guess + 0.02;
+                for step in 0..20 {
+                    const m1 = a + (b - a) / 3.0;
+                    const m2 = b - (b - a) / 3.0;
+                    if line_gap(c, p, along_ring(top, lt, m1, zt), 2.0) < line_gap(c, p, along_ring(top, lt, m2, zt), 2.0) { b = m2; } else { a = m1; }
+                }
+                f = (a + b) / 2.0;
+            }
+            out = out + [if m > 0 { max(f, out[m - 1]) } else { f }];
+        }
+        return out;
+    }
+
+    /// A ring resampled at even steps along it, at most `ds` apart, each point with the normal of the piece of the
+    /// ring it lies on (a slice through a mesh can give points a thousandth of a millimetre apart, where a seam of
+    /// the surface meets the plane: even steps keep the lines through them from turning on nothing).
+    fn resampled(ring: Array<Array<Scalar>>, ds: Scalar) -> Array<Array<Scalar>> {
+        const lengths = ring_lengths(ring);
+        const total = lengths[len(lengths) - 1];
+        const m = max(ceil(total / ds), 8);
+        var out: Array<Array<Scalar>> = [];
+        var lo = 0;
+        for q in 0..m {
+            const at = total * q / m;
+            for step in 0..len(ring) { if lo + 1 < len(ring) && lengths[lo + 1] <= at { lo = lo + 1; } }
+            const a = ring[lo];
+            const b = ring[(lo + 1) % len(ring)];
+            const w = if lengths[lo + 1] - lengths[lo] > 1.0e-12 { (at - lengths[lo]) / (lengths[lo + 1] - lengths[lo]) } else { 0.0 };
+            out = out + [[a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2], a[3], a[4]]];
+        }
+        return out;
+    }
+
+    /// The ring's points where the tool stands, at most 0.5 mm apart and closer where the wall curves: between two
+    /// positions the control moves the tool straight (its tip, and its axis turned evenly), so round a corner of
+    /// radius rho the tool's axis cuts the chord of its arc of radius rho + r. Going s along the ring while it turns
+    /// t, that chord sags (s t + r t^2) / 8; kept under a quarter of the tolerance.
+    fn stations(ring: Array<Array<Scalar>>, r: Scalar, tol: Scalar) -> Array<Array<Scalar>> {
+        const fine = resampled(ring, 0.05);
+        const m = len(fine);
+        var out = [fine[0]];
+        var s = 0.0;
+        var turn = 0.0;
+        for i in 1..m {
+            const a = fine[i - 1];
+            const b = fine[i];
+            const ds = sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+            const dt = abs(atan2(a[2] * b[3] - a[3] * b[2], a[2] * b[2] + a[3] * b[3]) / 1 rad);
+            if s > 0.0 && (((s + ds) * (turn + dt) + r * (turn + dt) * (turn + dt)) / 8.0 > tol / 4.0 || s + ds > 0.5) {
+                out = out + [a];
+                s = ds;
+                turn = dt;
+            } else {
+                s = s + ds;
+                turn = turn + dt;
+            }
+        }
+        return out;
+    }
+
+    /// How deep the tool goes into the part with its tip at `tip` along axis `a` (r its radius, `reach` its length
+    /// below the holder): the most any point of the surface lies inside it. [depth, x, y, z of that point].
+    fn into_tool(c: Cloud, tip: Array<Scalar>, a: Array<Scalar>, r: Scalar, reach: Scalar) -> Array<Scalar> {
+        const top = vadd(tip, vmul(a, reach));
+        var worst = [-1.0e9, 0.0, 0.0, 0.0];
+        for i in in_box(c, [min(tip[q], top[q]) - r for q in 0..3], [max(tip[q], top[q]) + r for q in 0..3]) {
+            const p = c.pts[i];
+            const w = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
+            const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
+            if up >= 0.0 && up <= reach {
+                const side = vlen(vsub(w, vmul(a, up)));
+                const d = min(r - side, up);
+                if d > worst[0] { worst = [d, p[0], p[1], p[2]]; }
+            }
+        }
+        return worst;
+    }
+
+    /// The holder's room: how far the part stays from the holder (radius hr, from `reach` up the axis for 40 mm).
+    fn holder_gap(c: Cloud, tip: Array<Scalar>, a: Array<Scalar>, hr: Scalar, reach: Scalar) -> Array<Scalar> {
+        const lo = vadd(tip, vmul(a, reach));
+        const hi = vadd(tip, vmul(a, reach + 40.0));
+        var least = [1.0e9, 0.0, 0.0, 0.0];
+        for i in in_box(c, [min(lo[q], hi[q]) - hr - 1.0 for q in 0..3], [max(lo[q], hi[q]) + hr + 1.0 for q in 0..3]) {
+            const p = c.pts[i];
+            const w = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
+            const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
+            const side = vlen(vsub(w, vmul(a, up)));
+            const room = if up < reach { sqrt((reach - up) * (reach - up) + max(side - hr, 0.0) * max(side - hr, 0.0)) } else { side - hr };
+            if room < least[0] { least = [room, p[0], p[1], p[2]]; }
+        }
+        return least;
+    }
+
+    /// The wall's lines put on its surface: for each line i (from ps[i] to qs[i]), eleven points up it and eleven up
+    /// the line halfway to the next, each moved to the nearest point of the surface (so what the tool cuts and leaves
+    /// is measured against the part itself, not against the lines found).
+    fn on_wall(c: Cloud, ps: Array<Array<Scalar>>, qs: Array<Array<Scalar>>) -> Array<Array<Array<Scalar>>> {
+        const n = len(ps);
+        var out: Array<Array<Array<Scalar>>> = [];
+        for j in 0..(2 * n) {
+            const j0 = floor(j / 2);
+            const j1 = (j0 + j % 2) % n;
+            const p = vmul(vadd(ps[j0], ps[j1]), 0.5);
+            const q = vmul(vadd(qs[j0], qs[j1]), 0.5);
+            var line: Array<Array<Scalar>> = [];
+            for s in 0..11 {
+                const g = gap(c, vadd(p, vmul(vsub(q, p), s / 10)), 0.3);
+                line = line + [[g[2], g[3], g[4]]];
+            }
+            out = out + [line];
+        }
+        return out;
+    }
+
+    /// Points on the wall round line i: its neighbours three either side and the lines halfway between them.
+    fn band(lines: Array<Array<Array<Scalar>>>, i: Int) -> Array<Array<Scalar>> {
+        const m = len(lines);
+        var out: Array<Array<Scalar>> = [];
+        for d in 0..13 { out = out + lines[((2 * i + d - 6) % m + m) % m]; }
+        return out;
+    }
+
+    /// How deep a tool (tip, axis a, radius r, `reach` long) goes into the wall at these points.
+    fn band_in(pts: Array<Array<Scalar>>, tip: Array<Scalar>, a: Array<Scalar>, r: Scalar, reach: Scalar) -> Scalar {
+        var worst = -1.0e9;
+        for p in pts {
+            const w = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
+            const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
+            if up >= 0.0 && up <= reach { worst = max(worst, min(r - vlen(vsub(w, vmul(a, up))), up)); }
+        }
+        return worst;
+    }
+
+    /// One position of a flank pass: where the tool's axis runs ([a point on it, its direction, the way out from the
+    /// wall]) for line i of the wall (from ps[i] to qs[i]). The wall's normal at a point of the line comes from the
+    /// lines themselves (across from its neighbours, times along it), turned the way `outward` points; the axis is
+    /// the line fitted through the points a radius out along those normals, at the line's ends and quarter points.
+    /// Where the wall twists (its normal turns along the line) that is no line's offset, and the tool leaves some of
+    /// the wall or cuts into it.
+    fn fitted_axis(ps: Array<Array<Scalar>>, qs: Array<Array<Scalar>>, i: Int, r: Scalar, outward: Array<Scalar>) -> Array<Array<Scalar>> {
+        const n = len(ps);
+        const p = ps[i];
+        const q = qs[i];
+        const u = vunit(vsub(q, p));
+        const b0 = (i + n - 1) % n;
+        const b1 = (i + 1) % n;
+        var offs: Array<Array<Scalar>> = [];
+        var out = [0.0, 0.0, 0.0];
+        for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            const l = vadd(p, vmul(vsub(q, p), s));
+            const across = vsub(vadd(ps[b1], vmul(vsub(qs[b1], ps[b1]), s)), vadd(ps[b0], vmul(vsub(qs[b0], ps[b0]), s)));
+            const n0 = vunit(vcross(across, u));
+            const nn = if vdot(n0, outward) < 0.0 { vmul(n0, -1.0) } else { n0 };
+            offs = offs + [vadd(l, vmul(nn, r))];
+            out = vadd(out, nn);
+        }
+        const mid = vmul(vadd(vadd(vadd(offs[0], offs[1]), vadd(offs[2], offs[3])), offs[4]), 0.2);
+        const d0 = vadd(vsub(offs[4], offs[0]), vmul(vsub(offs[3], offs[1]), 0.5));
+        const a = vunit(if d0[2] < 0.0 { vmul(d0, -1.0) } else { d0 });
+        return [mid, a, vunit(vsub(out, vmul(a, vdot(out, a))))];
+    }
+
+    /// Flank milling (mill3d.swarf): for each wall crossing both heights, the rulings, the tool's axis on each
+    /// (pushed out from the wall where the twist would cut in), its tip where the rim of its end comes down to the
+    /// lower height, checked against the part (the whole tool to its reach, the holder 0.5 mm clear) and the
+    /// table's tilt; then cut in climb (the part on the tool's right), the passes `stepover` apart, outermost first.
+    fn plan_swarf(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const r = t.diameter / 2.0;
+        const sp = speeds(j, st);
+        const tol = st.tolerance;
+        const zl = st.low + j.dz;
+        const zh = st.high + j.dz;
+        const tris = [[[p[0] + j.dx, p[1] + j.dy, p[2] + j.dz] for p in tri] for tri in shape.triangles(j.part, tol / 4.0)];
+        // the surface for the checks: those triangles, and points over them at most 0.7 mm apart
+        const c = cloud(tris, 0.7, 0.5);
+        const e = min(0.05, (zh - zl) / 20.0) + 1.234e-7;
+        const bottoms = rings_at(tris, zl + e);
+        const tops = rings_at(tris, zh - e);
+        require(len(bottoms) > 0 && len(tops) > 0, "step " + text(k) + " flanks the walls from " + f3(st.low) + " to " + f3(st.high) + " mm high, and the part has no wall that crosses "
+                + (if len(bottoms) == 0 { f3(st.low) } else { f3(st.high) }) + " mm", code: "MACHINING_SETUP_INVALID");
+        const tilt_max = max(j.m.a_max, -j.m.a_min);
+        var s = load(j, s0, k, "flank (swarf) the walls from " + f3(st.low) + " to " + f3(st.high) + " mm high", st, sp);
+        s = flushed(line(line(s, "G49"), "G43.5 H" + text(t.number) + "  (tool centre point control: X Y Z the tool's tip, I J K its axis toward the spindle)"));
+        s = checked_power(j, s, k, zh - zl, if st.passes > 1 { st.stepover } else { 0.5 }, sp[2]);
+        var worst_in = 0.0;
+        var worst_left = 0.0;
+        var room = 1.0e9;
+        var tilt_lo = 1.0e9;
+        var tilt_hi = 0.0;
+        var foot = 0.0;
+        var walls = 0;
+        var near_up = 0;
+        var bend = 0.0;
+        var deepest = s.deepest;
+        for bottom0 in bottoms {
+            // the top ring that goes with this one: turned the same way, its middle nearest
+            var area = 0.0;
+            var mid = [0.0, 0.0];
+            for i in 0..len(bottom0) {
+                const a = bottom0[i];
+                const b = bottom0[(i + 1) % len(bottom0)];
+                area = area + a[0] * b[1] - b[0] * a[1];
+                mid = [mid[0] + a[0] / len(bottom0), mid[1] + a[1] / len(bottom0)];
+            }
+            var pick = -1;
+            var near = 1.0e18;
+            for ti in 0..len(tops) {
+                const tr = tops[ti];
+                var ta = 0.0;
+                var tm = [0.0, 0.0];
+                for i in 0..len(tr) {
+                    const a = tr[i];
+                    const b = tr[(i + 1) % len(tr)];
+                    ta = ta + a[0] * b[1] - b[0] * a[1];
+                    tm = [tm[0] + a[0] / len(tr), tm[1] + a[1] / len(tr)];
+                }
+                const d = (tm[0] - mid[0]) * (tm[0] - mid[0]) + (tm[1] - mid[1]) * (tm[1] - mid[1]);
+                if ta * area > 0.0 && d < near { near = d; pick = ti; }
+            }
+            if pick >= 0 {
+                walls = walls + 1;
+                const bottom = stations(bottom0, r, tol);
+                const top = tops[pick];
+                const lt = ring_lengths(top);
+                const zb = zl + e;
+                const zt = zh - e;
+                const fs = rulings(c, bottom, zb, top, zt, 1.0);
+                const n = len(bottom);
+                const ps = [[bottom[i][0], bottom[i][1], zb] for i in 0..n];
+                const qs = [along_ring(top, lt, fs[i], zt) for i in 0..n];
+                // how well straight lines fit the wall, each line's middle against the surface: only to tell a wall that
+                // is not ruled at all (what the tool cuts and leaves is measured against the surface itself below)
+                for i in 0..n { if i % 2 == 0 { bend = max(bend, abs(gap(c, vmul(vadd(ps[i], qs[i]), 0.5), 0.3)[0])); } }
+                require(bend <= 0.1, "step " + text(k) + ": the wall rising from X" + f3(ps[0][0]) + " Y" + f3(ps[0][1]) + " is not made of straight lines from "
+                        + f3(st.low) + " to " + f3(st.high) + " mm: the best of them stray " + f3(bend) + " mm from it. Flank milling needs a ruled wall (cad.loft(ruled: true), an extrusion, a cone): "
+                        + "finish this one with a ball-nose (mill3d.finish, mill3d.walls, mill3d.tilted)", code: "MACHINING_GOUGE");
+                const lines = on_wall(c, ps, qs);
+                // every position: its tip and axis, and which way is out
+                var spots: Array<Array<Array<Scalar>>> = [];
+                for i in 0..n {
+                    const p = ps[i];
+                    const q = qs[i];
+                    const ax = fitted_axis(ps, qs, i, r, [bottom[i][2], bottom[i][3], bottom[i][4]]);
+                    const a = ax[1];
+                    const mid0 = ax[0];
+                    const out = ax[2];
+                    const lean = sqrt(max(1.0 - a[2] * a[2], 0.0));
+                    const ztip = zl + r * lean;
+                    const wall = band(lines, i);
+                    const own = lines[2 * i];
+                    var tip = vadd(mid0, vmul(a, (ztip - mid0[2]) / a[2]));
+                    // where the wall twists the tool both cuts into it (round its own line) and leaves some (along the
+                    // line): pushed out until the two are even, or it cuts in at most half the tolerance
+                    var dig = band_in(wall, tip, a, r, t.reach);
+                    var stand = 0.0;
+                    for x in own {
+                        const w = vsub(x, tip);
+                        stand = max(stand, vlen(vsub(w, vmul(a, vdot(w, a)))) - r);
+                    }
+                    const aim = min(tol / 2.0, (dig + stand) / 2.0);
+                    for step in 0..3 {
+                        if dig > aim + tol / 100.0 {
+                            const moved0 = vadd(tip, vmul(out, dig - aim));
+                            tip = vadd(moved0, vmul(a, (ztip - moved0[2]) / a[2]));
+                            dig = band_in(wall, tip, a, r, t.reach);
+                        }
+                    }
+                    require(dig <= tol, "step " + text(k) + ": flanking the wall at X" + f3(p[0]) + " Y" + f3(p[1]) + ", the tool's side would cut " + f3(dig)
+                            + " mm into it (the tolerance is " + f3(tol) + " mm): the wall twists more than a ⌀" + f3(t.diameter)
+                            + " mm tool can follow. Use a smaller tool, or finish the wall with a ball-nose (mill3d.finish, mill3d.tilted)", code: "MACHINING_GOUGE");
+                    // what it leaves: how far its own line of the wall stands off the tool's side
+                    for x in own {
+                        const w = vsub(x, tip);
+                        const up = vdot(w, a);
+                        if up >= 0.0 && up <= t.reach { worst_left = max(worst_left, vlen(vsub(w, vmul(a, up))) - r); }
+                    }
+                    if i % 3 == 0 {
+                        // the rest of the part (points 0.7 mm apart: a surface passed close by may be cut up to 0.05 mm unseen)
+                        const hit = into_tool(c, tip, a, r, t.reach);
+                        require(hit[0] <= tol + 0.05, "step " + text(k) + ": flanking the wall at X" + f3(p[0]) + " Y" + f3(p[1]) + ", T" + text(t.number) + " would cut " + f3(hit[0])
+                                + " mm into the part at X" + f3(hit[1]) + " Y" + f3(hit[2]) + " Z" + f3(hit[3]) + ": something stands in the tool's way", code: "MACHINING_GOUGE");
+                    }
+                    spots = spots + [[tip, a, out]];
+                    worst_in = max(worst_in, max(dig, 0.0));
+                    tilt_lo = min(tilt_lo, acos(min(a[2], 1.0)) / 1 deg);
+                    tilt_hi = max(tilt_hi, acos(min(a[2], 1.0)) / 1 deg);
+                    foot = max(foot, r * lean);
+                    if acos(min(a[2], 1.0)) / 1 deg < 1.0 { near_up = near_up + 1; }
+                    require((zh - ztip) / a[2] + 0.5 <= t.reach, "step " + text(k) + ": the wall at X" + f3(p[0]) + " Y" + f3(p[1]) + " is " + f3((zh - ztip) / a[2])
+                            + " mm long along the tool, and T" + text(t.number) + " reaches " + f3(t.reach) + " mm below its holder: use a longer tool", code: "MACHINING_TOOL_INVALID");
+                    require(acos(min(a[2], 1.0)) / 1 deg <= tilt_max + 1.0e-9, "step " + text(k) + ": the wall at X" + f3(p[0]) + " Y" + f3(p[1]) + " leans " + f3(acos(min(a[2], 1.0)) / 1 deg)
+                            + "° from vertical, and " + j.m.name + "'s table tilts at most " + f3(tilt_max) + "°", code: "MACHINING_SETUP_INVALID");
+                    if i % 6 == 0 {
+                        const h = holder_gap(c, tip, a, t.holder / 2.0, t.reach);
+                        room = min(room, h[0]);
+                        require(h[0] >= 0.5, "step " + text(k) + ": flanking the wall at X" + f3(p[0]) + " Y" + f3(p[1]) + ", T" + text(t.number) + "'s holder comes within " + f3(h[0])
+                                + " mm of the part at X" + f3(h[1]) + " Y" + f3(h[2]) + " Z" + f3(h[3]) + " (0.5 mm is kept): use a tool that reaches further", code: "MACHINING_GOUGE");
+                    }
+                    deepest = max(deepest, -ztip);
+                }
+                require(worst_left <= tol, "step " + text(k) + ": the walls twist more than a ⌀" + f3(t.diameter) + " mm tool's side can follow: it would leave up to " + f3(worst_left)
+                        + " mm on them (the tolerance is " + f3(tol) + " mm). Use a smaller tool, or finish them with a ball-nose (mill3d.finish, mill3d.tilted)", code: "MACHINING_GOUGE");
+                // cut in climb: round the ring backward (the part on the tool's right)
+                const order = [spots[len(spots) - 1 - q] for q in 0..len(spots)] + [spots[len(spots) - 1]];
+                for pass in 0..st.passes {
+                    const off = (st.passes - 1 - pass) * st.stepover;
+                    for q in 0..len(order) {
+                        const sp0 = order[q];
+                        const a = sp0[1];
+                        const moved0 = vadd(sp0[0], vmul(sp0[2], off));
+                        const tip = vadd(moved0, vmul(a, (sp0[0][2] - moved0[2]) / a[2]));
+                        if pass == 0 && q == 0 {
+                            // in from 3 mm out, along the tool's axis from above the block, then square to the wall
+                            const out = vadd(tip, vmul(sp0[2], 3.0));
+                            const up = vadd(out, vmul(a, (safe_z(j) - out[2]) / a[2]));
+                            s = five_to(s, "G0", up, a, 0.0);
+                            s = five_to(s, "G1", out, a, sp[2]);
+                            s = five_to(s, "G1", tip, a, sp[2] / 2.0);
+                        } else {
+                            s = five_to(s, "G1", tip, a, sp[2]);
+                        }
+                    }
+                    s = flushed(s);
+                }
+                // out square to the wall, then up along the tool's axis
+                const last = order[len(order) - 1];
+                const out = vadd([s.x, s.y, s.z], vmul(last[2], 3.0));
+                s = five_to(s, "G1", out, last[1], sp[2]);
+                s = flushed(five_to(s, "G0", vadd(out, vmul(last[1], (safe_z(j) - out[2]) / last[1][2])), last[1], 0.0));
+            }
+        }
+        require(walls > 0, "step " + text(k) + " flanks the walls from " + f3(st.low) + " to " + f3(st.high) + " mm high, and no wall of the part runs all the way between them",
+                code: "MACHINING_SETUP_INVALID");
+        // up, the tool centre point control off and the table level again; where the tool is is then not known
+        s = St(flushed(line(line(line(line(line(s, "M9"), "G49  (tool centre point control off)"), "G91 G28 Z0"), "G90"), "G0 A0 C0  (the table level again)")),
+               x: 1.0e9, y: 1.0e9, z: 1.0e9, deepest: deepest);
+        const row = "| " + text(k) + " | flank (swarf) " + text(walls) + (if walls == 1 { " wall" } else { " walls" }) + " from " + f3(st.low) + " to " + f3(st.high) + " mm high"
+                    + (if st.passes > 1 { ", " + text(st.passes) + " passes " + f3(st.stepover) + " mm apart" } else { "" }) + ", tolerance " + f3(tol) + " mm | T" + text(t.number)
+                    + " | " + text(round(sp[1])) + " rpm | " + text(round(sp[2])) + " mm/min |";
+        var notes = s.notes;
+        if foot > 0.01 {
+            notes = notes + ["Step " + text(k) + ": the rim of the tool's end stays above " + f3(st.low) + " mm, so where the wall leans the tool's tip runs up to " + f3(foot)
+                             + " mm above it and that strip of the wall's foot is left: finish it with the floor."];
+        }
+        if near_up > 0 {
+            notes = notes + ["Step " + text(k) + ": the tool stands within 1° of vertical at " + text(near_up) + " points, where small changes in its lean swing the table's C axis a long way: the control may slow there."];
+        }
+        return St(s, rows: s.rows + [row], notes: notes,
+                  checks: s.checks + ["Step " + text(k) + " (5-axis, simultaneous): the tool leans " + f3(tilt_lo) + "° to " + f3(tilt_hi) + "° from vertical (the table tilts to " + f3(tilt_max)
+                                      + "°); straight lines fit the walls within " + f3(bend) + " mm; the tool's side cuts into them at most " + f3(worst_in) + " mm and leaves at most " + f3(max(worst_left, 0.0))
+                                      + " mm where they twist; " + (if room > 1.0e8 { "nothing of the part comes within reach of its holder." } else { "its holder stays " + f3(room) + " mm clear." })]);
+    }
+
+    /// A 5-axis move with tool centre point control: the tip to p, the tool's axis along a (from its tip toward the
+    /// spindle), all six words each time; at feed f (0: a rapid).
+    fn five_to(s: St, g: Text, p: Array<Scalar>, a: Array<Scalar>, f: Scalar) -> St {
+        const d = sqrt((r3(p[0]) - s.x) * (r3(p[0]) - s.x) + (r3(p[1]) - s.y) * (r3(p[1]) - s.y) + (r3(p[2]) - s.z) * (r3(p[2]) - s.z));
+        const lost = lost_at(s);
+        const words = g + " X" + f3(p[0]) + " Y" + f3(p[1]) + " Z" + f3(p[2]) + " I" + text(round(a[0] * 1.0e6) / 1.0e6) + " J" + text(round(a[1] * 1.0e6) / 1.0e6) + " K" + text(round(a[2] * 1.0e6) / 1.0e6);
+        return if g == "G0" { St(line(s, words), x: r3(p[0]), y: r3(p[1]), z: r3(p[2]), rapid: s.rapid + (if lost { 0.0 } else { d })) }
+               else { St(line(s, words + (if abs(f - s.feed) > 1.0e-9 { " F" + text(round(f)) } else { "" })), x: r3(p[0]), y: r3(p[1]), z: r3(p[2]), feed: f, cut_min: s.cut_min + d / f) };
     }
 
     fn gcode(j: Plan, s: St) -> Text {
