@@ -1,0 +1,4 @@
+module bug {
+    fn average_speed(distance: Length, duration: Time) -> LinearSpeed = distance / duration;
+    export const v = average_speed(300 mm, 2 s);
+}

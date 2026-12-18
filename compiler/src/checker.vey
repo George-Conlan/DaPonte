@@ -2064,10 +2064,17 @@ module checker {
         var first = ts[0];
         var bad = -1;
         var unit_bad = false;
+        var kind_bad = "";
         for k in 1..len(ts) {
             if bad < 0 {
                 if is_q(first) && is_q(ts[k]) {
                     if !types.same_dim(q_dim(first), q_dim(ts[k])) { bad = k; unit_bad = true; }
+                    else {
+                        // [0 deg, 30, -60 deg]: a bare number among angles is the mistake 30 deg + 30 is
+                        const m = kind_merge(first, ts[k]);
+                        if m.problem != "" { bad = k; kind_bad = m.problem; }
+                        else { first = quantity(q_dim(first), m.kind, q_tol(first), types.is_int(first) && types.is_int(ts[k])); }
+                    }
                 } else {
                     const u = unify(first, ts[k]);
                     if match u { some(_) => true, none => false } { first = match u { some(x) => x, none => first }; } else { bad = k; }
@@ -2075,6 +2082,9 @@ module checker {
             }
         }
         return if !all([listable(t) for t in ts]) { quiet(ck) }
+            else if bad >= 0 && kind_bad != "" {
+                fail_with(ck, "TYPE_KIND_MISMATCH", ast.span_of(items[bad]), "array elements must agree: " + kind_bad,
+                          "give every element its unit, e.g. 30 deg", [], []) }
             else if bad >= 0 {
                 fail(ck, if unit_bad { "TYPE_UNIT_MISMATCH" } else { "TYPE_MISMATCH" }, ast.span_of(items[bad]), "array elements must agree: " + types.name(first)
                      + " vs " + types.name(ts[bad])) }

@@ -1,0 +1,9 @@
+// bug: a tool-tip offset measured in the tool's frame subtracted from a target in the base frame
+// expect: FRAME_TRANSFORM_REQUIRED
+module bug {
+    frame base;
+    frame tool;
+    const target = point(150 mm, 0 mm, 120 mm, frame: base);
+    const tip = point(10 mm, 0 mm, 0 mm, frame: tool);
+    export const flange_goal = target - tip;
+}

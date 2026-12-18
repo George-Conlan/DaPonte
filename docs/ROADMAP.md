@@ -40,11 +40,25 @@ Python stage 0.
 - Point milling (simultaneous 5-axis): `mill3d.point` finishes curved walls with a ball-nose, level by level, the
   tool leaning out from the wall and back from its travel, and leaning further where its shank or holder would
   strike the part (under an overhang); checked by replaying the G-code against the part's exact surface.
+- Blade milling (simultaneous 5-axis): `mill3d.blades` finishes a blisk's blades and the floor between them round
+  the part's axis, leaning under the blades' twist.
+- Impeller milling (simultaneous 5-axis): `mill3d.impeller` finishes a compressor wheel's passages along their flow
+  lines between the hub and shroud curves, the tool turning from along the axis at the inlet to out along the
+  radius at the exit.
+- Bull-nose end mills (`mill3d.bull_mill`): roughing with a round-cornered tool, every path found for its true
+  shape and checked against a brute-force search.
+- A benchmark that could prove Veyra wrong: every mistake also written in Python with the pint units library, a
+  corrected twin that must pass, three real accidents, seven real ArduPilot and PX4 unit bugs, and 1016 mistakes
+  planted at random ([results](../benchmarks/RESULTS.md)).
 
 ## Next
 
-- Point milling across a surface for blade and impeller passages (flow lines between two curves), and bull-nose
-  tools.
+- The whole turbojet in one file: the shaft turned, the compressor and turbine wheels milled on a 5-axis machine
+  and the combustor's liner printed, all from `examples/turbojet.vey`.
+- Signs on single numbers (an up or down axis a height or speed is measured along), for the unit bugs the
+  benchmark still misses.
+- Code and drawing in one file: drag a dimension in the 3D view, or change it in SolidWorks or Onshape, and the
+  Veyra source updates.
 - Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 

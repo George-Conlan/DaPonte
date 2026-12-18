@@ -1,0 +1,9 @@
+// bug: Mars Climate Orbiter (1999): ground software gave thruster impulse in pound-force seconds; the navigation software read it as newton seconds
+// source: NASA, Mars Climate Orbiter Mishap Investigation Board Phase I Report (10 November 1999)
+// expect: correct
+module bug {
+    const impulse = 1.6 [lbf*s];          // as the ground software wrote it, with its unit
+    const mass = 338 kg;                   // the spacecraft's dry mass
+    export const dv = impulse / mass;      // the navigation side
+    export const ok = abs(dv - 0.021057 [m/s]) < 0.000001 [m/s];
+}

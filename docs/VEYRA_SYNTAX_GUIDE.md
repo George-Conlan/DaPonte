@@ -764,8 +764,8 @@ export @fabricate(process: cnc) module make {
 - **Setup.** The part sits in the middle of the block, `top:` (1 mm unless given) below its top face, on the rest
   of the block, which the vise holds. X0 Y0 is the block's centre and Z0 its top face. Paths are for the tool's
   tip on its axis.
-- **Roughing** (`mill3d.rough`, a flat end mill) works down in levels at most `stepdown` apart (half the diameter
-  unless given), along lines `stepover` apart (40%), leaving `allowance` (0.3 mm). A line enters from beside the
+- **Roughing** (`mill3d.rough`, a flat or bull-nose end mill) works down in levels at most `stepdown` apart (half the diameter
+  unless given), along lines `stepover` apart (40%), leaving `allowance` (0.3 mm, to within the path's 0.01 mm tolerance). A line enters from beside the
   block where it can and ramps in at 3° where it cannot. At each level a waterline pass runs round the walls,
   where the lines cannot reach (found on lines at most 0.5 mm apart, so a pocket that fits the tool and the
   allowance by less than that is left for the next tool). Rest levels `fine` apart (a quarter of the stepdown, at most 1 mm) then cut only
@@ -774,6 +774,12 @@ export @fabricate(process: cnc) module make {
   stock; the setup sheet says how much is left below that for a longer tool or another direction. (A tilted step
   reaches past it: there only the holder's clearance from the part is kept.) A waterline
   loop shorter than the tool's diameter has no room for a ramp, and the tool goes straight down into it.
+- **Bull-nose end mills.** `mill3d.bull_mill(number: 1, diameter: 10 mm, corner: 1 mm)` is a flat end mill
+  whose corner is rounded to `corner` (more than 0, less than the radius; a corner as big as the radius is a
+  ball-nose, and is refused with that hint). It roughs like a flat end mill, and every path is found for its true
+  shape, so on a slope its round corner goes lower than a sharp one's rim could, and lasts longer in steel. The
+  stock it leaves at the foot of each step is rounded to the corner plus the allowance. `cad.drop(..., corner:)`
+  is the same shape for any path of your own.
 - **Finishing** (`mill3d.finish`, a ball-nose) runs parallel passes spaced for the `scallop` asked for, along x, y
   or `"both"`. Where a wall faces across the passes the ridges stand higher, and those stretches are finished
   again across them (`steep: true`, the default). Each pass follows the part within `tolerance` (0.005 mm).
@@ -819,24 +825,55 @@ export @fabricate(process: cnc) module make {
   that would hit the part (`MACHINING_GOUGE`); a ball-nose, or a wall longer than the tool reaches
   (`MACHINING_TOOL_INVALID`); a 3-axis machine, or a wall leaning further than the table tilts
   (`MACHINING_SETUP_INVALID`).
-- **Point milling (simultaneous 5-axis).** `mill3d.point(tool: ball, low: 0 mm, high: 16 mm, tilt: 15 deg,
-  lead: 10 deg, scallop: 0.01 mm, slope: 45 deg, passes: 1, stepover: 0.3 mm, tolerance: 0.01 mm)` finishes curved
-  walls with a ball-nose, level by level, the five axes moving together. At each point the ball sits where it
-  touches the surface and comes no nearer anywhere (in a hollow tighter than the ball, it rests on both sides). The
-  tool leans `tilt` from vertical out along the wall's normal (seen from above) and `lead` back from the way it
-  travels, so the ball cuts on its side, not at its tip, where it barely moves. Leaning reaches what a tool standing
-  upright cannot: under an overhang, a waist, a blade leaning over its neighbour. Where the ball would touch the wall
-  above its middle, its shank cut into the part, or its holder come within 0.5 mm, the step leans that level's tool
-  further, 5° at a time, up to what the table tilts, and the setup sheet says where. Levels are spaced for `scallop`
-  on walls at least `slope` steep; flatter stretches get a larger scallop, and the sheet says so. `passes`, `stepover`
-  apart and outermost first, take down stock that earlier steps left thicker than one pass should cut (3-axis
-  roughing leaves the whole overhang). It cuts in climb from the top level down, and goes from one level to the next
-  without leaving the wall where the way is clear. Tool centre point control, on and off, works as in flank milling.
+- **Point milling (simultaneous 5-axis).** `mill3d.point(tool: ball, low: 0 mm, high: 16 mm, tilt: 15 deg, lead:
+  10 deg, scallop: 0.01 mm, slope: 45 deg, passes: 1, stepover: 0.3 mm, tolerance: 0.01 mm)` finishes curved walls
+  with a ball-nose, level by level, the five axes moving together. At each point the ball sits where it touches
+  the surface and comes no nearer anywhere (in a hollow tighter than the ball, it rests on both sides). The tool
+  leans `tilt` from vertical out along the wall's normal (seen from above) and `lead` back from the way it
+  travels, so the ball cuts on its side, not at its tip, where it barely moves. Leaning reaches what a tool
+  standing upright cannot: under an overhang, a waist, a blade leaning over its neighbour. Where the ball would
+  touch the wall above its middle, its shank cut into the part, or its holder come within 0.5 mm, the step leans
+  that level's tool further, 5° at a time, up to what the table tilts, and the setup sheet says where. Levels are
+  spaced for `scallop` on walls at least `slope` steep; flatter stretches get a larger scallop, and the sheet says
+  so. `passes`, `stepover` apart and outermost first, take down stock that earlier steps left thicker than one
+  pass should cut (3-axis roughing leaves the whole overhang). It cuts in climb from the top level down, and goes
+  from one level to the next without leaving the wall where the way is clear. The ball goes straight from each
+  point to the next; where it would come nearer the part than its radius on the way (round a sharp edge, where the
+  ball must roll), more points go between. Tool centre point control, on and off, works as in flank milling.
   Refused: a wall no lean up to the table's limit clears, or a ball that would cut in beyond the tolerance
   (`MACHINING_GOUGE`); a flat end mill (`MACHINING_TOOL_INVALID`); a 3-axis machine, or a tilt beyond the table's
   (`MACHINING_SETUP_INVALID`).
-- **How the paths are found.** `cad.drop(part, from:, to:, radius:, ball:, tolerance:)` lowers a ball-nose (or flat)
-  end mill onto the part's surface along each line from `from[i]` to `to[i]` and gives the tool tip's points
+- **Blade milling (simultaneous 5-axis).** `mill3d.blades(tool: ball, inner: 11.5 mm, outer: 22 mm, floor: 0 mm,
+  tilt: 15 deg, lead: 10 deg, scallop: 0.01 mm, slope: 45 deg, passes: 1, stepover: 0.3 mm, tolerance: 0.01 mm)`
+  finishes the blades of a blisk or an impeller, and the floor between them, standing round the part's vertical
+  axis (X0 Y0 in the part's own coordinates). Where `mill3d.point` slices the part into levels, this slices it
+  into cylinders round the axis, from `inner` out to `outer`; each cylinder's ring runs over the blades and along
+  the floor between them, so blades, roots and floor are finished together. The tool stands on the hub's normal:
+  straight out from a cylindrical hub (an axial blisk), straight up from a disc (blades on a disc's face), between
+  the two on a curved hub, found on each ring from where it crosses the hub. It leans `tilt` from that toward the
+  surface's own normal and `lead` back from the way it travels; on the floor, which asks for no lean, it leans
+  away from the nearest blades along the ring, fading out over half the tool's reach. Each point leans only as far
+  as it must: where the shank or holder would strike a blade (under one that leans over the passage, by a blade's
+  tip), it leans further, 5° at a time, turned 30° at a time round the hub's normal where leaning the surface's
+  way does not clear, to 85° from the hub's normal or the table's limit; the leans are ramped along the ring by at
+  most 10° a millimetre, so the rotary axes turn smoothly. Rings that reach below `floor` (a height in the part's
+  coordinates) are not cut. Spacing, passes, the checks and the refusals are `mill3d.point`'s; radii the wrong way
+  round are refused too (`MACHINING_SETUP_INVALID`).
+- **Impeller milling (flow lines, simultaneous 5-axis).** `mill3d.impeller(tool: ball, hub: [[8 mm, 16 mm], ...,
+  [22 mm, 2 mm]], shroud: [[16 mm, 16 mm], ..., [22 mm, 10 mm]], low: 0.0, high: 1.0, floor: 0 mm, ...)` finishes
+  an impeller's blades along its passages. `hub` and `shroud` are the passage's inner and outer walls in the plane
+  through the part's vertical axis: [r, z] points (radius and height, part coordinates) from the inlet to the
+  outlet. The slices are surfaces of revolution between them: the hub's and the shroud's points at the same
+  fraction of their lengths are joined by straight lines (quasi-orthogonals), and each slice runs the same fraction
+  along every one, from `low` to `high` (0 the hub, 1 the shroud). On a centrifugal impeller, whose passages turn
+  from along the axis to out along the radius, each ring then follows a blade from leading edge to trailing edge at
+  one span, round the turn, where mill3d.blades' cylinders would cross the passage. The tool stands on the slice's
+  normal (out from the hub); leaning, spacing (for the scallop where hub and shroud lie furthest apart), passes,
+  the checks and the refusals are mill3d.blades'. The hub between the blades lies in no slice: finish it with
+  mill3d.blades or mill3d.finish. Curves of fewer than two points, a span outside 0 to 1, or a radius below 0 are
+  refused (`MACHINING_SETUP_INVALID`).
+- **How the paths are found.** `cad.drop(part, from:, to:, radius:, ball:, tolerance:)` lowers a ball-nose (or flat,
+  or with `corner:` a bull-nose) end mill onto the part's surface along each line from `from[i]` to `to[i]` and gives the tool tip's points
   `[x, y, z]`. With `spin: [angles]`, one per line, the part is first turned that far about the x axis
   (anticlockwise seen from +x), as a rotary axis turns it. The tool stops at its first touch with a triangle, an edge or a corner. The part is meshed to a
   quarter of the tolerance, and the points are refined until a straight move between them stays within it.

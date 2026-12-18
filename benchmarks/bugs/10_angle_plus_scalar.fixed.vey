@@ -1,0 +1,4 @@
+module bug {
+    const offset = 0.1 rad;
+    export const shoulder = 30 deg + offset;
+}

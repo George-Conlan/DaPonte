@@ -1,0 +1,3 @@
+module bug {
+    export const place = [40 deg, 30 deg, -60 deg];
+}

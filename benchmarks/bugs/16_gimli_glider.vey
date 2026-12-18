@@ -1,0 +1,10 @@
+// bug: the Gimli Glider (Air Canada 143, 1983): fuel on board worked out with a density in pounds per litre, taken as kilograms per litre, so too little fuel was added
+// source: Transport Canada, Final Report of the Board of Inquiry into Air Canada Boeing 767 C-GAUN (April 1985)
+// expect: correct
+module bug {
+    const dipped = 7682 L;                  // fuel measured on board
+    const density = 1.77 [lb/L];            // the factor used, with its real unit
+    const needed = 22300 kg;                // for the flight
+    export const to_add = (needed - dipped * density) / 0.803 [kg/L];
+    export const ok = abs(to_add - 20090 L) < 5 L;
+}

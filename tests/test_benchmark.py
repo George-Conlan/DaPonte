@@ -12,12 +12,24 @@ import run_bug_benchmark as bench  # noqa: E402
 
 class BugBenchmark(unittest.TestCase):
     def test_every_fixture_caught_by_veyra(self):
-        fixtures = sorted(bench.BUGS.glob("*.vey"))
-        self.assertGreaterEqual(len(fixtures), 11)
+        fixtures = [v for v in sorted(bench.BUGS.glob("*.vey")) if not v.name.endswith(".fixed.vey")]
+        self.assertGreaterEqual(len(fixtures), 17)
         for vey in fixtures:
             with self.subTest(fixture=vey.stem):
                 status, detail = bench.run_veyra(vey)
                 self.assertIn(status, ("caught", "prevented"), detail)
+
+    def test_no_false_alarm_on_the_corrected_versions(self):
+        # a checker that flagged everything would catch every bug: each corrected twin must pass clean
+        twins = sorted(bench.BUGS.glob("*.fixed.vey"))
+        self.assertGreaterEqual(len(twins), 13)
+        for vey in twins:
+            with self.subTest(fixture=vey.stem):
+                self.assertEqual(bench.run_fixed(vey), "clean")
+
+    def test_the_false_alarm_check_can_fail(self):
+        # the harness itself: a file with a mistake must not count as clean
+        self.assertTrue(bench.run_fixed(bench.BUGS / "05_swapped_arguments.vey").startswith("FALSE ALARM"))
 
 
 if __name__ == "__main__":

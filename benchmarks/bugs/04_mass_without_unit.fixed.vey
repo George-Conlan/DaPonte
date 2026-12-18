@@ -1,0 +1,4 @@
+module bug {
+    fn gravity_torque(mass: Mass, arm: Length) -> Torque = torque(mass * 9.81 [m/s^2] * arm);
+    export const load = gravity_torque(84 g, 200 mm);
+}

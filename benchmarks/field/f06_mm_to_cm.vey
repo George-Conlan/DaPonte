@@ -1,0 +1,8 @@
+// bug: an aircraft's altitude from the ADS-B receiver in millimetres multiplied by 10 to get centimetres (it should have been divided)
+// source: https://github.com/ArduPilot/ardupilot/pull/3320
+// expect: correct
+module bug {
+    const reported = 152400 mm;              // 500 ft
+    export const alt: Length = reported;     // stored as the location's altitude, whatever unit it keeps
+    export const ok = abs(alt - 15240 cm) < 0.001 mm;
+}

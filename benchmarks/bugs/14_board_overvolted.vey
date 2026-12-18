@@ -1,0 +1,12 @@
+// bug: a 5 V board wired straight to the servos' 6 V supply, which also cannot give the 2.5 A they draw together
+// expect: ELEC_VOLTAGE_MISMATCH
+@electrical
+module e {
+    import std.electrical as elec;
+    const supply = elec.part(name: "supply", pins: [elec.pin(name: "out", kind: "power_out", voltage: 6 V, max_current: 2 A), elec.pin(name: "gnd", kind: "ground")]);
+    const servo = elec.part(name: "servo", pins: [elec.pin(name: "vplus", kind: "power_in", min: 4.8 V, max: 6.6 V, draw: 1.5 A), elec.pin(name: "gnd", kind: "ground")]);
+    const board = elec.part(name: "board", pins: [elec.pin(name: "vin", kind: "power_in", min: 4.5 V, max: 5.5 V, draw: 1 A), elec.pin(name: "gnd", kind: "ground")]);
+    export const c = elec.circuit(parts: [supply, servo, board], wires: [
+        elec.wire(from: supply.pins.out, to: servo.pins.vplus), elec.wire(from: supply.pins.out, to: board.pins.vin),
+        elec.wire(from: supply.pins.gnd, to: servo.pins.gnd), elec.wire(from: servo.pins.gnd, to: board.pins.gnd)]);
+}

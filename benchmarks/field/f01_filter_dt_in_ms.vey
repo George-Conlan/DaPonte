@@ -1,0 +1,9 @@
+// bug: a low-pass filter's time step taken from a millisecond clock and used with a time constant in seconds, so the filter barely filtered
+// source: https://github.com/ArduPilot/ardupilot/pull/34177
+// expect: correct
+module bug {
+    const dt = 20 ms;                       // now - last, from the millisecond clock
+    const tconst = 0.5 s;
+    export const alpha = dt / (dt + tconst);
+    export const ok = abs(alpha - 0.0384615) < 0.000001;
+}

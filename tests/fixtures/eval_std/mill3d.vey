@@ -1,6 +1,7 @@
 // std.mill3d: a dome milled from a block on a 3-axis mill, a hexagon milled round a bar on a rotary axis, with a
-// wrapped finish, a twisted post's wall flanked on a 5-axis mill, and point-milled with a leaning ball-nose
-// (both compilers write the same G-code and setup sheets). Small and coarse, so it builds quickly.
+// wrapped finish, a twisted post's wall flanked on a 5-axis mill, and point-milled with a leaning ball-nose, and
+// two blades milled round the part's axis (both compilers write the same G-code and setup sheets). Small and
+// coarse, so it builds quickly.
 module t {
     export @cad module parts {
         import std.cad as cad;
@@ -21,6 +22,21 @@ module t {
                 cad.line(to: pt(e, -h, turn)), cad.arc(to: pt(h, -e, turn), through: pt(e + m, -e - m, turn))]), plane: "xy", at: z);
         }
         export const post = cad.union(cad.translate(cad.box([20 mm, 20 mm, 3 mm]), z: -1.5 mm), cad.loft([section(6 mm, 2 mm, 0 deg, 0 mm), section(4 mm, 1.5 mm, 12 deg, 8 mm)], ruled: true));
+        // two straight upright blades 1.6 mm thick and 6 mm tall, running out from 10 to 18 mm on each side, on a plate
+        // (upright, so both kernels split their faces into the same triangles: the planner's leans follow the mesh)
+        // a small impeller: a plate with three upright blades stepped to sit inside the passage, all faces square to the axes so both
+        // kernels mesh it alike (a revolved hub's faces are split along different diagonals)
+        fn wheel_blade(sx: Scalar, sy: Scalar) -> Part =
+            cad.union(cad.translate(cad.box([14 mm, 1.2 mm, 8 mm]), x: sx * 15 mm, y: sy * 15 mm, z: 4 mm),
+                      cad.translate(cad.box([7 mm, 1.2 mm, 16 mm]), x: sx * 11.5 mm, y: sy * 11.5 mm, z: 8 mm));
+        fn turned_blade(sy: Scalar) -> Part =
+            cad.union(cad.translate(cad.box([1.2 mm, 14 mm, 8 mm]), y: sy * 15 mm, z: 4 mm),
+                      cad.translate(cad.box([1.2 mm, 7 mm, 16 mm]), y: sy * 11.5 mm, z: 8 mm));
+        export const wheel = cad.union(cad.translate(cad.box([48 mm, 48 mm, 2 mm]), z: 1 mm),
+                                       cad.union(cad.union(wheel_blade(1.0, 0.0), wheel_blade(-1.0, 0.0)), turned_blade(1.0)));
+        const blade = cad.box([8 mm, 1.6 mm, 6 mm]);
+        export const fan = cad.union(cad.translate(cad.box([40 mm, 40 mm, 3 mm]), z: -1.5 mm),
+                                     cad.union(cad.translate(blade, x: 14 mm, z: 3 mm), cad.translate(blade, x: -14 mm, z: 3 mm)));
     }
     export @fabricate(process: cnc) module make {
         import std.mill3d as mill3d;
@@ -31,6 +47,9 @@ module t {
         const ball = mill3d.ball_mill(number: 2, diameter: 4 mm, reach: 12 mm, holder: 10 mm);
         export const dome_job = mill3d.job(part: parts.dome, stock: mill3d.block(size: [36 mm, 36 mm, 20 mm], material: "6061-t6"), machine: vmc,
             steps: [mill3d.rough(tool: flat, stepdown: 4 mm), mill3d.finish(tool: ball, scallop: 0.1 mm, tolerance: 0.02 mm)]);
+        // a bull-nose roughing the dome: its round corner rides the slope a flat end mill's rim would strike
+        export const bull_job = mill3d.job(part: parts.dome, stock: mill3d.block(size: [36 mm, 36 mm, 20 mm], material: "6061-t6"), machine: vmc,
+                                           steps: [mill3d.rough(tool: mill3d.bull_mill(number: 4, diameter: 8 mm, corner: 1.5 mm, reach: 24 mm, holder: 16 mm))]);
         export const hex_job = mill3d.job(part: parts.hex, stock: mill3d.bar(diameter: 16 mm, length: 40 mm, material: "6061-t6"), machine: rotary,
             steps: [mill3d.indexed(mill3d.rough(tool: flat, stepdown: 4 mm), a: 0 deg), mill3d.indexed(mill3d.rough(tool: flat, stepdown: 4 mm), a: 120 deg),
                     mill3d.indexed(mill3d.rough(tool: flat, stepdown: 4 mm), a: 240 deg), mill3d.wrap(tool: ball, scallop: 0.1 mm, tolerance: 0.02 mm)]);
@@ -40,5 +59,11 @@ module t {
             steps: [mill3d.swarf(tool: side, low: 0 mm, high: 8 mm, passes: 2, stepover: 0.3 mm)]);
         export const post_point_job = mill3d.job(part: parts.post, stock: mill3d.block(size: [22 mm, 22 mm, 14 mm], material: "6061-t6"), machine: umc,
             steps: [mill3d.point(tool: ball, low: 0 mm, high: 8 mm, scallop: 0.3 mm, tolerance: 0.02 mm)]);
+        export const fan_job = mill3d.job(part: parts.fan, stock: mill3d.block(size: [42 mm, 42 mm, 10 mm], material: "6061-t6"), machine: umc,
+            steps: [mill3d.blades(tool: ball, inner: 14 mm, outer: 14.2 mm, scallop: 0.3 mm, passes: 1, stepover: 0.5 mm, tolerance: 0.02 mm)]);
+        // flow lines along the impeller's passages, three spans
+        export const wheel_job = mill3d.job(part: parts.wheel, stock: mill3d.block(size: [50 mm, 50 mm, 18 mm], material: "6061-t6"), machine: umc,
+            steps: [mill3d.impeller(tool: mill3d.ball_mill(number: 5, diameter: 3 mm, reach: 25 mm, holder: 10 mm), hub: [[8.0000 mm, 16.0000 mm], [9.0657 mm, 10.6424 mm], [12.1005 mm, 6.1005 mm], [16.6424 mm, 3.0657 mm], [22.0000 mm, 2.0000 mm]],
+                                    shroud: [[14.0000 mm, 16.0000 mm], [14.6090 mm, 12.9385 mm], [16.3431 mm, 10.3431 mm], [18.9385 mm, 8.6090 mm], [22.0000 mm, 8.0000 mm]], low: 0.3, high: 0.7, floor: 2 mm, scallop: 0.4 mm, tolerance: 0.05 mm)]);
     }
 }

@@ -36,7 +36,7 @@ import re
 
 import numpy as np
 
-TOOL = re.compile(r"\(T(\d+): (flat end mill|ball-nose end mill) ⌀([\d.]+) mm, \d+ flutes, reach ([\d.]+) mm, holder ⌀([\d.]+) mm")
+TOOL = re.compile(r"\(T(\d+): (flat end mill|ball-nose end mill|bull-nose end mill) ⌀([\d.]+) mm(?: \(corner R([\d.]+) mm\))?, \d+ flutes, reach ([\d.]+) mm, holder ⌀([\d.]+) mm")
 WORD = re.compile(r"([A-Z])(-?[\d.]+)")
 
 
@@ -148,7 +148,9 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
     nearest the holder came to the part ("holder", negative when it struck), the most stock a rapid move took off
     ("rapid"), and how far the holder went into stock ("holder_stock"). At the end, "left": the distance from the
     part of each voxel of stock still standing outside it (more than a voxel away), and "left_at" where."""
-    tools = {int(n): (kind.startswith("ball"), float(d) / 2, float(reach), float(h) / 2) for n, kind, d, reach, h in TOOL.findall(text)}
+    # a tool: (ball-nose?, radius, reach, holder radius, corner radius: 0 flat, the radius for a ball-nose)
+    tools = {int(n): (kind.startswith("ball"), float(d) / 2, float(reach), float(h) / 2,
+                      float(d) / 2 if kind.startswith("ball") else float(c) if c else 0.0) for n, kind, d, c, reach, h in TOOL.findall(text)}
     w, h, depth = block
     xs = np.arange(-w / 2 + voxel / 2, w / 2, voxel)
     ys = np.arange(-h / 2 + voxel / 2, h / 2, voxel)
@@ -203,7 +205,7 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
         step = st["step"]
         got = out.setdefault(step, {"gouge": 0.0, "gouge_at": None, "holder": 1e9, "holder_at": None, "rapid": 0.0, "rapid_at": None,
                                     "holder_stock": 0.0, "holder_stock_at": None})
-        ball, r, reach, hr = tools[st["tool"]]
+        ball, r, reach, hr, cr = tools[st["tool"]]
         if "turn" in st:
             # the bar turning under the tool, every quarter of a degree: the tool's axis balls and its holder against
             # the part, and the stock in reach of its cutting end (the ball and the shank up to the ball's diameter),
@@ -241,6 +243,8 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
                     got["rapid"], got["rapid_at"] = took, tuple(tip)
             continue
         if st.get("kind") == "five":
+            if 0.0 < cr < r:
+                raise ValueError("the replay models a bull-nose only on 3-axis and tilted runs")
             five_run(st, got, sdf, centres, solid, r, reach, hr, ball, voxel, holder_length, batch)
             continue
         R, o = st["frame"], st["origin"]
@@ -258,7 +262,15 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
         # at most rho - sqrt(rho^2 - 0.2^2) is missed)
         rho = min(0.5, r / 3.0)
         small = np.zeros((0, 3))
-        if not ball:
+        if 0.0 < cr < r:
+            # a bull-nose: balls of its corner radius on a disc of radius r - cr, their bottoms on its tip's plane,
+            # and up its rim to where the side balls take over (the tool is exactly the disc swept by that ball)
+            rho = cr
+            small = np.array([rr * math.cos(a) * e1 + rr * math.sin(a) * e2 + z * u
+                              for rr in sorted({0.0, (r - cr) / 2.0, r - cr})
+                              for a in np.linspace(0, 2 * math.pi, max(int(2 * math.pi * rr / 0.4), 1), endpoint=False)
+                              for z in (np.arange(cr, r + 1e-9, 0.2) if rr == r - cr else [cr])])
+        elif not ball:
             small = np.array([rr * math.cos(a) * e1 + rr * math.sin(a) * e2 + rho * u
                               for rr in sorted({0.0, (r - rho) / 2.0, r - rho})
                               for a in np.linspace(0, 2 * math.pi, max(int(2 * math.pi * rr / 0.4), 1), endpoint=False)])
@@ -344,7 +356,11 @@ def check(text: str, sdf, block: tuple[float, float, float], voxel: float = 0.2,
                 continue
             d2 = (X[i0:i1, j0:j1] - c[0]) ** 2 + (Y[i0:i1, j0:j1] - c[1]) ** 2
             inside = d2 <= r * r
-            bottom = c[2] + (r - np.sqrt(np.maximum(r * r - d2, 0.0)) if ball else 0.0)
+            if 0.0 < cr < r:  # a bull-nose's bottom: flat out to r - cr, then its corner's quarter circle
+                k = np.clip(np.sqrt(d2) - (r - cr), 0.0, cr)
+                bottom = c[2] + cr - np.sqrt(np.maximum(cr * cr - k * k, 0.0))
+            else:
+                bottom = c[2] + (r - np.sqrt(np.maximum(r * r - d2, 0.0)) if ball else 0.0)
             region = top[i0:i1, j0:j1]
             if fast:
                 took = np.where(inside, region - bottom, 0.0).max()
@@ -441,3 +457,26 @@ def five_run(st: dict, got: dict, sdf, centres: np.ndarray, solid: np.ndarray, r
             i, jv = np.unravel_index(int(np.argmax(hdepth)), hdepth.shape)
             got["holder_stock"], got["holder_stock_at"] = (took, (tuple(T[i]), tuple(centres[cand][jv])))
         solid[cand[inside.any(axis=0)]] = False
+
+
+def plant(text: str, sdf, radius: float, depth: float = 0.1) -> str:
+    """`text` with one finishing move pushed `depth` into the part: the first 5-axis cut, two thirds of the way
+    through, whose ball (of `radius`) touches the part, moved along the surface's normal at its contact. A replay
+    that misses it is not looking."""
+    lines = text.split("\n")
+    on = next(i for i, l in enumerate(lines) if l.startswith("G43.5"))
+    cuts = [i for i, l in enumerate(lines) if i > on and l.startswith("G1") and " I" in l]
+    word = lambda l, w: float(re.search(w + r"(-?[\d.]+)", l).group(1))
+    for i in cuts[-len(cuts) // 3:]:
+        tip = np.array([word(lines[i], w) for w in "XYZ"])
+        centre = tip + radius * np.array([word(lines[i], w) for w in "IJK"])
+        if abs(float(sdf(centre[None])[0]) - radius) > 0.01:
+            continue  # not in contact here
+        e = 1e-4
+        grad = np.array([float(sdf((centre + e * d)[None])[0] - sdf((centre - e * d)[None])[0]) / (2 * e) for d in np.eye(3)])
+        grad /= np.linalg.norm(grad)
+        x, y, z = tip - depth * grad
+        lines[i] = re.sub(r"X-?[\d.]+ Y-?[\d.]+ Z-?[\d.]+", f"X{x:.4f} Y{y:.4f} Z{z:.4f}", lines[i])
+        return "\n".join(lines)
+    raise AssertionError("no finishing move touches the part")
+

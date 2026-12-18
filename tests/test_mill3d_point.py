@@ -28,7 +28,7 @@ from unittest import mock
 
 import numpy as np
 
-from mill5_check import check
+from mill5_check import check, plant
 from needs_tools import missing
 
 SOURCE = """module spool {
@@ -172,14 +172,8 @@ class PointTest(unittest.TestCase):
         self.assertRegex(self.sheet, r"the ball cuts at least [\d.]+° from its tip")
 
     def test_a_planted_gouge_is_caught(self):
-        lines = self.nc.split("\n")
-        on = next(i for i, l in enumerate(lines) if l.startswith("G43.5"))
-        cuts = [i for i, l in enumerate(lines) if i > on and l.startswith("G1") and " I" in l]
-        i = cuts[-len(cuts) // 3]
-        x, y = (float(re.search(w + r"(-?[\d.]+)", lines[i]).group(1)) for w in ("X", "Y"))
-        k = 0.1 / math.hypot(x, y)  # 0.1 mm toward the spool's axis
-        bad = re.sub(r"X-?[\d.]+ Y-?[\d.]+", f"X{x * (1 - k):.4f} Y{y * (1 - k):.4f}", lines[i])
-        got = check("\n".join(lines[:i] + [bad] + lines[i + 1:]), self.sdf, BLOCK, voxel=1.0)
+        # one finishing move pushed 0.1 mm into the part along the surface's normal where its ball touches
+        got = check(plant(self.nc, self.sdf, 3.0), self.sdf, BLOCK, voxel=1.0)
         self.assertGreater(got[2]["gouge"], 0.05)
 
     def test_point_milling_is_refused_where_it_cannot_be_done(self):

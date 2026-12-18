@@ -1,4 +1,4 @@
-"""Drop-cutter: where a ball-nose or flat end mill, lowered straight down at (x, y), first touches a part's
+"""Drop-cutter: where a ball-nose, bull-nose or flat end mill, lowered straight down at (x, y), first touches a part's
 triangulated surface (roadmap item 184). The tool's tip height is the highest of its contacts with every
 triangle's face, edges and corners; this is the standard method (as in OpenCAMLib), and a path built from these
 heights never cuts into the triangulated part.
@@ -26,7 +26,8 @@ BIG = 1e300
 TOUCH = 1e-9
 
 
-def heights(tris: np.ndarray, xs: np.ndarray, ys: np.ndarray, radius: float, ball: bool, floor: float) -> np.ndarray:
+def heights(tris: np.ndarray, xs: np.ndarray, ys: np.ndarray, radius: float, ball: bool, floor: float,
+            corner: float | None = None) -> np.ndarray:
     """The tool tip's height at each (x, y): tris is (n, 3, 3), vertices in mm. Worked over triangles and points
     together, a block of triangles at a time."""
     xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
@@ -35,7 +36,9 @@ def heights(tris: np.ndarray, xs: np.ndarray, ys: np.ndarray, radius: float, bal
         return np.where(out <= -BIG / 2, floor, out)
     block = max(1, 2_000_000 // max(xs.size, 1))
     for k in range(0, len(tris), block):
-        out = np.maximum(out, _block(tris[k:k + block], xs, ys, radius, ball).max(axis=0))
+        part = (_block(tris[k:k + block], xs, ys, radius, ball) if corner is None
+                else _block_bull(tris[k:k + block], xs, ys, radius, corner, out))
+        out = np.maximum(out, part.max(axis=0))
     return np.where(out <= -BIG / 2, floor, out)
 
 
@@ -115,6 +118,105 @@ def _facets(t, X, Y, r, ball):
     return np.where(up & inside, z, -BIG)
 
 
+def _profile(d, R, c):
+    """How far above the tip a bull-nose's surface is at distance d from its axis (corner radius c, radius R)."""
+    a = R - c
+    s = np.clip(d - a, 0.0, c)
+    return c - np.sqrt(np.maximum(c * c - s * s, 0.0))
+
+
+def _block_bull(t: np.ndarray, x: np.ndarray, y: np.ndarray, R: float, c: float, known: np.ndarray | None = None) -> np.ndarray:
+    """A bull-nose end mill: a flat bottom of radius R - c with a quarter-round corner of radius c (a torus). Corners
+    and faces in closed form; along an edge the tip's height for contact at the edge's point t, the point's height
+    less the profile at its distance from the axis, is concave in t (the distance is convex in t and the profile
+    convex and rising), so its one peak is found by golden-section search to 1e-12 of the edge. The search runs only
+    where it can matter: an edge's peak is at most its highest end (within reach) less the profile at the edge's
+    nearest approach to the axis, and where that is no higher than what the tool already rests on there (`known`,
+    the corners, the faces, any point of any edge) the edge cannot lift it."""
+    X, Y = x[None, :], y[None, :]
+    best = np.full((len(t), x.size), -BIG)
+    R2 = R * R
+    for i in range(3):  # corners
+        vx, vy, vz = t[:, i, 0:1], t[:, i, 1:2], t[:, i, 2:3]
+        d2 = (X - vx) ** 2 + (Y - vy) ** 2
+        z = vz - _profile(np.sqrt(d2), R, c)
+        best = np.where(d2 <= R2 + TOUCH, np.maximum(best, z), best)
+    # faces: the torus's tube centre is c out from the plane along its normal, at R - c from the axis towards where
+    # the plane is highest; the contact is c back along the normal from there
+    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    norm = np.sqrt((n * n).sum(axis=1))
+    n = n / np.where(norm > 1e-24, norm, 1.0)[:, None]
+    n = np.where(n[:, 2:3] < 0, -n, n)
+    nx, ny, nz = n[:, 0:1], n[:, 1:2], n[:, 2:3]
+    up = (norm[:, None] > 1e-24) & (nz > 1e-12)
+    nzs = np.where(up, nz, 1.0)
+    off = (n * t[:, 0]).sum(axis=1)[:, None]
+    gl = np.sqrt(nx * nx + ny * ny)
+    gs = np.where(gl > 1e-12, gl, 1.0)
+    ux, uy = np.where(gl > 1e-12, -nx / gs, 0.0), np.where(gl > 1e-12, -ny / gs, 0.0)
+    cx, cy = X + (R - c) * ux, Y + (R - c) * uy
+    z = (c + off - nx * cx - ny * cy) / nzs - c
+    qx, qy = cx - c * nx, cy - c * ny
+    x0, y0, x1, y1, x2, y2 = (t[:, i, j:j + 1] for i in range(3) for j in range(2))
+    det = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    dets = np.where(np.abs(det) > 1e-24, det, 1.0)
+    l0 = ((y1 - y2) * (qx - x2) + (x2 - x1) * (qy - y2)) / dets
+    l1 = ((y2 - y0) * (qx - x2) + (x0 - x2) * (qy - y2)) / dets
+    inside = (np.abs(det) > 1e-24) & (l0 >= -1e-12) & (l1 >= -1e-12) & (1 - l0 - l1 >= -1e-12)
+    best = np.maximum(best, np.where(up & inside, z, -BIG))
+    # edges: the closed-form bounds of each first, then the search where an edge can still lift the tool
+    k = (math.sqrt(5.0) - 1.0) / 2.0
+    E = []
+    for i in range(3):
+        a, b = t[:, i], t[:, (i + 1) % 3]
+        dx, dy, dz = (b - a)[:, 0:1], (b - a)[:, 1:2], (b - a)[:, 2:3]
+        ax, ay, az = a[:, 0:1], a[:, 1:2], a[:, 2:3]
+        dxy2 = dx * dx + dy * dy
+        real = dxy2 > 1e-24
+        safe = np.where(real, dxy2, 1.0)
+        wx, wy = X - ax, Y - ay
+        tc = (wx * dx + wy * dy) / safe
+        h2 = wx * wx + wy * wy - tc * tc * dxy2
+        half = np.sqrt(np.maximum(R2 - h2, 0.0) / safe)
+        lo, hi = np.maximum(tc - half, 0.0), np.minimum(tc + half, 1.0)
+        ok = real & (h2 <= R2 + TOUCH) & (lo <= hi)
+        lo, hi = np.where(ok, lo, 0.0), np.where(ok, hi, 0.0)
+        mid = np.clip(tc, lo, hi)
+        low = az + mid * dz - _profile(np.sqrt((wx - mid * dx) ** 2 + (wy - mid * dy) ** 2), R, c)
+        up_b = az + np.where(dz > 0, hi, lo) * dz  # the edge's highest point within reach
+        up_b = up_b - _profile(np.sqrt(np.maximum(h2, 0.0)), R, c)
+        best = np.maximum(best, np.where(ok, low, -BIG))
+        E.append((ok, lo, hi, up_b, dx, dy, dz, ax, ay, az, wx, wy))
+    floor_here = best.max(axis=0)
+    if known is not None:
+        floor_here = np.maximum(floor_here, known)
+    for ok, lo, hi, up_b, dx, dy, dz, ax, ay, az, wx, wy in E:
+        need = ok & (up_b > floor_here[None, :] + 1e-12)
+        if not need.any():
+            continue
+        ti, pi = np.nonzero(need)
+        dxs, dys, dzs, azs = dx[ti, 0], dy[ti, 0], dz[ti, 0], az[ti, 0]
+        wxs, wys = wx[ti, pi], wy[ti, pi]
+        l, h = lo[ti, pi], hi[ti, pi]
+
+        def g(u):
+            return azs + u * dzs - _profile(np.sqrt((wxs - u * dxs) ** 2 + (wys - u * dys) ** 2), R, c)
+
+        p, q = h - k * (h - l), l + k * (h - l)
+        gp, gq = g(p), g(q)
+        for _ in range(80):
+            left = gp >= gq
+            h = np.where(left, q, h)
+            l = np.where(left, l, p)
+            q2 = np.where(left, p, l + k * (h - l))
+            p2 = np.where(left, h - k * (h - l), q)
+            gq, gp = np.where(left, gp, g(q2)), np.where(left, g(p2), gq)
+            p, q = p2, q2
+        top = np.maximum(np.maximum(g(l), g(h)), np.maximum(gp, gq))
+        best[ti, pi] = np.maximum(best[ti, pi], top)
+    return best
+
+
 class Index:
     """Triangles bucketed on a square grid seen from above, each in every cell its outline (grown by the tool's
     radius) covers, so a point meets only the triangles that can hold the tool there."""
@@ -132,7 +234,7 @@ class Index:
                     buckets.setdefault((i, j), []).append(k)
         self.buckets = {key: np.array(v, dtype=np.int64) for key, v in buckets.items()}
 
-    def heights(self, xs, ys, radius, ball, floor):
+    def heights(self, xs, ys, radius, ball, floor, corner=None):
         xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
         out = np.full(xs.shape, float(floor))
         keys = np.stack([np.floor(xs / self.cell), np.floor(ys / self.cell)], axis=1).astype(np.int64)
@@ -141,13 +243,14 @@ class Index:
             if ks is None:
                 continue
             here = (keys[:, 0] == key[0]) & (keys[:, 1] == key[1])
-            out[here] = heights(self.tris[ks], xs[here], ys[here], radius, ball, floor)
+            out[here] = heights(self.tris[ks], xs[here], ys[here], radius, ball, floor, corner)
         # never below the floor: where the tool meets only what lies under it (a face's lower part, seen from a
         # point exactly the tool's radius off it), it stays at the floor
         return np.maximum(out, float(floor))
 
 
-def along(index: Index, line, radius: float, ball: bool, step: float, tolerance: float, floor: float) -> list:
+def along(index: Index, line, radius: float, ball: bool, step: float, tolerance: float, floor: float,
+          corner: float | None = None) -> list:
     """The tool tip's points [x, y, z] along the line [x0, y0, x1, y1], adaptively refined."""
     x0, y0, x1, y1 = line
     length = math.hypot(x1 - x0, y1 - y0)
@@ -156,7 +259,7 @@ def along(index: Index, line, radius: float, ball: bool, step: float, tolerance:
 
     def zs(u):
         u = np.asarray(u, dtype=float)
-        return index.heights(x0 + u * (x1 - x0), y0 + u * (y1 - y0), radius, ball, floor)
+        return index.heights(x0 + u * (x1 - x0), y0 + u * (y1 - y0), radius, ball, floor, corner)
 
     zv = [float(z) for z in zs(us)]
     for _ in range(30):

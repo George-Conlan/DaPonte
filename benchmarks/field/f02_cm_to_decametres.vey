@@ -1,0 +1,8 @@
+// bug: a distance in centimetres divided by 10 to give decametres for a telemetry field (it gave decimetres: 100 times too large)
+// source: https://github.com/ArduPilot/ardupilot/pull/33134
+// expect: correct
+module bug {
+    const to_waypoint = 250000 cm;
+    export const field = to_waypoint / 10 m;     // the field counts decametres: the unit is written, not a factor
+    export const ok = abs(field - 250.0) < 0.000001;
+}

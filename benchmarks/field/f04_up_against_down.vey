@@ -1,0 +1,12 @@
+// bug: the same code compared a height difference measured up-positive with a relative velocity measured down-positive (NED), so an obstacle above and coming down was taken as moving away
+// source: https://github.com/ArduPilot/ardupilot/pull/20286
+// expect: missed
+// why: both are plain lengths and speeds; Veyra's frames cover points and transforms, not which way a single number's axis points, so it cannot tell up-positive from down-positive here
+module bug {
+    const pos = 12 m;                 // obstacle minus us, up-positive: it is above
+    const vel = 2 [m/s];              // obstacle minus us, down-positive: it is coming down at us
+    const horizon = 3 s;
+    // the original branches read both as down-positive: "below and moving away"
+    export const closest = if pos >= 0 m && vel >= 0 [m/s] { pos } else { abs(pos - vel * horizon) };
+    export const ok = abs(closest - 6 m) < 0.001 mm;
+}

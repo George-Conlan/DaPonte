@@ -98,7 +98,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "bounds": (("part", "part", True),),
     "drop": (("part", "part", True), ("from", "points2", True), ("to", "points2", True), ("radius", "length", True),
              ("ball", "bool", False), ("tolerance", "length", False), ("step", "length", False), ("floor", "length", False),
-             ("spin", "angles", False)),
+             ("spin", "angles", False), ("corner", "length", False)),
     # the part's surface as triangles, each three [x, y, z] corners anticlockwise seen from outside
     "triangles": (("part", "part", True), ("tolerance", "length", False)),
     # geometry made elsewhere: a STEP file (a path next to the source, or under the package's asset roots), and a
@@ -525,7 +525,8 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
             return drop_lines(a["part"], [(_mm(x), _mm(y)) for x, y in a["from"]], [(_mm(x), _mm(y)) for x, y in a["to"]],
                               _mm(a["radius"]), bool(a.get("ball", True)), _mm(a["tolerance"]) if "tolerance" in a else 0.005,
                               _mm(a["step"]) if "step" in a else 0.5, _mm(a["floor"]) if "floor" in a else None,
-                              [float(x.n) for x in a["spin"]] if "spin" in a else None)
+                              [float(x.n) for x in a["spin"]] if "spin" in a else None,
+                              _mm(a["corner"]) if "corner" in a else None)
         if op == "triangles":
             tol = _mm(a["tolerance"]) if "tolerance" in a else 0.05
             if tol <= 0:
@@ -603,7 +604,8 @@ def triangles(p: "PartVal", deflection: float):
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 
-def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool, tol: float, step: float, floor, spins=None) -> list:
+def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool, tol: float, step: float, floor, spins=None,
+               corner=None) -> list:
     """Drop-cutter along lines (cad_drop): for each line from starts[i] to ends[i] (mm, seen from above), the tip of
     a ball-nose (or flat) end mill of the radius where it first touches the part, as [x, y, z] points no further
     than `tol` from the true heights between them. Where nothing is under the tool its tip is at `floor` (the
@@ -612,7 +614,9 @@ def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool
     spins[i] (radians, one per line): the part turned that far about the x axis first, as a rotary A axis along x
     turns it (anticlockwise seen from +x), the tool still lowered straight down; the floor by default is then the
     lowest corner of the turned triangles. The turned corners are rounded to 1e-9 mm, so both compilers turn them
-    alike."""
+    alike.
+
+    corner (mm): a bull-nose, its corner rounded to that radius (no more than the radius; equal to it is the ball)."""
     import numpy as np
 
     from . import cad_drop
@@ -623,6 +627,11 @@ def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool
         raise CadError("CAD_INVALID", f"cad.drop needs a spin for each line ({len(starts)} lines and {len(spins)} spins)")
     if radius <= 0 or tol <= 0 or step <= 0:
         raise CadError("CAD_INVALID", "cad.drop's radius, tolerance and step must be positive")
+    if corner is not None:
+        if corner <= 0 or corner > radius:
+            raise CadError("CAD_INVALID", "cad.drop's corner must be more than 0 and no more than the radius",
+                           help="a corner equal to the radius is a ball-nose; leave it out for a flat or ball end mill")
+        ball, corner = (True, None) if corner == radius else (False, corner)
     tris = triangles(p, tol / 4.0)
     indexes: dict = {}
 
@@ -639,7 +648,7 @@ def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool
         if index is None:
             pts = [[x0, y0, low], [x1, y1, low]]
         else:
-            pts = cad_drop.along(index, (x0, y0, x1, y1), radius, ball, step, tol, low)
+            pts = cad_drop.along(index, (x0, y0, x1, y1), radius, ball, step, tol, low, corner)
         out.append([[round(x, 6), round(y, 6), round(z, 6)] for x, y, z in pts])
     return out
 

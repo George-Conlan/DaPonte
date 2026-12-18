@@ -1,0 +1,5 @@
+module bug {
+    fn under_limit(load: Torque) -> Bool = load < torque(0.5 [N*m]);
+    const work: Torque = torque(0.3 [N*m]);
+    export const ok = under_limit(work);
+}

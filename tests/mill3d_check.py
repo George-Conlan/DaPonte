@@ -17,7 +17,7 @@ import re
 
 import numpy as np
 
-TOOL = re.compile(r"\(T(\d+): (flat end mill|ball-nose end mill) ⌀([\d.]+) mm")
+TOOL = re.compile(r"\(T(\d+): (flat end mill|ball-nose end mill|bull-nose end mill) ⌀([\d.]+) mm(?: \(corner R([\d.]+) mm\))?")
 
 
 def moves(text: str):
@@ -52,7 +52,8 @@ def check(text: str, part_height, block: tuple[float, float, float], cell: float
     is part_height(xs, ys) (arrays in, array out). Returns per step: the deepest gouge measured straight down and
     where, the deepest measured square to the surface ("normal"), the most a rapid move took off, and the least and
     most stock left over the part after the step."""
-    tools = {int(n): (kind.startswith("ball"), float(d) / 2) for n, kind, d in TOOL.findall(text)}
+    # a tool: its radius and its corner radius (0 flat, the radius for a ball-nose, between for a bull-nose)
+    tools = {int(n): (float(d) / 2, float(d) / 2 if kind.startswith("ball") else float(c) if c else 0.0) for n, kind, d, c in TOOL.findall(text)}
     w, h, depth = block
     xs = np.arange(-w / 2 + cell / 2, w / 2, cell)
     ys = np.arange(-h / 2 + cell / 2, h / 2, cell)
@@ -78,7 +79,7 @@ def check(text: str, part_height, block: tuple[float, float, float], cell: float
                 out[last_step].update(summary(last_step))
             out.setdefault(step, {"gouge": 0.0, "gouge_at": None, "normal": 0.0, "rapid": 0.0, "rapid_at": None})
             last_step = step
-        ball, r = tools[tool]
+        r, cr = tools[tool]
         a, b = np.array(a), np.array(b)
         n = max(int(math.ceil(np.linalg.norm(b[:2] - a[:2]) / sample)), 1)
         if abs(b[2] - a[2]) > 0 and np.linalg.norm(b[:2] - a[:2]) < 1e-9:
@@ -96,7 +97,9 @@ def check(text: str, part_height, block: tuple[float, float, float], cell: float
             inside = d2 <= r * r
             if not inside.any():
                 continue
-            bottom = c[2] + (r - np.sqrt(np.maximum(r * r - d2, 0.0)) if ball else 0.0)
+            # the tool's bottom: flat out to r - cr, then its corner's quarter circle
+            k = np.clip(np.sqrt(d2) - (r - cr), 0.0, cr)
+            bottom = c[2] + cr - np.sqrt(np.maximum(cr * cr - k * k, 0.0))
             region = top[i0:i1, j0:j1]
             took = np.where(inside, region - bottom, 0.0)
             if rapid and took.max() > 1e-6:

@@ -1,0 +1,4 @@
+module bug {
+    const face = 20 mm * 30 mm;
+    export const too_wide = face > 500 [mm^2];
+}

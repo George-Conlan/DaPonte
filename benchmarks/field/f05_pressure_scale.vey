@@ -1,0 +1,9 @@
+// bug: a pressure sensor's raw reading is in tenths of a millibar (the datasheet's last /10), but the code labelled it pascals, 10 times off
+// source: https://github.com/PX4/PX4-Autopilot/issues/20051
+// expect: missed
+// why: the mistake is the unit the author wrote down from a misread datasheet; Veyra checks units once written, not whether they match the datasheet
+module bug {
+    const raw = 10132;                       // the sensor's compensated reading
+    export const pressure = raw * 1 Pa;      // as the driver labelled it; really 0.1 mbar each (10 Pa)
+    export const ok = abs(pressure - 101320 Pa) < 1 Pa;
+}

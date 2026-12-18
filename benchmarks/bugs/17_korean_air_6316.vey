@@ -1,0 +1,9 @@
+// bug: Korean Air Cargo 6316 (1999): a climb clearance of 1500 m taken as 1500 ft, so the crew thought the plane, at 4500 ft, was too high and pushed it down
+// source: Civil Aviation Administration of China, accident investigation of Korean Air flight 6316, Shanghai, 15 April 1999
+// expect: correct
+module bug {
+    const cleared = 1500 m;
+    const altitude = 4500 ft;
+    export const too_high = altitude > cleared;    // 4500 ft is 1372 m: below the clearance
+    export const ok = too_high == false;
+}

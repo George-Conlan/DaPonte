@@ -1383,7 +1383,12 @@ module cad {
         const starts = [[mm(val.q_of(c)) for c in val.items_of(pt)] for pt in val.items_of(mech.arg(a, "from"))];
         const ends = [[mm(val.q_of(c)) for c in val.items_of(pt)] for pt in val.items_of(mech.arg(a, "to"))];
         const r = mm(q(a, "radius"));
-        const ball = !given(a, "ball") || val.bool_of(mech.arg(a, "ball"));
+        const ball0 = !given(a, "ball") || val.bool_of(mech.arg(a, "ball"));
+        // a bull-nose (std_cad.drop_lines): its corner rounded to `corner`; equal to the radius is the ball
+        const has_corner = given(a, "corner");
+        const corner0 = if has_corner { mm(q(a, "corner")) } else { 0.0 };
+        const ball = if has_corner { corner0 == r } else { ball0 };
+        const corner = if has_corner && corner0 != r { corner0 } else { 0.0 };
         const tol = if given(a, "tolerance") { mm(q(a, "tolerance")) } else { 0.005 };
         const step = if given(a, "step") { mm(q(a, "step")) } else { 0.5 };
         const spins = if given(a, "spin") { [val.q_of(c).n for c in val.items_of(mech.arg(a, "spin"))] } else { [] };
@@ -1397,20 +1402,22 @@ module cad {
         const turned = [if sp == 0.0 { corners } else { [spun_corner(v, cos(sp * 1 rad), sin(sp * 1 rad)) for v in corners] } for sp in turns];
         const ixs = [dropcut.index(c, r, max(r, 1.0)) for c in turned];
         const lows = [if given(a, "floor") { mm(q(a, "floor")) } else if turns[n] == 0.0 { round6(p.low[2]) } else { lowest_corner(turned[n]) } for n in 0..len(turns)];
-        const lines = if bad || t.code != "" { [] }
-            else { [line_dropped(ixs, lows, turns, if len(spins) > 0 { spins[k] } else { 0.0 }, starts[k], ends[k], len(corners) == 0, r, ball, step, tol) for k in 0..len(starts)] };
+        const lines = if bad || t.code != "" || (has_corner && (corner0 <= 0.0 || corner0 > r)) { [] }
+            else { [line_dropped(ixs, lows, turns, if len(spins) > 0 { spins[k] } else { 0.0 }, starts[k], ends[k], len(corners) == 0, r, ball, corner, step, tol) for k in 0..len(starts)] };
         return if len(starts) != len(ends) { mech.fail("CAD_INVALID", "cad.drop needs as many ends as starts (" + text(len(starts)) + " and " + text(len(ends)) + ")") }
             else if unspun { mech.fail("CAD_INVALID", "cad.drop needs a spin for each line (" + text(len(starts)) + " lines and " + text(len(spins)) + " spins)") }
             else if bad { mech.fail("CAD_INVALID", "cad.drop's radius, tolerance and step must be positive") }
+            else if has_corner && (corner0 <= 0.0 || corner0 > r) { mech.fail_help("CAD_INVALID", "cad.drop's corner must be more than 0 and no more than the radius",
+                "a corner equal to the radius is a ball-nose; leave it out for a flat or ball end mill") }
             else if t.code != "" { mech.fail(t.code, t.message) }
             else { mech.gave(val.Value.seq(items: [val.Value.seq(items: [val.Value.seq(items: [val.number(length_q(round6(c))) for c in pt]) for pt in line]) for line in lines])) };
     }
 
     fn line_dropped(ixs: Array<dropcut.Index>, lows: Array<Scalar>, turns: Array<Scalar>, sp: Scalar, s: Array<Scalar>, e: Array<Scalar>, empty: Bool,
-                    r: Scalar, ball: Bool, step: Scalar, tol: Scalar) -> Array<Array<Scalar>> {
+                    r: Scalar, ball: Bool, corner: Scalar, step: Scalar, tol: Scalar) -> Array<Array<Scalar>> {
         var q = 0;
         for i in 0..len(turns) { if turns[i] == sp { q = i; } }
-        return if empty { [[s[0], s[1], lows[q]], [e[0], e[1], lows[q]]] } else { dropcut.along(ixs[q], s[0], s[1], e[0], e[1], r, ball, step, tol, lows[q]) };
+        return if empty { [[s[0], s[1], lows[q]], [e[0], e[1], lows[q]]] } else { dropcut.along(ixs[q], s[0], s[1], e[0], e[1], r, ball, corner, step, tol, lows[q]) };
     }
 
     /// A triangle's corners [x, y, z, x, y, z, x, y, z] turned about the x axis (cos c, sin s, anticlockwise seen

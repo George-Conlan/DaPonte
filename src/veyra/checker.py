@@ -2409,6 +2409,14 @@ class Checker:
                         "TYPE_UNIT_MISMATCH", f"array elements must agree: {first} vs {t}", item.span
                     )
                     return T.ERROR
+                # [0 deg, 30, -60 deg]: a bare number among angles (or any kinds that cannot be added) is the
+                # same mistake as 30 deg + 30, not an angle in radians
+                kind, err = T.kind_merge(first, t)
+                if err:
+                    self.diags.error("TYPE_KIND_MISMATCH", f"array elements must agree: {err}", item.span,
+                                     help="give every element its unit, e.g. 30 deg")
+                    return T.ERROR
+                first = T.QType(first.dim, kind, first.tol, first.integer and t.integer)
             else:
                 joined = unify(first, t)
                 if joined is None:

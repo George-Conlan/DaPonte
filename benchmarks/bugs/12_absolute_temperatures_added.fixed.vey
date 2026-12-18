@@ -1,0 +1,5 @@
+module bug {
+    const room = 20 degC;
+    const rise = 30 delta_K;
+    export const hot = room + rise;
+}

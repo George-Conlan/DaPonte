@@ -1,0 +1,4 @@
+module bug {
+    fn time_to_turn(angle: Angle, speed: AngularVelocity) -> Time = angle / speed;
+    export const t = time_to_turn(90 deg, 720 [deg/s]);
+}

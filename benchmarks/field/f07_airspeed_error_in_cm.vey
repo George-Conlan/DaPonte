@@ -1,0 +1,9 @@
+// bug: an airspeed error kept in cm/s sent in a telemetry field the protocol defines in m/s
+// source: https://github.com/ArduPilot/ardupilot/issues/7932
+// expect: correct
+module bug {
+    fn field_m_per_s(error: LinearSpeed) -> Scalar = error / 1 [m/s];
+    const error = 150 [cm/s];
+    export const sent = field_m_per_s(error);
+    export const ok = abs(sent - 1.5) < 0.000001;
+}

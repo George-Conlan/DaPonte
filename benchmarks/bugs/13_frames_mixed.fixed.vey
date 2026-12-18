@@ -1,0 +1,6 @@
+module bug {
+    frame base;
+    const target = point(150 mm, 0 mm, 120 mm, frame: base);
+    const tip = point(10 mm, 0 mm, 0 mm, frame: base);   // the offset expressed in the base frame first
+    export const flange_goal = target - tip;
+}

@@ -1,0 +1,7 @@
+// bug: a temperature rise written as a temperature and added to the room's (20 degC + 30 degC is not 50 degC)
+// expect: TYPE_KIND_MISMATCH
+module bug {
+    const room = 20 degC;
+    const rise = 30 degC;
+    export const hot = room + rise;
+}

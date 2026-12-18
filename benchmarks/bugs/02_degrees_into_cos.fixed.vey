@@ -1,0 +1,4 @@
+module bug {
+    const shoulder = 30 deg;
+    export const tip_x = 160 mm * cos(shoulder);
+}

@@ -1,0 +1,5 @@
+module bug {
+    record Link { length: Length; mass: Mass; }
+    const forearm = Link(length: 180 mm, mass: 84 g);
+    export const reach = forearm.length * 2;
+}

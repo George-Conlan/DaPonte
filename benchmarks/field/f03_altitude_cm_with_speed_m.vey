@@ -1,0 +1,10 @@
+// bug: collision avoidance took the height difference in centimetres (from a location) and combined it with a closing speed in m/s times a time in seconds
+// source: https://github.com/ArduPilot/ardupilot/pull/20286
+// expect: correct
+module bug {
+    const gap = 1200 cm;                     // obstacle below us, from two locations' altitudes
+    const closing = 2 [m/s];                 // its downward speed relative to us
+    const horizon = 3 s;
+    export const closest = gap + closing * horizon;
+    export const ok = abs(closest - 18 m) < 0.001 mm;
+}

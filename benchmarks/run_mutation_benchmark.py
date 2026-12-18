@@ -1,0 +1,155 @@
+"""Mutation benchmark: mistakes nobody chose.
+
+The bug fixtures were written by people who know what Veyra catches. Here the mistakes are made by a
+program instead: in every example under examples/ (written to work, before this benchmark existed),
+quantity literals are picked at random (a fixed seed) and broken in one of two ways, one mutant at a
+time:
+
+  drop    the unit is left off            (`120 mm`  becomes `120`)
+  swap    the unit becomes one of another dimension  (`120 mm` becomes `120 s`)
+
+Each mutant is run through Veyra's checker only (what the editor shows as you type, before anything
+is evaluated). A mutant is caught if the checker reports an error. The survivors are listed, because
+each is either a hole in the checker or a place where the change is harmless (a mutant that means the
+same thing, which mutation testing calls equivalent).
+
+A third kind of mistake, the right dimension at the wrong scale (`120 mm` for `120 m`), is not made
+here: no units system can catch it, since 120 m is a length too. Only the design's own checks can.
+
+    python benchmarks/run_mutation_benchmark.py            # prints the table
+    python benchmarks/run_mutation_benchmark.py --write    # also writes benchmarks/MUTATION.md
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from veyra.driver import check_file  # noqa: E402
+from veyra.units import _BASE_UNITS, _PREFIXES  # noqa: E402
+
+PER_FILE = 12
+SEED = 20261217
+# a unit of a different dimension for each common one; anything else becomes seconds (or millimetres if a time)
+SWAP = {"mm": "s", "m": "s", "cm": "s", "s": "mm", "ms": "mm", "deg": "mm", "rad": "mm", "kg": "s", "g": "s",
+        "N": "mm", "V": "A", "A": "V", "W": "V", "Hz": "mm", "rpm": "mm", "Pa": "N", "MPa": "N", "K": "mm",
+        "degC": "mm", "J": "W", "mA": "V", "kW": "A", "us": "mm", "ft": "s", "inch": "s", "L": "kg", "lb": "m"}
+
+
+def dim_of(sym: str):
+    if sym in _BASE_UNITS:
+        return _BASE_UNITS[sym].dim
+    for p in _PREFIXES:
+        if sym.startswith(p) and sym[len(p):] in _BASE_UNITS:
+            return _BASE_UNITS[sym[len(p):]].dim
+    return None
+
+
+def swapped(sym: str) -> str:
+    """A unit of a different dimension: from the table, else seconds (or millimetres for a time)."""
+    new = SWAP.get(sym, "s")
+    return "mm" if dim_of(new) == dim_of(sym) else new
+
+
+def symbols() -> set[str]:
+    out = set(_BASE_UNITS)
+    for base, u in list(_BASE_UNITS.items()):
+        for p in _PREFIXES:
+            out.add(p + base)
+    return out
+
+
+def literal_pattern() -> re.Pattern:
+    units = sorted(symbols(), key=len, reverse=True)
+    alt = "|".join(re.escape(u) for u in units if u.replace("_", "").isalnum())
+    # a number, one space, a unit symbol standing alone (not followed by more of a name or an operator unit)
+    return re.compile(r"(?<![\w.\[])(\d+(?:\.\d+)?)[ ](" + alt + r")(?![\w\[\]/*^])")
+
+
+def code_spans(text: str) -> list[tuple[int, int]]:
+    """Where comments and strings are, so literals inside them are left alone."""
+    spans = []
+    for m in re.finditer(r'//[^\n]*|"(?:\\.|[^"\\])*"', text):
+        spans.append((m.start(), m.end()))
+    return spans
+
+
+def errors(path: Path) -> list[str]:
+    result = check_file(path)
+    return [d.code for d in result.diags if getattr(getattr(d, "severity", None), "value", "error") == "error"]
+
+
+def main() -> int:
+    pattern = literal_pattern()
+    rng = random.Random(SEED)
+    rows = {"drop": [0, 0], "swap": [0, 0]}
+    survivors = []
+    files = sorted((ROOT / "examples").glob("*.vey"))
+    for src in files:
+        text = src.read_text(encoding="utf-8")
+        if errors(src):
+            continue  # only examples that check clean to begin with
+        skip = code_spans(text)
+        sites = [m for m in pattern.finditer(text) if not any(a <= m.start() < b for a, b in skip)]
+        rng.shuffle(sites)
+        tmp = src.with_name("_mutant_" + src.name)
+        try:
+            for m in sites[:PER_FILE]:
+                number, unit = m.group(1), m.group(2)
+                for kind, new in (("drop", number), ("swap", f"{number} {swapped(unit)}")):
+                    tmp.write_text(text[:m.start()] + new + text[m.end():], encoding="utf-8", newline="\n")
+                    rows[kind][1] += 1
+                    if errors(tmp):
+                        rows[kind][0] += 1
+                    else:
+                        line = text.count("\n", 0, m.start()) + 1
+                        survivors.append((kind, src.name, line, f"{number} {unit}", new, text.splitlines()[line - 1].strip()[:110]))
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    total = [sum(r[0] for r in rows.values()), sum(r[1] for r in rows.values())]
+    pct = lambda a, b: f"{100 * a / b:.1f}%" if b else "n/a"
+    lines = [
+        "# Mutation benchmark results",
+        "",
+        "Generated by `python benchmarks/run_mutation_benchmark.py --write`. Mistakes planted by a program in "
+        f"Veyra's {len(files)} examples (up to {PER_FILE} quantity literals each, chosen at random with a fixed "
+        "seed), one at a time, then run through the checker alone.",
+        "",
+        f"**The checker caught {total[0]} of {total[1]} planted mistakes ({pct(*total)}) before anything ran.** Plain "
+        "Python would catch none of them (its numbers carry no units); Python with pint could only catch them by "
+        "running the line, and only where the code keeps a quantity's unit with it.",
+        "",
+        "| Mistake | Planted | Caught | Rate |",
+        "|---|---|---|---|",
+        f"| unit left off (`120 mm` → `120`) | {rows['drop'][1]} | {rows['drop'][0]} | {pct(*rows['drop'])} |",
+        f"| unit of another dimension (`120 mm` → `120 s`) | {rows['swap'][1]} | {rows['swap'][0]} | {pct(*rows['swap'])} |",
+        "",
+        "**What it found.** The first run (2026-12-17) caught 985 of 1016 (96.9%). 27 survivors were one hole: a "
+        "list such as `[40 deg, 30, -60 deg]` was accepted, and the bare 30 was read as 30 radians (1719°), the very "
+        "mistake Veyra exists to catch, in robot poses where it is most likely. Both checkers now refuse it "
+        "(TYPE_KIND_MISMATCH, bug fixture 18). The other 4 were the benchmark's own: it swapped `5 ns` for `5 s`, "
+        "the same dimension; it now always picks a different one.",
+        "",
+        "**Survivors.** Each is a mutant the checker accepted. Some are harmless (equivalent mutants); the rest are "
+        "holes to close. All are listed so they can be judged one by one.",
+        "",
+        "| Mistake | File:line | Was | Became | Line |",
+        "|---|---|---|---|---|",
+    ]
+    for kind, name, line, was, new, src_line in survivors:
+        lines.append(f"| {kind} | `{name}:{line}` | `{was}` | `{new}` | `{src_line.replace('|', '\\\\|')}` |")
+    text = "\n".join(lines) + "\n"
+    print(text)
+    if "--write" in sys.argv:
+        (Path(__file__).resolve().parent / "MUTATION.md").write_text(text, encoding="utf-8", newline="\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
