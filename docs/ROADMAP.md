@@ -50,11 +50,15 @@ Python stage 0.
 - A benchmark that could prove Veyra wrong: every mistake also written in Python with the pint units library, a
   corrected twin that must pass, three real accidents, seven real ArduPilot and PX4 unit bugs, and 1016 mistakes
   planted at random ([results](../benchmarks/RESULTS.md)).
+- The whole turbojet in one file (`examples/turbojet.vey`): the combustor sized from the cycle and its liner
+  printed in Inconel 718, the shaft turned from bar, the compressor wheel and turbine blisk roughed and finished
+  on a 5-axis machine. A wheel whose blades repeat is planned in one sector and turned round for the rest
+  (`copies:`), after checking the part is the same in every sector.
 
 ## Next
 
-- The whole turbojet in one file: the shaft turned, the compressor and turbine wheels milled on a 5-axis machine
-  and the combustor's liner printed, all from `examples/turbojet.vey`.
+- Planning speed: building the whole turbojet takes the native compiler about 3 hours, most of it std.mill3d's
+  surface queries interpreted; next, those queries as built-ins.
 - Signs on single numbers (an up or down axis a height or speed is measured along), for the unit bugs the
   benchmark still misses.
 - Code and drawing in one file: drag a dimension in the 3D view, or change it in SolidWorks or Onshape, and the

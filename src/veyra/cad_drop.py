@@ -232,18 +232,40 @@ class Index:
             for i in range(i0[k], i1[k] + 1):
                 for j in range(j0[k], j1[k] + 1):
                     buckets.setdefault((i, j), []).append(k)
-        self.buckets = {key: np.array(v, dtype=np.int64) for key, v in buckets.items()}
+        # each cell's triangles highest first (by their highest corner, which no tool touching them can rest above)
+        top = tris[:, :, 2].max(axis=1)
+        self.buckets = {}
+        for key, v in buckets.items():
+            ks = np.array(v, dtype=np.int64)
+            order = np.argsort(-top[ks], kind="stable")
+            self.buckets[key] = (ks[order], top[ks][order])
 
     def heights(self, xs, ys, radius, ball, floor, corner=None):
         xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
         out = np.full(xs.shape, float(floor))
         keys = np.stack([np.floor(xs / self.cell), np.floor(ys / self.cell)], axis=1).astype(np.int64)
         for key in {tuple(k) for k in keys}:
-            ks = self.buckets.get(key)
-            if ks is None:
+            got = self.buckets.get(key)
+            if got is None:
                 continue
-            here = (keys[:, 0] == key[0]) & (keys[:, 1] == key[1])
-            out[here] = heights(self.tris[ks], xs[here], ys[here], radius, ball, floor, corner)
+            ks, tops = got
+            here = np.nonzero((keys[:, 0] == key[0]) & (keys[:, 1] == key[1]))[0]
+            best = np.full(here.size, float(floor))
+            # a chunk of triangles at a time, highest first: a point the tool already rests at or above the next
+            # chunk's highest corner cannot be lifted by it, or by any after it (the result is the same maximum,
+            # to the last bit, as over every triangle)
+            start = 0
+            size = 64
+            while start < len(ks):
+                live = best < tops[start]
+                if not live.any():
+                    break
+                pts = here[live]
+                got_h = heights(self.tris[ks[start:start + size]], xs[pts], ys[pts], radius, ball, floor, corner)
+                best[live] = np.maximum(best[live], got_h)
+                start += size
+                size = min(size * 2, 4096)
+            out[here] = best
         # never below the floor: where the tool meets only what lies under it (a face's lower part, seen from a
         # point exactly the tool's radius off it), it stays at the floor
         return np.maximum(out, float(floor))

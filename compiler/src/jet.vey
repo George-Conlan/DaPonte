@@ -293,8 +293,10 @@ module jet {
             + "; " + model;
         const m0 = put(put(put(put(put(val.no_values, "thrust", q(thrust, "N", "")), "fuel_flow", q(fuel, "g/s", "")), "sfc", qd(sfc, dims(-1, 0, 1))), "thermal_efficiency", num(thermal)),
                        "choked", val.Value.flag(b: choked));
+        // station 3, total: what the combustor takes in
+        const m1 = put(put(m0, "compressor_outlet_temperature", q(ts[1], "K", "temperature")), "compressor_outlet_pressure", q(ps[1], "bar", ""));
         return val.thing("JetRun", "JetRun(" + rep + ")",
-                         put(put(put(m0, "report", words(rep)), "@turbine_work", num(wc / (e.p[8] * (1.0 + f)))), "@tit", num(ts[2])));
+                         put(put(put(m1, "report", words(rep)), "@turbine_work", num(wc / (e.p[8] * (1.0 + f)))), "@tit", num(ts[2])));
     }
 
     // ---------------------------------------------------------------- the real-gas cycle (realgas.py)

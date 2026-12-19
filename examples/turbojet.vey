@@ -1,8 +1,11 @@
-// A hobby-scale turbojet (roadmap item 100), from cycle to spool, in one file:
+// A hobby-scale turbojet (roadmap items 100 and 193), from cycle to the shop, in one file:
 // a centrifugal compressor sets the pressure ratio, the cycle gives thrust and fuel use, a one-stage axial
 // turbine is sized to drive the compressor, the nozzle is checked with 1D theory, a twisted turbine blade
-// (lofted through blade sections) is spun in
-// FEA for stress, creep and start-stop life, and the spool's critical speeds are kept clear of the running range.
+// (lofted through blade sections) is spun in FEA for stress, creep and start-stop life, the spool's critical
+// speeds are kept clear of the running range, and the annular combustor is sized for the cycle's own temperatures
+// and pressures. Then every rotating and hot part is made from the same numbers: the shaft turned on a lathe, the
+// compressor wheel milled along its passages and the turbine wheel round its blades on a 5-axis machine, and the
+// combustor's liner printed in metal. `veyra build` writes each program and build file with its setup sheet.
 // Every model states its assumptions in its report; see the spec, roadmap items 95-99.
 
 module turbojet {
@@ -10,6 +13,7 @@ module turbojet {
         import std.cad as cad;
         import std.material as mat;
         import std.jet as jet;
+        import std.combustor as comb;
 
         export const steel = mat.named("1018");
 
@@ -47,10 +51,54 @@ module turbojet {
             cad.arc(to: [6.5 mm, -0.6 mm], through: [20 mm, -3.6 mm])]), 25 mm);
         export const wheel = mat.assign(cad.union(hub, cad.circular(cad.intersect(wall, shroud), count: 12)),
                                         mat.named("7075-t6"));
+
+        // the turbine wheel: 15 of the blade above round a disc, cut from one piece (a blisk). The platforms
+        // overlap into a closed rim, so the wheel is one body.
+        export const turbine_wheel = mat.assign(cad.union(cad.translate(cad.cylinder(radius: 19.5 mm, height: 15 mm), z: -0.5 mm),
+                                                          cad.circular(blade, count: 15)),
+                                                mat.named("inconel-718"));
+
+        // the shaft, 10 mm across for the spool's 90 mm between the wheels (spool below), with an M8 x 1 thread
+        // for the compressor wheel's nut and a relief behind it. Radius and height, the threaded end at the top.
+        export const shaft = mat.assign(cad.revolve(cad.polygon([
+            [0 mm, 0 mm], [5 mm, 0 mm], [5 mm, 90 mm],
+            [3.35 mm, 90 mm], [3.35 mm, 92.5 mm],  // the thread relief
+            [4 mm, 92.5 mm], [4 mm, 101.5 mm], [3.5 mm, 102 mm],  // the M8 thread, chamfered at its end
+            [0 mm, 102 mm]])), steel);
+
+        // the combustor's liner, drawn from its layout (engine.burner): an annulus round the shaft with 1 mm walls,
+        // closed at the head end round eight openings for the fuel injectors and swirlers (a third of the annulus
+        // across; eight is this design's choice, not the layout's), open at the outlet. Each row of holes sits in
+        // the middle of its zone, as many and as wide as the layout gives in each wall (the inner wall's spaced as
+        // the outer's, so fewer); each hole is cut by a rod as long as the hole is wide, so a wide hole's sides reach
+        // where the wall curves away.
+        const liner_wall = 1 mm;
+        const mid = engine.combustor_diameter / 2;
+        const ro = mid + engine.burner.liner / 2;
+        const ri = mid - engine.burner.liner / 2;
+        const ll = engine.burner.length;
+        const head = -ll / 2;
+        const annulus = cad.cut(cad.cylinder(radius: ro, height: ll), cad.cylinder(radius: ri, height: ll));
+        const inside = cad.translate(cad.cut(cad.cylinder(radius: ro - liner_wall, height: ll),
+                                             cad.cylinder(radius: ri + liner_wall, height: ll)), z: liner_wall);
+        const injectors = cad.circular(cad.translate(cad.cylinder(radius: engine.burner.liner / 6, height: 4 * liner_wall), x: mid, z: head),
+                                       count: 8);
+        const cup = cad.cut(cad.cut(annulus, inside), injectors);
+        fn rods(r: Length, at: Length, d: Length, n: Int) -> Part =
+            cad.circular(cad.translate(cad.rotate(cad.cylinder(radius: d / 2, height: d + 4 * liner_wall), axis: "y", angle: 90 deg),
+                                       x: r, z: head + at), count: n);
+        fn row(part: Part, at: Length, z: comb.Zone) -> Part =
+            cad.cut(cad.cut(part, rods(ro, at, z.diameter, z.holes)), rods(ri, at, z.diameter, z.inner_holes));
+        const pz = engine.burner.primary;
+        const sz = engine.burner.secondary;
+        const dz = engine.burner.dilution;
+        export const liner = mat.assign(row(row(row(cup, pz.length / 2, pz), pz.length + sz.length / 2, sz), pz.length + sz.length + dz.length / 3, dz),
+                                        mat.named("inconel-718"));
     }
 
     export module engine {
         import std.jet as jet;
+        import std.combustor as comb;
 
         const max_rpm = 120000 rpm;
 
@@ -70,6 +118,14 @@ module turbojet {
                                          axial_velocity: 180 [m/s], loading: 1.5, reaction: 0.5,
                                          inlet_temp: 1100 K, efficiency: 0.8);
         export const turbine_drives_compressor = jet.turbine_check(ground, turbine);
+
+        // the annular combustor round the shaft, between the compressor and the turbine, for the air leaving the
+        // compressor (the cycle's station 3), heating it to the turbine inlet: sized by Lefebvre and Ballal's
+        // method, its holes laid out row by row
+        export const combustor_diameter = 80 mm;
+        export const burner = comb.annular(air: 0.25 [kg/s], mean_diameter: combustor_diameter, inlet: ground.compressor_outlet_temperature,
+                                       pressure: ground.compressor_outlet_pressure, outlet: 1100 K, fuel: "kerosene");
+        export const burner_ok = comb.check(burner);
 
         // the convergent nozzle chokes or not; 1D theory for a throat after the turbine (about 1.7 bar, 960 K)
         export const nozzle = jet.nozzle(throat_area: 12 [cm^2], exit_area: 12 [cm^2], supply: 1.67 bar,
@@ -99,5 +155,59 @@ module turbojet {
             bearings: [rot.bearing(at: 10 mm, stiffness: 2e8 [N/m]), rot.bearing(at: 80 mm, stiffness: 2e8 [N/m])]);
         export const diagram = rot.campbell(shaft, max_speed: 200000 rpm, orders: [1]);
         export const clear = rot.critical_check(diagram, operating: [35000 rpm, 120000 rpm], margin: 0.15);
+    }
+
+    export @fabricate(process: cnc) module shop {
+        import std.lathe as lathe;
+        import std.mill3d as mill3d;
+
+        // the shaft, from 16 mm bar: faced, roughed and finished, the relief grooved, the thread cut into it, parted
+        // off. It stands 6.8 diameters out of the chuck, so the setup sheet asks for the tailstock.
+        const lathe_2axis = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm, max_feed: 5000 [mm/min], power: 7.5 kW);
+        export const shaft_job = lathe.job(part: parts.shaft, stock: lathe.bar(diameter: 16 mm, length: 130 mm, material: "1018"),
+            machine: lathe_2axis, steps: [
+                lathe.face(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.rough(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.finish(tool: lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm)),
+                lathe.groove(tool: lathe.grooving_tool(number: 3, width: 2 mm)),
+                lathe.thread(tool: lathe.threading_tool(number: 4), diameter: 8 mm, pitch: 1 mm, length: 8.9 mm, start: 0.5 mm),
+                lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
+
+        // a 5-axis machine whose table tilts and turns (A from -35 to 120 degrees)
+        const umc = mill3d.trunnion(name: "5-axis UMC", travel: [500 mm, 400 mm, 400 mm], tilt: [-35 deg, 120 deg],
+                                    max_spindle: 15000 rpm, max_feed: 6000 [mm/min]);
+
+        // the compressor wheel from 7075 block: roughed from the top (its blade walls stand upright, so a 3 mm end
+        // mill reaches down every passage), then each passage finished along its flow lines with a 2 mm ball-nose.
+        // The hub and shroud are the wheel's own meridional curves (the points its splines pass through), from the
+        // inducer to the tip. The 12 passages are alike: one is planned and turned round for the rest (copies).
+        export const compressor_job = mill3d.job(part: parts.wheel,
+            stock: mill3d.block(size: [70 mm, 70 mm, 30 mm], material: "7075-t6"), machine: umc,
+            steps: [mill3d.rough(tool: mill3d.flat_mill(number: 1, diameter: 3 mm, reach: 26 mm, holder: 12 mm), stepdown: 1.5 mm),
+                    mill3d.impeller(tool: mill3d.ball_mill(number: 2, diameter: 2 mm, reach: 26 mm, holder: 10 mm),
+                                    hub: [[7 mm, 24 mm], [11 mm, 11 mm], [20 mm, 5 mm], [33 mm, 3 mm]],
+                                    shroud: [[17 mm, 24 mm], [19 mm, 16 mm], [24 mm, 10 mm], [33 mm, 7 mm]],
+                                    low: 0.1, high: 1.0, floor: 0 mm, scallop: 0.05 mm, tolerance: 0.02 mm, copies: 12)]);
+
+        // the turbine wheel from Inconel 718 block: roughed from the top, then its blades and the rim between them
+        // finished round the wheel's axis with a 3 mm ball-nose, leaning under the blades' twist; one blade's sector
+        // planned, the other 14 turned from it
+        export const turbine_job = mill3d.job(part: parts.turbine_wheel,
+            stock: mill3d.block(size: [68 mm, 68 mm, 22 mm], material: "inconel-718"), machine: umc,
+            steps: [mill3d.rough(tool: mill3d.flat_mill(number: 3, diameter: 4 mm, reach: 20 mm, holder: 12 mm), stepdown: 1 mm),
+                    mill3d.blades(tool: mill3d.ball_mill(number: 4, diameter: 3 mm, reach: 20 mm, holder: 10 mm),
+                                  inner: 20.5 mm, outer: 32 mm, scallop: 0.05 mm, tolerance: 0.02 mm, copies: 15)]);
+    }
+
+    export @fabricate(process: print3d) module printed {
+        import std.lpbf as lpbf;
+
+        // the liner stands on its head end, so the closed dome needs nothing under it; the holes in its walls are
+        // the overhangs
+        const machine = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+        export const plan = lpbf.plan(part: parts.liner, machine: machine, alloy: "inconel-718",
+                                      turn: some([0 deg, 0 deg]), tolerance: 0.2 mm);
+        export const ok = lpbf.check(plan);
+        export const liner_build = lpbf.job(plan);
     }
 }

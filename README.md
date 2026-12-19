@@ -99,7 +99,7 @@ Each one is a single file that checks and runs, with a test comparing its number
 | Two-wheeled balancer | `examples/balancer.vey` | LQR at the loop's rate, recovery from a push, the controller compiled with its gains |
 | Gripper, delta, Stewart platform | `examples/parallel_robots.vey` | Four-bar transmission and torque, delta workspace and motor load, platform reach and leg forces |
 | V8 engine | `examples/v8.vey` | Geometry, balance, firing, cycle loads; connecting-rod stress and fatigue in FEA |
-| Hobby turbojet | `examples/turbojet.vey` | Compressor wheel and turbine blades from the cycle, nozzle, blade stress and creep, spool critical speeds |
+| Hobby turbojet | `examples/turbojet.vey` | Compressor wheel and turbine blades from the cycle, nozzle, blade stress and creep, spool critical speeds, combustor; the shaft turned, both wheels milled on 5 axes, the liner printed in Inconel |
 | 36 kW microturbine | `examples/microturbine.vey` | Recuperated cycle, printed recuperator, combustor laid out for the cycle, its liner drawn and planned for a metal print |
 | Mould half, lathe spindle | `examples/mould_cavity.vey`, `examples/lathe_spindle.vey` | 3D-milled cavity (roughing, finishing, walls); a bored, threaded spindle turned on a lathe |
 | Electric car | `examples/electric_car.vey` | Cells to range: pack, motor, inverter, HV protection, drive cycle, chassis stiffness |

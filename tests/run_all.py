@@ -3,6 +3,7 @@
     python tests/run_all.py            # in parallel, one job per test file and per example
     python tests/run_all.py --jobs 1   # one at a time
     python tests/run_all.py -k fea     # only the jobs whose name contains "fea"
+    python tests/run_all.py --shard 2/4  # the second of four equal shares (CI runs each on its own machine)
 
 Runs the unit tests, the bug benchmark, the conformance index, and checks every example
 (examples/mistakes.vey must fail; everything else, including projects/*, must check and evaluate cleanly).
@@ -13,6 +14,9 @@ is skipped by unittest (helpers.needs_cad, needs_sim).
 Each test file runs in its own process, so the jobs share nothing but the disk; they run longest first (the
 times of the last run are kept in .test_times.json), on half the machine's cores by default. Test files that
 cannot share the machine with others (ones that time themselves) are listed in SERIAL and run alone at the end.
+
+--shard K/N splits the jobs into N shares of about equal time, longest first onto the least loaded share, by the
+times in tests/reference_times.json (committed, so every shard computes the same split), and runs share K.
 """
 
 from __future__ import annotations
@@ -35,7 +39,10 @@ from needs_tools import missing, said  # noqa: E402
 
 ENV = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONIOENCODING="utf-8")
 EXPECTED_TO_FAIL = {"mistakes.vey"}
+# examples evaluated whole, natively, by a test file that checks their results too (hours each: not twice)
+EVALUATED_BY = {"turbojet.vey": "tests/test_turbojet.py"}
 TIMES = ROOT / ".test_times.json"
+REFERENCE = ROOT / "tests" / "reference_times.json"  # one full run's times, for --shard
 SERIAL: set[str] = set()  # test files (by name) that must not run beside others
 
 
@@ -108,6 +115,8 @@ def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
         if missing:
             print(f"skip {rel} ({said(missing)})")
             skipped.append(rel)
+        elif ex.name in EVALUATED_BY and ex.parent.name == "examples":
+            continue  # its test file evaluates it (EVALUATED_BY)
         elif ex.name in EXPECTED_TO_FAIL:
             out.append(Job(f"{rel} (must report errors)", [py, "-m", "veyra", "check", str(rel)], ok_codes=(1,)))
         elif ex.parent.parent.parent.name == "projects" and (
@@ -122,11 +131,28 @@ def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
     return out, skipped
 
 
+def shard(todo: list[Job], times: dict, spec: str) -> list[Job]:
+    """The jobs of share K of N: each job, longest first, goes to the share with the least time so far."""
+    k, n = (int(x) for x in spec.split("/"))
+    if not 1 <= k <= n:
+        raise SystemExit(f"--shard {spec}: K must be from 1 to N")
+    load, mine = [0.0] * n, []
+    for j in sorted(todo, key=lambda j: (-times.get(j.label, 60.0), j.label)):
+        i = load.index(min(load))
+        load[i] += times.get(j.label, 60.0)
+        if i == k - 1:
+            mine.append(j)
+    print(f"shard {k}/{n}: {len(mine)} of {len(todo)} jobs, about {load[k - 1] / 60:.0f} min on the reference "
+          f"machine (shares {', '.join(f'{x / 60:.0f}' for x in load)} min)", flush=True)
+    return mine
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--jobs", "-j", type=int, default=max(1, (os.cpu_count() or 2) // 2),
                     help="how many jobs at once (default: half the cores)")
     ap.add_argument("-k", dest="only", help="run only the jobs whose name contains this")
+    ap.add_argument("--shard", help="K/N: run the K-th of N shares of about equal time")
     args = ap.parse_args(argv)
 
     started = time.time()
@@ -134,9 +160,14 @@ def main(argv=None) -> int:
         times = json.loads(TIMES.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         times = {}
+    if args.shard:
+        times = json.loads(REFERENCE.read_text(encoding="utf-8"))  # the same on every shard, so the same split
+        times.update({k.replace("/", os.sep): v for k, v in list(times.items())})  # examples/x.vey is examples\x.vey
     todo, skipped = jobs(sys.executable, times)
     if args.only:
         todo = [j for j in todo if args.only in j.label]
+    if args.shard:
+        todo = shard(todo, times, args.shard)
     todo.sort(key=lambda j: -times.get(j.label, 60.0))  # longest first; new jobs count as a minute
     together = [j for j in todo if not j.serial]
     alone = [j for j in todo if j.serial]

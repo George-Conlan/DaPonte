@@ -19,8 +19,9 @@ module dropcut {
     record Tri { v: Array<Scalar>; nx: Scalar; ny: Scalar; nz: Scalar; off: Scalar; up: Bool; det: Scalar; lx: Scalar; ly: Scalar; hx: Scalar; hy: Scalar; }
 
     /// The triangles bucketed on a square grid seen from above, each in every cell its outline (grown by the tool's
-    /// radius) covers: cell (i, j) holds cells[(j - j0) * nx + (i - i0)].
-    export record Index { tris: Array<Tri>; cell: Scalar; i0: Int; j0: Int; nx: Int; ny: Int; cells: Array<Array<Int>>; }
+    /// radius) covers: cell (i, j) holds cells[(j - j0) * nx + (i - i0)], highest first (by each triangle's highest
+    /// corner, tops[k]: no tool touching a triangle rests above it).
+    export record Index { tris: Array<Tri>; cell: Scalar; i0: Int; j0: Int; nx: Int; ny: Int; cells: Array<Array<Int>>; tops: Array<Scalar>; }
 
     fn tri_of(v: Array<Scalar>) -> Tri {
         const ax = v[3] - v[0];
@@ -64,15 +65,37 @@ module dropcut {
         }
         const nx = i1 - i0 + 1;
         const ny = j1 - j0 + 1;
+        const tops = [max(max(t.v[2], t.v[5]), t.v[8]) for t in tris];
+        // highest first, so each cell's list is too (ties in their own order, as std_cad's stable sort keeps them)
+        const order = highest_first([k for k in 0..len(tris)], tops);
         var cells: Array<Array<Int>> = [];
         for j in 0..max(ny, 0) {
-            const row = [k for k in 0..len(tris) if lo_j[k] <= j0 + j && j0 + j <= hi_j[k]];
+            const row = [k for k in order if lo_j[k] <= j0 + j && j0 + j <= hi_j[k]];
             for i in 0..max(nx, 0) {
                 const here = [k for k in row if lo_i[k] <= i0 + i && i0 + i <= hi_i[k]];
                 cells = cells + [here];
             }
         }
-        return Index(tris: tris, cell: cell, i0: i0, j0: j0, nx: max(nx, 0), ny: max(ny, 0), cells: cells);
+        return Index(tris: tris, cell: cell, i0: i0, j0: j0, nx: max(nx, 0), ny: max(ny, 0), cells: cells, tops: tops);
+    }
+
+    /// The indices ks sorted by their tops, highest first; equal tops kept in the order given.
+    fn highest_first(ks: Array<Int>, tops: Array<Scalar>) -> Array<Int> {
+        const n = len(ks);
+        const h = floor(n / 2);
+        return if n < 2 { ks } else { merged_high(highest_first([ks[k] for k in 0..h], tops), highest_first([ks[k] for k in h..n], tops), tops) };
+    }
+
+    fn merged_high(a: Array<Int>, b: Array<Int>, tops: Array<Scalar>) -> Array<Int> {
+        var out: Array<Int> = [];
+        var i = 0;
+        var j = 0;
+        for k in 0..len(a) + len(b) {
+            const take_a = j >= len(b) || (i < len(a) && tops[a[i]] >= tops[b[j]]);
+            out = out + [if take_a { a[i] } else { b[j] }];
+            if take_a { i = i + 1; } else { j = j + 1; }
+        }
+        return out;
     }
 
     /// The tip's height where the tool touches one triangle at (x, y), -big where the triangle does not hold it.
@@ -269,12 +292,16 @@ module dropcut {
         const j = cell_of(y, ix.cell) - ix.j0;
         var best = -big;
         if i >= 0 && i < ix.nx && j >= 0 && j < ix.ny {
+            // highest first: once the tool rests at or above a triangle's highest corner, neither it nor any after it
+            // can lift the tool (the same maximum as over them all)
+            var done = false;
             for k in ix.cells[j * ix.nx + i] {
+                if !done && best >= ix.tops[k] { done = true; }
                 // a triangle whose box (seen from above) lies further than the radius cannot hold the tool
                 const tr = ix.tris[k];
                 const gx = max(max(tr.lx - x, x - tr.hx), 0.0);
                 const gy = max(max(tr.ly - y, y - tr.hy), 0.0);
-                if gx * gx + gy * gy <= r * r + touch {
+                if !done && gx * gx + gy * gy <= r * r + touch {
                     const z = on_tri(tr, x, y, r, ball, corner);
                     if z > best { best = z; }
                 }

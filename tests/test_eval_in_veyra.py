@@ -168,6 +168,14 @@ def agree(native_out: str, python_out: str) -> str:
 KERNEL_MESHED = {"turbojet.vey": 0.005}
 
 
+def _turbojet_analysis():
+    from test_turbojet import analysis
+    return analysis()
+
+
+SHOP_CUT = {"turbojet.vey": _turbojet_analysis}
+
+
 def agree_meshed(native_out: str, python_out: str, rel: float) -> str:
     """agree(), but each number within rel of its counterpart (relative to the larger of the two)."""
     a, b = agree(native_out, python_out).split("\n"), python_out.split("\n")
@@ -592,6 +600,10 @@ class EvaluatorInVeyra(unittest.TestCase):
             if f.name == "mistakes.vey" or not check_file(str(f)).ok:
                 continue
             with self.subTest(example=f.name):
+                if f.name in SHOP_CUT:  # its shop takes each evaluator hours: run_all and test_turbojet run it natively,
+                    cut = self.dir / f.name  # and the fixtures compare the same planners (tests/fixtures/eval_std)
+                    cut.write_text(SHOP_CUT[f.name](), encoding="utf-8", newline="\n")
+                    f = cut
                 got = native.evaluate(f)
                 if got.code == 3:
                     continue

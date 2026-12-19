@@ -106,6 +106,10 @@ class RunVal:
             return Q(self.thermal, units.DIMLESS)
         if name == "choked":
             return self.choked
+        if name == "compressor_outlet_temperature":  # station 3, total: what the combustor takes in
+            return Q(self.stations["3"][0], units.dim(Th=1), units.TEMPERATURE, units.parse("K"))
+        if name == "compressor_outlet_pressure":
+            return Q(self.stations["3"][1], units.dim(M=1, L=-1, T=-2), None, units.parse("bar"))
         if name == "report":
             return self.report()
         raise AttributeError(name)
@@ -333,7 +337,8 @@ class NozzleVal:
         return ("nozzle", f.p0, f.t0, f.exit_pressure, f.throat, f.exit, f.g)
 T.OPAQUE_MEMBERS["JetRun"] = {"thrust": T.QType(units.dim(M=1, L=1, T=-2)), "fuel_flow": T.QType(units.dim(M=1, T=-1)),
                               "sfc": T.QType(units.dim(T=1, L=-1)), "thermal_efficiency": T.SCALAR, "choked": T.BOOL,
-                              "report": T.TEXT}
+                              "compressor_outlet_temperature": T.QType(units.dim(Th=1), units.TEMPERATURE),
+                              "compressor_outlet_pressure": T.QType(units.dim(M=1, L=-1, T=-2)), "report": T.TEXT}
 
 
 def _want_temp(ck, bound, key) -> bool:

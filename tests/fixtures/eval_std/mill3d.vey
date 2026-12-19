@@ -61,6 +61,9 @@ module t {
             steps: [mill3d.point(tool: ball, low: 0 mm, high: 8 mm, scallop: 0.3 mm, tolerance: 0.02 mm)]);
         export const fan_job = mill3d.job(part: parts.fan, stock: mill3d.block(size: [42 mm, 42 mm, 10 mm], material: "6061-t6"), machine: umc,
             steps: [mill3d.blades(tool: ball, inner: 14 mm, outer: 14.2 mm, scallop: 0.3 mm, passes: 1, stepover: 0.5 mm, tolerance: 0.02 mm)]);
+        // the same fan, which repeats every 180°: one half planned and turned round for the other
+        export const fan_copies_job = mill3d.job(part: parts.fan, stock: mill3d.block(size: [42 mm, 42 mm, 10 mm], material: "6061-t6"), machine: umc,
+            steps: [mill3d.blades(tool: ball, inner: 14 mm, outer: 14.2 mm, scallop: 0.3 mm, passes: 2, stepover: 0.5 mm, tolerance: 0.02 mm, copies: 2)]);
         // flow lines along the impeller's passages, three spans
         export const wheel_job = mill3d.job(part: parts.wheel, stock: mill3d.block(size: [50 mm, 50 mm, 18 mm], material: "6061-t6"), machine: umc,
             steps: [mill3d.impeller(tool: mill3d.ball_mill(number: 5, diameter: 3 mm, reach: 25 mm, holder: 10 mm), hub: [[8.0000 mm, 16.0000 mm], [9.0657 mm, 10.6424 mm], [12.1005 mm, 6.1005 mm], [16.6424 mm, 3.0657 mm], [22.0000 mm, 2.0000 mm]],

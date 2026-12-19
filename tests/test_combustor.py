@@ -191,6 +191,33 @@ class Annular(unittest.TestCase):
         self.assertAlmostEqual(f(c, "liner"), 0.7 * h, places=9)
         self.assertEqual(got["ok"].status, "pass")
 
+    def test_the_inner_wall_is_spaced_as_the_outer(self):
+        """Each row's holes are the same size in both walls and as far apart, so the inner wall, smaller round, has
+        fewer: the nearest whole number to the outer's times the ratio of the circumferences. The holes take at most
+        half of each wall, and the row's area passes its air."""
+        c = v(RING)["c"]
+        dm, h = 0.25, f(c, "liner")
+        for z in ("primary", "secondary", "dilution"):
+            row = f(c, z)
+            n, ni, d = f(row, "holes"), f(row, "inner_holes"), f(row, "diameter")
+            self.assertEqual(ni, round(n * (dm - h) / (dm + h)), z)
+            self.assertLessEqual(n * d, 0.5 * math.pi * (dm + h) * (1 + 1e-9), z)
+            self.assertLessEqual(ni * d, 0.5 * math.pi * (dm - h) * (1 + 0.5 * d / (math.pi * (dm - h)) + 1e-9), z)
+
+    def test_crowded_holes_fail_the_check(self):
+        """Holes asked for that leave too little metal between them fail, and say how much of each wall they take; a
+        can is judged round its one wall."""
+        got = v("export const c = comb.annular(air: 0.25 [kg/s], inlet: 420 K, pressure: 2.5 bar, outlet: 1100 K, "
+                "mean_diameter: 80 mm, holes: [0, 0, 120]);\nexport const ok = comb.check(c);")
+        self.assertEqual(got["ok"].status, "fail")
+        self.assertIn("dilution holes take", got["ok"].message)
+        self.assertIn("each wall's circumference", got["ok"].message)
+        got = v(CAN + "\nexport const ok = comb.check(c);")
+        self.assertNotIn("holes take", got["ok"].message)
+        got = v("export const c = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, outlet: 1100 K, "
+                "holes: [0, 0, 200]);\nexport const ok = comb.check(c);")
+        self.assertIn("of the liner's circumference", got["ok"].message)
+
 
 class Mistakes(unittest.TestCase):
     def test_codes(self):

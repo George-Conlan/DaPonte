@@ -1,6 +1,7 @@
 # Runs the commit gate (tests/run_all.py) on Linux and Windows.
 # "core" installs Veyra alone: @cad/@sim examples and tests are skipped and say so.
-# "full" adds CadQuery and MuJoCo so every example builds.
+# "full" adds CadQuery and MuJoCo so every example builds. It takes longer than one runner may run (6 hours), so it
+# is split into shards of about equal time (tests/run_all.py --shard, by tests/reference_times.json).
 name: ci
 
 on:
@@ -15,12 +16,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.12", "3.13", "3.14"]
-        backends: [core, full]
-        exclude:
-          - python: "3.12"
-            backends: full
-          - python: "3.14"
-            backends: full
+        backends: [core]
+        shard: ["1/1"]
+        include:
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "1/4"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "2/4"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "3/4"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "4/4"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "1/4"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "2/4"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "3/4"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "4/4"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +54,7 @@ jobs:
       - name: Commit gate
         env:
           PYTHONIOENCODING: utf-8
-        run: python tests/run_all.py
+        run: python tests/run_all.py --shard ${{ matrix.shard }}
 
   package:
     runs-on: ubuntu-latest

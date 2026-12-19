@@ -240,9 +240,9 @@
     /// One step of the job. Zero means "work it out" for every number.
     export record Step { op: Text; tool: Tool; stepdown: Scalar; stepover: Scalar; allowance: Scalar; scallop: Scalar; direction: Text;
                          steep: Bool; tolerance: Scalar; speed: Scalar; feed: Scalar; fine: Scalar; slope: Scalar; tilt: Scalar; turn: Scalar; index: Scalar; indexed: Bool;
-                         low: Scalar; high: Scalar; passes: Int; lead: Scalar; lean: Scalar; floor: Scalar; hub: Array<Array<Scalar>>; shroud: Array<Array<Scalar>>; }
+                         low: Scalar; high: Scalar; passes: Int; lead: Scalar; lean: Scalar; floor: Scalar; hub: Array<Array<Scalar>>; shroud: Array<Array<Scalar>>; copies: Int; }
 
-    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false, low: 0.0, high: 0.0, passes: 1, lead: 0.0, lean: 0.0, floor: 0.0, hub: [], shroud: []);
+    fn step(op: Text, t: Tool) -> Step = Step(op: op, tool: t, stepdown: 0.0, stepover: 0.0, allowance: 0.0, scallop: 0.0, direction: "x", steep: true, tolerance: 0.0, speed: 0.0, feed: 0.0, fine: 0.0, slope: 0.0, tilt: 0.0, turn: 0.0, index: 0.0, indexed: false, low: 0.0, high: 0.0, passes: 1, lead: 0.0, lean: 0.0, floor: 0.0, hub: [], shroud: [], copies: 1);
 
     fn speeds_given(speed: LinearSpeed, feed: LinearSpeed) -> Bool {
         require(speed >= 0 [m/min] && feed >= 0 [mm/min], "a step's surface speed and feed cannot be negative", code: "MACHINING_SETUP_INVALID");
@@ -347,13 +347,17 @@
     /// would strike a blade (its neighbour, or the one it works under where a blade leans over), it leans further, 5°
     /// at a time, to 85° from the hub's normal or as far as the table tilts. Rings
     /// that reach below `floor` (the part's height, as low as the step cuts) are not cut. Spacing, passes and the
-    /// checks are mill3d.point's.
+    /// checks are mill3d.point's. `copies`: a wheel whose blades repeat round the axis is planned in one sector of
+    /// 360° / copies and the paths turned round for the rest, as CAM does for a pattern of passages; the part is
+    /// checked to be the same in every sector first (each corner of its surface, turned, within half the tolerance
+    /// of it), and refused where it is not.
     export fn blades(tool: Tool, inner: Length, outer: Length, floor: Length = 0 mm, tilt: Angle = 15 deg, lead: Angle = 10 deg, scallop: Length = 0.01 mm, slope: Angle = 45 deg,
-                     passes: Int = 1, stepover: Length = 0.3 mm, tolerance: Length = 0.01 mm, speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+                     passes: Int = 1, stepover: Length = 0.3 mm, tolerance: Length = 0.01 mm, speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min], copies: Int = 1) -> Step {
+        require(copies >= 1, "a wheel's `copies` is how many times its blades repeat round the axis: at least 1", code: "MACHINING_SETUP_INVALID");
         require(tool.kind == "ball", "blade milling takes a ball-nose end mill (mill3d.ball_mill): its ball touches the surface whichever way the tool leans", code: "MACHINING_TOOL_INVALID");
         require(inner > 0 mm && outer > inner, "blades are milled from an `inner` radius out to a larger `outer` one", code: "MACHINING_SETUP_INVALID");
         const st = point(tool, low: inner, high: outer, tilt: tilt, lead: lead, scallop: scallop, slope: slope, passes: passes, stepover: stepover, tolerance: tolerance, speed: speed, feed: feed);
-        return Step(st, direction: "radial", floor: floor / 1 mm);
+        return Step(st, direction: "radial", floor: floor / 1 mm, copies: copies);
     }
 
     /// Point milling along an impeller's passages (simultaneous 5-axis, on mill3d.trunnion): flow lines. `hub` and
@@ -368,10 +372,11 @@
     /// further where its shank or holder would strike a blade, as in mill3d.blades. Slices are spaced for `scallop`
     /// where hub and shroud lie furthest apart. The hub between the blades is not sliced (no slice lies in it): finish
     /// it with mill3d.blades or mill3d.finish. Refusals are mill3d.blades'; curves of fewer than two points, a span
-    /// outside 0 to 1, or curves that cross are refused too.
+    /// outside 0 to 1, or curves that cross are refused too. `copies` as in mill3d.blades.
     export fn impeller(tool: Tool, hub: Array<Array<Length>>, shroud: Array<Array<Length>>, low: Scalar = 0.0, high: Scalar = 1.0, floor: Length = 0 mm, tilt: Angle = 15 deg,
                        lead: Angle = 10 deg, scallop: Length = 0.01 mm, slope: Angle = 45 deg, passes: Int = 1, stepover: Length = 0.3 mm, tolerance: Length = 0.01 mm,
-                       speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min]) -> Step {
+                       speed: LinearSpeed = 0 [m/min], feed: LinearSpeed = 0 [mm/min], copies: Int = 1) -> Step {
+        require(copies >= 1, "a wheel's `copies` is how many times its blades repeat round the axis: at least 1", code: "MACHINING_SETUP_INVALID");
         require(tool.kind == "ball", "impeller milling takes a ball-nose end mill (mill3d.ball_mill): its ball touches the surface whichever way the tool leans", code: "MACHINING_TOOL_INVALID");
         require(len(hub) >= 2 && len(shroud) >= 2, "an impeller's hub and shroud are each at least two [r, z] points, from the inlet to the outlet", code: "MACHINING_SETUP_INVALID");
         require(low >= 0.0 && high <= 1.0 && high > low, "an impeller's slices run from `low` to a larger `high`, both from 0 (the hub) to 1 (the shroud)", code: "MACHINING_SETUP_INVALID");
@@ -381,7 +386,7 @@
         for q in h + s { if q[0] < 0.0 { neg = true; } }
         require(!neg, "an impeller's hub and shroud are [r, z] points with r, the radius, at least 0", code: "MACHINING_SETUP_INVALID");
         const st = point(tool, low: 0 mm, high: 1 mm, tilt: tilt, lead: lead, scallop: scallop, slope: slope, passes: passes, stepover: stepover, tolerance: tolerance, speed: speed, feed: feed);
-        return Step(st, direction: "flow", low: low, high: high, floor: floor / 1 mm, hub: h, shroud: s);
+        return Step(st, direction: "flow", low: low, high: high, floor: floor / 1 mm, hub: h, shroud: s, copies: copies);
     }
 
     /// Finishing all the way round a bar on a rotary axis: a ball-nose runs along the bar (x), and the bar turns a
@@ -2371,12 +2376,29 @@
         const long = min(min(length, ends[2]), min(ends[0], ends[1]));
         const top = vadd(ctr, vmul(a, long));
         var worst = [-1.0e9, 0.0, 0.0, 0.0];
-        // the cubes the shank's box touches, their points read in place (no list of them built)
+        // the cubes the shank's box touches, their points read in place (no list of them built). Along each row of
+        // cubes (fixed y and z) only those whose middles lie within r + 0.5 mm + half a cube's diagonal of the axis
+        // are read: a point further out is at least 0.5 mm outside the shank, and every caller asks only whether the
+        // shank comes within 0.3 mm of the part, so the answer is unchanged where it is used. On a leaning shank
+        // the box holds many times the cubes the cylinder does.
         const i0 = [max(floor((min(ctr[q], top[q]) - r - c.lo[q]) / c.cell), 0) for q in 0..3];
         const i1 = [min(floor((max(ctr[q], top[q]) + r - c.lo[q]) / c.cell), c.n[q] - 1) for q in 0..3];
+        const big = r + 0.5 + 0.8661 * c.cell;
+        const ca = 1.0 - a[0] * a[0];
         for iz in i0[2]..(i1[2] + 1) {
             for iy in i0[1]..(i1[1] + 1) {
-                for ix in i0[0]..(i1[0] + 1) {
+                // the row's middles at x: distance^2 to the axis line = ca u^2 - 2 a0 s u + (py^2 + pz^2 - s^2), u = x - ctr x
+                const py = c.lo[1] + (iy + 0.5) * c.cell - ctr[1];
+                const pz = c.lo[2] + (iz + 0.5) * c.cell - ctr[2];
+                const s = a[1] * py + a[2] * pz;
+                const k0 = py * py + pz * pz - s * s - big * big;
+                const disc = a[0] * a[0] * s * s - ca * k0;
+                const span = if ca < 1.0e-9 { if k0 <= 0.0 { [i0[0] * 1.0, i1[0] * 1.0] } else { [1.0, 0.0] } }
+                             else if disc < 0.0 { [1.0, 0.0] }
+                             else { [(ctr[0] + (a[0] * s - sqrt(disc)) / ca - c.lo[0]) / c.cell - 0.5, (ctr[0] + (a[0] * s + sqrt(disc)) / ca - c.lo[0]) / c.cell - 0.5] };
+                const jx0 = max(i0[0], floor(span[0]));
+                const jx1 = min(i1[0], floor(span[1]) + 1);
+                for ix in jx0..(if jx1 >= jx0 { jx1 + 1 } else { jx0 }) {
                     for i in (match get(c.cubes, ix + c.n[0] * (iy + c.n[1] * iz)) { some(xs) => xs, none => [] }) {
                         const p = c.pts[i];
                         const w = [p[0] - ctr[0], p[1] - ctr[1], p[2] - ctr[2]];
@@ -2782,19 +2804,21 @@
     /// about which way to lean, the nearest walls' along the ring on either side, each fading out over `fade` mm: so
     /// the tool leans out from under a blade that overhangs the floor at its root, stands up in the middle of a
     /// passage, and turns smoothly between.
-    fn floor_leans(balls: Array<Array<Array<Scalar>>>, ups: Array<Array<Scalar>>, fade: Scalar) -> Array<Array<Scalar>> {
+    fn floor_leans(balls: Array<Array<Array<Scalar>>>, ups: Array<Array<Scalar>>, fade: Scalar, fwd: Array<Array<Scalar>>, open: Bool, ct: Scalar, sn: Scalar) -> Array<Array<Scalar>> {
         const n = len(balls);
         // each wall normal's part square to the hub's normal there (the ball's contact's, if it is a wall's; else
         // the ring's), and the steps along the ring
         const touch = [vsub(balls[q][1], vmul(ups[q], vdot(balls[q][1], ups[q]))) for q in 0..n];
         const hs = [if vlen(touch[q]) >= 0.3 { touch[q] } else { vsub(balls[q][4], vmul(ups[q], vdot(balls[q][4], ups[q]))) } for q in 0..n];
-        const ds = [vlen(vsub(balls[(q + 1) % n][0], balls[q][0])) for q in 0..n];
+        const ds = [vlen(vsub(fwd[q], balls[q][0])) for q in 0..n];
         // forward round the ring twice: on the second lap, the last wall behind each station and how far back it is
+        // (an arc of a wheel's copies: carried over its end turned back a sector, into the first copy)
         var last = [0.0, 0.0, 0.0];
         var dist = 1.0e9;
         var fw: Array<Array<Scalar>> = [];
         for i in 0..(2 * n) {
             const q = i % n;
+            if open && q == 0 && i > 0 { last = turned(last, 0.0, 0.0, ct, -sn); }
             if vlen(hs[q]) >= 0.3 { last = hs[q]; dist = 0.0; } else { dist = dist + ds[(q + n - 1) % n]; }
             if i >= n { fw = fw + [vmul(last, max(1.0 - dist / fade, 0.0))]; }
         }
@@ -2804,6 +2828,7 @@
         var bw: Array<Array<Scalar>> = [];
         for i in 0..(2 * n) {
             const q = n - 1 - i % n;
+            if open && q == n - 1 && i > 0 { last = turned(last, 0.0, 0.0, ct, sn); }
             if vlen(hs[q]) >= 0.3 { last = hs[q]; dist = 0.0; } else { dist = dist + ds[q]; }
             if i >= n { bw = [vmul(last, max(1.0 - dist / fade, 0.0))] + bw; }
         }
@@ -2862,9 +2887,9 @@
         return if near { chord_fill(c, a, mid, off, tol, depth + 1) + [mid] + chord_fill(c, mid, b, off, tol, depth + 1) } else { [] };
     }
 
-    fn lean_ramp(need: Array<Scalar>, balls: Array<Array<Array<Scalar>>>, rate: Scalar) -> Array<Scalar> {
+    fn lean_ramp(need: Array<Scalar>, balls: Array<Array<Array<Scalar>>>, rate: Scalar, fwd: Array<Array<Scalar>>) -> Array<Scalar> {
         const n = len(need);
-        const ds = [vlen(vsub(balls[(q + 1) % n][0], balls[q][0])) for q in 0..n];
+        const ds = [vlen(vsub(fwd[q], balls[q][0])) for q in 0..n];
         var f = 0.0;
         var fw: Array<Scalar> = [];
         for i in 0..(2 * n) {
@@ -2900,6 +2925,37 @@
         const fl = flow_field([[q[0], q[1] + j.dz] for q in st.hub], [[q[0], q[1] + j.dz] for q in st.shroud], 0.25, t.diameter + 2.0);
         const ts = if flow { [[flow_at(fl, sqrt((p[0] - ax) * (p[0] - ax) + (p[1] - ay) * (p[1] - ay)), p[2]) for p in tri] for tri in tris] } else { [] };
         const c = cloud(tris, 0.7, 0.5);
+        // round an axis, each triangle's nearest and furthest corner from it (rings_round's own distances): a
+        // cylinder that does not pass between them cuts none of its edges
+        const radii = if radial && !flow { [corner_radii(tri, ax, ay) for tri in tris] } else { [] };
+        // a wheel planned in one sector and turned round for the rest (mill3d.blades' copies): the same in every sector
+        const cn = if radial { st.copies } else { 1 };
+        const sector = 360.0 / cn;
+        if cn > 1 {
+            const ct = cos(sector * 1 deg);
+            const sn = sin(sector * 1 deg);
+            var worst = 0.0;
+            var at_w: Array<Scalar> = [];
+            // a corner turned onto another corner of the mesh (to 0.001 mm) lies on the surface: only the others are
+            // measured to it (a blade meshed as its neighbour is needs none)
+            var corners: Map<Int, Bool> = [:];
+            for tri in tris { for v in tri { corners = put(corners, corner_key(v), true); } }
+            for tri in tris {
+                for v in tri {
+                    const w = turned(v, ax, ay, ct, sn);
+                    if !has(corners, corner_key(w)) {
+                        const g = gap(c, w, tol);
+                        const off = if g[1] < 0.0 { tol } else { abs(g[0]) };
+                        if off > worst { worst = off; at_w = v; }
+                    }
+                }
+            }
+            require(worst <= tol / 2.0, "step " + text(k) + " plans one sector of " + f3(sector) + "° and turns it round " + text(cn) + " times, and the part is not the same in every sector: at X"
+                    + f3(at_w[0] - j.dx) + " Y" + f3(at_w[1] - j.dy) + " Z" + f3(at_w[2] - j.dz) + " (the part's coordinates) its surface, turned " + f3(sector) + "°, lies "
+                    + (if worst >= tol { "at least " } else { "" }) + f3(worst) + " mm off it (at most half the tolerance, " + f3(tol / 2.0) + " mm). Give the blades' true count, or leave out copies",
+                    code: "MACHINING_SETUP_INVALID");
+        }
+        var base = 1.0e9;
         const tilt_max = max(j.m.a_max, -j.m.a_min);
         require(radial || st.lean <= tilt_max + 1.0e-9, "step " + text(k) + " leans the tool " + f3(st.lean) + "°, and " + j.m.name + "'s table tilts at most " + f3(tilt_max) + "°", code: "MACHINING_SETUP_INVALID");
         // how far a slice's lean may go: the table's tilt for levels; round an axis, up to 85° from the hub's normal (the
@@ -2939,9 +2995,17 @@
         var deepest = s.deepest;
         var tilt_hi = 0.0;
         for z in levels {
-            const slices = if flow { [g for g in rings_flow(tris, ts, z, fl, ax, ay) if above_all(g, st.floor + j.dz - 1.0e-6)] }
-                           else if radial { [g for g in rings_round(tris, z, ax, ay) if above_all(g, st.floor + j.dz - 1.0e-6)] }
+            const all_slices = if flow { [g for g in rings_flow(tris, ts, z, fl, ax, ay) if above_all(g, st.floor + j.dz - 1.0e-6)] }
+                           else if radial { [g for g in rings_round([tris[i] for i in 0..len(tris) if radii[i][0] - z < 0.0 && radii[i][1] - z > 0.0], z, ax, ay) if above_all(g, st.floor + j.dz - 1.0e-6)] }
                            else { [[[v[0], v[1], z, v[2], v[3], v[4]] for v in g] for g in rings_at(tris, z)] };
+            // a wheel's copies: the slices in one sector (the first slice's middle in the middle of it), the rest
+            // turned from them; a ring all the way round the axis is kept, and cut to one sector's arc below
+            const apart = [g for g in all_slices if cn == 1 || abs(winding(g, ax, ay)) < 180.0];
+            if cn > 1 && len(apart) > 0 && base > 1.0e8 { base = middle_angle(apart[0], ax, ay) - sector / 2.0; }
+            const slices = if cn > 1 { [g for g in all_slices if abs(winding(g, ax, ay)) >= 180.0 || in_sector(middle_angle(g, ax, ay) - base, sector)] } else { all_slices };
+            require(cn == 1 || (len(slices) - (len(all_slices) - len(apart))) * cn == len(apart), "step " + text(k) + " plans one sector of " + f3(sector) + "° and turns it round " + text(cn) + " times, and at "
+                    + (if flow { f3(z) + " of the way from hub to shroud" } else { f3(z) + " mm from the axis" }) + " the part's " + text(len(apart)) + " slices beside the blades do not fall " + text(len(slices) - (len(all_slices) - len(apart)))
+                    + " to a sector. Give the blades' true count, or leave out copies", code: "MACHINING_SETUP_INVALID");
             var done_set: Map<Int, Bool> = [:];
             for _ in 0..len(slices) {
                 // the slice nearest where the tool is
@@ -2960,12 +3024,36 @@
                 const n1 = len(ring0);
                 // round it backward (climb: the part on the tool's right)
                 const ring1 = [ring0[n1 - 1 - q] for q in 0..n1];
-                rings = rings + 1;
                 // round an axis the tool stands on the hub's normal: [out, up] in the plane of the radius and the axis
                 const hub = if radial { hub_normal(ring1, ax, ay) } else { [0.0, 1.0] };
+                // a wheel's copies, on a ring all the way round the axis: one sector's arc, from the ring's first
+                // station to the station nearest that one turned a sector the way the ring runs; the copies follow on
+                // round, each from where the last ended
+                const wound = if cn > 1 { winding(ring1, ax, ay) } else { 0.0 };
+                const open = abs(wound) >= 180.0;
+                // a ring round the axis is one slice, however many arcs it is cut into; a slice beside the blades, one per copy
+                rings = rings + (if open { 1 } else { cn });
+                const ct1 = if open { cos(sector * 1 deg) } else { 1.0 };
+                const sn1 = if open { (if wound > 0.0 { 1.0 } else { -1.0 }) * sin(sector * 1 deg) } else { 0.0 };
+                var m1 = n1;
+                if open {
+                    const img = turned(ring1[0], ax, ay, ct1, sn1);
+                    var bestq = 1.0e18;
+                    var hop = 0.0;
+                    for q in 1..n1 {
+                        const d = vlen(vsub([ring1[q][0], ring1[q][1], ring1[q][2]], img));
+                        if d < bestq { bestq = d; m1 = q; }
+                        hop = max(hop, vlen(vsub([ring1[q][0], ring1[q][1], ring1[q][2]], [ring1[q - 1][0], ring1[q - 1][1], ring1[q - 1][2]])));
+                    }
+                    require(bestq <= hop + tol && 2 * m1 * cn > n1 && m1 * cn < 2 * n1, "step " + text(k) + " plans one sector of " + f3(sector) + "° and turns it round " + text(cn) + " times, and the ring at "
+                            + (if flow { f3(z) + " of the way from hub to shroud" } else { f3(z) + " mm from the axis" }) + " does not repeat each sector (its first point turned a sector lies "
+                            + f3(bestq) + " mm from it). Give the blades' true count, or leave out copies", code: "MACHINING_SETUP_INVALID");
+                }
+                const arc = if open { [ring1[q] for q in 0..m1] } else { ring1 };
+                const na = len(arc);
                 // where the ball sits on this slice's final pass
                 var balls1: Array<Array<Array<Scalar>>> = [];
-                for v in ring1 {
+                for v in arc {
                     const n0 = vunit([v[3], v[4], v[5]]);
                     // the wall's own normal here as a fifth entry: the lean follows the wall, even where the ball rests on
                     // a floor beside it
@@ -2977,10 +3065,10 @@
                 var ring: Array<Array<Scalar>> = [];
                 var balls: Array<Array<Array<Scalar>>> = [];
                 var ups: Array<Array<Scalar>> = [];
-                for q in 0..n1 {
-                    const more = chord_fill(c, balls1[q], balls1[(q + 1) % n1], r, tol, 0);
+                for q in 0..na {
+                    const more = chord_fill(c, balls1[q], if q + 1 < na || !open { balls1[(q + 1) % na] } else { turned_ball(balls1[0], ax, ay, ct1, sn1) }, r, tol, 0);
                     // a station of the slice's own, then those put between (on the surface where they touch it)
-                    const vs = [ring1[q]] + [b[2] + b[1] for b in more];
+                    const vs = [arc[q]] + [b[2] + b[1] for b in more];
                     const bs = [balls1[q]] + more;
                     for i in 0..len(vs) {
                         const v = vs[i];
@@ -2991,9 +3079,12 @@
                     }
                 }
                 const n = len(ring);
+                // each station's neighbours (an arc's ends: the next copy's first, the last copy's last)
+                const fwd = [if q + 1 < n || !open { balls[(q + 1) % n][0] } else { turned(balls[0][0], ax, ay, ct1, sn1) } for q in 0..n];
+                const bwd = [if q > 0 || !open { balls[(q + n - 1) % n][0] } else { turned(balls[n - 1][0], ax, ay, ct1, -sn1) } for q in 0..n];
                 // which way to lean (round an axis, on the floor too: from the blades beside it, fading out over half
                 // the tool's reach)
-                const leans = if radial { floor_leans(balls, ups, t.reach / 2.0) } else { [b[4] for b in balls] };
+                const leans = if radial { floor_leans(balls, ups, t.reach / 2.0, fwd, open, ct1, sn1) } else { [b[4] for b in balls] };
                 // the lean that clears, raised 5° at a time: for a wall's levels, one lean for the whole slice; round an
                 // axis, each station's own (a blade's tip, its root under an overhang and the middle of a passage want
                 // different ones), ramped along the ring at most 10° a millimetre so the rotary axes turn smoothly
@@ -3010,7 +3101,7 @@
                     var need: Array<Scalar> = [];
                     var turns: Array<Scalar> = [];
                     for q in 0..n {
-                        const dir = vsub(balls[(q + 1) % n][0], balls[(q + n - 1) % n][0]);
+                        const dir = vsub(fwd[q], bwd[q]);
                         var l = st.lean;
                         var turn = 0.0;
                         // once a station cannot be cleared the slice is refused: the rest are not searched
@@ -3033,10 +3124,10 @@
                         turns = turns + [turn];
                     }
                     if at_q < 0 {
-                        const sm = lean_ramp(need, balls, 10.0);
+                        const sm = lean_ramp(need, balls, 10.0, fwd);
                         // checked again as ramped; a station that does not clear leaning more than it needed keeps its own
                         for q in 0..n {
-                            const dir = vsub(balls[(q + 1) % n][0], balls[(q + n - 1) % n][0]);
+                            const dir = vsub(fwd[q], bwd[q]);
                             const a1 = station_axis(leans[q], dir, sm[q], turns[q], st.lead, ups[q]);
                             const keep = point_why(j, c, t, tol, tilt_max, balls[q], a1, q, true) == "";
                             axes = axes + [if keep { a1 } else { station_axis(leans[q], dir, need[q], turns[q], st.lead, ups[q]) }];
@@ -3050,7 +3141,7 @@
                             axes = [];
                             var good = true;
                             for q in 0..n {
-                                const dir = vsub(balls[(q + 1) % n][0], balls[(q + n - 1) % n][0]);
+                                const dir = vsub(fwd[q], bwd[q]);
                                 const a = axis_for(leans[q], dir, lean, st.lead, ups[q]);
                                 axes = axes + [a];
                                 if good {
@@ -3066,7 +3157,7 @@
                 require(ok, "step " + text(k) + ": point-milling the " + (if radial { "blades" } else { "wall" }) + " at X" + f3(ring[where_q][0] - j.dx) + " Y" + f3(ring[where_q][1] - j.dy) + " Z" + f3(ring[where_q][2] - j.dz) + " (the part's coordinates), " + why
                         + (if radial { ", however far (up to " + f3(lean_cap) + "° from the hub's normal) the tool leans there" } else { ", however far up to " + j.m.name + "'s " + f3(tilt_max) + "° the tool leans" })
                         + (if len(whys) > 1 && whys[0] != why { " (at the " + f3(st.lean) + "° asked, " + whys[0] + ")" } else { "" }) + ". Use a smaller or longer tool, or reach the " + (if radial { "blades" } else { "wall" }) + " another way", code: "MACHINING_GOUGE");
-                if lean > st.lean + 1.0e-9 { raised = raised + 1; }
+                if lean > st.lean + 1.0e-9 { raised = raised + (if open { 1 } else { cn }); }
                 // what the checks found on the final pass
                 for q in 0..n {
                     const b = balls[q];
@@ -3088,52 +3179,73 @@
                 require(ball_in <= tol, "step " + text(k) + ": the ball would cut " + f3(ball_in) + " mm into the part (the tolerance is " + f3(tol) + " mm)", code: "MACHINING_GOUGE");
                 require(shank_in <= tol, "step " + text(k) + ": the tool's shank would cut " + f3(shank_in) + " mm into the part on the slice at " + (if flow { f3(z) + " of the way from hub to shroud" } else if radial { f3(z) + " mm from the axis" } else { "Z" + f3(z - j.dz) })
                         + " (the tolerance is " + f3(tol) + " mm). Use a longer or thinner tool, or reach the wall another way", code: "MACHINING_GOUGE");
-                // start where the tool is nearest
+                // the slice, then (a wheel's copies) the same turned round to each other sector: a closed slice's
+                // passes one after another for each copy; an arc's copies one after another round the ring for each
+                // pass
                 var at = 0;
-                var near = 1.0e18;
-                for q in 0..n {
-                    const tp = vsub(balls[q][0], vmul(axes[q], r));
-                    const d = (tp[0] - s.x) * (tp[0] - s.x) + (tp[1] - s.y) * (tp[1] - s.y) + (tp[2] - s.z) * (tp[2] - s.z);
-                    if d < near { near = d; at = q; }
-                }
-                for pass in 0..st.passes {
-                    const extra = (st.passes - 1 - pass) * st.stepover;
-                    var tips: Array<Array<Scalar>> = [];
-                    var outs: Array<Array<Scalar>> = [];
-                    for q0 in 0..(n + 1) {
-                        const q = (at + q0) % n;
-                        const b = if extra > 0.0 { ball_at(c, balls[q][2], balls[q][1], r + extra) } else { balls[q] };
-                        tips = tips + [vsub(b[0], vmul(axes[q], r))];
-                        outs = outs + [b[1]];
-                    }
-                    const first = tips[0];
-                    const a0 = axes[at];
-                    const linked_ok = down && pass == 0 && vlen(vsub(first, [s.x, s.y, s.z])) <= max(3.0 * dz, 1.0)
-                                      && gap(c, vmul(vadd(vadd(first, vmul(a0, r)), vadd([s.x, s.y, s.z], vmul(a0, r))), 0.5), r + 1.0)[0] >= r - tol;
-                    if pass == 0 && !linked_ok {
-                        if down {
-                            // off the wall and out along the tool's axis, clear of everything
-                            const out = vadd([s.x, s.y, s.z], last_out);
-                            s = five_to(s, "G1", out, last_axis, sp[2]);
-                            for w in retreat(j, out, last_axis, r, lift) { s = five_to(s, "G0", w, last_axis, 0.0); }
-                            s = flushed(s);
-                            lifts = lifts + 1;
+                for outer in 0..(if open { st.passes } else { cn }) {
+                  for inner in 0..(if open { cn } else { st.passes }) {
+                    const cp = if open { inner } else { outer };
+                    const pass = if open { outer } else { inner };
+                    const ct = cos(sector * cp * 1 deg);
+                    const sn = (if sn1 < 0.0 { -1.0 } else { 1.0 }) * sin(sector * cp * 1 deg);
+                    const cb = if cp == 0 { balls } else { [turned_ball(b, ax, ay, ct, sn) for b in balls] };
+                    const ca = if cp == 0 { axes } else { [turned(a, 0.0, 0.0, ct, sn) for a in axes] };
+                    // start where the tool is nearest (an arc: at its start)
+                    if pass == 0 && !open {
+                        at = 0;
+                        var near = 1.0e18;
+                        for q in 0..n {
+                            const tp = vsub(cb[q][0], vmul(ca[q], r));
+                            const d = (tp[0] - s.x) * (tp[0] - s.x) + (tp[1] - s.y) * (tp[1] - s.y) + (tp[2] - s.z) * (tp[2] - s.z);
+                            if d < near { near = d; at = q; }
                         }
-                        // in along the tool's axis from clear of the block to 1 mm off the wall, then onto it
-                        const out = vadd(first, outs[0]);
-                        const way = retreat(j, out, a0, r, lift);
-                        for q in 0..len(way) { s = five_to(s, "G0", way[len(way) - 1 - q], a0, 0.0); }
-                        s = five_to(s, "G1", out, a0, sp[2]);
-                        s = five_to(s, "G1", first, a0, sp[2] / 2.0);
-                    } else {
-                        if pass == 0 { links = links + 1; }
-                        s = five_to(s, "G1", first, a0, sp[2] / 2.0);
                     }
-                    for q0 in 1..(n + 1) { s = five_to(s, "G1", tips[q0], axes[(at + q0) % n], sp[2]); }
-                    s = flushed(s);
-                    last_out = outs[n];
-                    last_axis = axes[at];
-                    down = true;
+                    if true {
+                        const extra = (st.passes - 1 - pass) * st.stepover;
+                        var tips: Array<Array<Scalar>> = [];
+                        var outs: Array<Array<Scalar>> = [];
+                        var axs: Array<Array<Scalar>> = [];
+                        for q0 in 0..(n + 1) {
+                            const q = (at + q0) % n;
+                            const b = if extra > 0.0 { ball_at(c, cb[q][2], cb[q][1], r + extra) } else { cb[q] };
+                            // an arc ends at the next copy's first station
+                            const last1 = open && q0 == n;
+                            tips = tips + [if last1 { turned(tips[0], ax, ay, ct1, sn1) } else { vsub(b[0], vmul(ca[q], r)) }];
+                            outs = outs + [if last1 { turned(outs[0], 0.0, 0.0, ct1, sn1) } else { b[1] }];
+                            axs = axs + [if last1 { turned(ca[0], 0.0, 0.0, ct1, sn1) } else { ca[q] }];
+                        }
+                        const first = tips[0];
+                        const a0 = ca[at];
+                        const linked_ok = down && pass == 0 && vlen(vsub(first, [s.x, s.y, s.z])) <= max(3.0 * dz, 1.0)
+                                          && gap(c, vmul(vadd(vadd(first, vmul(a0, r)), vadd([s.x, s.y, s.z], vmul(a0, r))), 0.5), r + 1.0)[0] >= r - tol;
+                        if pass == 0 && !linked_ok {
+                            if down {
+                                // off the wall and out along the tool's axis, clear of everything
+                                const out = vadd([s.x, s.y, s.z], last_out);
+                                s = five_to(s, "G1", out, last_axis, sp[2]);
+                                for w in retreat(j, out, last_axis, r, lift) { s = five_to(s, "G0", w, last_axis, 0.0); }
+                                s = flushed(s);
+                                lifts = lifts + 1;
+                            }
+                            // in along the tool's axis from clear of the block to 1 mm off the wall, then onto it
+                            const out = vadd(first, outs[0]);
+                            const way = retreat(j, out, a0, r, lift);
+                            for q in 0..len(way) { s = five_to(s, "G0", way[len(way) - 1 - q], a0, 0.0); }
+                            s = five_to(s, "G1", out, a0, sp[2]);
+                            s = five_to(s, "G1", first, a0, sp[2] / 2.0);
+                        } else {
+                            if pass == 0 { links = links + 1; }
+                            // (an arc's copy starts where the last one ended)
+                            if !open || vlen(vsub(first, [s.x, s.y, s.z])) > 0.002 { s = five_to(s, "G1", first, a0, sp[2] / 2.0); }
+                        }
+                        for q0 in 1..(n + 1) { s = five_to(s, "G1", tips[q0], axs[q0], sp[2]); }
+                        s = flushed(s);
+                        last_out = outs[n];
+                        last_axis = axs[n];
+                        down = true;
+                    }
+                  }
                 }
             }
         }
@@ -3170,6 +3282,51 @@
                                       + "; the scallop on walls steeper than " + f3(st.slope) + "° is at most " + f3(scallop_most) + " mm; " + text(links) + " moves from " + (if radial { "radius to radius" } else { "level to level" }) + " stay on the wall, "
                                       + text(lifts) + " lift off it."]);
     }
+
+    /// p turned about the vertical axis through (ax, ay) by the angle whose cosine and sine are ct and sn.
+    fn turned(p: Array<Scalar>, ax: Scalar, ay: Scalar, ct: Scalar, sn: Scalar) -> Array<Scalar> =
+        [ax + (p[0] - ax) * ct - (p[1] - ay) * sn, ay + (p[0] - ax) * sn + (p[1] - ay) * ct, p[2]];
+
+    /// The least and greatest distance of a triangle's corners from the vertical axis through (ax, ay), worked out
+    /// as rings_round works them out.
+    fn corner_radii(t: Array<Array<Scalar>>, ax: Scalar, ay: Scalar) -> Array<Scalar> {
+        const d = [sqrt((p[0] - ax) * (p[0] - ax) + (p[1] - ay) * (p[1] - ay)) for p in t];
+        return [min(min(d[0], d[1]), d[2]), max(max(d[0], d[1]), d[2])];
+    }
+
+    /// A point's key on a grid 0.001 mm fine (each coordinate within a metre of the origin).
+    fn corner_key(v: Array<Scalar>) -> Int =
+        (floor(v[0] * 1000.0 + 0.5) + 1048576) + 2097152 * ((floor(v[1] * 1000.0 + 0.5) + 1048576) + 2097152 * (floor(v[2] * 1000.0 + 0.5) + 1048576));
+
+    /// A ball (mill3d's [middle, outward normal, surface point, ...]) turned as `turned` turns a point; its wall's
+    /// normal too where it carries one.
+    fn turned_ball(b: Array<Array<Scalar>>, ax: Scalar, ay: Scalar, ct: Scalar, sn: Scalar) -> Array<Array<Scalar>> =
+        [turned(b[0], ax, ay, ct, sn), turned(b[1], 0.0, 0.0, ct, sn), turned(b[2], ax, ay, ct, sn)] + (if len(b) > 3 { [b[3]] } else { [] })
+        + (if len(b) > 4 { [turned(b[4], 0.0, 0.0, ct, sn)] } else { [] });
+
+    /// How far (degrees) a closed ring of points turns round the vertical axis through (ax, ay): about ±360 for one
+    /// that goes all the way round it, about 0 for one beside it.
+    fn winding(g: Array<Array<Scalar>>, ax: Scalar, ay: Scalar) -> Scalar {
+        var w = 0.0;
+        const n = len(g);
+        for q in 0..n {
+            const a = g[q];
+            const b = g[(q + 1) % n];
+            w = w + atan2((a[0] - ax) * (b[1] - ay) - (a[1] - ay) * (b[0] - ax), (a[0] - ax) * (b[0] - ax) + (a[1] - ay) * (b[1] - ay)) / 1 deg;
+        }
+        return w;
+    }
+
+    /// The angle (degrees) round the vertical axis through (ax, ay) of a slice's middle.
+    fn middle_angle(g: Array<Array<Scalar>>, ax: Scalar, ay: Scalar) -> Scalar {
+        var sx = 0.0;
+        var sy = 0.0;
+        for v in g { sx = sx + v[0] - ax; sy = sy + v[1] - ay; }
+        return atan2(sy, sx) / 1 deg;
+    }
+
+    /// An angle (degrees) from a sector's start: inside it, once wrapped into 0 to 360.
+    fn in_sector(a: Scalar, sector: Scalar) -> Bool = a - 360.0 * floor(a / 360.0) < sector;
 
     /// A 5-axis move with tool centre point control: the tip to p, the tool's axis along a (from its tip toward the
     /// spindle), all six words each time; at feed f (0: a rapid).

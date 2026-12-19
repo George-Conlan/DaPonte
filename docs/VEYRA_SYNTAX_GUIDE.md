@@ -872,6 +872,14 @@ export @fabricate(process: cnc) module make {
   the checks and the refusals are mill3d.blades'. The hub between the blades lies in no slice: finish it with
   mill3d.blades or mill3d.finish. Curves of fewer than two points, a span outside 0 to 1, or a radius below 0 are
   refused (`MACHINING_SETUP_INVALID`).
+- **Wheels whose blades repeat (`copies:`).** `mill3d.blades(..., copies: 15)` and `mill3d.impeller(..., copies: 12)`
+  plan one sector of 360° / copies and turn the paths round for the others, as CAM does for a pattern of passages:
+  a slice beside the blades is planned in the sector holding its middle, and a ring all the way round the axis is
+  cut to one sector's arc, each copy following on from where the last ended. The part is checked first: each
+  corner of its mesh, turned a sector, must lie within half the tolerance of its surface, and each sector must hold
+  the same slices; a wheel that does not repeat, or a wrong count, is refused (`MACHINING_SETUP_INVALID`). The
+  checks on the planned sector (gouge, shank, holder, scallop) hold for every copy, since the part is the same in
+  each.
 - **How the paths are found.** `cad.drop(part, from:, to:, radius:, ball:, tolerance:)` lowers a ball-nose (or flat,
   or with `corner:` a bull-nose) end mill onto the part's surface along each line from `from[i]` to `to[i]` and gives the tool tip's points
   `[x, y, z]`. With `spin: [angles]`, one per line, the part is first turned that far about the x axis
@@ -1053,12 +1061,13 @@ export const ok = comb.check(burner);
 - **Holes.** Each zone's row of holes passes its air with Kaddah's discharge coefficient, and its jets reach into
   the liner by Lefebvre's penetration correlation. Unless `holes: [primary, secondary, dilution]` is given, each
   row gets the number of holes that sends the primary jets to the middle and the others a third of the way across,
-  keeping every hole at least 1.5 mm and the row within half the liner's circumference.
+  keeping every hole at least 1.5 mm and the row within half the liner's circumference. An annular liner's
+  inner wall has the same holes as far apart as its outer wall, so fewer of them (`inner_holes`).
 - **Length.** The dilution zone is long enough for the outlet's pattern factor asked (`pattern_factor:`, 0.25
   unless given), by Lefebvre's correlation.
 - **Check.** `comb.check(c)` passes when the loading reaches 73e6, the primary flame (at equilibrium, from
-  std.heat) is at least 1800 K, the primary jets reach 35 to 80 % across and the others 20 to 50 %, and no hole is
-  under 1.5 mm. `comb.report(c)` gives the layout as one line. The time the gas stays in the primary zone and the
+  std.heat) is at least 1800 K, the primary jets reach 35 to 80 % across and the others 20 to 50 %, no hole is
+  under 1.5 mm, and no row's holes take more than half their wall's circumference. `comb.report(c)` gives the layout as one line. The time the gas stays in the primary zone and the
   reference speed are reported, not judged. Lean blowout from the fuel's spray, and NOx, are not modelled.
 
 ## 13. Choosing a value with `choose`
