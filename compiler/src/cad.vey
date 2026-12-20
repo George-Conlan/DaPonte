@@ -16,6 +16,7 @@ module cad {
     import self.json as json;
     import self.checker as checker;
     import self.dropcut as dropcut;
+    import self.surfq as surfq;
 
     const pi = 3.141592653589793;
     const length_dim = val.dm(1, 0, 0, 0, 0);
@@ -195,6 +196,34 @@ module cad {
         const r = ask(worker, ["inertia " + p.shape]);
         return if r.code != "" { "fail " + r.code + " " + r.message } else { r.lines[0] };
     }
+
+    // ---------------------------------------------------------------- surface queries (item 188g)
+
+    /// cad.surface and the queries on it (surfq.vey): plain numbers in mm in and out, no CAD kernel needed.
+    export fn is_query(op: Text) -> Bool = op == "surface" || op == "nearest" || op == "in_shank" || op == "in_tool" || op == "holder_room";
+
+    fn sq_num(v: val.Value) -> Scalar = val.q_of(v).n;
+
+    fn sq_nums(v: val.Value) -> Array<Scalar> = [sq_num(x) for x in val.items_of(v)];
+
+    export fn query(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "surface" { made_surface(a) }
+        else { match mech.arg(a, "surface") {
+            val.Value.surface(s) => mech.gave(val.Value.seq(items: [val.number(val.scalar(x)) for x in asked(op, s, a)])),
+            _ => mech.fail("TYPE_MISMATCH", "std.cad." + op + ": 'surface' must be a surface from cad.surface(...)"),
+        } };
+
+    fn made_surface(a: Map<Text, val.Value>) -> mech.Out {
+        const pts = [sq_nums(p) for p in val.items_of(mech.arg(a, "points"))];
+        const tris = [[sq_nums(c) for c in val.items_of(t)] for t in val.items_of(mech.arg(a, "triangles"))];
+        return mech.gave(val.Value.surface(s: surfq.surface(pts, tris, sq_num(mech.arg(a, "cell")))));
+    }
+
+    fn asked(op: Text, s: surfq.Surface, a: Map<Text, val.Value>) -> Array<Scalar> =
+        if op == "nearest" { surfq.nearest(s, sq_nums(mech.arg(a, "at")), sq_num(mech.arg(a, "reach"))) }
+        else if op == "in_shank" { surfq.shank(s, sq_nums(mech.arg(a, "at")), sq_nums(mech.arg(a, "axis")), sq_num(mech.arg(a, "radius")), sq_num(mech.arg(a, "length"))) }
+        else if op == "in_tool" { surfq.tool(s, sq_nums(mech.arg(a, "tip")), sq_nums(mech.arg(a, "axis")), sq_num(mech.arg(a, "radius")), sq_num(mech.arg(a, "reach"))) }
+        else { surfq.holder(s, sq_nums(mech.arg(a, "tip")), sq_nums(mech.arg(a, "axis")), sq_num(mech.arg(a, "radius")), sq_num(mech.arg(a, "reach"))) };
 
     // ---------------------------------------------------------------- dispatch
 

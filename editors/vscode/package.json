@@ -131,6 +131,18 @@
         "title": "Veyra: Run Tests in Current File"
       },
       {
+        "command": "veyra.editModel",
+        "title": "Veyra: Edit Model in 3D (drag its dimensions)"
+      },
+      {
+        "command": "veyra.sketch",
+        "title": "Veyra: Sketch Outline (draw the cad.outline at the cursor)"
+      },
+      {
+        "command": "veyra.pullSolidWorks",
+        "title": "Veyra: Pull Dimensions from SolidWorks (the values changed there, into this file)"
+      },
+      {
         "command": "veyra.showImpact",
         "title": "Veyra: Impact of Constant at Cursor"
       },
@@ -174,6 +186,32 @@
           }
         ]
       }
-    ]
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "veyra.editModel",
+          "when": "resourceLangId == veyra",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "veyra.editModel",
+          "when": "resourceLangId == veyra",
+          "group": "navigation"
+        },
+        {
+          "command": "veyra.sketch",
+          "when": "resourceLangId == veyra",
+          "group": "navigation"
+        },
+        {
+          "command": "veyra.pullSolidWorks",
+          "when": "resourceLangId == veyra",
+          "group": "navigation"
+        }
+      ]
+    }
   }
 }

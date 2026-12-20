@@ -1,0 +1,7 @@
+// the fix: the angle goes out as it is; the interface takes an Angle, in whatever unit it is written
+module bug {
+    const x = 0.5;
+    const y = 0.2;
+    export const servo: Angle = atan(y / x);
+    export const ok = abs(servo - 21.80141 deg) < 0.001 deg;
+}

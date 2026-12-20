@@ -22,6 +22,8 @@ module veyra {
     import self.schematic as sch;
     import self.kicad as kc;
     import self.fmt as fmt;
+    import self.pull as pull;
+    import self.sworks as sworks;
     import self.codes as codes;
     import self.json as json;
     import self.catalog as catalog;
@@ -372,6 +374,8 @@ module veyra {
         else if len(args) >= 4 && args[0] == "--check-json" { checked_json(args[1], args[2], args[3], Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
         else if len(args) >= 4 && args[0] == "--prepare" { prepared(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--fmt" { formatted(args[1], args[2], args[3]) }
+        else if len(args) >= 4 && args[0] == "--pull-dims" { pull_dims(args[1], args[2], args[3]) }
+        else if len(args) >= 3 && args[0] == "--pull" { pulled_cmd(args[1], args[2], worker_arg(args, "--runtime"), worker_arg(args, "--work")) }
         else if len(args) >= 3 && args[0] == "--package" { package_command(args[1], args[2], any([a == "--pack" for a in args]),
                                                                             Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
         else if len(args) >= 5 && args[0] == "--docs" { documented(args[1], args[2], args[3], args[4], [args[k + 1] for k in 5..len(args) - 1 if args[k] == "--generated"], worker_arg(args, "--name")) }
@@ -555,6 +559,60 @@ module veyra {
     fn units_listed(files: Array<Text>, code: Int) -> Int {
         for f in files { io.print("@@unit " + f); }
         return code;
+    }
+
+    /// veyra --pull DOC SOURCE --runtime R --work W: dimensions changed in SolidWorks (DOC's global variables)
+    /// written back into SOURCE ("-": the document's "Veyra source" property), as cli.pull_into does it.
+    fn pulled_cmd(doc: Text, given: Text, runtime: Text, work: Text) -> Int {
+        const got = sworks.read(doc, runtime, work);
+        const src = if given != "-" { given } else { got.source };
+        const read: Option<Text> = if got.problem != "" || src == "" { some("") } else { match io.read_text(src) { ok(t) => some(t), err(_) => none } };
+        const unreadable = match read { some(_) => false, none => true };
+        const raw = match read { some(t) => t, none => "" };
+        const crlf = match find(raw, "\r\n") { some(_) => true, none => false };
+        const text = lexer.universal_newlines(raw);
+        const dims = pull.dimensions(text);
+        const names = [pull.lower_ascii(d.name) for d in dims];
+        const matched = any([any([n == pull_name(e) || n + "_" == pull_name(e) for n in names]) for e in got.equations]);
+        const r = pull.pulled(text, dims, got.equations, got.length_unit);
+        const written = if got.problem != "" || src == "" || unreadable || !matched || len(r.changed) == 0 { true }
+            else { match io.write_text(src, if crlf { join(split(r.text, "\n"), "\r\n") } else { r.text }) { ok(_) => true, err(_) => false } };
+        return if got.problem != "" { fail_with("error: SolidWorks: " + got.problem) }
+            else if src == "" { fail_with("error: " + doc + " has no \"Veyra source\" property: give the .vey file with --source") }
+            else if unreadable { fail_with("error: " + src + " cannot be read") }
+            else if !matched { fail_with("error: no global variable in " + doc + " matches a dimension of " + src + ": build it with --format solidworks first") }
+            else if !written { fail_with("error: " + src + " cannot be written") }
+            else { said_pull(doc, src, r) };
+    }
+
+    /// veyra --pull-dims SOURCE EQUATIONS LENGTH_UNIT (for the tests, which compare it with pull.py): the source's
+    /// dimensions as global variables ("@@dim EQUATION"), then what pulling the equations (one a line) makes of
+    /// it: "@@changed", "@@skipped" and the new source after "@@text".
+    fn pull_dims(source: Text, equations: Text, unit: Text) -> Int {
+        const text = lexer.universal_newlines(match io.read_text(source) { ok(t) => t, err(_) => "" });
+        const eqs = [x for x in split(lexer.universal_newlines(match io.read_text(equations) { ok(t) => t, err(_) => "" }), "\n") if x != ""];
+        const dims = pull.dimensions(text);
+        const r = pull.pulled(text, dims, eqs, match parse_int(unit) { some(u) => u, none => 0 });
+        for d in dims { io.print("@@dim " + pull.sw_equation(d)); }
+        for c in r.changed { io.print("@@changed " + c); }
+        for s in r.skipped { io.print("@@skipped " + s); }
+        io.print("@@text");
+        io.print(r.text);
+        return 0;
+    }
+
+    fn pull_name(e: Text) -> Text = pull.quoted_name(e);
+
+    fn fail_with(line: Text) -> Int {
+        io.print_error(line);
+        return 1;
+    }
+
+    fn said_pull(doc: Text, src: Text, r: pull.Pulled) -> Int {
+        io.print(if len(r.changed) > 0 { "pulled " + text(len(r.changed)) + " value(s) from " + doc + " into " + src } else { src + " already has the values in " + doc });
+        for c in r.changed { io.print("  " + c); }
+        for s in r.skipped { io.print("  not taken: " + s); }
+        return 0;
     }
 
     /// veyra --fmt SOURCE NAME OUT: the source in its canonical layout (fmt.vey) written to OUT; a source that does not

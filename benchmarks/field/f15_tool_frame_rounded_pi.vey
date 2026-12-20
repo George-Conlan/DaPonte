@@ -1,0 +1,10 @@
+// bug: the fixed transform from link_t to tool0 on an SIA10F was written -3.1416 rad where it is -pi, so the tool frame was slightly turned
+// source: https://github.com/ros-industrial/motoman/commit/9bf25eae1b495fd9ccacb904d93f82c959227582
+// expect: ANGLE_NEAR_PI
+// how: the rounded pi is reported (item 192c); the turn it leaves is 0.0004 deg, not the 3 deg the report gives
+module bug {
+    frame link_t;
+    frame tool0;
+    const tool = transform(from: link_t, to: tool0, rotation: rot_z(-3.1416 rad), translation: vector(0 m, 0 m, 0.36 m, frame: tool0));
+    export const ok = abs(tool.apply(vector(1 m, 0 m, 0 m, frame: link_t)).x + 1 m) < 0.00000001 m && abs(tool.apply(vector(1 m, 0 m, 0 m, frame: link_t)).y) < 0.00000001 m;
+}

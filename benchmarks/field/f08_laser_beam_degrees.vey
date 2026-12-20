@@ -1,0 +1,11 @@
+// bug: a laser scan's beam angle was built as angle_min - angle_increment * i * 180 / PI and passed to a rotation that takes degrees, so only half of it was converted (and the increment went the wrong way)
+// source: https://github.com/siemens/ros-sharp/pull/364
+// expect: ANGLE_CONVERTED_BY_HAND
+// how: the scan's angles carry their unit, so the hand factor 180 / pi has nothing to convert and is reported
+module bug {
+    const angle_min: Angle = -2.356194490192345 rad;   // -135 deg, from the LaserScan message
+    const increment: Angle = 0.004363323129985824 rad;  // 0.25 deg between beams
+    const i = 100;
+    export const beam: Angle = angle_min - increment * i * 180 / 3.141592653589793;
+    export const ok = abs(beam - (-110 deg)) < 0.001 deg;
+}

@@ -55,7 +55,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p ext/server
-          cp -r editors/vscode/package.json editors/vscode/extension.js editors/vscode/language-configuration.json \
+          cp -r editors/vscode/package.json editors/vscode/extension.js editors/vscode/editview.js editors/vscode/dragedit.js \
+                editors/vscode/dragpage.js editors/vscode/sketchview.js editors/vscode/sketchedit.js editors/vscode/sketchpage.js \
+                editors/vscode/language-configuration.json \
                 editors/vscode/README.md editors/vscode/icon.png editors/vscode/syntaxes editors/vscode/icons LICENSE ext/
           cp -r dist/veyra/. ext/server/
           (cd ext && npx --yes @vscode/vsce package --no-dependencies --target ${{ matrix.vscode }} --out ../dist/)

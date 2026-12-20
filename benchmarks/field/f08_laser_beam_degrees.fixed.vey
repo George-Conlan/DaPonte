@@ -1,0 +1,9 @@
+// the fix: the beam's angle is angle_min plus i increments; a rotation that takes degrees gets beam / 1 deg
+module bug {
+    const angle_min: Angle = -2.356194490192345 rad;
+    const increment: Angle = 0.004363323129985824 rad;
+    const i = 100;
+    export const beam: Angle = angle_min + increment * i;
+    export const euler_degrees = beam / 1 deg;
+    export const ok = abs(beam - (-110 deg)) < 0.001 deg;
+}

@@ -1,0 +1,9 @@
+// the fix: sample at the time into the trajectory, now - started
+module bug {
+    clock wall;
+    fn sample(at: Time) -> Angle = at * 0.2 [rad/s];
+    const started = timestamp(1700000000 s, clock: wall);
+    const now = timestamp(1700000002.5 s, clock: wall);
+    export const reset_to = sample(now - started);
+    export const ok = abs(reset_to - 0.5 rad) < 0.000001 rad;
+}

@@ -32,6 +32,14 @@ EXAMPLES: dict[str, tuple[str, str, str]] = {
         "a quantity needs a number in front of its unit",
         "const step = mm;",
         "const step = 1 mm;"),
+    "ANGLE_NEAR_PI": (
+        "write the angle exactly, in degrees",
+        "const joint_limit = 3.1416 rad;",
+        "const joint_limit = 180 deg;"),
+    "ANGLE_CONVERTED_BY_HAND": (
+        "drop the factor: an Angle already carries its unit",
+        "const x = 0.5;\nconst y = 0.2;\nconst heading: Angle = atan(y / x) * 180 / 3.141592653589793;",
+        "const x = 0.5;\nconst y = 0.2;\nconst heading: Angle = atan(y / x);"),
     "QUANTITY_EQUALITY_EXACT": (
         "compare within a bound: lengths worked out two ways differ in the last digit",
         "const sum = 100 mm + 200 mm;\nconst same = sum == 300 mm;",

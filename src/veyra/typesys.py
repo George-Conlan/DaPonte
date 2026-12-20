@@ -614,6 +614,17 @@ def kind_merge(a: QType, b: QType) -> tuple[str | None, str | None]:
     """Combine kinds for + and -. Returns (kind, error_message)."""
     if a.kind == b.kind:
         return a.kind, None
+    if a.kind in units.DIRECTIONS and b.kind in units.DIRECTIONS:
+        if units.DIRECTIONS[a.kind] == b.kind:
+            return None, (
+                f"cannot combine {a.with_tol(False)} and {b.with_tol(False)}: one is measured {a.kind}-positive and "
+                f"the other {b.kind}-positive, so the same motion has opposite signs (negate one: -x turns a "
+                f"{b.kind} value into {a.kind})"
+            )
+        return None, (
+            f"cannot combine {a.with_tol(False)} and {b.with_tol(False)}: they are measured along different "
+            f"directions ({a.kind} and {b.kind})"
+        )
     if a.kind and b.kind:
         return None, (
             f"cannot combine {a.with_tol(False)} and {b.with_tol(False)}: "

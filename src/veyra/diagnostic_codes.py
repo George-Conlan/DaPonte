@@ -10,6 +10,8 @@ CODES: dict[str, str] = {
     "SYNTAX_ERROR": "The text does not follow Veyra's grammar at this point.",
     "UNIT_UNKNOWN": "A number is followed by a word that is not a known unit.",
     "UNIT_WITHOUT_VALUE": "A unit symbol was used on its own; a quantity needs a number, e.g. `1 m`.",
+    "ANGLE_NEAR_PI": "Warning: an angle in radians is written as a rounded pi (3.1416, 1.5708, 6.28): close to a multiple of pi/2 but not equal to it.",
+    "ANGLE_CONVERTED_BY_HAND": "Warning: an Angle is multiplied by 180/pi or pi/180 written out; it already carries its unit, so the factor converts it twice.",
     "QUANTITY_EQUALITY_EXACT": "Warning: == or != compares two quantities with units exactly, though each is a rounded SI value; compare within a bound instead.",
     "UNIT_SHADOWS_NAME": "Warning: a number is followed by a symbol that is both a unit and a value name; it is read as the unit.",
     "NAME_UNDEFINED": "This name is not declared anywhere visible from here.",

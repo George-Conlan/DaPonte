@@ -67,6 +67,10 @@ function activate(context) {
     }),
     { dispose: () => { if (compilerWatcher) compilerWatcher.dispose(); clearTimeout(restartTimer); } }
   );
+  // the model beside its source, with a handle on each dimension (roadmap item 191a)
+  require("./editview").register(context, launcher, output);
+  // a 2D sketcher for the cad.outline(...) at the cursor (roadmap item 191b)
+  require("./sketchview").register(context);
   // Restricted Mode: highlighting and the file icon still work (they need no code); the server runs a program,
   // possibly from this folder's src/veyra, so it waits until the folder is trusted.
   if (vscode.workspace.isTrusted) begin();

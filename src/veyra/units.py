@@ -374,8 +374,16 @@ def describe_dim(d: Dim) -> str:
     return " ".join(parts)
 
 
+# Which way a single number is measured (item 192a): a height up-positive, a sink rate down-positive (NED). Each
+# direction's opposite; a value measured one way is the negative of the same value measured the other.
+DIRECTIONS = {"up": "down", "down": "up", "north": "south", "south": "north", "east": "west", "west": "east",
+              "forward": "backward", "backward": "forward", "left": "right", "right": "left"}
+
+
 def type_name_for(d: Dim, kind: str | None) -> str:
     """Name a quantity type if the prelude has one, else describe the dimension."""
+    if kind in DIRECTIONS:
+        return f"{type_name_for(d, None)}<{kind}>"
     for name, (qd, qk) in QUANTITY_TYPES.items():
         if qd == d and qk == kind:
             return name

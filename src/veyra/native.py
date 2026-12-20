@@ -53,12 +53,34 @@ def _exe(folder: Path, name: str) -> Path:
 
 
 def key() -> str:
+    """The native compiler's build: its sources, the runtime, and the standard modules those sources import (the
+    rest of the standard library is read when a program is evaluated, so editing it does not rebuild the compiler)."""
     h = hashlib.sha256()
-    for folder in (SOURCES, RUNTIME, STDLIB):
+    for folder in (SOURCES, RUNTIME):
         for f in sorted(folder.glob("*.*")):
             if f.suffix in (".vey", ".hpp", ".h"):
                 h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    for f in compiled_std():
+        h.update(b"std/" + f.name.encode() + b"\0" + f.read_bytes() + b"\0")
     return h.hexdigest()[:16]
+
+
+def compiled_std() -> list[Path]:
+    """The standard-library files built into the compiler: those its sources import, and theirs."""
+    import re
+
+    pattern = re.compile(r"^\s*import\s+std\.([A-Za-z0-9_.]+)", re.M)
+    seen: dict[Path, None] = {}
+    todo = [f for f in sorted(SOURCES.glob("*.vey"))]
+    while todo:
+        f = todo.pop(0)
+        for name in pattern.findall(f.read_text(encoding="utf-8")):
+            base = STDLIB.joinpath(*name.split("."))
+            for g in (base.with_suffix(".vey"), base / "mod.vey"):
+                if g.is_file() and g not in seen:
+                    seen[g] = None
+                    todo.append(g)
+    return sorted(seen)
 
 
 def home() -> Path:

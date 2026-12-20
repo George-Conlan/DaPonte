@@ -1,0 +1,13 @@
+// the fix: pass the converted orientation
+module bug {
+    frame enu;
+    frame ned;
+    frame base_link;
+    frame aircraft;
+    fn set_attitude_target(q: Transform<aircraft, ned>) -> Bool = true;
+    const orientation = transform(from: base_link, to: enu, rotation: rot_z(30 deg), translation: vector(0 m, 0 m, 0 m, frame: enu));
+    const aircraft_to_base = transform(from: aircraft, to: base_link, rotation: rot_x(180 deg), translation: vector(0 m, 0 m, 0 m, frame: base_link));
+    const enu_to_ned = transform(from: enu, to: ned, rotation: rot_x(180 deg).then(rot_z(90 deg)), translation: vector(0 m, 0 m, 0 m, frame: ned));
+    const converted = aircraft_to_base.then(orientation).then(enu_to_ned);
+    export const ok = set_attitude_target(converted);
+}

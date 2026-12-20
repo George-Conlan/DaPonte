@@ -29,6 +29,20 @@ def check_kind(ck, ref, pname: str, kind: str, arg, at) -> bool:
             ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' needs exactly 3 lengths (x, y, z), "
                              f"found {len(arg.value.items)}", arg.span)
             return False
+    if kind in ("number", "numbers", "numbers2", "numbers3"):
+        want, depth = at, {"number": 0, "numbers": 1, "numbers2": 2, "numbers3": 3}[kind]
+        for _ in range(depth):
+            want = want.elem if isinstance(want, T.ArrayType) else None
+        if not (isinstance(want, T.QType) and want.dim == units.dim()):
+            what = {"number": "a plain number", "numbers": "a list of plain numbers",
+                    "numbers2": "a list of lists of plain numbers", "numbers3": "a list of triangles, each three "
+                    "[x, y, z] lists of plain numbers"}[kind]
+            ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' must be {what} (sizes in mm), found {at}", arg.span)
+            return False
+    if kind == "surface" and not (isinstance(at, T.OpaqueType) and at.kind == "Surface"):
+        ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' must be a surface from cad.surface(...), found {at}",
+                         arg.span)
+        return False
     if kind == "sketch" and not (isinstance(at, T.OpaqueType) and at.kind == "Sketch"):
         ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' must be a sketch, e.g. cad.rect(40 mm, 20 mm) or "
                          f"cad.circle(5 mm), found {at}", arg.span)

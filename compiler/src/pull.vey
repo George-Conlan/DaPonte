@@ -1,0 +1,174 @@
+/// SolidWorks in the editing loop (roadmap 191c), as pull.py does it: a file's dimensions out to SolidWorks as
+/// global variables, and back into the source after they are changed there.
+///
+/// A dimension is a constant written as a plain number with a unit of length or angle (`const width = 30 mm;`, or
+/// the nominal of a toleranced one), in any module of the file. Its global variable is named as the constant, or
+/// `module.name` where two modules of the file use the same name. Lengths go to SolidWorks in millimetres and angles
+/// in degrees; a value read back is written in the constant's own unit, rounded to a millionth of it, and only the
+/// number changes.
+module pull {
+    import self.syntax as ast;
+    import self.lexer as lexer;
+    import self.parser as parser;
+    import self.units as units;
+
+    const pi = 3.141592653589793;
+
+    /// A dimension: its name in SolidWorks, the number as written, what that number is multiplied by to give
+    /// millimetres or degrees, whether it is an angle, and where the number is written in the source.
+    export record Dim { name: Text; value: Scalar; to_sw: Scalar; angle: Bool; start: Int; end: Int; }
+
+    record Found { path: Text; name: Text; value: Scalar; to_sw: Scalar; angle: Bool; start: Int; end: Int; }
+
+    /// Text with A to Z in lower case (SolidWorks matches global names ignoring case).
+    export fn lower_ascii(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    /// The end of the number written at `i` (digits, _, a point, an exponent).
+    fn number_end(t: Text, i: Int) -> Int {
+        const last = min(len(t), i + 80);
+        var k = i;
+        var going = true;
+        for j in i..last {
+            if going && (digit(t[j]) || t[j] == "_" || t[j] == ".") { k = j + 1; } else { going = false; }
+        }
+        const e = k < len(t) && (t[k] == "e" || t[k] == "E");
+        const signed = e && k + 1 < len(t) && (t[k + 1] == "+" || t[k + 1] == "-");
+        const first = if signed { k + 2 } else { k + 1 };
+        var out = k;
+        if e && first < len(t) && digit(t[first]) {
+            var more = true;
+            for j in first..min(len(t), first + 20) {
+                if more && (digit(t[j]) || t[j] == "_") { out = j + 1; } else { more = false; }
+            }
+        }
+        return out;
+    }
+
+    fn length_dim(u: units.Unit) -> Bool =
+        u.dim.m == 1 && u.dim.kg == 0 && u.dim.s == 0 && u.dim.a == 0 && u.dim.k == 0 && u.dim.mol == 0 && u.dim.cd == 0 && u.kind == "";
+
+    fn found_quantity(path: Text, name: Text, q: ast.Expr, text: Text) -> Array<Found> = match q {
+        ast.Expr.quantity(span: s, value: x, unit: u) =>
+            if u.offset != 0.0 { [] }
+            else if u.kind == "angle" { [Found(path: path, name: name, value: x, to_sw: u.scale * 180.0 / pi, angle: true, start: s.start, end: number_end(text, s.start))] }
+            else if length_dim(u) { [Found(path: path, name: name, value: x, to_sw: u.scale * 1000.0, angle: false, start: s.start, end: number_end(text, s.start))] }
+            else { [] },
+        _ => [],
+    };
+
+    fn found_in(decls: Array<ast.Decl>, path: Text, text: Text) -> Array<Found> {
+        var out: Array<Found> = [];
+        for d in decls {
+            out = out + match d {
+                ast.Decl.module_decl(name: n, decls: ds) => found_in(ds, path + "." + n, text),
+                ast.Decl.constant(name: n, value: v) => match v {
+                    ast.Expr.toleranced(nominal: q) => found_quantity(path, n, q, text),
+                    _ => found_quantity(path, n, v, text),
+                },
+                _ => [],
+            };
+        }
+        return out;
+    }
+
+    /// The file's dimensions, in the order they are written ([] when it does not parse).
+    export fn dimensions(text: Text) -> Array<Dim> {
+        const found = match lexer.tokenize(text) {
+            ok(ts) => match parser.parse_file(ts).root {
+                ast.Decl.module_decl(name: n, decls: ds) => found_in(ds, n, text),
+                _ => [],
+            },
+            err(_) => [],
+        };
+        return [Dim(name: if len([g for g in found if g.name == f.name]) > 1 { f.path + "." + f.name } else { f.name },
+                    value: f.value, to_sw: f.to_sw, angle: f.angle, start: f.start, end: f.end) for f in found];
+    }
+
+    /// x rounded to a millionth (half away from zero), written with no trailing zeros: 30, 12.5, -0.000001.
+    export fn number_text(x: Scalar) -> Text {
+        const k = floor(abs(x) * 1000000.0 + 0.5);
+        const whole = floor(k / 1000000);
+        const frac = k - whole * 1000000;
+        const padded = slice("000000", 0, 6 - len(text(frac))) + text(frac);
+        var keep = 6;
+        for j in 0..6 {
+            if padded[5 - j] == "0" && keep == 6 - j { keep = 5 - j; }
+        }
+        const f = slice(padded, 0, keep);
+        return (if x < 0.0 && k > 0 { "-" } else { "" }) + text(whole) + (if f != "" { "." + f } else { "" });
+    }
+
+    /// The global variable as SolidWorks takes it: "width" = 30mm.
+    export fn sw_equation(d: Dim) -> Text =
+        "\"" + d.name + "\" = " + number_text(d.value * d.to_sw) + (if d.angle { "deg" } else { "mm" });
+
+    /// SolidWorks' length units (swLengthUnit_e) in millimetres, for a number written there without one.
+    fn length_unit_mm(u: Int) -> Scalar =
+        if u == 1 { 10.0 } else if u == 2 { 1000.0 } else if u == 3 { 25.4 } else if u == 4 || u == 5 { 304.8 }
+        else if u == 6 { 0.000001 } else if u == 7 { 0.0254 } else if u == 8 { 0.0000254 } else { 1.0 };
+
+    record Suffix { s: Text; k: Scalar; angle: Bool; }
+
+    const suffixes = [Suffix(s: "mm", k: 1.0, angle: false), Suffix(s: "cm", k: 10.0, angle: false), Suffix(s: "in", k: 25.4, angle: false),
+                      Suffix(s: "ft", k: 304.8, angle: false), Suffix(s: "\"", k: 25.4, angle: false), Suffix(s: "'", k: 304.8, angle: false),
+                      Suffix(s: "m", k: 1000.0, angle: false), Suffix(s: "deg", k: 1.0, angle: true), Suffix(s: "°", k: 1.0, angle: true),
+                      Suffix(s: "rad", k: 180.0 / pi, angle: true)];
+
+    /// The value of a global variable's equation ("width" = 42.5mm) in millimetres or degrees; none when it is not
+    /// a plain number with a unit (an expression, or a unit of the other kind).
+    export fn sw_value(equation: Text, angle: Bool, length_unit: Int) -> Option<Scalar> {
+        const eq = match find(equation, "=") { some(i) => i, none => -1 };
+        const t = join(split(trim(slice(equation, eq + 1, len(equation))), " "), "");
+        const hit = first([x for x in suffixes if ends_with(t, x.s) && len(t) > len(x.s)]);
+        const wrong = match hit { some(x) => x.angle != angle, none => false };
+        const number = match hit { some(x) => slice(t, 0, len(t) - len(x.s)), none => t };
+        const k = match hit { some(x) => x.k, none => if angle { 1.0 } else { length_unit_mm(length_unit) } };
+        const plain = if starts_with(number, "+") { slice(number, 1, len(number)) } else { number };
+        const read = if eq < 0 || wrong || match find(plain, "_") { some(_) => true, none => false } { none } else { parse_number(plain) };
+        return match read { some(v) => some(v * k), none => none };
+    }
+
+    /// The source with each dimension set to its global variable's value in SolidWorks: the new text, "width: 30 ->
+    /// 42" for each number rewritten, and the global variables that were not taken, and why.
+    export record Pulled { text: Text; changed: Array<Text>; skipped: Array<Text>; }
+
+    /// The global variable an equation sets, in lower case ("" for none).
+    export fn quoted_name(e: Text) -> Text {
+        const q = match find(e, "\"") { some(i) => i, none => -1 };
+        const rest = if q >= 0 { slice(e, q + 1, len(e)) } else { "" };
+        const r = match find(rest, "\"") { some(i) => i, none => -1 };
+        return if q >= 0 && r >= 0 { lower_ascii(slice(rest, 0, r)) } else { "" };
+    }
+
+    export fn pulled(text: Text, dims: Array<Dim>, equations: Array<Text>, length_unit: Int) -> Pulled {
+        var out = text;
+        var changed: Array<Text> = [];
+        var skipped: Array<Text> = [];
+        var edits: Array<Dim> = [];
+        var news: Array<Text> = [];
+        for d in dims {
+            const exact = [e for e in equations if quoted_name(e) != "" && quoted_name(e) == lower_ascii(d.name)];
+            const matching = if len(exact) > 0 { exact } else { [e for e in equations if quoted_name(e) == lower_ascii(d.name) + "_"] };
+            if len(matching) > 0 {
+                const e = matching[len(matching) - 1];
+                const read = sw_value(e, d.angle, length_unit);
+                const taken = match read { some(_) => true, none => false };
+                const fresh = match read { some(v) => number_text(v / d.to_sw), none => "" };
+                if !taken {
+                    skipped = skipped + [d.name + ": " + trim(e) + " is not a number with a unit of " + (if d.angle { "angle" } else { "length" }) + ", so it was left as it is"];
+                } else if fresh != number_text(d.value) {
+                    edits = edits + [d];
+                    news = news + [fresh];
+                    changed = changed + [d.name + ": " + number_text(d.value) + " -> " + fresh];
+                }
+            }
+        }
+        for j in 0..len(edits) {
+            const k = len(edits) - 1 - j;
+            out = slice(out, 0, edits[k].start) + news[k] + slice(out, edits[k].end, len(out));
+        }
+        return Pulled(text: out, changed: changed, skipped: skipped);
+    }
+}

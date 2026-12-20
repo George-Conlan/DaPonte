@@ -106,8 +106,22 @@ module kinds {
             else { rules_0(ref, pname, kind, v, s, r, n, at) };
     }
 
+    /// A plain number (no unit), or lists of them `depth` deep: the surface queries' sizes in mm (item 188g).
+    fn plain_deep(t: types.Type, depth: Int) -> Bool =
+        if depth == 0 { is_q(t) && types.same_dim(dim_of(t), units.dimless) }
+        else { match t { types.Type.array(elem) => plain_deep(elem, depth - 1), _ => false } };
+
+    fn plain_depth(kind: Text) -> Int = if kind == "number" { 0 } else if kind == "numbers" { 1 } else if kind == "numbers2" { 2 } else { 3 };
+
+    fn plain_what(depth: Int) -> Text =
+        if depth == 0 { "a plain number" } else if depth == 1 { "a list of plain numbers" }
+        else if depth == 2 { "a list of lists of plain numbers" } else { "a list of triangles, each three [x, y, z] lists of plain numbers" };
+
     fn rules_0(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
-        if kind == "length3" || kind == "length2" { lengths(r, s, v, at, if kind == "length3" { 3 } else { 2 }) }
+        if kind == "number" || kind == "numbers" || kind == "numbers2" || kind == "numbers3" {
+                if plain_deep(at, plain_depth(kind)) { fine } else { bad(s, r + "must be " + plain_what(plain_depth(kind)) + " (sizes in mm), found " + n) } }
+        else if kind == "surface" { if opaque_is(at, "Surface") { fine } else { bad(s, r + "must be a surface from cad.surface(...), found " + n) } }
+        else if kind == "length3" || kind == "length2" { lengths(r, s, v, at, if kind == "length3" { 3 } else { 2 }) }
         else if kind == "sketch" { if opaque_is(at, "Sketch") { fine } else { bad(s, r + "must be a sketch, e.g. cad.rect(40 mm, 20 mm) or cad.circle(5 mm), found " + n) } }
         else if kind == "points2" || kind == "points3" { points(ref, r, s, v, at, if kind == "points2" { 2 } else { 3 }) }
         else if kind == "edges" {

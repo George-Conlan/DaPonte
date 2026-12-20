@@ -28,23 +28,30 @@ most people write it and with Python at its best (the pint units library)?
 
 - Written fixtures: Veyra 18/18 before running, no false alarms on 14 corrected twins; Python with pint 11/18 (6
   only when the faulty line ran); plain Python 2/18.
-- Real projects: Veyra 5/7, pint 5/7, plain Python 0/7. Veyra missed an up-positive height mixed with a
-  down-positive velocity, and a unit misread from a datasheet: a units checker cannot know either.
+- Real projects: Veyra 14/15, pint 5/15, plain Python 0/15. Six of these are every bug in the published ROBUST
+  dataset of ROS bugs that a checker could catch from the program alone ([`benchmarks/ROBUST.md`](../benchmarks/ROBUST.md)
+  lists all 35 of its physics and geometry bugs); two of the six, a rounded pi, were caught only after the
+  ANGLE_NEAR_PI warning was added for them (item 192c). The up-positive height mixed with a down-positive
+  velocity is caught once each value is declared the way its source measures it (`Length<up>`,
+  `LinearSpeed<down>`, item 192a); its corrected version passes. Two ROS bugs that converted an angle by hand
+  (`* 180 / pi` on a value already in radians) are caught by a warning (item 192b), and their corrected versions
+  pass. Veyra still misses a unit misread from a datasheet: no checker can know it.
 - Mutation: 1016 of 1016 caught by the checker. The first run caught 96.9% and found a real hole (a bare number
   in a list of angles read as radians), now fixed in both checkers.
 
 **Threats to validity**, to repeat wherever the result is quoted:
 
 - The written fixtures were written by the people who built Veyra. The real-project bugs and the mutations answer
-  this in part, but the real-project set is small (7) and drawn from flight-control code.
-- On real bugs Veyra and pint tie: once units are written down, either catches unit mistakes. Veyra's lead is in
+  this in part, but the real-project set is small (9) and drawn from flight-control and ROS code.
+- On real unit bugs Veyra and pint tie: once units are written down, either catches unit mistakes. Veyra's one
+  extra real bug needs the directions written down too, as units are; code that leaves them off gets no help with
+  signs. Veyra's lead is in
   checking before anything runs, kinds that share units (torque and energy, rev/s and rad/s), frames, tolerances
   and domain rules (wiring), not in units alone.
 - Mutation shows the checker refuses broken units in working code; it cannot show a mistake of the right
   dimension at the wrong scale (`120 mm` for `120 m`), which no units system catches.
 
-**Next:** sign conventions on single numbers (the f04 miss: an `up`/`down` axis a length or speed is measured
-along), more real-project bugs from robot-arm and ROS code, and fixtures written by people who have not seen
+**Next:** more real-project bugs from robot-arm and ROS code, and fixtures written by people who have not seen
 Veyra's checker.
 
 ## Experiment B: the forearm revision (needs M2–M3 and the real arm)

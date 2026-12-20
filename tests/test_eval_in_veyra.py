@@ -96,6 +96,17 @@ def assembly_tree(path) -> list:
 
 STD_SOURCES = ROOT / "tests" / "fixtures" / "eval_std"  # one source per standard module the evaluator in Veyra works out
 SEP = "\n␞␞␞ source ␞␞␞\n"
+# tests/run_all.py runs this class as several jobs at once: VEYRA_TEST_PART "k/n" is the k-th of n shares. The
+# examples and standard sources are dealt out among the shares; the other tests go one to a share in turn.
+PART = __import__("os").environ.get("VEYRA_TEST_PART", "1/1")
+K, N = (int(x) for x in PART.split("/"))
+DEALT = ("test_every_example", "test_the_standard_modules_written_out_in_veyra")
+
+
+def mine(i: int) -> bool:
+    return i % N == K - 1
+
+
 SAME_FLOOR = 1614  # sources the two work out alike; raise it as the standard modules move to Veyra
 
 CORE = """module core {
@@ -244,6 +255,12 @@ class EvaluatorInVeyra(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def setUp(self):
+        if N > 1 and self._testMethodName not in DEALT:
+            whole = sorted(n for n in dir(type(self)) if n.startswith("test_") and n not in DEALT)
+            if not mine(whole.index(self._testMethodName) + len(DEALT)):
+                self.skipTest(f"share {PART} runs other tests")
+
     def test_the_core_language(self):
         f = self.dir / "core.vey"
         f.write_text(CORE, encoding="utf-8")
@@ -271,7 +288,9 @@ class EvaluatorInVeyra(unittest.TestCase):
         control, cad, material, assembly, electrical, spatial values, map, navigate, fleet, signal, vision and task
         (compiler/src/mechanics.vey ...): every operation each source uses, with tolerances carried through
         forward kinematics, the solvers' answers, seeded sampling, and their failures (errors/: the same error)."""
-        for f in sorted(STD_SOURCES.glob("*.vey")):
+        for i, f in enumerate(sorted(STD_SOURCES.glob("*.vey"))):
+            if not mine(i):
+                continue
             with self.subTest(source=f.name):
                 self.skip_lacking(f)
                 code, out, err = python_eval(f)
@@ -280,7 +299,9 @@ class EvaluatorInVeyra(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(got.code, 0, got.errors)
                 self.assertEqual(agree(got.out, out), out)
-        for f in sorted((STD_SOURCES / "errors").glob("*.vey")):
+        for i, f in enumerate(sorted((STD_SOURCES / "errors").glob("*.vey"))):
+            if not mine(i + 1):
+                continue
             with self.subTest(source="errors/" + f.name):
                 self.skip_lacking(f)
                 code, out, err = python_eval(f)
@@ -596,8 +617,8 @@ class EvaluatorInVeyra(unittest.TestCase):
 
     def test_every_example(self):
         """Each example file prints the same from both evaluators, or is refused by name."""
-        for f in sorted((ROOT / "examples").glob("*.vey")):
-            if f.name == "mistakes.vey" or not check_file(str(f)).ok:
+        for i, f in enumerate(sorted((ROOT / "examples").glob("*.vey"))):
+            if not mine(i) or f.name == "mistakes.vey" or not check_file(str(f)).ok:
                 continue
             with self.subTest(example=f.name):
                 if f.name in SHOP_CUT:  # its shop takes each evaluator hours: run_all and test_turbojet run it natively,

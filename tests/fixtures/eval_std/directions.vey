@@ -1,0 +1,18 @@
+// Quantities measured along a direction (item 192a): negation turns a value to the opposite way, a direction
+// survives * and / by undirected quantities, abs() gives a size with none, and a plain value joins either.
+module directions {
+    const height: Length<up> = 12 m;
+    const sink: LinearSpeed<down> = 2 [m/s];
+    const wind: LinearSpeed<north> = 3 [m/s];
+    const t = 4 s;
+    export const climb: LinearSpeed<up> = -sink;
+    export const after: Length<up> = height + climb * t;
+    export const fallen: Length<down> = sink * t;
+    export const rate: LinearSpeed<up> = after / t;
+    export const size = abs(fallen);
+    export const margin: Length<up> = after + 1 m;
+    export const drift: Length<north> = wind * t;
+    export const area = after * drift;
+    export const below = after < 0 m;
+    export const ratio = fallen / (sink * 1 s);
+}

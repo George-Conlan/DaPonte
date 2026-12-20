@@ -172,7 +172,7 @@ class HostGen:
                 return f"{enum}{{{idx}, nullptr}}"
             vals = [self.num(v) if ft.kind == "num" else self.e(v) for (_, ft), (_, v) in zip(fields, x.fields)]
             payload = f"{enum}_{x.variant}"
-            return f"{enum}{{{idx}, std::make_shared<const {payload}>({payload}{{" + ", ".join(vals) + "})}"
+            return f"{enum}{{{idx}, vy::make_rc<const {payload}>({payload}{{" + ", ".join(vals) + "})}"
         if isinstance(x, ir.MakeOption):
             if x.value is None:
                 return f"{self.ctype(x.type)}()"
@@ -422,7 +422,7 @@ class HostGen:
             out.append(f"inline vy::Text {cname('vn_', q)}({cname('ve_', q)} e) {{ switch (e) {{ {cases} }} "
                        "return U\"?\"; }")
         for q, variants in self.p.data_enums.items():
-            out.append(f"struct {cname('vd_', q)} {{ int tag; std::shared_ptr<const void> p; }};")
+            out.append(f"struct {cname('vd_', q)} {{ int tag; vy::rc<const void> p; }};")
             for v, fields in variants:
                 if fields:
                     out.append(f"struct {cname('vd_', q)}_{v};")

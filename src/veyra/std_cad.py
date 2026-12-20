@@ -101,6 +101,17 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
              ("spin", "angles", False), ("corner", "length", False)),
     # the part's surface as triangles, each three [x, y, z] corners anticlockwise seen from outside
     "triangles": (("part", "part", True), ("tolerance", "length", False)),
+    # surface queries for toolpath planning (surface_query.py), sizes as plain numbers in mm: an index of a surface
+    # (points sampled over it, its triangles), the nearest point of it to a point, and how far sampled points come
+    # into a cylinder, into a tool or near its holder
+    "surface": (("points", "numbers2", True), ("triangles", "numbers3", True), ("cell", "number", True)),
+    "nearest": (("surface", "surface", True), ("at", "numbers", True), ("reach", "number", True)),
+    "in_shank": (("surface", "surface", True), ("at", "numbers", True), ("axis", "numbers", True),
+                 ("radius", "number", True), ("length", "number", True)),
+    "in_tool": (("surface", "surface", True), ("tip", "numbers", True), ("axis", "numbers", True),
+                ("radius", "number", True), ("reach", "number", True)),
+    "holder_room": (("surface", "surface", True), ("tip", "numbers", True), ("axis", "numbers", True),
+                    ("radius", "number", True), ("reach", "number", True)),
     # geometry made elsewhere: a STEP file (a path next to the source, or under the package's asset roots), and a
     # named bore found in it by pointing near its axis
     "import_step": (("path", "text_literal", True),),
@@ -1180,6 +1191,8 @@ LENGTH = units.dim(L=1)
 # (registered in domains.py; the checker and evaluator dispatch here)
 
 from . import typesys as T
+
+T.NAMEABLE_OPAQUE.add("Surface")  # cad.surface(...): std.mill3d keeps one in a record (item 188g)
 from . import units as _units
 
 
@@ -1216,6 +1229,10 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         return T.ArrayType(T.ArrayType(T.QType(_units.dim(L=1))))
     if fn in ("section", "drop", "triangles"):
         return T.ArrayType(T.ArrayType(T.ArrayType(T.QType(_units.dim(L=1)))))
+    if fn == "surface":
+        return T.OpaqueType("Surface")
+    if fn in QUERIES:
+        return T.ArrayType(T.SCALAR)
     if fn == "mass":
         return T.QType(_units.dim(M=1))
     if fn in ("box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"):
@@ -1309,6 +1326,31 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
     return T.PartType(part_t.features | {hole_name}, part_t.kinds | {(hole_name, kind)})
 
 
+QUERIES = ("nearest", "in_shank", "in_tool", "holder_room")
+
+
+def _query(fn: str, a: dict, Q, units):
+    """The surface queries (surface_query.py): plain numbers in, plain numbers out, no CAD kernel needed."""
+    from . import surface_query as sq
+
+    def num(x) -> float:
+        return float(x.n) if isinstance(x, Q) else float(x)
+
+    if fn == "surface":
+        return sq.surface([[num(c) for c in p] for p in a["points"]],
+                          [[[num(c) for c in pt] for pt in tri] for tri in a["triangles"]], num(a["cell"]))
+    s = a["surface"]
+    if fn == "nearest":
+        out = sq.nearest(s, [num(c) for c in a["at"]], num(a["reach"]))
+    elif fn == "in_shank":
+        out = sq.shank(s, [num(c) for c in a["at"]], [num(c) for c in a["axis"]], num(a["radius"]), num(a["length"]))
+    elif fn == "in_tool":
+        out = sq.tool(s, [num(c) for c in a["tip"]], [num(c) for c in a["axis"]], num(a["radius"]), num(a["reach"]))
+    else:
+        out = sq.holder(s, [num(c) for c in a["tip"]], [num(c) for c in a["axis"]], num(a["radius"]), num(a["reach"]))
+    return [Q(x, units.dim()) for x in out]
+
+
 def call(ev, fn: str, e, env, owner):
     from .evaluator import (MECH_OPS, Q, Vec3, _fail, qadd, qmul)  # noqa: F401
     from dataclasses import replace  # noqa: F401
@@ -1322,6 +1364,8 @@ def call(ev, fn: str, e, env, owner):
         if a.name is None:
             pos += 1
         args[key] = ev.eval(a.value, env, owner)
+    if fn == "surface" or fn in QUERIES:  # plain numbers in mm, no CAD kernel: asked hundreds of thousands of times
+        return _query(fn, args, Q, units)
     from .evaluator import std_extremes
     std_extremes(args, e.span, cad=True)
     zero = Q(0.0, units.dim(L=1))

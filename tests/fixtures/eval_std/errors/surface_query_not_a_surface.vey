@@ -1,0 +1,7 @@
+// cad.nearest asks a surface made by cad.surface(...): a list of points is refused, by name.
+module surface_query_not_a_surface {
+    export @cad module parts {
+        import std.cad as cad;
+        export const wrong = cad.nearest([[0.0, 0.0, 0.0]], at: [1.0, 1.0, 1.0], reach: 2.0);
+    }
+}

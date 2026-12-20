@@ -1,0 +1,7 @@
+// the fix: the turn written exactly
+module bug {
+    frame link_t;
+    frame tool0;
+    const tool = transform(from: link_t, to: tool0, rotation: rot_z(-180 deg), translation: vector(0 m, 0 m, 0.36 m, frame: tool0));
+    export const ok = abs(tool.apply(vector(1 m, 0 m, 0 m, frame: link_t)).x + 1 m) < 0.00000001 m && abs(tool.apply(vector(1 m, 0 m, 0 m, frame: link_t)).y) < 0.00000001 m;
+}

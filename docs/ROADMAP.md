@@ -48,8 +48,19 @@ Python stage 0.
 - Bull-nose end mills (`mill3d.bull_mill`): roughing with a round-cornered tool, every path found for its true
   shape and checked against a brute-force search.
 - A benchmark that could prove Veyra wrong: every mistake also written in Python with the pint units library, a
-  corrected twin that must pass, three real accidents, seven real ArduPilot and PX4 unit bugs, and 1016 mistakes
-  planted at random ([results](../benchmarks/RESULTS.md)).
+  corrected twin that must pass, three real accidents, 15 real unit, sign, frame and timing bugs from ArduPilot, PX4
+  and ROS (six of them every bug in the published ROBUST dataset that a checker could catch), and 1016 mistakes
+  planted at random ([results](../benchmarks/RESULTS.md), [ROBUST](../benchmarks/ROBUST.md)).
+- Signs on single numbers: `Length<up>`, `LinearSpeed<down>` and the other axis directions cannot be mixed up.
+  Angles converted by hand (`* 180 / pi` on an angle) and angles written as a rounded pi (`3.1416 rad`) are
+  warnings.
+- Planning speed, first steps: std.mill3d's surface queries built in to both compilers (a small 5-axis job went
+  from 179 s to 15 s), single-threaded reference counts in the native code (about 11% faster), and test runs that
+  skip what has not changed.
+- Code and drawing together: **Veyra: Edit Model in 3D** (drag a dimension in the 3D view and the number changes
+  in the source), **Veyra: Sketch Outline** (a 2D sketcher for `cad.outline`), and SolidWorks in the loop
+  (`veyra build --format solidworks` writes the dimensions as global variables; change them in SolidWorks and
+  `veyra pull` brings them back into the source).
 - The whole turbojet in one file (`examples/turbojet.vey`): the combustor sized from the cycle and its liner
   printed in Inconel 718, the shaft turned from bar, the compressor wheel and turbine blisk roughed and finished
   on a 5-axis machine. A wheel whose blades repeat is planned in one sector and turned round for the rest
@@ -57,13 +68,10 @@ Python stage 0.
 
 ## Next
 
-- Planning speed: building the whole turbojet takes the native compiler about 3 hours, most of it std.mill3d's
-  surface queries interpreted; next, those queries as built-ins.
-- Signs on single numbers (an up or down axis a height or speed is measured along), for the unit bugs the
-  benchmark still misses.
-- Code and drawing in one file: drag a dimension in the 3D view, or change it in SolidWorks or Onshape, and the
-  Veyra source updates.
-- Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing
+- Planning speed: building the whole turbojet still takes hours, most of it the turbine blisk's 5-axis finish;
+  the target is minutes.
+- Onshape in the loop, as SolidWorks is (it needs an account's API keys).
+- Hardware qualification on real robots: joint direction, units, input-age policy, fault behaviour and timing,
   measured on the chip, with predicted versus measured results recorded in `docs/EVALUATION.md`.
 
 ## Parked

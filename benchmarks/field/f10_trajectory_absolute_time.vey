@@ -1,0 +1,12 @@
+// bug: a new trajectory goal sampled the old trajectory at the wall-clock time (time.time()) instead of the time into it, so the arm jumped
+// source: https://github.com/ros-industrial/universal_robot/commit/b3c2c215b4fc46bb66ca61e6e693920540d0daef
+// expect: TYPE_MISMATCH
+// how: a reading of a clock is a Timestamp, not a Time; sample() takes the time into the trajectory, so the clock reading is refused
+module bug {
+    clock wall;
+    fn sample(at: Time) -> Angle = at * 0.2 [rad/s];    // the joint angle at a time into the trajectory
+    const started = timestamp(1700000000 s, clock: wall);
+    const now = timestamp(1700000002.5 s, clock: wall);
+    export const reset_to = sample(now);
+    export const ok = abs(reset_to - 0.5 rad) < 0.000001 rad;
+}

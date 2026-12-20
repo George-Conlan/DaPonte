@@ -1,0 +1,11 @@
+// bug: do_transform_vector3 applied the transform's translation to a Vector3, which is a direction from the origin and only rotates
+// source: https://github.com/ros/geometry2/pull/128
+// expect: correct
+// how: points and vectors are different types; applying a transform to a vector rotates it and never translates it
+module bug {
+    frame odom;
+    frame base;
+    const T = transform(from: base, to: odom, rotation: rot_z(90 deg), translation: vector(1 m, 2 m, 0 m, frame: odom));
+    export const v = T.apply(vector(1 m, 0 m, 0 m, frame: base));
+    export const ok = abs(v.x) < 0.000001 m && abs(v.y - 1 m) < 0.000001 m && abs(v.z) < 0.000001 m;
+}

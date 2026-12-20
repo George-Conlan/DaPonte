@@ -69,6 +69,21 @@ Every picture comes from the Veyra source beside it.
 - **Language server:** hover (with units and tolerances), go to definition, completion and find references.
 - **Syntax highlighting** for keywords, `@annotations`, units after numbers (`180 mm`, `9.81 [m/s^2]`), `±` and types.
 - **Commands:** **Veyra: Evaluate Current File** and **Veyra: Check Current File** print results in the Veyra output panel.
+- **Edit the model in 3D:** **Veyra: Edit Model in 3D** (the button at the top right of a `.vey` file) shows the
+  part or assembly beside its source, with an orange handle on each dimension written in the file (`width = 30 mm`,
+  `radius: 14.9 mm`). Drag a handle, or type a value in the list, and that number is rewritten in the source; the
+  rest of the file stays as you wrote it. Edit the source and save, and the view follows. A value worked out from
+  others has no handle of its own: drag the numbers it comes from.
+- **Sketch an outline:** put the cursor in a `cad.outline(...)` and run **Veyra: Sketch Outline** (also on the
+  right-click menu). The outline is drawn beside the source: drag a blue point and its numbers are rewritten. A point
+  written with a constant's name (`[w, h]`) moves every point that uses the name, and that is how points stay
+  level or equal. A point worked out from others (`[w / 2, h + 10 mm]`) is grey and stays put. Shift-click points,
+  type a name and press **Name x** or **Name y** to make their coordinates one constant. **New outline** draws one
+  corner by corner and writes it at the cursor. Edit the source and the sketch follows.
+- **Changes made in SolidWorks:** build with `veyra build FILE --format solidworks` and the part's dimensions go to
+  SolidWorks as global variables (Tools > Equations). Change them there, save, and run **Veyra: Pull Dimensions
+  from SolidWorks** (right-click menu) in the `.vey` file: the new values are written into the file, each in its
+  own unit, and the rest stays as you wrote it. Build again for the new shape.
 - **Debugging:** press F5 on a `.vey` file to step through its evaluation, with breakpoints, the call stack and variables.
 
 ## Getting started

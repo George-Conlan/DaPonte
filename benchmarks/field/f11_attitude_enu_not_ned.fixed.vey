@@ -1,0 +1,12 @@
+// the fix: convert both ends, aircraft->base_link and enu->ned, before sending
+module bug {
+    frame enu;
+    frame ned;
+    frame base_link;
+    frame aircraft;
+    fn send_attitude_target(q: Transform<aircraft, ned>) -> Bool = true;
+    const target = transform(from: base_link, to: enu, rotation: rot_z(30 deg), translation: vector(0 m, 0 m, 0 m, frame: enu));
+    const aircraft_to_base = transform(from: aircraft, to: base_link, rotation: rot_x(180 deg), translation: vector(0 m, 0 m, 0 m, frame: base_link));
+    const enu_to_ned = transform(from: enu, to: ned, rotation: rot_x(180 deg).then(rot_z(90 deg)), translation: vector(0 m, 0 m, 0 m, frame: ned));
+    export const ok = send_attitude_target(aircraft_to_base.then(target).then(enu_to_ned));
+}

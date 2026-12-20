@@ -314,7 +314,7 @@ module emit {
         const d = cname("vd_", q);
         const payload = d + "_" + v;
         return if len(fields) == 0 { d + "{" + text(variant_index(ck, q, v)) + ", nullptr}" }
-            else { d + "{" + text(variant_index(ck, q, v)) + ", std::make_shared<const " + payload + ">(" + payload + "{"
+            else { d + "{" + text(variant_index(ck, q, v)) + ", vy::make_rc<const " + payload + ">(" + payload + "{"
                    + join([match get(given, f.name) { some(x) => as_type(ck, x, f.t), none => "{}" } for f in fields], ", ") + "})}" };
     }
 
@@ -661,7 +661,7 @@ module emit {
         for q in enums {
             const vs = variants_of(ck, q);
             if has_data(ck, q) {
-                out = out + ["struct " + cname("vd_", q) + " { int tag; std::shared_ptr<const void> p; };"]
+                out = out + ["struct " + cname("vd_", q) + " { int tag; vy::rc<const void> p; };"]
                     + ["struct " + cname("vd_", q) + "_" + v.name + ";" for v in vs if len(v.fields) > 0]
                     + ["inline vy::Text " + cname("vn_", q) + "(int tag) { switch (tag) { " + join(["case " + text(i) + ": return U\"" + vs[i].name + "\";" for i in 0..len(vs)], " ") + " } return U\"?\"; }"];
             } else {

@@ -1,0 +1,46 @@
+// std.cad's surface queries (item 188g), as std.mill3d asks them: a closed octahedron 10 mm from its middle to
+// each corner, plus a triangle with no area; points near a face, an edge two faces share, a corner, inside, out
+// of reach, and a shank, a tool and a holder leaning across it.
+module surface_query {
+    export @cad module parts {
+        import std.cad as cad;
+
+        fn corner(i: Int) -> Array<Scalar> =
+            if i == 0 { [10.0, 0.0, 0.0] } else if i == 1 { [-10.0, 0.0, 0.0] } else if i == 2 { [0.0, 10.0, 0.0] }
+            else if i == 3 { [0.0, -10.0, 0.0] } else if i == 4 { [0.0, 0.0, 10.0] } else { [0.0, 0.0, -10.0] };
+
+        // each face turned so its normal points out: x then y then z
+        const faces = [[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
+        const solid = [[corner(f[0]), corner(f[1]), corner(f[2])] for f in faces];
+        const flat = [[[30.0, 0.0, 0.0], [31.0, 0.0, 0.0], [32.0, 0.0, 0.0]]];
+        const tris = solid + flat;
+
+        fn middle(t: Array<Array<Scalar>>) -> Array<Scalar> = [(t[0][q] + t[1][q] + t[2][q]) / 3.0 for q in 0..3];
+        fn normal(t: Array<Array<Scalar>>) -> Array<Scalar> {
+            const u = [t[1][q] - t[0][q] for q in 0..3];
+            const v = [t[2][q] - t[0][q] for q in 0..3];
+            const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            const k = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            return [n[0] / k, n[1] / k, n[2] / k];
+        }
+        // a point at each face's middle and at every corner of each face (the planner samples the whole surface:
+        // the index spans the points), with the face's normal and number
+        const pts = [middle(solid[i]) + normal(solid[i]) + [i * 1.0] for i in 0..8]
+                    + [solid[floor(j / 3)][j % 3] + normal(solid[floor(j / 3)]) + [(floor(j / 3)) * 1.0] for j in 0..24]
+                    + [[31.0, 0.0, 0.0, 0.0, 0.0, 1.0, 8.0]];  // the flat one sampled too: its normal is no direction
+        const s = cad.surface(points: pts, triangles: tris, cell: 2.0);
+
+        export const shown = s;
+        export const off_face = cad.nearest(s, at: [5.0, 5.0, 5.0], reach: 4.0);
+        export const off_edge = cad.nearest(s, at: [6.0, 6.0, 0.0], reach: 4.0);
+        export const off_corner = cad.nearest(s, at: [12.0, 0.0, 0.0], reach: 4.0);
+        export const inside = cad.nearest(s, at: [1.0, 1.0, 1.0], reach: 8.0);
+        export const out_of_reach = cad.nearest(s, at: [20.0, 20.0, 20.0], reach: 1.0);
+        export const by_the_flat_one = cad.nearest(s, at: [31.0, 0.5, 0.0], reach: 2.0);
+        export const shank_upright = cad.in_shank(s, at: [0.0, 0.0, -15.0], axis: [0.0, 0.0, 1.0], radius: 2.0, length: 40.0);
+        export const shank_leaning = cad.in_shank(s, at: [-12.0, 0.0, -12.0], axis: [0.7071067811865476, 0.0, 0.7071067811865476], radius: 4.0, length: 30.0);
+        export const tool_clear = cad.in_tool(s, tip: [0.0, 0.0, 14.0], axis: [0.0, 0.0, 1.0], radius: 1.0, reach: 10.0);
+        export const tool_in = cad.in_tool(s, tip: [0.0, 0.0, 8.0], axis: [0.0, 0.0, 1.0], radius: 3.0, reach: 10.0);
+        export const holder = cad.holder_room(s, tip: [0.0, 0.0, 12.0], axis: [0.0, 0.0, 1.0], radius: 5.0, reach: 2.0);
+    }
+}

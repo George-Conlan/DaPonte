@@ -53,6 +53,20 @@ namespace vy {
 
 using Text = std::u32string;
 
+// The shared handle behind lists, maps and enum values. A Veyra program is one thread (the one helper thread,
+// watch_process's, touches no value), so with GCC's library the count is a plain integer, not an atomic one:
+// copying the records a compiler passes at every step then costs an add, not a locked add (on Windows GCC's
+// shared_ptr always locks). With clang's library it is the standard shared_ptr.
+#if defined(__GLIBCXX__)
+template <typename T> using rc = std::__shared_ptr<T, __gnu_cxx::_S_single>;
+template <typename T, typename... A> inline rc<T> make_rc(A&&... a) {
+    return std::__make_shared<T, __gnu_cxx::_S_single>(std::forward<A>(a)...);
+}
+#else
+template <typename T> using rc = std::shared_ptr<T>;
+template <typename T, typename... A> inline rc<T> make_rc(A&&... a) { return std::make_shared<T>(std::forward<A>(a)...); }
+#endif
+
 // The functions of numbers (sin, cos, exp, ln, x^y ...): the same results as the evaluator's, to the last bit. On
 // Windows they are the Microsoft C runtime's (ucrtbase.dll), which Python uses; MinGW's own (x87 fsin and fcos)
 // differ in the last digits, e.g. cos(90 deg). Elsewhere both use the C library's.
@@ -104,16 +118,16 @@ inline double pow(double x, double y) { return std::pow(x, y); }
 // change to a list something else also holds makes a private copy (copy on write). So a record of lists and
 // maps, passed and returned at every step of a compiler, costs a few counters, not a copy of everything.
 template <typename T> class List {
-    std::shared_ptr<std::vector<T>> p_;
+    rc<std::vector<T>> p_;
     static const std::vector<T>& none() { static const std::vector<T> e; return e; }
     std::vector<T>& own() {
-        if (!p_) p_ = std::make_shared<std::vector<T>>();
-        else if (p_.use_count() > 1) p_ = std::make_shared<std::vector<T>>(*p_);
+        if (!p_) p_ = make_rc<std::vector<T>>();
+        else if (p_.use_count() > 1) p_ = make_rc<std::vector<T>>(*p_);
         return *p_;
     }
 public:
     List() = default;
-    List(std::initializer_list<T> xs) : p_(std::make_shared<std::vector<T>>(xs)) {}
+    List(std::initializer_list<T> xs) : p_(make_rc<std::vector<T>>(xs)) {}
     const std::vector<T>& vec() const { return p_ ? *p_ : none(); }
     size_t size() const { return vec().size(); }
     bool empty() const { return vec().empty(); }
@@ -372,18 +386,18 @@ template <typename K, typename V> struct MapNode {
     V v;
     uint64_t seq;
     int h;
-    std::shared_ptr<const MapNode> l, r;
+    rc<const MapNode> l, r;
 };
 template <typename K, typename V> class Map {
 public:
-    using P = std::shared_ptr<const MapNode<K, V>>;
+    using P = rc<const MapNode<K, V>>;
 private:
     P root_;
     uint64_t next_ = 0;
     size_t size_ = 0;
     static int height(const P& n) { return n ? n->h : 0; }
     static P make(const K& k, const V& v, uint64_t seq, P l, P r) {
-        auto n = std::make_shared<MapNode<K, V>>();
+        auto n = make_rc<MapNode<K, V>>();
         n->k = k; n->v = v; n->seq = seq;
         n->h = 1 + (height(l) > height(r) ? height(l) : height(r));
         n->l = std::move(l); n->r = std::move(r);

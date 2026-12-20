@@ -21,6 +21,9 @@
 //   bands ASSEMBLY PICTURE           an FEA result's band STLs as coloured parts in one assembly, and a picture of it
 //   stl PATH R G B CX CY CZ          a band's STL: its colour (0 to 1) and the centre of its box (mm), where
 //                                    SolidWorks' import puts the mesh's origin
+//   global EQUATION                  with convert: a global variable of the saved assembly or part ("width" = 30mm)
+//   property SOURCE                  with convert: the file it was built from, as its "Veyra source" property
+//   pull DOC DOC                     a document's global variables, its length unit and its "Veyra source"
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -90,6 +93,14 @@ static class VeyraSolidWorks
         var before = new HashSet<int>(Process.GetProcessesByName("SLDWORKS").Select(p => p.Id));
         object sw = Activator.CreateInstance(Type.GetTypeFromProgID("SldWorks.Application"));
         try { shared = before.Contains(Convert.ToInt32(Get(sw, "GetProcessID"))); } catch (Exception) { shared = before.Count > 0; }
+        // hidden and not the user's: one an earlier Veyra command started and left (no other Veyra command is using
+        // it, as this one has the turn). Such a one can be stuck, taking nothing, so it is ended and a fresh one started
+        if (shared && !(bool)Get(sw, "Visible") && !(bool)Get(sw, "UserControl"))
+        {
+            Gone(Convert.ToInt32(Get(sw, "GetProcessID")), 0);
+            sw = Activator.CreateInstance(Type.GetTypeFromProgID("SldWorks.Application"));
+            shared = false;
+        }
         if (shared)
         {
             foreach (object doc in Documents(sw))
@@ -107,15 +118,42 @@ static class VeyraSolidWorks
         return sw;
     }
 
+    /// Veyra's own hidden SolidWorks ended: given `wait` seconds to exit by itself, then stopped.
+    static void Gone(int pid, int wait)
+    {
+        try
+        {
+            var p = Process.GetProcessById(pid);
+            if (!p.WaitForExit(wait * 1000)) { p.Kill(); p.WaitForExit(30 * 1000); }
+        }
+        catch (Exception) { }  // already gone
+    }
+
     static void CloseOurs(object sw, bool shared, List<string> writes)
     {
         try
         {
-            if (!shared) { Get(sw, "CloseAllDocuments", true); Get(sw, "ExitApp"); return; }
+            if (!shared)
+            {
+                int pid = Convert.ToInt32(Get(sw, "GetProcessID"));
+                Get(sw, "CloseAllDocuments", true);
+                Get(sw, "ExitApp");
+                Gone(pid, 60);  // the next command must not find it still going and take it for the user's
+                return;
+            }
             foreach (object doc in Documents(sw))
                 if (Ours((string)Get(doc, "GetPathName"), writes)) Get(sw, "CloseDoc", Get(doc, "GetTitle"));
         }
         catch (Exception) { }  // SolidWorks may already be gone
+    }
+
+    /// SolidWorks holds one document of a name: when one named like `path` is open from another folder, it hands
+    /// that one back. An error rather than the wrong document.
+    static void Is(object model, string path)
+    {
+        string got = (string)Get(model, "GetPathName");
+        if (!string.IsNullOrEmpty(got) && !string.Equals(Path.GetFullPath(got), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+            throw new Exception("SolidWorks already has a document named " + Path.GetFileName(got) + " open, from " + Path.GetDirectoryName(got) + ": close it there, then try again");
     }
 
     static void Save(object doc, string target)
@@ -175,12 +213,60 @@ static class VeyraSolidWorks
         }
         else target = Path.Combine(outDir, stem + ".SLDPRT");
         Save(model, target);
+        Is(model, target);
+        if (Tag(model, plan))  // SolidWorks takes global variables only once the imported document is saved
+        {
+            var again = new object[] { 1, 0, 0 };  // silent
+            if (!(bool)Call(model, "Save3", again, 1, 2)) throw new Exception("SolidWorks could not save " + Path.GetFileName(target) + " (error " + again[1] + ")");
+        }
         Say("wrote " + target);
         if (isAsm && plan.Any(l => l[0] == "joint"))
         {
             CloseOurs(sw, true, ours);  // only Veyra's own documents, before the mates reopen the assembly
             Mate(sw, target, outDir, plan, comps);
         }
+    }
+
+    /// The source's dimensions as the document's global variables (pull.vey), and the source's path as its
+    /// "Veyra source" property.
+    static bool Tag(object model, List<string[]> plan)
+    {
+        var props = plan.Where(l => l[0] == "property" && l.Length > 1).ToList();
+        if (props.Count == 0) return false;
+        object eq = Get(model, "GetEquationMgr");
+        int added = 0;
+        foreach (var l in plan.Where(l => l[0] == "global" && l.Length > 1))
+        {
+            if (Convert.ToInt32(Call(eq, "Add2", new object[] { -1, l[1], true })) >= 0) { added++; continue; }
+            int close = l[1].IndexOf('"', 1);  // a name SolidWorks keeps for itself (sheet metal's "thickness"): "thickness_"
+            if (close > 0 && Convert.ToInt32(Call(eq, "Add2", new object[] { -1, l[1].Substring(0, close) + "_" + l[1].Substring(close), true })) >= 0)
+            {
+                added++;
+                Say("renamed " + l[1].Substring(1, close - 1));
+            }
+            else throw new Exception("SolidWorks took " + l[1] + " as no global variable (Tools > Equations refused it): close SolidWorks and build again");
+        }
+        foreach (var l in props)
+            Call(Get(Get(model, "Extension"), "CustomPropertyManager", ""), "Add3", new object[] { "Veyra source", 30, l[1], 2 });  // text, replace
+        if (added > 0) Say("globals " + added);
+        return true;
+    }
+
+    /// A document's global variables, its length unit and the file it was built from, for `veyra pull`.
+    static void Pull(object sw, string doc)
+    {
+        int kind = doc.EndsWith(".sldasm", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
+        var open = new object[] { doc, kind, 1, "", 0, 0 };  // silent
+        object model = Call(sw, "OpenDoc6", open, 4, 5);
+        if (model == null) throw new Exception("SolidWorks could not open " + Path.GetFileName(doc) + " (error " + open[4] + ")");
+        Is(model, doc);
+        object eq = Get(model, "GetEquationMgr");
+        int n = Convert.ToInt32(Get(eq, "GetCount"));
+        for (int i = 0; i < n; i++)
+            if ((bool)Get(eq, "GlobalVariable", i)) Say("global " + (string)Get(eq, "Equation", i));
+        Say("lengthunit " + Convert.ToInt32(Get(model, "LengthUnit")));
+        object source = Call(Get(Get(model, "Extension"), "CustomPropertyManager", ""), "Get", new object[] { "Veyra source" });
+        Say("source " + (source as string ?? ""));
     }
 
     /// The SolidWorks component that is an instance: of the instance's part, placed where the instance is.
@@ -475,6 +561,10 @@ static class VeyraSolidWorks
             {
                 Directory.CreateDirectory(head[2]);
                 ConvertStep(sw, head[1], head[2], plan, ours);
+            }
+            else if (head[0] == "pull")
+            {
+                Pull(sw, head[1]);
             }
             else if (head[0] == "bands")
             {

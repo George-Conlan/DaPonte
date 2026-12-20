@@ -1,0 +1,9 @@
+// the fix: the velocity turned to up-positive before it meets the height (-vel is the same velocity measured up)
+module bug {
+    const pos: Length<up> = 12 m;
+    const vel: LinearSpeed<down> = 2 [m/s];
+    const horizon = 3 s;
+    const rising: LinearSpeed<up> = -vel;
+    export const closest = abs(pos + rising * horizon);
+    export const ok = abs(closest - 6 m) < 0.001 mm;
+}

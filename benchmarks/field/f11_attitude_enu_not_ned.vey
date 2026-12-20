@@ -1,0 +1,13 @@
+// bug: an attitude target built in ROS's base_link->ENU frame was sent to MAVLink, which expects aircraft->NED, with no conversion
+// source: https://github.com/mavlink/mavros/commit/248cb389b122fa94a68578a48e50d4f240df4629
+// expect: TYPE_MISMATCH
+// how: a transform's type names the frames it maps between, so a Transform<base_link, enu> is refused where a Transform<aircraft, ned> is expected
+module bug {
+    frame enu;
+    frame ned;
+    frame base_link;
+    frame aircraft;
+    fn send_attitude_target(q: Transform<aircraft, ned>) -> Bool = true;
+    const target = transform(from: base_link, to: enu, rotation: rot_z(30 deg), translation: vector(0 m, 0 m, 0 m, frame: enu));
+    export const ok = send_attitude_target(target);
+}

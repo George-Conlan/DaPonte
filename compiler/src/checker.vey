@@ -1158,6 +1158,11 @@ module checker {
         const ka = q_kind(a);
         const kb = q_kind(b);
         return if ka == kb { Merged(kind: ka, problem: "") }
+            else if types.is_direction(ka) && types.is_direction(kb) {
+                Merged(kind: "", problem: if types.opposite(ka) == kb {
+                    "cannot combine " + qname(a) + " and " + qname(b) + ": one is measured " + ka + "-positive and the other " + kb
+                    + "-positive, so the same motion has opposite signs (negate one: -x turns a " + kb + " value into " + ka + ")" }
+                    else { "cannot combine " + qname(a) + " and " + qname(b) + ": they are measured along different directions (" + ka + " and " + kb + ")" }) }
             else if ka != "" && kb != "" { Merged(kind: "", problem: "cannot combine " + qname(a) + " and " + qname(b)
                                                   + ": they share dimensions but are different kinds of quantity") }
             else if types.same_dim(q_dim(a), units.dimless) {
@@ -1208,6 +1213,34 @@ module checker {
         return if len(hits) > 0 { some(quantity(hits[0].dim, hits[0].kind, false, false)) } else { none };
     }
 
+    /// Length<up>: a quantity measured along a direction (item 192a).
+    fn directed_type(ck: Ck, name: Text, a: ast.TypeArg, span: ast.Span) -> TI = match a {
+        ast.TypeArg.of_type(t) => if len(te_args(t)) == 0 && types.is_direction(te_name(t)) { measured_way(ck, name, te_name(t), span) } else { bad_way(ck, name, span) },
+        _ => bad_way(ck, name, span),
+    };
+
+    fn bad_way(ck: Ck, name: Text, span: ast.Span) -> TI =
+        fail_help(ck, "TYPE_INVALID", span, name + "<...> takes the direction it is measured along: one of " + join(types.directions, ", "),
+                  "e.g. " + name + "<up> for a value that is positive upward");
+
+    fn measured_way(ck: Ck, name: Text, way: Text, span: ast.Span) -> TI {
+        const t = match named_quantity(name) { some(x) => x, none => types.Type.error };
+        return if q_kind(t) != "" || types.same_dim(q_dim(t), units.dimless) {
+                fail(ck, "TYPE_INVALID", span, name + " is not measured along a direction: only a plain quantity (a Length, Speed, Acceleration, Force ...) is") }
+            else { ok(ck, quantity(q_dim(t), way, false, false)) };
+    }
+
+    /// The kind of a * b or a / b when either is measured along a direction: a down-positive speed times a time is
+    /// a down-positive length. Two directed values give an undirected one (their signs multiply).
+    fn directed(a: types.Type, b: types.Type, kind: Text) -> Text {
+        const ka = q_kind(a);
+        const kb = q_kind(b);
+        return if types.is_direction(ka) && !types.is_direction(kb) && kb == "" { ka }
+            else if types.is_direction(kb) && !types.is_direction(ka) && ka == "" { kb }
+            else if types.is_direction(ka) && types.is_direction(kb) { "" }
+            else { kind };
+    }
+
     const domain_types = ["Point", "Vector", "Direction", "Transform", "Rotation", "Quaternion", "Timestamp", "ClockMap",
                           "Signal", "Event", "Measurement", "Wrench", "Twist", "Part", "Robot", "ElectricalPart",
                           "Joint", "Branch"];
@@ -1223,6 +1256,7 @@ module checker {
             fail(ck, "TYPE_INVALID", span, name + "<…> declares where a module constant's value comes from; use it on "
                  + "constants (here, write the plain type)") }
             else if len(args) == 0 && is_quantity_name(name) { ok(ck, match named_quantity(name) { some(t) => t, none => types.Type.error }) }
+            else if len(args) == 1 && is_quantity_name(name) { directed_type(ck, name, args[0], span) }
             else if starts_with(name, "[") && len(args) == 1 { ok(ck, unit_type(args[0])) }
             else if name == "Bool" && len(args) == 0 { ok(ck, types.Type.boolean) }
             else if name == "Int" && len(args) == 0 { ok(ck, types.int) }
@@ -1790,7 +1824,7 @@ module checker {
 
     fn infer_raw(ck: Ck, e: ast.Expr, ctx: Ctx) -> TI = match e {
         ast.Expr.number(span, digits, whole) => number_type(ck, span, digits, whole),
-        ast.Expr.quantity(span, unit: u) => quantity_type(ck, span, u, ctx),
+        ast.Expr.quantity(span, value: x, unit: u) => near_pi_warned(quantity_type(ck, span, u, ctx), span, x, u),
         ast.Expr.boolean => ok(ck, types.Type.boolean),
         ast.Expr.text => ok(ck, types.Type.text),
         ast.Expr.nothing => ok(ck, types.Type.option(elem: types.Type.error, known: false)),
@@ -1842,6 +1876,17 @@ module checker {
     }
 
     fn find_last(t: Text, part: Text) -> Option<Int> = find_from(t, part, 0, none_at);
+
+    /// An angle written in radians within 0.1% of k*pi/2 (k from 1 to 8) without being equal to it: a rounded
+    /// pi (3.1416, 1.5708, 6.28), as checker._near_pi finds it (item 192c). A warning.
+    fn near_pi_warned(c: TI, span: ast.Span, x: Scalar, u: units.Unit) -> TI {
+        const k = if u.kind == "angle" && u.scale == 1.0 && x > 0.0 { floor(x / (3.141592653589793 / 2.0) + 0.5) } else { 0 };
+        const exact = k * 3.141592653589793 / 2.0;
+        const near = k >= 1 && k <= 8 && abs(x - exact) > 0.0 && abs(x - exact) < 0.001 * exact;
+        const name = if k == 1 { "pi/2" } else if k == 2 { "pi" } else if k == 3 { "3*pi/2" } else if k == 4 { "2*pi" } else { text(k) + "*pi/2" };
+        return if near { TI(t: c.t, ck: error_help(c.ck, "ANGLE_NEAR_PI", span, "`" + text_of(c.ck, span) + "` is close to " + name + " but not equal to it: a rounded pi leaves a limit or a turn slightly off",
+                                                    "write it exactly: `" + text(k * 90) + " deg`")) } else { c };
+    }
 
     const none_at: Option<Int> = none;
 
@@ -1969,6 +2014,7 @@ module checker {
             else if op == "-" {
                 if is_q(t) && q_kind(t) == "temperature" && literal { ti }
                 else if is_q(t) && q_kind(t) == "temperature" { fail_help(ti.ck, "TYPE_KIND_MISMATCH", span, "an absolute temperature cannot be negated", temperature_help) }
+                else if is_q(t) && types.is_direction(q_kind(t)) { ok(ti.ck, quantity(q_dim(t), types.opposite(q_kind(t)), q_tol(t), types.is_int(t))) }
                 else if is_q(t) || geo_of(t) == "Vector" || geo_of(t) == "Direction" { ti }
                 else if judged_t(t) { fail(ti.ck, "TYPE_MISMATCH", span, "cannot negate " + types.name(t)) }
                 else { quiet(ti.ck) } }
@@ -2200,7 +2246,7 @@ module checker {
             else if !is_q(lt) || !is_q(rt) {
                 fail(ck, "TYPE_MISMATCH", if !is_q(lt) { ast.span_of(left) } else { ast.span_of(right) },
                      "'" + op + "' needs quantities, found " + types.name(if !is_q(lt) { lt } else { rt })) }
-            else { exact_equality(quantity_op(ck, span, op, lt, rt), span, op, lt, left, right) };
+            else { by_hand(exact_equality(quantity_op(ck, span, op, lt, rt), span, op, lt, left, right), span, op, left, right) };
     }
 
     fn clock_of(t: types.Type) -> Text = match t { types.Type.timestamp(clock) => clock, _ => "" };
@@ -2291,6 +2337,39 @@ module checker {
             TI(t: c.t, ck: error_help(c.ck, "QUANTITY_EQUALITY_EXACT", span, "'" + op + "' compares quantities exactly, but a quantity is kept in SI units and rounded, so two values equal on paper can differ in the last digit (100 mm + 200 mm == 300 mm is false)", "compare within a bound: abs(a - b) < 1 um")) }
         else { c };
 
+    /// An Angle multiplied by 180/pi or pi/180 written out: the angle already carries its unit, so a
+    /// conversion by hand scales it a second time (item 192b). A warning: such a factor is never needed.
+    fn by_hand(c: TI, span: ast.Span, op: Text, left: ast.Expr, right: ast.Expr) -> TI =
+        if (op == "*" || op == "/") && (q_kind(c.t) == "angle" || q_kind(c.t) == "angular_velocity") && degree_factor(node_scale(op, left, right)) {
+            TI(t: c.t, ck: error_help(c.ck, "ANGLE_CONVERTED_BY_HAND", span, "this converts an angle by hand (a factor of 180/pi or pi/180), but an Angle already carries its unit, so the factor converts it a second time and the value comes out 57 times too large or too small", "drop the factor: an angle prints in any unit, and angle / 1 deg gives the plain number of degrees")) }
+        else { c };
+
+    fn degree_factor(f: Scalar) -> Bool = f > 0.0 && (abs(f / 57.29577951308232 - 1.0) < 0.003 || abs(f / 0.017453292519943295 - 1.0) < 0.003);
+
+    /// The product of the literal numbers an expression is multiplied and divided by (1 when none).
+    fn scale_of(e: ast.Expr) -> Scalar = match e {
+        ast.Expr.binary(op, left, right) => if op == "*" || op == "/" { node_scale(op, left, right) } else { 1.0 },
+        _ => 1.0,
+    };
+
+    fn node_scale(op: Text, left: ast.Expr, right: ast.Expr) -> Scalar = match literal_value(right) {
+        some(v) => if op == "*" { scale_of(left) * v } else if v == 0.0 { 1.0 } else { scale_of(left) / v },
+        none => match literal_value(left) { some(v) => if op == "*" { v * scale_of(right) } else { 1.0 }, none => 1.0 },
+    };
+
+    /// A plain number written out: a literal, its negation, or literals multiplied or divided.
+    fn literal_value(e: ast.Expr) -> Option<Scalar> = match e {
+        ast.Expr.number(digits) => parse_number(join(split(digits, "_"), "")),
+        ast.Expr.unary(op, operand) => if op == "-" { match literal_value(operand) { some(v) => some(0.0 - v), none => none } } else { none },
+        ast.Expr.binary(op, left, right) => if op == "*" || op == "/" { literal_pair(op, literal_value(left), literal_value(right)) } else { none },
+        _ => none,
+    };
+
+    fn literal_pair(op: Text, a: Option<Scalar>, b: Option<Scalar>) -> Option<Scalar> = match a {
+        some(x) => match b { some(y) => if op == "*" { some(x * y) } else if y == 0.0 { none } else { some(x / y) }, none => none },
+        none => none,
+    };
+
     fn zero_literal(e: ast.Expr) -> Bool = match e {
         ast.Expr.quantity(value) => value == 0.0,
         ast.Expr.number(digits) => match parse_number(digits) { some(x) => x == 0.0, none => false },
@@ -2317,12 +2396,12 @@ module checker {
         return if op == "*" {
             quantity(units.dim_mul(ld, rd),
                      if (q_kind(lt) == "angular_velocity" || q_kind(rt) == "angular_velocity") && (types.same_dim(ld, time) || types.same_dim(rd, time)) { "angle" }
-                     else if plain_scalar(lt) { q_kind(rt) } else if plain_scalar(rt) { q_kind(lt) } else { "" },
+                     else { directed(lt, rt, if plain_scalar(lt) { q_kind(rt) } else if plain_scalar(rt) { q_kind(lt) } else { "" }) },
                      tol, types.is_int(lt) && types.is_int(rt))
         } else {
             quantity(units.dim_mul(ld, units.dim_pow(rd, -1)),
                      if q_kind(lt) == "angle" && types.same_dim(rd, time) && q_kind(rt) == "" { "angular_velocity" }
-                     else if plain_scalar(rt) { q_kind(lt) } else { "" },
+                     else { directed(lt, rt, if plain_scalar(rt) { q_kind(lt) } else { "" }) },
                      tol, false)
         };
     }
@@ -4448,6 +4527,8 @@ module checker {
             else if fn_name == "mass" { ok(ck, quantity(units.Dim(m: 0, kg: 1, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false)) }
             else if (fn_name == "section" || fn_name == "drop" || fn_name == "triangles") { ok(ck, types.Type.array(elem: types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true), known: true)) }
             else if fn_name == "bounds" { ok(ck, types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true)) }
+            else if fn_name == "surface" { ok(ck, types.opaque("Surface", "")) }
+            else if any([x == fn_name for x in ["nearest", "in_shank", "in_tool", "holder_room"]]) { ok(ck, types.Type.array(elem: quantity(units.dimless, "", false, false), known: true)) }
             else if any([x == fn_name for x in ["box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"]]) { ok(ck, blank_part) }
             else if any([x == fn_name for x in ["rect", "circle", "polygon"]]) { ok(ck, types.opaque("Sketch", "")) }
             else if any([x == fn_name for x in cad_shape_ops]) {
@@ -7750,7 +7831,7 @@ module checker {
             else if types.is_error(t) { quiet(ck) }
             else if !is_q(t) { if comparable(t) { fail(ck, "TYPE_MISMATCH", aspan, name + "() needs a quantity, found " + types.name(t)) } else { quiet(ck) } }
             else if name == "nominal" || name == "upper" || name == "lower" { ok(ck, with_tol(t, false)) }
-            else if name == "abs" { ok(ck, t) }
+            else if name == "abs" { ok(ck, if types.is_direction(q_kind(t)) { quantity(q_dim(t), "", q_tol(t), types.is_int(t)) } else { t }) }
             else if name == "round" || name == "floor" || name == "ceil" {
                 if !plain_scalar(t) { fail_help(ck, "TYPE_MISMATCH", aspan, name + "() takes a plain number, found " + qname(t), "divide by a unit first, e.g. round(length / 1 mm)") }
                 else if q_tol(t) { fail_help(ck, "TOLERANCE_DROPPED", aspan, name + "() of a toleranced value has no single answer", "write " + name + "(nominal(x)) to round the nominal value") }
@@ -8633,7 +8714,7 @@ module checker {
                 pad + " | " + repeat(" ", at[1] - 1) + carets + (if label != "" { " " + label } else { "" })];
     }
 
-    fn warning_code(code_name: Text) -> Bool = code_name == "UNIT_SHADOWS_NAME" || code_name == "QUANTITY_EQUALITY_EXACT" || code_name == "URDF_AXIS_FLIPPED" || code_name == "DOC_COMMENT_DETACHED";
+    fn warning_code(code_name: Text) -> Bool = code_name == "UNIT_SHADOWS_NAME" || code_name == "ANGLE_NEAR_PI" || code_name == "QUANTITY_EQUALITY_EXACT" || code_name == "ANGLE_CONVERTED_BY_HAND" || code_name == "URDF_AXIS_FLIPPED" || code_name == "DOC_COMMENT_DETACHED";
 
     /// A place in the source, or in a file loaded beside it: that file's lines and the place within them.
     record Placed { f: Lines; start: Int; end: Int; }

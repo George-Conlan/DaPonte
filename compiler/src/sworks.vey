@@ -64,6 +64,9 @@ module sworks {
         const mates = [words_after(x, 8) for x in said if starts_with(x, "@@mates ")];
         const unmated = [words_after(x, 12) for x in said if starts_with(x, "@@not_mated ")];
         const files = [words_after(x, 8) for x in said if starts_with(x, "@@wrote ")];
+        const globals = [words_after(x, 10) for x in said if starts_with(x, "@@globals ")];
+        const tagged = (if len(globals) > 0 { [globals[0] + " dimensions as global variables: change them in Tools > Equations, save, then veyra pull brings them back into the source"] } else { [] })
+                       + ["SolidWorks keeps \"" + words_after(x, 10) + "\" for itself, so it is \"" + words_after(x, 10) + "_\" there" for x in said if starts_with(x, "@@renamed ")];
         const distinct = sorted_texts(unique(parts));
         const counted = [p + (if len([x for x in parts if x == p]) > 1 { " x" + text(len([x for x in parts if x == p])) } else { "" }) for p in distinct];
         const head = ["SolidWorks " + (if len(revision) > 0 { revision[0] } else { "" }) + " opened it with " + (if len(errors) > 0 { errors[0] } else { "0" }) + " errors and 0 warnings"];
@@ -72,7 +75,21 @@ module sworks {
         const mated = if mate_count != "0" || len(unmated) > 0 {
             [mate_count + " mates from the joints, so it moves in SolidWorks" + (if len(unmated) > 0 { "; not mated: " + join([unmated[k] for k in 0..min(5, len(unmated))], "; ") } else { "" })] } else { [] };
         return if len(fails) > 0 { Reply(lines: ["  SolidWorks: " + fails[0]], files: []) }
-            else { Reply(lines: ["  " + x for x in head + listed + mated] + ["  wrote " + out + " (native .SLDASM / .SLDPRT, saved by SolidWorks)"], files: files) };
+            else { Reply(lines: ["  " + x for x in head + listed + mated + tagged] + ["  wrote " + out + " (native .SLDASM / .SLDPRT, saved by SolidWorks)"], files: files) };
+    }
+
+    /// What `veyra pull` reads from a SolidWorks document: its global variables' equations, its length unit, the
+    /// file it was built from (its "Veyra source" property), or why it could not be read.
+    export record Read { equations: Array<Text>; length_unit: Int; source: Text; problem: Text; }
+
+    export fn read(doc: Text, runtime: Text, work: Text) -> Read {
+        const said = if !available() { ["@@fail SolidWorks is not installed here"] } else { drive(["pull\t" + doc + "\t" + doc], runtime, work) };
+        const fails = [words_after(x, 7) for x in said if starts_with(x, "@@fail ")];
+        const units = [words_after(x, 13) for x in said if starts_with(x, "@@lengthunit ")];
+        const sources = [words_after(x, 9) for x in said if starts_with(x, "@@source ")];
+        return Read(equations: [words_after(x, 9) for x in said if starts_with(x, "@@global ")],
+                    length_unit: if len(units) > 0 { match parse_int(units[0]) { some(u) => u, none => 0 } } else { 0 },
+                    source: if len(sources) > 0 { sources[0] } else { "" }, problem: if len(fails) > 0 { fails[0] } else { "" });
     }
 
     /// A drawing's sheets as a native SolidWorks .SLDDRW in `out` (solidworks.drawing): written to NAME.sheets.dxf,

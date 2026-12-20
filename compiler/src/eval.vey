@@ -12,6 +12,7 @@
 /// only in Python, `choose`, C functions) stops it the same way, as NOT_EVALUATED, naming what.
 module eval {
     import std.io as io;
+    import self.lexer as lexer;
     import self.syntax as ast;
     import self.types as types;
     import self.units as units;
@@ -50,6 +51,7 @@ module eval {
     import self.material as material;
     import self.electrical as electrical;
     import self.asm as asm;
+    import self.pull as pull;
     import self.tool as tool;
     import self.pcb as pcb;
     import self.sworks as sworks;
@@ -726,7 +728,8 @@ module eval {
                 bound = put(bound, names[j], r.v);
             }
         }
-        const extreme = if failed(ev) { "" } else { extreme_arg(ns, names, args, bound) };
+        const query = ns == "std.cad" && cad.is_query(name);  // plain numbers, asked hundreds of thousands of times
+        const extreme = if failed(ev) || query { "" } else { extreme_arg(ns, names, args, bound) };
         const out = if failed(ev) || op == "std.control.run" || op == "std.control.controller" || op == "std.control.stability" || op == "std.aerial.fly_with" { mechanics.Out(v: val.Value.empty, code: "", message: "") }
             else if extreme != "" { mechanics.Out(v: val.Value.empty, code: "NUMERIC_DOMAIN", message: extreme) }
             else if op == "std.mechanics.link_from" { material.link_from(bound, cx.cad) }
@@ -760,6 +763,7 @@ module eval {
             else if ns == "std.ftc" { ftc.call(name, bound) }
             else if ns == "std.frc" { frc.call(name, bound) }
             else if ns == "std.aerial" { aerial.call(name, bound) }
+            else if query { cad.query(name, bound) }
             else if op == "std.cad.board" { pcb.board(match get(bound, "snapshot") { some(v) => v, none => val.Value.empty }, cx.cad) }
             else if op == "std.cad.opening" { pcb.opening(bound, cx.cad) }
             else if op == "std.cad.import_step" { cad.import_step(checker.asset_path(cx.ck, val.text_value(match get(bound, "path") { some(v) => v, none => val.Value.empty })), cx.cad) }
@@ -2048,9 +2052,9 @@ module eval {
         const r = constant(cx, start(), q);
         const stem = out + "/" + join(split(q, "."), "_");
         const cls = if failed(r.ev) { "" } else { match r.v { val.Value.thing(cls: c) => c, _ => "" } };
-        const w = if cls == "Part" { with_solidworks(part_files(cx, q, r.v, stem, plain_formats(formats)), stem, formats, [], runtime, cx.kicad.work) }
+        const w = if cls == "Part" { with_solidworks(part_files(cx, q, r.v, stem, plain_formats(formats)), stem, formats, tagged(ck, q, file), runtime, cx.kicad.work) }
                   else if cls == "Assembly" { with_solidworks(asm.assembly_files(q, r.v, stem, plain_formats(formats), cx.cad, cx.mesh, cx.kicad.work), stem, formats,
-                                                              asm.solidworks_plan(r.v), runtime, cx.kicad.work) }
+                                                              asm.solidworks_plan(r.v) + tagged(ck, q, file), runtime, cx.kicad.work) }
                   else if cls == "CollisionView" || cls == "MeasuredView" { view_files(cx, q, r.v, stem) } else if cls == "Bom" { bom_files(q, r.v, stem) }
                   else if !failed(r.ev) && is_robot(r.v) { robot_files(q, mechanics.robot_of(r.v), stem) }
                   else if !failed(r.ev) && is_tree(r.v) { tree_files(q, r.v, stem) }
@@ -2090,6 +2094,21 @@ module eval {
         const code = if failed(r.ev) { r.ev.error[0].code } else { w.code };
         return Built(code: if code == "" { 0 } else if code == "NOT_EVALUATED" { 3 } else { 1 }, lines: lines, errors: errors,
                      failure: if failed(r.ev) && code != "NOT_EVALUATED" { [r.ev.error[0]] } else { [] });
+    }
+
+    /// The file a value is declared in: the source built, or the file loaded beside it that declares it.
+    fn declared_in(ck: checker.Ck, q: Text, file: Text) -> Text {
+        const start = match get(ck.symbols, q) { some(s) => checker.decl_span(s.decl).start, none => 0 };
+        const us = [u for u in ck.units if start >= u.base && start <= u.base + u.size];
+        return if start <= ck.entry_size || len(us) == 0 { checker.whole_path(file) } else { checker.whole_path(us[len(us) - 1].file) };
+    }
+
+    /// The SolidWorks driver's lines that make the file's dimensions the document's global variables and name the
+    /// file as its "Veyra source" (pull.vey), as solidworks._tag does.
+    fn tagged(ck: checker.Ck, q: Text, file: Text) -> Array<Text> {
+        const source = declared_in(ck, q, file);
+        const dims = pull.dimensions(match io.read_text(source) { ok(t) => lexer.universal_newlines(t), err(_) => "" });
+        return ["global\t" + pull.sw_equation(d) for d in dims] + ["property\t" + source];
     }
 
     /// The formats Veyra writes itself: a SolidWorks request needs the STEP that SolidWorks imports.

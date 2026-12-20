@@ -97,8 +97,14 @@ def caught(s: str) -> bool:
 
 def field_section(pint_ok: bool) -> list[str]:
     rows = []
+    twins = []
     for vey in sorted(FIELD.glob("f[0-9][0-9]_*.vey")):
+        if vey.name.endswith(".fixed.vey"):
+            continue
         base = vey.with_suffix("")
+        fixed = base.with_name(base.name + ".fixed.vey")
+        if fixed.exists():
+            twins.append(run_fixed(fixed))
         vs, vd = run_veyra(vey)
         ps = run_python(base.with_suffix(".py"))[0]
         q = base.with_name(base.name + ".pint.py")
@@ -112,11 +118,14 @@ def field_section(pint_ok: bool) -> list[str]:
         "",
         "## Bugs from real projects",
         "",
-        f"Unit and sign mistakes that were reported and fixed in open-source flight-control code, each rewritten as a "
-        f"fixture without changing the mistake to suit Veyra (the link is the original report or fix). "
-        f"**Veyra caught or prevented {v}/{n}; Python with pint {q}/{n}; plain Python {p}/{n}.** The misses are kept, "
-        f"with the reason: a units checker cannot know a sign convention it was not told, or a datasheet the author "
-        f"misread.",
+        f"Unit, sign, frame and time mistakes that were reported and fixed in open-source flight-control and robot code, each "
+        f"rewritten as a fixture without changing the mistake to suit Veyra (the link is the original report or fix). f10-f15 "
+        f"are every bug of the published ROBUST dataset of ROS bugs that a checker could catch from the program alone; "
+        f"[ROBUST.md](ROBUST.md) lists all 35 of its physics and geometry bugs and why the other 29 are out of reach. "
+        f"**Veyra caught or prevented {v}/{n}; Python with pint {q}/{n}; plain Python {p}/{n}.** "
+        f"{sum(x != 'clean' for x in twins)} false alarms on the {len(twins)} corrected versions. The misses are kept, "
+        f"with the reason: a checker cannot know a datasheet the author misread. A sign convention is checked once "
+        f"each value is declared the way its source measures it (`Length<up>`, `LinearSpeed<down>`, item 192a).",
         "",
         "| Fixture | Mistake | Veyra | Python | Python + pint |",
         "|---|---|---|---|---|",

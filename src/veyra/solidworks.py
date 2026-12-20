@@ -22,6 +22,7 @@ Windows only (SolidWorks' automation is COM); elsewhere, or without SolidWorks, 
 from __future__ import annotations
 
 import math
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +96,13 @@ def _started(pythoncom, win32com, writes: list) -> tuple:
         shared = sw.GetProcessID in before
     except Exception:  # an old SolidWorks without the property: assume the worst
         shared = bool(before)
+    if shared and not sw.Visible and not sw.UserControl:
+        # hidden and not the user's: one an earlier Veyra command started and left (no other Veyra command is
+        # using it, as this one has the turn). Such a one can be stuck, taking nothing, so it is ended and a
+        # fresh one started
+        _gone(sw.GetProcessID, wait=0)
+        sw = win32com.client.DispatchEx("SldWorks.Application")
+        shared = False
     if shared:
         targets = [Path(w).resolve() for w in writes]
         for doc in _documents(sw):
@@ -134,8 +142,10 @@ def close_ours(sw, shared: bool, writes: list, last: bool = True) -> None:
 def _closed(sw, shared: bool, writes: list) -> None:
     try:
         if not shared:
+            pid = sw.GetProcessID
             sw.CloseAllDocuments(True)
             sw.ExitApp()
+            _gone(pid, wait=60)  # the next command must not find it still going and take it for the user's
             return
         targets = [Path(w).resolve() for w in writes]
         for doc in _documents(sw):
@@ -147,6 +157,35 @@ def _closed(sw, shared: bool, writes: list) -> None:
                 sw.CloseDoc(doc.GetTitle)
     except Exception:  # SolidWorks may already be gone
         pass
+
+
+def _gone(pid: int, wait: int) -> None:
+    """Veyra's own hidden SolidWorks ended: given `wait` seconds to exit by itself, then stopped."""
+    try:
+        import win32api
+        import win32event
+
+        h = win32api.OpenProcess(0x00100000 | 0x0001, False, pid)  # SYNCHRONIZE, TERMINATE
+    except Exception:  # already gone
+        return
+    try:
+        if win32event.WaitForSingleObject(h, wait * 1000) == win32event.WAIT_TIMEOUT:
+            win32api.TerminateProcess(h, 1)
+            win32event.WaitForSingleObject(h, 30 * 1000)
+    finally:
+        win32api.CloseHandle(h)
+
+
+def _is(model, doc: Path) -> None:
+    """SolidWorks holds one document of a name: when one named like doc is open from another folder, it hands
+    that one back. An error rather than the wrong document."""
+    try:
+        path = model.GetPathName
+    except Exception:
+        return
+    if path and os.path.normcase(str(Path(path).resolve())) != os.path.normcase(str(Path(doc).resolve())):
+        raise SolidWorksError(f"SolidWorks already has a document named {Path(path).name} open, from "
+                              f"{Path(path).parent}: close it there, then try again")
 
 
 def available() -> bool:
@@ -173,6 +212,8 @@ class Report:
     revision: str = ""
     mates: int = 0  # mates added from the assembly's joints
     mate_errors: list = field(default_factory=list)
+    globals: int = 0  # the source's dimensions written as global variables (pull.py)
+    renamed: list = field(default_factory=list)  # names SolidWorks keeps for itself, given a "_" (pull.py)
 
     def lines(self) -> list:
         out = [f"SolidWorks {self.revision} opened it with {self.errors} errors and {self.warnings} warnings"]
@@ -182,12 +223,18 @@ class Report:
         if self.mates or self.mate_errors:
             out.append(f"{self.mates} mates from the joints, so it moves in SolidWorks"
                        + (f"; not mated: {'; '.join(self.mate_errors[:5])}" if self.mate_errors else ""))
+        if self.globals:
+            out.append(f"{self.globals} dimensions as global variables: change them in Tools > Equations, save, "
+                       f"then veyra pull brings them back into the source")
+        for n in self.renamed:
+            out.append(f'SolidWorks keeps "{n}" for itself, so it is "{n}_" there')
         return out
 
 
-def convert(step: Path, out_dir: Path, assembly=None) -> Report:
+def convert(step: Path, out_dir: Path, assembly=None, source: Path | None = None) -> Report:
     """Import a STEP into a new, hidden SolidWorks and save it natively in out_dir: the assembly (or part) and,
-    for an assembly, each part it uses."""
+    for an assembly, each part it uses. With `source`, the file built: its dimensions become the document's global
+    variables and its "Veyra source" property names it, for `veyra pull`."""
     if not available():
         raise SolidWorksError("SolidWorks is not installed here (or pywin32 is missing): the STEP is written, "
                               "open it in SolidWorks yourself")
@@ -225,6 +272,13 @@ def convert(step: Path, out_dir: Path, assembly=None) -> Report:
             target = out_dir / f"{step.stem}.SLDPRT"
         comps = [(c.Name2, list(c.Transform2.ArrayData)) for c in (model.GetComponents(True) or [])] if is_asm else []
         _save(model, target, VARIANT, pythoncom)
+        _is(model, target)
+        if source is not None:  # SolidWorks takes global variables only once the imported document is saved
+            rep.globals, rep.renamed = _tag(model, source)
+            errs = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            warns = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            if not model.Save3(1, errs, warns):  # silent
+                raise SolidWorksError(f"SolidWorks could not save {target.name} (error {errs.value})")
         rep.written.append(target)
         if is_asm and assembly is not None and getattr(assembly, "joints", None):
             close_ours(sw, True, ours, last=False)  # only Veyra's own documents, before the mates reopen the assembly
@@ -562,3 +616,61 @@ def _save(doc, target: Path, VARIANT, pythoncom) -> None:
 
 
 __all__ = ["available", "convert", "drawing", "DrawingReport", "Report", "SolidWorksError"]
+
+
+SOURCE_PROPERTY = "Veyra source"
+
+
+def _tag(model, source: Path) -> tuple:
+    """The source's dimensions as the document's global variables, and its path as the "Veyra source" property:
+    how many were written, and the names SolidWorks keeps for itself (written with a "_" after them)."""
+    from . import pull
+
+    dims = pull.dimensions(source.read_text(encoding="utf-8"), str(source))
+    eq = model.GetEquationMgr
+    added, renamed = 0, []
+    for d in dims:
+        if eq.Add2(-1, pull.sw_equation(d), True) >= 0:
+            added += 1
+        elif eq.Add2(-1, pull.sw_equation(d, "_"), True) >= 0:  # e.g. "thickness", which sheet metal keeps
+            added += 1
+            renamed.append(d.name)
+        else:
+            raise SolidWorksError(f"SolidWorks took {pull.sw_equation(d)} as no global variable (Tools > Equations "
+                                  "refused it): close SolidWorks and build again")
+    model.Extension.CustomPropertyManager("").Add3(SOURCE_PROPERTY, 30, str(source), 2)  # text, replace the value
+    return added, renamed
+
+
+@dataclass
+class Read:
+    source: str  # the "Veyra source" property ("" when there is none)
+    length_unit: int  # the document's swLengthUnit_e
+    equations: list  # the global variables' equations, as SolidWorks shows them
+
+
+def read(doc: Path) -> Read:
+    """A SolidWorks document's global variables, its length unit and the source it was built from."""
+    if not available():
+        raise SolidWorksError("SolidWorks is not installed here (or pywin32 is missing)")
+    import pythoncom
+    import win32com.client
+    from win32com.client import VARIANT
+
+    ours = [doc]
+    sw, shared = start(pythoncom, win32com, ours)
+    try:
+        err = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        warn = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        kind = 2 if doc.suffix.lower() == ".sldasm" else 1
+        model = sw.OpenDoc6(str(doc), kind, 1, "", err, warn)  # silent
+        if model is None:
+            raise SolidWorksError(f"SolidWorks could not open {doc.name} (error {err.value})")
+        _is(model, doc)
+        eq = model.GetEquationMgr
+        equations = [eq.Equation(i) for i in range(eq.GetCount) if eq.GlobalVariable(i)]
+        source = model.Extension.CustomPropertyManager("").Get(SOURCE_PROPERTY) or ""
+        return Read(str(source), int(model.LengthUnit), equations)
+    finally:
+        close_ours(sw, shared, ours)
+        pythoncom.CoUninitialize()

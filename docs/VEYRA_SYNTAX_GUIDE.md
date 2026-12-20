@@ -189,6 +189,30 @@ export fn average_speed(distance: Length, duration: Time) -> LinearSpeed =
     distance / duration;
 ```
 
+**Directions.** A single number is often measured one way along an axis: a height up-positive, a sink rate
+down-positive (the NED frame autopilots use). Write the direction in the type, and the checker keeps the two
+apart:
+
+```veyra
+const height: Length<up> = 12 m;                // from two altitudes
+const sink: LinearSpeed<down> = 2 [m/s];        // from the NED velocity
+export const wrong = height - sink * 3 s;       // TYPE_KIND_MISMATCH: up-positive and down-positive
+export const right: Length<up> = height + (-sink) * 3 s;   // 6 m: -sink is the same speed measured up
+```
+
+The directions are `up`/`down`, `north`/`south`, `east`/`west`, `forward`/`backward` and `left`/`right`. Values
+measured along opposite or different directions cannot be added, compared or passed for each other. A minus sign
+turns a value to the opposite direction. Multiplying or dividing by an undirected quantity keeps the direction (a
+down-positive speed times a time is a down-positive length), two directed values multiply to an undirected one,
+and `abs()` gives a size with no direction. A plain value (`1 m`) goes with either. Only plain quantities take a
+direction: `Length<up>` and `Force<down>`, not `Angle<up>` or `Scalar<up>`.
+
+**Angles carry their unit.** `atan(y / x)` is an Angle, and it prints in degrees or radians as you ask, so it never
+needs `* 180 / pi`. A factor of 180/pi or pi/180 written out next to an Angle (`57.2958`, `180 / 3.14159`,
+`3.14159 / 180`) converts it a second time and gives a warning, ANGLE_CONVERTED_BY_HAND. To hand a plain number of
+degrees to something that wants one, divide: `heading / 1 deg`. An angle in radians written as a rounded pi
+(`3.1416 rad`, `1.5708 rad`, `6.28 rad`) gives the warning ANGLE_NEAR_PI: write it exactly, `180 deg`.
+
 ## 5. Tolerances
 
 Real parts are not exact. A tolerance is part of the value, and it follows the value through arithmetic.
@@ -519,6 +543,14 @@ blade's metal angles differ from them by the incidence and the deviation.
 `[x, z]` points, such as a turned part's profile; `tolerance:` sets how closely curves are followed (1 µm by default).
 `cad.triangles(part, tolerance: 0.05 mm)` gives the part's surface as triangles, each three `[x, y, z]` corners
 anticlockwise seen from outside, no point of the surface further than the tolerance from them (what std.lpbf reads).
+`cad.surface(points:, triangles:, cell:)` indexes a surface for toolpath planning (what std.mill3d does with
+it): points sampled over it (`[x, y, z, nx, ny, nz, triangle]`), its triangles, and the cube size of the points'
+index, all as plain numbers in mm. On it, `cad.nearest(surface, at:, reach:)` gives the nearest point within reach
+as `[gap, triangle, x, y, z]`, the gap negative inside the part and the triangle -1 when none is that near;
+`cad.in_shank(surface, at:, axis:, radius:, length:)` and `cad.in_tool(surface, tip:, axis:, radius:, reach:)` give
+how deep the sampled points come into a cylinder or a tool, and `cad.holder_room(surface, tip:, axis:, radius:,
+reach:)` how far they stay from the holder, each as `[value, x, y, z]`. These are built in (both compilers work them
+out the same way, to the last bit) because a 5-axis plan asks them hundreds of thousands of times.
 Volumes, masses and inertias are measured three ways (Open CASCADE's Gauss rule, its adaptive rule, and the
 Gauss rule on a copy split at every knot), each of which is far out on some spline shapes, and the middle one
 kept, so lofted blades and thin spline outlines weigh what they should.
@@ -1463,6 +1495,24 @@ out in Veyra with `std.board` (parts, tracks, vias and holes, checked for cleara
 for track widths against each net's current), or designed in KiCad and read with `std.pcb` to check it against the
 mechanics. A board can take its parts and nets from the schematic (`brd.board(schematic: s, places: [...])`), with KiCad's
 real footprints and tracks routed pad to pad; KiCad's parity check confirms the board is the schematic.
+
+**Changing a part in SolidWorks.** `veyra build FILE --format solidworks` also writes the file's dimensions into the
+SolidWorks part or assembly as global variables: every constant written as a number with a unit of length or angle
+(`const width = 30 mm;`, or the nominal of a toleranced one), named as the constant (`module.name` when two modules
+use the same name, and `thickness_` for a name SolidWorks keeps for itself). Change them in SolidWorks (Tools >
+Equations), save, then run
+
+```
+veyra pull build/parts_forearm_solidworks/parts_forearm.SLDPRT
+```
+
+to write the new values back into the `.vey` file the part was built from (its "Veyra source" property says which;
+`--source FILE` names another). Only the numbers change, in each constant's own unit (a value typed in inches comes
+back as `12.7 mm`), and the unit, tolerance and comments stay as written. Then `veyra build` makes the part, and the
+SolidWorks file, from them. The geometry in SolidWorks does not move when a global variable changes: the source
+stays the one design, and SolidWorks gets its new shape from the next build. A global variable set to an expression
+(`= "width" * 2`) is reported and left alone; a value worked out from others in Veyra has no global variable (change
+the numbers it comes from).
 
 ## 17. Common mistakes
 

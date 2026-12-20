@@ -1,0 +1,6 @@
+// a distance north and a height are measured along different directions
+module direction_across {
+    const north: Length<north> = 5 m;
+    const up: Length<up> = 2 m;
+    export const wrong = north + up;
+}

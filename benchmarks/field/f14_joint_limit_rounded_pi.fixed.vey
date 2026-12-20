@@ -1,0 +1,6 @@
+// the fix: the limits written exactly
+module bug {
+    const joint_s_upper = 180 deg;
+    const joint_s_lower = -180 deg;
+    export const ok = joint_s_upper <= 180 deg && joint_s_lower >= -180 deg;
+}

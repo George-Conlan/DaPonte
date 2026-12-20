@@ -801,6 +801,76 @@ def cmd_docs(args) -> int:
     return 0
 
 
+def cmd_pull(args) -> int:
+    """Dimensions changed in SolidWorks (its global variables) written back into the .vey file it was built from."""
+    import tempfile
+    from pathlib import Path
+
+    doc = Path(args.doc)
+    if not doc.is_file():
+        print(f"error: {args.doc}: no such file", file=sys.stderr)
+        return 1
+    source = str(Path(args.source).resolve()) if args.source else "-"
+    if _native_eval_wanted(args):
+        from . import native
+
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                got = native.command(["--pull", str(doc.resolve()), source, "--runtime",
+                                      str(Path(__file__).resolve().parent / "runtime"), "--work", work])
+            except (native.NativeUnavailable, native.NotCompiled):
+                got = None
+        if got is not None:
+            sys.stdout.write(got.out)
+            sys.stderr.write(got.errors)
+            return got.code
+    return pull_into(doc.resolve(), None if source == "-" else Path(source))
+
+
+def pull_into(doc, source) -> int:
+    """`veyra pull` in Python (what the compiler written in Veyra does with --pull)."""
+    from pathlib import Path
+
+    from . import pull, solidworks
+
+    try:
+        got = solidworks.read(doc)
+    except solidworks.SolidWorksError as err:
+        print(f"error: SolidWorks: {err}", file=sys.stderr)
+        return 1
+    src = source if source is not None else (Path(got.source) if got.source else None)
+    if src is None:
+        print(f'error: {doc} has no "Veyra source" property: give the .vey file with --source', file=sys.stderr)
+        return 1
+    try:
+        with open(src, encoding="utf-8", newline="") as f:
+            raw = f.read()
+    except OSError:
+        print(f"error: {src} cannot be read", file=sys.stderr)
+        return 1
+    crlf = "\r\n" in raw
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    dims = pull.dimensions(text, str(src))
+    names = {pull.lower_ascii(d.name) for d in dims}
+    if not any(pull.quoted_name(e) in names or pull.quoted_name(e) in {n + "_" for n in names} for e in got.equations):
+        print(f"error: no global variable in {doc} matches a dimension of {src}: build it with --format solidworks first",
+              file=sys.stderr)
+        return 1
+    r = pull.pulled(text, dims, got.equations, got.length_unit)
+    if r.changed:
+        out = r.text.replace("\n", "\r\n") if crlf else r.text
+        with open(src, "w", encoding="utf-8", newline="") as f:
+            f.write(out)
+        print(f"pulled {len(r.changed)} value(s) from {doc} into {src}")
+    else:
+        print(f"{src} already has the values in {doc}")
+    for c in r.changed:
+        print("  " + c)
+    for s in r.skipped:
+        print("  not taken: " + s)
+    return 0
+
+
 def cmd_fmt(args) -> int:
     """Rewrite files in the canonical layout, or with --check, list the ones that would change."""
     from pathlib import Path
@@ -1227,8 +1297,9 @@ def _plain_formats(formats) -> tuple:
     return plain + ("step",) if "solidworks" in formats and "step" not in plain else plain
 
 
-def _solidworks(stem, formats, value=None) -> list:
-    """Native SolidWorks files from the STEP, by SolidWorks itself, in <stem>_solidworks/."""
+def _solidworks(stem, formats, value=None, source=None) -> list:
+    """Native SolidWorks files from the STEP, by SolidWorks itself, in <stem>_solidworks/; `source` is the file the
+    value is declared in, whose dimensions become the document's global variables (pull.py)."""
     if "solidworks" not in formats:
         return []
     from pathlib import Path
@@ -1240,7 +1311,7 @@ def _solidworks(stem, formats, value=None) -> list:
         return []
     try:
         rep = solidworks.convert(Path(str(stem) + ".step").resolve(), Path(str(stem) + "_solidworks").resolve(),
-                                 value)
+                                 value, source)
     except solidworks.SolidWorksError as err:
         print(f"  SolidWorks: {err}")
         return []
@@ -1272,6 +1343,14 @@ def _solidworks_drawing(out, name: str, sheets: list) -> list:
         print("  " + line)
     print(f"  wrote {target} (a native drawing, saved by SolidWorks)")
     return list(rep.written)
+
+
+def _declared_in(sym):
+    """The file a value is declared in (its whole path), or None."""
+    from pathlib import Path
+
+    name = getattr(getattr(getattr(sym.node, "span", None), "source", None), "name", None)
+    return Path(name).resolve() if name and Path(name).is_file() else None
 
 
 def _write_artifact(kind: str, sym, value, out, formats, ev=None) -> list:
@@ -1469,12 +1548,12 @@ def _write_artifact(kind: str, sym, value, out, formats, ev=None) -> list:
         written = [Path(w) for w in std_assembly.export(value, stem, _plain_formats(formats))]
         print(f"{sym.qualified}: assembly of {len(value.instances)} instances "
               f"({', '.join(i.id for i in value.instances)}), {x:.4g} × {y:.4g} × {z:.4g} mm")
-        written += _solidworks(stem, formats, value)
+        written += _solidworks(stem, formats, value, _declared_in(sym))
     elif kind == "cad":
         x, y, z = value.bbox_mm()
         written = [Path(w) for w in std_cad.export(value, stem, _plain_formats(formats), title=sym.qualified)]
         print(f"{sym.qualified}: {x:.4g} × {y:.4g} × {z:.4g} mm, features: {', '.join(value.features) or 'none'}")
-        written += _solidworks(stem, formats)
+        written += _solidworks(stem, formats, None, _declared_in(sym))
     elif kind == "simulation" and type(value).__name__ == "TreeVal":  # a branching robot (std.kinematics)
         from . import std_kinematics
 
@@ -2591,6 +2670,12 @@ def _main(argv: list[str] | None = None) -> int:
     dc.add_argument("--format", choices=["md", "html"], default="md")
     dc.add_argument("--python", action="store_true", help="write them with Python instead of the compiler written in Veyra")
     dc.set_defaults(fn=cmd_docs)
+
+    pl = sub.add_parser("pull", help="write dimensions changed in SolidWorks back into the .vey file it was built from")
+    pl.add_argument("doc", help="the .SLDPRT or .SLDASM that veyra build --format solidworks wrote")
+    pl.add_argument("--source", help="the .vey file to write into (default: the document's Veyra source property)")
+    pl.add_argument("--python", action="store_true", help="pull with Python instead of the compiler written in Veyra")
+    pl.set_defaults(fn=cmd_pull)
 
     fm = sub.add_parser("fmt", help="rewrite .vey files in the canonical layout (comments and meaning kept)")
     fm.add_argument("paths", nargs="*", default=["."], help="files or folders (default: .)")

@@ -31,6 +31,28 @@
     @cad module shape {
         import std.cad as cad;
 
+        /// The surface indexed for the planner's questions (item 188g: built in, as the questions are asked hundreds
+        /// of thousands of times): points sampled over it ([x, y, z, nx, ny, nz, triangle]), its triangles, and the
+        /// cube size of the points' index, all in mm.
+        export fn surface(points: Array<Array<Scalar>>, triangles: Array<Array<Array<Scalar>>>, cell: Scalar) -> Surface =
+            cad.surface(points: points, triangles: triangles, cell: cell);
+
+        /// The nearest point of the surface to `at` within `reach`: [signed gap (negative inside), triangle, x, y, z],
+        /// triangle -1 when none is that near.
+        export fn nearest(s: Surface, at: Array<Scalar>, reach: Scalar) -> Array<Scalar> = cad.nearest(surface: s, at: at, reach: reach);
+
+        /// How far the sampled surface comes into a cylinder (radius, from `at` along `axis` for `length`): [depth, x, y, z].
+        export fn in_shank(s: Surface, at: Array<Scalar>, axis: Array<Scalar>, radius: Scalar, length: Scalar) -> Array<Scalar> =
+            cad.in_shank(surface: s, at: at, axis: axis, radius: radius, length: length);
+
+        /// How far the sampled surface comes into a tool (radius, from its tip up the axis for `reach`): [depth, x, y, z].
+        export fn in_tool(s: Surface, tip: Array<Scalar>, axis: Array<Scalar>, radius: Scalar, reach: Scalar) -> Array<Scalar> =
+            cad.in_tool(surface: s, tip: tip, axis: axis, radius: radius, reach: reach);
+
+        /// How far the sampled surface stays from the holder (radius, from `reach` up the axis for 40 mm): [room, x, y, z].
+        export fn holder_room(s: Surface, tip: Array<Scalar>, axis: Array<Scalar>, radius: Scalar, reach: Scalar) -> Array<Scalar> =
+            cad.holder_room(surface: s, tip: tip, axis: axis, radius: radius, reach: reach);
+
         /// The part's box in mm: lowest x, y, z then highest x, y, z.
         export fn bounds(part: Part) -> Array<Scalar> {
             const b = cad.bounds(part);
@@ -1612,9 +1634,8 @@
     fn vunit(a: Array<Scalar>) -> Array<Scalar> = vmul(a, 1.0 / max(vlen(a), 1.0e-300));
 
     /// The part's surface as points at most `h` apart, each [x, y, z, nx, ny, nz, its triangle] with its triangle's
-    /// outward normal, the triangles themselves, and a grid of cubes `cell` wide over them: the points in each cube, by the cube's number.
-    record Cloud { pts: Array<Array<Scalar>>; tris: Array<Array<Array<Scalar>>>; normals: Array<Array<Scalar>>; boxes: Array<Array<Scalar>>; cell: Scalar; lo: Array<Scalar>; n: Array<Int>;
-                   cubes: Map<Int, Array<Int>>; tn: Array<Int>; tcubes: Map<Int, Array<Int>>; }
+    /// outward normal, and its triangles, indexed in cubes `cell` wide (shape.surface).
+    record Cloud { surf: Surface; }
 
     /// Points over each triangle: strips parallel to its longest edge, at most `h` wide, toward its third corner,
     /// each cut into pieces at most `h` long, a point in the middle of each (so a long thin triangle gets about as
@@ -1654,78 +1675,7 @@
     }
 
     fn cloud(tris: Array<Array<Array<Scalar>>>, h: Scalar, cell: Scalar) -> Cloud {
-        const pts = sampled(tris, h);
-        var lo = [1.0e18, 1.0e18, 1.0e18];
-        var hi = [-1.0e18, -1.0e18, -1.0e18];
-        for p in pts { lo = [min(lo[q], p[q]) for q in 0..3]; hi = [max(hi[q], p[q]) for q in 0..3]; }
-        lo = [x - cell for x in lo];
-        const n = [floor((hi[q] - lo[q]) / cell) + 2 for q in 0..3];
-        var cubes: Map<Int, Array<Int>> = [:];
-        for i in 0..len(pts) {
-            const p = pts[i];
-            const key = floor((p[0] - lo[0]) / cell) + n[0] * (floor((p[1] - lo[1]) / cell) + n[1] * floor((p[2] - lo[2]) / cell));
-            cubes = put(cubes, key, (match get(cubes, key) { some(xs) => xs, none => [] }) + [i]);
-        }
-        // and each triangle in every cube (1 mm) its box touches, with its box and outward normal
-        const tn = [floor((hi[q] - lo[q]) / 1.0) + 2 for q in 0..3];
-        var tcubes: Map<Int, Array<Int>> = [:];
-        var normals: Array<Array<Scalar>> = [];
-        var boxes: Array<Array<Scalar>> = [];
-        for ti in 0..len(tris) {
-            const t = tris[ti];
-            normals = normals + [vunit(vcross(vsub(t[1], t[0]), vsub(t[2], t[0])))];
-            const b = [min(min(t[0][q], t[1][q]), t[2][q]) for q in 0..3] + [max(max(t[0][q], t[1][q]), t[2][q]) for q in 0..3];
-            boxes = boxes + [b];
-            for iz in max(floor((b[2] - lo[2]) / 1.0), 0)..(min(floor((b[5] - lo[2]) / 1.0), tn[2] - 1) + 1) {
-                for iy in max(floor((b[1] - lo[1]) / 1.0), 0)..(min(floor((b[4] - lo[1]) / 1.0), tn[1] - 1) + 1) {
-                    for ix in max(floor((b[0] - lo[0]) / 1.0), 0)..(min(floor((b[3] - lo[0]) / 1.0), tn[0] - 1) + 1) {
-                        const key = ix + tn[0] * (iy + tn[1] * iz);
-                        tcubes = put(tcubes, key, (match get(tcubes, key) { some(xs) => xs, none => [] }) + [ti]);
-                    }
-                }
-            }
-        }
-        return Cloud(pts: pts, tris: tris, normals: normals, boxes: boxes, cell: cell, lo: lo, n: n, cubes: cubes, tn: tn, tcubes: tcubes);
-    }
-
-    /// The points in the cubes that a box (lowest corner, highest) touches.
-    fn in_box(c: Cloud, a: Array<Scalar>, b: Array<Scalar>) -> Array<Int> {
-        const i0 = [max(floor((a[q] - c.lo[q]) / c.cell), 0) for q in 0..3];
-        const i1 = [min(floor((b[q] - c.lo[q]) / c.cell), c.n[q] - 1) for q in 0..3];
-        var out: Array<Int> = [];
-        for iz in i0[2]..(i1[2] + 1) {
-            for iy in i0[1]..(i1[1] + 1) {
-                for ix in i0[0]..(i1[0] + 1) {
-                    out = out + (match get(c.cubes, ix + c.n[0] * (iy + c.n[1] * iz)) { some(xs) => xs, none => [] });
-                }
-            }
-        }
-        return out;
-    }
-
-    /// The point of triangle (a, b, c) nearest p (Ericson, Real-Time Collision Detection, 5.1.5).
-    fn nearest_on(p: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>) -> Array<Scalar> {
-        const ab = vsub(b, a);
-        const ac = vsub(c, a);
-        const ap = vsub(p, a);
-        const d1 = vdot(ab, ap);
-        const d2 = vdot(ac, ap);
-        const bp = vsub(p, b);
-        const d3 = vdot(ab, bp);
-        const d4 = vdot(ac, bp);
-        const cp = vsub(p, c);
-        const d5 = vdot(ab, cp);
-        const d6 = vdot(ac, cp);
-        const vc = d1 * d4 - d3 * d2;
-        const vb = d5 * d2 - d1 * d6;
-        const va = d3 * d6 - d5 * d4;
-        return if d1 <= 0.0 && d2 <= 0.0 { a }
-               else if d3 >= 0.0 && d4 <= d3 { b }
-               else if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { vadd(a, vmul(ab, d1 / (d1 - d3))) }
-               else if d6 >= 0.0 && d5 <= d6 { c }
-               else if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { vadd(a, vmul(ac, d2 / (d2 - d6))) }
-               else if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { vadd(b, vmul(vsub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)))) }
-               else { vadd(a, vadd(vmul(ab, vb / (va + vb + vc)), vmul(ac, vc / (va + vb + vc)))) };
+        return Cloud(surf: shape.surface(points: sampled(tris, h), triangles: tris, cell: cell));
     }
 
     /// How far q stands off the surface (positive outside the part): its distance from the nearest triangle within
@@ -1739,48 +1689,7 @@
     }
 
     fn gap_within(c: Cloud, q: Array<Scalar>, reach: Scalar) -> Array<Scalar> {
-        var least = reach;
-        var got = [reach, -1.0, q[0], q[1], q[2]];
-        const i0 = [max(floor((q[k] - reach - c.lo[k]) / 1.0), 0) for k in 0..3];
-        const i1 = [min(floor((q[k] + reach - c.lo[k]) / 1.0), c.tn[k] - 1) for k in 0..3];
-        for iz in i0[2]..(i1[2] + 1) {
-            for iy in i0[1]..(i1[1] + 1) {
-                for ix in i0[0]..(i1[0] + 1) {
-                    // a cube no nearer than the best so far holds nothing nearer
-                    const cx = max(max(c.lo[0] + ix - q[0], q[0] - c.lo[0] - ix - 1.0), 0.0);
-                    const cy = max(max(c.lo[1] + iy - q[1], q[1] - c.lo[1] - iy - 1.0), 0.0);
-                    const cz = max(max(c.lo[2] + iz - q[2], q[2] - c.lo[2] - iz - 1.0), 0.0);
-                    for ti in (if cx * cx + cy * cy + cz * cz >= least * least { [] } else { match get(c.tcubes, ix + c.tn[0] * (iy + c.tn[1] * iz)) { some(xs) => xs, none => [] } }) {
-                        const b = c.boxes[ti];
-                        // the box no nearer than the best so far: the triangle cannot be
-                        const dx = max(max(b[0] - q[0], q[0] - b[3]), 0.0);
-                        const dy = max(max(b[1] - q[1], q[1] - b[4]), 0.0);
-                        const dz = max(max(b[2] - q[2], q[2] - b[5]), 0.0);
-                        // a triangle is listed in every cube its box touches: it is tested only in the one that holds
-                        // its box's point nearest q (never a cube passed over as too far: that cube is no farther than
-                        // the box, and a box as far as the best so far holds nothing nearer)
-                        const home = floor((min(max(q[0], b[0]), b[3]) - c.lo[0]) / 1.0) == ix && floor((min(max(q[1], b[1]), b[4]) - c.lo[1]) / 1.0) == iy
-                                     && floor((min(max(q[2], b[2]), b[5]) - c.lo[2]) / 1.0) == iz;
-                        if home && dx * dx + dy * dy + dz * dz < least * least {
-                            const tri = c.tris[ti];
-                            const f = nearest_on(q, tri[0], tri[1], tri[2]);
-                            const d = vlen(vsub(q, f));
-                            const front = vdot(vsub(q, f), c.normals[ti]) >= 0.0;
-                            if d < least - 1.0e-9 {
-                                least = d;
-                                got = [if front { d } else { -d }, ti * 1.0, f[0], f[1], f[2]];
-                            } else if d <= least + 1.0e-9 && front && got[1] >= 0.0 && got[0] < 0.0 {
-                                // the same nearest point on another triangle (an edge or a corner they share): outside
-                                // if in front of either face (beside a sharp edge a point outside can lie behind one
-                                // face's plane; inside, it lies behind both)
-                                got = [d, ti * 1.0, f[0], f[1], f[2]];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return got;
+        return shape.nearest(c.surf, q, reach);
     }
 
     /// The surface cut by the plane z = level: closed rings of points [x, y, nx, ny, nz] (the surface's outward
@@ -2019,35 +1928,12 @@
     /// How deep the tool goes into the part with its tip at `tip` along axis `a` (r its radius, `reach` its length
     /// below the holder): the most any point of the surface lies inside it. [depth, x, y, z of that point].
     fn into_tool(c: Cloud, tip: Array<Scalar>, a: Array<Scalar>, r: Scalar, reach: Scalar) -> Array<Scalar> {
-        const top = vadd(tip, vmul(a, reach));
-        var worst = [-1.0e9, 0.0, 0.0, 0.0];
-        for i in in_box(c, [min(tip[q], top[q]) - r for q in 0..3], [max(tip[q], top[q]) + r for q in 0..3]) {
-            const p = c.pts[i];
-            const w = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
-            const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
-            if up >= 0.0 && up <= reach {
-                const side = vlen(vsub(w, vmul(a, up)));
-                const d = min(r - side, up);
-                if d > worst[0] { worst = [d, p[0], p[1], p[2]]; }
-            }
-        }
-        return worst;
+        return shape.in_tool(c.surf, tip, a, r, reach);
     }
 
     /// The holder's room: how far the part stays from the holder (radius hr, from `reach` up the axis for 40 mm).
     fn holder_gap(c: Cloud, tip: Array<Scalar>, a: Array<Scalar>, hr: Scalar, reach: Scalar) -> Array<Scalar> {
-        const lo = vadd(tip, vmul(a, reach));
-        const hi = vadd(tip, vmul(a, reach + 40.0));
-        var least = [1.0e9, 0.0, 0.0, 0.0];
-        for i in in_box(c, [min(lo[q], hi[q]) - hr - 1.0 for q in 0..3], [max(lo[q], hi[q]) + hr + 1.0 for q in 0..3]) {
-            const p = c.pts[i];
-            const w = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
-            const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
-            const side = vlen(vsub(w, vmul(a, up)));
-            const room = if up < reach { sqrt((reach - up) * (reach - up) + max(side - hr, 0.0) * max(side - hr, 0.0)) } else { side - hr };
-            if room < least[0] { least = [room, p[0], p[1], p[2]]; }
-        }
-        return least;
+        return shape.holder_room(c.surf, tip, a, hr, reach);
     }
 
     /// The wall's lines put on its surface: for each line i (from ps[i] to qs[i]), eleven points up it and eleven up
@@ -2370,51 +2256,7 @@
     /// How far a ball-nose's shank (radius r, from the ball's middle `ctr` up its axis a for `length`) goes into the
     /// part: the most any point of the surface lies inside it. The ball itself is measured exactly by ball_at.
     fn into_shank(c: Cloud, ctr: Array<Scalar>, a: Array<Scalar>, r: Scalar, length: Scalar) -> Array<Scalar> {
-        // outside the part's box the shank meets nothing: stop it where it leaves (above the part's highest point,
-        // or past its side where the tool leans)
-        const ends = [if a[q] > 1.0e-6 { max((c.lo[q] + c.n[q] * c.cell + r - ctr[q]) / a[q], 0.0) } else if a[q] < -1.0e-6 { max((c.lo[q] - r - ctr[q]) / a[q], 0.0) } else { length } for q in 0..3];
-        const long = min(min(length, ends[2]), min(ends[0], ends[1]));
-        const top = vadd(ctr, vmul(a, long));
-        var worst = [-1.0e9, 0.0, 0.0, 0.0];
-        // the cubes the shank's box touches, their points read in place (no list of them built). Along each row of
-        // cubes (fixed y and z) only those whose middles lie within r + 0.5 mm + half a cube's diagonal of the axis
-        // are read: a point further out is at least 0.5 mm outside the shank, and every caller asks only whether the
-        // shank comes within 0.3 mm of the part, so the answer is unchanged where it is used. On a leaning shank
-        // the box holds many times the cubes the cylinder does.
-        const i0 = [max(floor((min(ctr[q], top[q]) - r - c.lo[q]) / c.cell), 0) for q in 0..3];
-        const i1 = [min(floor((max(ctr[q], top[q]) + r - c.lo[q]) / c.cell), c.n[q] - 1) for q in 0..3];
-        const big = r + 0.5 + 0.8661 * c.cell;
-        const ca = 1.0 - a[0] * a[0];
-        for iz in i0[2]..(i1[2] + 1) {
-            for iy in i0[1]..(i1[1] + 1) {
-                // the row's middles at x: distance^2 to the axis line = ca u^2 - 2 a0 s u + (py^2 + pz^2 - s^2), u = x - ctr x
-                const py = c.lo[1] + (iy + 0.5) * c.cell - ctr[1];
-                const pz = c.lo[2] + (iz + 0.5) * c.cell - ctr[2];
-                const s = a[1] * py + a[2] * pz;
-                const k0 = py * py + pz * pz - s * s - big * big;
-                const disc = a[0] * a[0] * s * s - ca * k0;
-                const span = if ca < 1.0e-9 { if k0 <= 0.0 { [i0[0] * 1.0, i1[0] * 1.0] } else { [1.0, 0.0] } }
-                             else if disc < 0.0 { [1.0, 0.0] }
-                             else { [(ctr[0] + (a[0] * s - sqrt(disc)) / ca - c.lo[0]) / c.cell - 0.5, (ctr[0] + (a[0] * s + sqrt(disc)) / ca - c.lo[0]) / c.cell - 0.5] };
-                const jx0 = max(i0[0], floor(span[0]));
-                const jx1 = min(i1[0], floor(span[1]) + 1);
-                for ix in jx0..(if jx1 >= jx0 { jx1 + 1 } else { jx0 }) {
-                    for i in (match get(c.cubes, ix + c.n[0] * (iy + c.n[1] * iz)) { some(xs) => xs, none => [] }) {
-                        const p = c.pts[i];
-                        const w = [p[0] - ctr[0], p[1] - ctr[1], p[2] - ctr[2]];
-                        const up = w[0] * a[0] + w[1] * a[1] + w[2] * a[2];
-                        if up >= 0.0 && up <= long {
-                            const sx = w[0] - a[0] * up;
-                            const sy = w[1] - a[1] * up;
-                            const sz = w[2] - a[2] * up;
-                            const d = r - sqrt(sx * sx + sy * sy + sz * sz);
-                            if d > worst[0] { worst = [d, p[0], p[1], p[2]]; }
-                        }
-                    }
-                }
-            }
-        }
-        return worst;
+        return shape.in_shank(c.surf, ctr, a, r, length);
     }
 
     /// The ring (points [x, y, z, nx, ny, nz]) started at a point put where it crosses a fixed half-plane, with the

@@ -1,0 +1,9 @@
+// bug: an SIA20 arm's joint limits were written 3.1416 rad where the datasheet says pi, so the planner could ask for a position the joint cannot reach
+// source: https://github.com/ros-industrial/motoman/commit/2d42582c692191f67f1e986467822fcd3b3935b9
+// expect: ANGLE_NEAR_PI
+// how: an angle in radians within 0.1% of a multiple of pi/2, but not equal to it, is reported as a rounded pi (item 192c)
+module bug {
+    const joint_s_upper = 3.1416 rad;
+    const joint_s_lower = -3.1416 rad;
+    export const ok = joint_s_upper <= 180 deg && joint_s_lower >= -180 deg;
+}

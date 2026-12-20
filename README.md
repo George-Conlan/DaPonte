@@ -25,7 +25,7 @@ module bracket {
 
 `veyra eval` reports `strong_enough = unknown: safety factor 2.13 on a mesh that has not converged ... likely a stress singularity` because the clamped corner is a singularity. Veyra never turns an unconverged number into a pass.
 
-**Measured, against Python at its best:** on 18 engineering mistakes, three of them real accidents (Mars Climate Orbiter, the Gimli Glider, Korean Air 6316), Veyra caught or prevented all 18 before anything ran, with no false alarm on the corrected versions. Python with the pint units library caught 11, six of them only when the faulty line ran; plain Python caught 2. On 7 unit bugs fixed in ArduPilot and PX4, Veyra and pint each caught 5 (both misses are listed, with why). And on 1016 mistakes planted at random in Veyra's own examples, the checker caught every one; its first run caught 96.9% and exposed a real hole, now fixed ([results and limitations](benchmarks/RESULTS.md), [mutation](benchmarks/MUTATION.md), [method](docs/EVALUATION.md)).
+**Measured, against Python at its best:** on 18 engineering mistakes, three of them real accidents (Mars Climate Orbiter, the Gimli Glider, Korean Air 6316), Veyra caught or prevented all 18 before anything ran, with no false alarm on the corrected versions. Python with the pint units library caught 11, six of them only when the faulty line ran; plain Python caught 2. On 15 unit, sign, frame and timing bugs fixed in real flight-control and robot code (ArduPilot, PX4, ROS), Veyra caught 14, pint 5 and plain Python none; six of them are every bug in the published ROBUST dataset of ROS bugs that a checker could catch, and two of those six were caught only after a check was added for them ([all 35 of its physics bugs, and why 29 are out of reach](benchmarks/ROBUST.md)). And on 1016 mistakes planted at random in Veyra's own examples, the checker caught every one; its first run caught 96.9% and exposed a real hole, now fixed ([results and limitations](benchmarks/RESULTS.md), [mutation](benchmarks/MUTATION.md), [method](docs/EVALUATION.md)).
 
 The language is defined by [the specification](Veyra_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Veyra, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py). GitHub's language bar counts only the Python and C++, because it does not recognise `.vey` files: the code is about 89,000 lines of Veyra (the compiler's 71,000 among them), 69,000 lines of the Python stage 0 and 34,000 lines of Python tests. The compiler rebuilds itself to a fixed point: stage 2 and stage 3 write the same C++, byte for byte ([test_bootstrap.py](tests/test_bootstrap.py)).
 
@@ -37,7 +37,7 @@ Each picture below comes from the Veyra source beside it: the errors and numbers
 
 ![Typing a small arm in Veyra: two unit mistakes are caught as they are typed, fixed, and the file evaluates](docs/media/units.gif)
 
-**CAD, saved by SolidWorks.** Parts and assemblies are modelled in Veyra, with their materials and colours, built to STEP and STL, and saved as native `.SLDPRT` and `.SLDASM` files by SolidWorks itself ([examples/actuator.vey](examples/actuator.vey): a robot joint actuator on its bracket, 25 components, with an overlap check that no two parts collide).
+**CAD, saved by SolidWorks.** Parts and assemblies are modelled in Veyra, with their materials and colours, built to STEP and STL, and saved as native `.SLDPRT` and `.SLDASM` files by SolidWorks itself ([examples/actuator.vey](examples/actuator.vey): a robot joint actuator on its bracket, 25 components, with an overlap check that no two parts collide). The file's dimensions go to SolidWorks as global variables: change one there, run `veyra pull`, and the number changes in the Veyra file.
 
 ![A robot joint actuator modelled in Veyra, turning in SolidWorks](docs/media/solidworks.gif)
 
@@ -147,7 +147,7 @@ Optional tools, found automatically and reported when missing:
 | C++ checks / Java (FTC) | g++, or a JDK |
 | Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO Core (platformio.org's installer); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
 
-The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses. Its package for each system has Veyra inside it, so it needs nothing else: install it from the Marketplace (search for "Veyra Language"), or download `veyra-lang-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
+The VS Code extension (`editors/vscode`) is a language-server client for `veyra lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses, and **Veyra: Edit Model in 3D**, which shows a model beside its source with a handle on each dimension: dragging one rewrites that number in the file, and saving the file updates the view; and **Veyra: Sketch Outline**, a 2D sketcher for the `cad.outline(...)` at the cursor, whose drags and names are written into the source. Its package for each system has Veyra inside it, so it needs nothing else: install it from the Marketplace (search for "Veyra Language"), or download `veyra-lang-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
 
 ## The language in five minutes
 
@@ -169,7 +169,8 @@ For models and tools learning Veyra, [docs/VEYRA_FOR_AI.md](docs/VEYRA_FOR_AI.md
 | `veyra eval FILE` | Evaluate every constant and print values with units and tolerances |
 | `veyra test FILE` | Run `@test` checks: pass, fail or unknown |
 | `veyra build FILE [--target T]` | Write artifacts (STL, STEP, 3MF, G-code, MJCF, URDF, slices, logs) incrementally |
-| `veyra build FILE --format solidworks` | Native SolidWorks parts and assembly, saved by SolidWorks itself |
+| `veyra build FILE --format solidworks` | Native SolidWorks parts and assembly, saved by SolidWorks itself, with the file's dimensions as global variables |
+| `veyra pull DOC.SLDPRT` | Write dimensions changed in SolidWorks back into the `.vey` file it was built from |
 | `veyra view [PATH] [--export NAME]` | Turn a part or assembly in the browser (one self-contained page) |
 | `veyra diagram [PATH]` | Draw and open the robot's system diagram (`sch.system`) |
 | `veyra impact FILE NAME --to VALUE` | What a change would move, which checks newly fail, and which `choose` picks it would change |
@@ -202,7 +203,7 @@ src/veyra/        lexer, parser, checker, evaluator, IR, C++/Java backends, CLI,
 src/veyra/std_*   one module per standard namespace, with the domain model beside it (fea, vlm, motor, chip...)
 tests/            tests named by spec ID where one exists, plus a test per feature
 examples/         the reference projects above, and smaller programs
-benchmarks/       the bug benchmark: paired Veyra and Python fixtures
+benchmarks/       the bug benchmark (Veyra, Python and Python + pint, real-project bugs) and the mutation benchmark
 docs/             roadmap, design decisions, evaluation protocol, CNC guide, arm guide, AI reference
 editors/vscode/   the VS Code extension
 ```

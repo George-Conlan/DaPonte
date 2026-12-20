@@ -4,6 +4,7 @@
 module values {
     import self.types as types;
     import self.units as units;
+    import self.surfq as surfq;
 
     // ---------------------------------------------------------------- values
 
@@ -57,6 +58,8 @@ module values {
         thing(cls: Text, shown: Text, names: Array<Text>, fields: Array<Value>),
         /// a test's result: pass, fail or unknown, and what it says
         verdict(status: Text, message: Text),
+        /// std.cad.surface: a triangulated surface indexed for the queries std.mill3d asks (surfq.vey)
+        surface(s: surfq.Surface),
         empty,
     }
 
@@ -698,6 +701,7 @@ module values {
         Value.gear(g) => if g.kind != "" { gearbox_text(g) } else { "Transmission(ratio " + g_text(g.ratio) + ", efficiency " + g_text(g.efficiency) + join([", back efficiency " + g_text(x) for x in g.back], "")
                          + (if g.sign == -1 { ", sign -1" } else { "" }) + ")" },
         Value.verdict(status, message) => status + ": " + message,
+        Value.surface(s) => "Surface(" + text(len(s.tris)) + " triangles, " + text(len(s.pts)) + " points)",
         Value.branch(b) => "Branch(" + b.name + " on " + b.parent + ": " + join([j.name for j in b.joints], ", ") + ")",
         Value.tree(t) => "Tree(" + tree_report(t) + ")",
         Value.stability(s) => "Stability(" + s.report + ")",

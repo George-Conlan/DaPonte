@@ -1,0 +1,6 @@
+// a height measured up-positive and a sink rate measured down-positive (NED) cannot be added as they stand
+module direction_opposite {
+    const height: Length<up> = 12 m;
+    const sink: LinearSpeed<down> = 2 [m/s];
+    export const wrong = height - sink * 3 s;
+}

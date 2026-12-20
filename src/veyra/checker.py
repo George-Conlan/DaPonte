@@ -10,6 +10,7 @@ dependency graph used by `veyra impact`.
 from __future__ import annotations
 
 import difflib
+import math
 from dataclasses import dataclass, field
 
 from . import annotations as ann
@@ -919,6 +920,19 @@ class Checker:
         if name in units.QUANTITY_TYPES and not te.args:
             d, k = units.QUANTITY_TYPES[name]
             return T.QType(d, k)
+        if name in units.QUANTITY_TYPES and len(te.args) == 1:  # Length<up>: which way it is measured (item 192a)
+            d, k = units.QUANTITY_TYPES[name]
+            way = te.args[0]
+            ways = ", ".join(units.DIRECTIONS)
+            if not (isinstance(way, TypeExpr) and not way.args and way.name in units.DIRECTIONS):
+                self.diags.error("TYPE_INVALID", f"{name}<...> takes the direction it is measured along: one of "
+                                 f"{ways}", te.span, help=f"e.g. {name}<up> for a value that is positive upward")
+                return T.ERROR
+            if k is not None or d == units.DIMLESS:
+                self.diags.error("TYPE_INVALID", f"{name} is not measured along a direction: only a plain "
+                                 "quantity (a Length, Speed, Acceleration, Force ...) is", te.span)
+                return T.ERROR
+            return T.QType(d, way.name)
         if name == "Bool" and not te.args:
             return T.BOOL
         if name == "Int" and not te.args:
@@ -1871,6 +1885,11 @@ class Checker:
                 e.span,
                 help=f"to multiply by the name, write `{number} * {sym}`",
             )
+        k = _near_pi(e.value) if e.unit.kind == units.ANGLE and e.unit.scale == 1.0 else 0
+        if k:
+            name = {1: "pi/2", 2: "pi", 3: "3*pi/2", 4: "2*pi"}.get(k, f"{k}*pi/2")
+            self.diags.warning("ANGLE_NEAR_PI", f"`{e.span.text}` is close to {name} but not equal to it: a rounded pi leaves a limit or a turn slightly off", e.span,
+                               help=f"write it exactly: `{k * 90} deg`")
         return T.QType(e.unit.dim, e.unit.kind)
 
     def _infer_BoolLit(self, e: BoolLit, ctx: Ctx) -> T.Type:
@@ -2464,6 +2483,8 @@ class Checker:
                 self.diags.error("TYPE_KIND_MISMATCH", "an absolute temperature cannot be negated", e.span,
                                  help=TEMPERATURE_HELP)
                 return T.ERROR
+            if isinstance(t, T.QType) and t.kind in units.DIRECTIONS:  # -x: the same value measured the other way
+                return T.QType(t.dim, units.DIRECTIONS[t.kind], t.tol, t.integer)
             if isinstance(t, T.QType) or (isinstance(t, T.FramedType) and t.geo in ("Vector", "Direction")):
                 return t
             if isinstance(t, T.TypeParam) and t.bound == "quantity":
@@ -2629,13 +2650,20 @@ class Checker:
             if e.op == "*":
                 d = units.dim_mul(lt.dim, rt.dim)
                 kind = rt.kind if lt.is_plain_scalar else lt.kind if rt.is_plain_scalar else None
+                kind = _directed(lt, rt, kind)
                 if units.ANGULAR_VELOCITY in (lt.kind, rt.kind) and units.dim(T=1) in (lt.dim, rt.dim):
                     kind = units.ANGLE  # angular velocity × time = angle (rad/s × s = rad)
             else:
                 d = units.dim_div(lt.dim, rt.dim)
                 kind = lt.kind if rt.is_plain_scalar else None
+                kind = _directed(lt, rt, kind)
                 if lt.kind == units.ANGLE and rt.dim == units.dim(T=1) and rt.kind is None:
                     kind = units.ANGULAR_VELOCITY
+            if kind in (units.ANGLE, units.ANGULAR_VELOCITY) and _degree_factor(_node_scale(e)):
+                self.diags.warning("ANGLE_CONVERTED_BY_HAND", "this converts an angle by hand (a factor of 180/pi or pi/180), "
+                                   "but an Angle already carries its unit, so the factor converts it a second time "
+                                   "and the value comes out 57 times too large or too small", e.span,
+                                   help="drop the factor: an angle prints in any unit, and angle / 1 deg gives the plain number of degrees")
             # Int * Int stays Int (overflow checked); "/" always gives a Scalar, so 7 / 2 is 3.5
             return T.QType(d, kind, tol, e.op == "*" and lt.integer and rt.integer)
         # comparisons
@@ -4089,7 +4117,7 @@ class Checker:
         if name in ("nominal", "upper", "lower"):
             return t.with_tol(False)
         if name == "abs":
-            return t
+            return T.QType(t.dim, None, t.tol, t.integer) if t.kind in units.DIRECTIONS else t  # a size: no sign
         if name in ("round", "floor", "ceil"):
             if not t.is_plain_scalar:
                 self.diags.error("TYPE_MISMATCH", f"{name}() takes a plain number, found {t.with_tol(False)}", span,
@@ -4285,3 +4313,60 @@ def same_type(a: T.Type, b: T.Type) -> bool:
     if isinstance(a, (T.OptionType, T.ResultType)) and type(a) is type(b):
         return unify(a, b) is not None
     return type(a) is type(b) and a == b
+
+
+def _directed(a: T.QType, b: T.QType, kind):
+    """The kind of a * b or a / b when either is measured along a direction (item 192a): a down-positive speed
+    times a time is a down-positive length. Two directed values give an undirected one (their signs multiply)."""
+    da, db = a.kind in units.DIRECTIONS, b.kind in units.DIRECTIONS
+    if da and not db and b.kind is None:
+        return a.kind
+    if db and not da and a.kind is None:
+        return b.kind
+    if da and db:
+        return None
+    return kind
+
+
+# An Angle multiplied by 180/pi or pi/180 written out (item 192b): the angle already carries its unit.
+def _degree_factor(f: float) -> bool:
+    return f > 0 and (abs(f / (180 / math.pi) - 1) < 0.003 or abs(f / (math.pi / 180) - 1) < 0.003)
+
+
+def _scale_of(e) -> float:
+    return _node_scale(e) if isinstance(e, Binary) and e.op in ("*", "/") else 1.0
+
+
+def _node_scale(e) -> float:
+    """The product of the literal numbers a product or quotient multiplies and divides by (1 when none)."""
+    r = _literal_value(e.right)
+    if r is not None:
+        return _scale_of(e.left) * r if e.op == "*" else (1.0 if r == 0 else _scale_of(e.left) / r)
+    l = _literal_value(e.left)
+    if l is not None and e.op == "*":
+        return l * _scale_of(e.right)
+    return 1.0
+
+
+def _literal_value(e):
+    if isinstance(e, NumberLit):
+        return float(e.value)
+    if isinstance(e, Unary) and e.op == "-":
+        v = _literal_value(e.operand)
+        return None if v is None else -v
+    if isinstance(e, Binary) and e.op in ("*", "/"):
+        a, b = _literal_value(e.left), _literal_value(e.right)
+        if a is None or b is None or (e.op == "/" and b == 0):
+            return None
+        return a * b if e.op == "*" else a / b
+    return None
+
+
+def _near_pi(v) -> int:
+    """k when an angle written in radians is within 0.1% of k*pi/2 (k from 1 to 8) without being equal to it: a
+    rounded pi (3.1416, 1.5708, 6.28); 0 otherwise (item 192c)."""
+    if not isinstance(v, (int, float)) or v <= 0:
+        return 0
+    k = math.floor(v / (math.pi / 2) + 0.5)
+    exact = k * math.pi / 2
+    return k if 1 <= k <= 8 and 0 < abs(v - exact) < 0.001 * exact else 0

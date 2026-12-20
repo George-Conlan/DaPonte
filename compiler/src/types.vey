@@ -168,7 +168,21 @@ module types {
     }
 
     /// The prelude's name for a quantity, or its dimension described: "Length", "Quantity[L M] (torque)".
-    export fn type_name_for(d: units.Dim, kind: Text) -> Text {
+    /// Which way a single number is measured (item 192a), each followed by its opposite: a height up-positive, a
+    /// sink rate down-positive (NED). A value measured one way is the negative of the same value measured the other.
+    export const directions = ["up", "down", "north", "south", "east", "west", "forward", "backward", "left", "right"];
+
+    export fn is_direction(k: Text) -> Bool = any([d == k for d in directions]);
+
+    export fn opposite(k: Text) -> Text =
+        if k == "up" { "down" } else if k == "down" { "up" } else if k == "north" { "south" } else if k == "south" { "north" }
+        else if k == "east" { "west" } else if k == "west" { "east" } else if k == "forward" { "backward" }
+        else if k == "backward" { "forward" } else if k == "left" { "right" } else if k == "right" { "left" } else { "" };
+
+    export fn type_name_for(d: units.Dim, kind: Text) -> Text =
+        if is_direction(kind) { named_for(d, "") + "<" + kind + ">" } else { named_for(d, kind) };
+
+    fn named_for(d: units.Dim, kind: Text) -> Text {
         const exact = [n.name for n in quantity_types if same_dim(n.dim, d) && n.kind == kind];
         const plain = [n.name for n in quantity_types if same_dim(n.dim, d) && n.kind == ""];
         const label = "Quantity[" + describe_dim(d) + "]";

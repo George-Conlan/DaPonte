@@ -283,6 +283,8 @@ module front {
                    f("--clean", "ignore the build cache and rebuild everything"), f("--release", "refuse anything that depends on synthetic data")]),
         Cmd(name: "test", help: "run @test modules: each check is pass, fail or unknown", usage: "[PATH]",
             opts: [f("--verbose", "also list the tests that passed (-v)")]),
+        Cmd(name: "pull", help: "write dimensions changed in SolidWorks back into the .vey file it was built from", usage: "DOC",
+            opts: [o("--source", "the .vey file to write into (default: the document's Veyra source property)")]),
         Cmd(name: "fmt", help: "rewrite .vey files in the canonical layout (comments and meaning kept)", usage: "[PATHS...]",
             opts: [f("--check", "change nothing; exit 1 if any file would change")]),
         Cmd(name: "view", help: "turn a part or assembly in the browser (only that model is built)", usage: "[PATH]",
@@ -461,6 +463,7 @@ module front {
             else if n == "build" { built(g) }
             else if n == "test" { tested(g) }
             else if n == "fmt" { formatted(g) }
+            else if n == "pull" { if len(g.pos) < 1 { usage_error(c, "the following arguments are required: doc") } else { attached(["--pull", whole(g.pos[0]), if given(g, "--source") { whole(value(g, "--source", "")) } else { "-" }, "--runtime", runtime(), "--work", scratch("pull")]) } }
             else if n == "view" { viewed(g) }
             else if n == "docs" { documented(g) }
             else if n == "diagram" { diagrammed(g) }
