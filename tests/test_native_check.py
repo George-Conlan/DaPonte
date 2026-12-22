@@ -338,6 +338,40 @@ class NativeCheck(unittest.TestCase):
         (top / "base" / "src" / "main.vey").write_text("module base {\n    export const v = 2;\n}\n", encoding="utf-8")
         self.assertIn("note:", both(check=True)[1])
 
+    def test_a_kindless_temperature_is_not_taken_for_an_absolute_one(self):
+        # power times thermal resistance is a rise: declared Temperature it read as 20 K, shown as -253.15 degC
+        bad = ("module heat {\n    export fn rise(p: Power, r: [K/W]) -> Temperature = p * r;\n"
+               "    export const t = rise(10 W, 2 [K/W]);\n}\n")
+        good = ("module heat {\n    export fn rise(p: Power, r: [K/W]) -> TemperatureDifference = p * r;\n"
+                "    export const ambient = 25 degC;\n    export const t = ambient + rise(10 W, 2 [K/W]);\n}\n")
+        for name, text in (("bad_rise.vey", bad), ("good_rise.vey", good)):
+            with self.subTest(source=name):
+                f = self.dir / name
+                f.write_text(text, encoding="utf-8", newline="\n")
+                got = python_check(f)
+                self.assertEqual(native_check(f), got)
+                if name == "bad_rise.vey":
+                    self.assertEqual(got[0], 1)
+                    self.assertIn("TYPE_KIND_MISMATCH", got[1] + got[2])
+                    self.assertIn("declare it TemperatureDifference", got[1] + got[2])
+                else:
+                    self.assertEqual(got[0], 0, got)
+        got = native.evaluate(self.dir / "good_rise.vey")
+        self.assertEqual(got.code, 0, got.errors)
+        self.assertIn("t       = 45 degC", got.out)
+
+    def test_a_constant_is_shown_in_its_declared_unit_and_pi_is_built_in(self):
+        src = ("module shown {\n    export const spring: [N/mm] = 2 [kN/m];\n"
+               "    export const density: [N*m/kg] = 1.2 [N*m] / 0.05 kg;\n"
+               "    export const loop = 2 * pi * 3 mm;\n    export const turn = tau * 1 rad;\n}\n")
+        f = self.dir / "shown.vey"
+        f.write_text(src, encoding="utf-8", newline="\n")
+        self.assertEqual(native_check(f), python_check(f))
+        got = native.evaluate(f)
+        self.assertEqual(got.code, 0, got.errors)
+        for line in ("2 N/mm", "24 N·m/kg", "18.8496 mm"):
+            self.assertIn(line, got.out)
+
     def worked_out(self, source: Path) -> None:
         """The evaluator in Veyra works the source out itself: `veyra eval` hands an error to Python for its message,
         so a comparison alone would not see a CAD worker that fails where Python succeeds."""
@@ -723,13 +757,101 @@ class NativeCheck(unittest.TestCase):
             "unloaded": ("    export const fea = mot.analyze(sec, current: 0 A, positions: 4, mesh: 6 mm);\n"
                          "    export const m = mot.from_fea(fea, name: \"fea motor\", resistance: 50 mohm, max_current: 15 A);\n"),
         }
-        for name, body in cases.items():
+        loaded = cases["loaded"]
+        # an outer rotor, and slots with tooth tips: other sections, the same questions
+        others = {
+            "outer": ("    export const sec = mot.section(pole_pairs: 4, slots: 24, outer: 40 mm, bore: 10 mm, slot_depth: 10 mm,\n"
+                      "        slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20, length: 50 mm,\n"
+                      "        outer_rotor: true, back_iron: 4 mm);\n"),
+            "tips": section.replace("length: 50 mm);", "length: 50 mm,\n        slot_opening: 1.5 mm, tip_depth: 1.5 mm);"),
+            "teeth": section.replace("slot_width: 4 mm", "tooth_width: 4.5 mm"),
+        }
+        for name, body in list(cases.items()) + [(k, None) for k in others]:
+            if body is None:
+                body = loaded
+            sec_text = others.get(name, section)
             with self.subTest(name):
                 f = self.dir / f"motor_{name}.vey"
-                f.write_text("module t {\n    import std.motor as mot;\n" + section + body + "}\n", encoding="utf-8")
+                f.write_text("module t {\n    import std.motor as mot;\n" + sec_text + body + "}\n", encoding="utf-8")
                 a, b = self.run_both(["eval", str(f)])
                 self.assertEqual(a, b)
-                self.assertIn("2D magnetostatic FEA" if name == "loaded" else "the analysis has no inductances", a[1] + a[2])
+                self.assertIn("2D magnetostatic FEA" if name != "unloaded" else "the analysis has no inductances", a[1] + a[2])
+
+    def test_magnet_loss_as_python_finds_it(self):
+        """std.motor.magnet_loss in Veyra: the sweep over one period of the machine with the q current on, pole 0's
+        magnet sampled by the numeric worker, the strip's loss and the plate factor; an outer rotor too; and the
+        refusals alike."""
+        import importlib.util
+
+        if native.cad_worker() is None or native.num_worker() is None or importlib.util.find_spec("gmsh") is None:
+            self.skipTest("needs Gmsh, Open CASCADE and LAPACK set up for Veyra, and gmsh for Python")
+        sections = {
+            "inner": "outer: 60 mm, bore: 35 mm, slot_depth: 12 mm, slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20, length: 50 mm",
+            "outer": "outer: 40 mm, bore: 10 mm, slot_depth: 10 mm, slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20, length: 50 mm, outer_rotor: true, back_iron: 4 mm",
+        }
+        for name, sec in sections.items():
+            with self.subTest(name):
+                f = self.dir / f"magnet_loss_{name}.vey"
+                f.write_text("module t {\n    import std.motor as mot;\n"
+                             f"    export const sec = mot.section(pole_pairs: 4, slots: 24, {sec});\n"
+                             "    export const fea = mot.analyze(sec, current: 10 A, positions: 4, mesh: 6 mm);\n"
+                             "    export const p = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 4, segments: 3);\n}\n",
+                             encoding="utf-8")
+                a, b = self.run_both(["eval", str(f)])
+                self.assertEqual(a, b)
+                self.assertRegex(a[1], r"(?m)^p +=")
+        f = self.dir / "magnet_loss_bad.vey"
+        f.write_text("module t {\n    import std.motor as mot;\n"
+                     f"    export const sec = mot.section(pole_pairs: 4, slots: 24, {sections['inner']});\n"
+                     "    export const fea = mot.analyze(sec, current: 0 A, positions: 4, mesh: 6 mm);\n"
+                     "    export const p = mot.magnet_loss(fea, speed: 3000 rpm);\n}\n", encoding="utf-8")
+        a, b = self.run_both(["eval", str(f)])
+        self.assertEqual(a, b)
+        self.assertIn("needs the analysis's current", a[1] + a[2])
+
+    def test_motor_waveforms_skew_and_demag_as_python_finds_them(self):
+        """std.motor.analyze's torque and cogging waveforms (cogging over its own period), a step skew and the
+        magnets' worst field in Veyra, mot.demag, the refusals; and a 24-slot, 28-pole joint motor's section at a 2 mm mesh, which
+        failed in the native compiler with a division by zero (roadmap 196h)."""
+        import importlib.util
+
+        if native.cad_worker() is None or native.num_worker() is None or importlib.util.find_spec("gmsh") is None:
+            self.skipTest("needs Gmsh, Open CASCADE and LAPACK set up for Veyra, and gmsh for Python")
+        inner = ("outer: 60 mm, bore: 35 mm, slot_depth: 12 mm, slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, "
+                 "remanence: 1.2 T, turns: 20, length: 50 mm")
+        f = self.dir / "motor_waves.vey"
+        f.write_text("module t {\n    import std.motor as mot;\n"
+                     f"    export const sec = mot.section(pole_pairs: 4, slots: 24, {inner});\n"
+                     "    export const fea = mot.analyze(sec, current: 10 A, positions: 4, mesh: 6 mm);\n"
+                     "    export const sk = mot.analyze(sec, current: 10 A, positions: 4, mesh: 6 mm, skew: 15 deg, skew_steps: 2);\n"
+                     "    export const waves = fea.torque_wave;\n    export const cogs = sk.cogging_wave;\n"
+                     "    export const worst = fea.min_h;\n"
+                     "    export const d = mot.demag(fea, hcj: 955 [kA/m], temperature: 100 degC);\n}\n", encoding="utf-8")
+        a, b = self.run_both(["eval", str(f)])
+        self.assertEqual(a, b)
+        self.assertRegex(a[1], r"(?m)^d +=")
+        self.assertIn("2-step skew over 15 deg", a[1])
+        for body, why in (("mot.analyze(sec, current: 10 A, positions: 4, mesh: 6 mm, skew_steps: 3)", "skew_steps needs the skew"),
+                          ("mot.demag(mot.analyze(sec, current: 0 A, positions: 4, mesh: 6 mm), hcj: 955 [kA/m], temperature: 20 degC)",
+                           "needs the analysis's current")):
+            with self.subTest(why):
+                g = self.dir / "motor_waves_bad.vey"
+                g.write_text("module t {\n    import std.motor as mot;\n"
+                             f"    export const sec = mot.section(pole_pairs: 4, slots: 24, {inner});\n"
+                             f"    export const x = {body};\n}}\n", encoding="utf-8")
+                a, b = self.run_both(["eval", str(g)])
+                self.assertEqual(a, b)
+                self.assertIn(why, a[1] + a[2])
+        h = self.dir / "joint_fine.vey"
+        h.write_text("module t {\n    import std.motor as mot;\n"
+                     "    export const sec = mot.section(pole_pairs: 14, slots: 24, outer: 46 mm, bore: 36 mm, slot_depth: 7.5 mm, "
+                     "slot_width: 6.03 mm, airgap: 0.5 mm, magnet: 2.5 mm, magnet_arc: 0.85, remanence: 1.37 T, turns: 11, length: 15 mm);\n"
+                     "    export const fea = mot.analyze(sec, current: 15 A, positions: 6, mesh: 2 mm);\n"
+                     "    export const torque = fea.torque;\n}\n", encoding="utf-8")
+        a, b = self.run_both(["eval", str(h)])
+        self.assertEqual(a, b)
+        self.assertNotIn("NUMERIC_DIVISION_BY_ZERO", a[1] + a[2])
+        self.assertRegex(a[1], r"(?m)^torque +=")
 
     def test_keepouts_of_placed_parts_as_python_makes_them(self):
         """motion.keepout_of in Veyra around a part and around an assembly's placed parts (the box of the shape
@@ -887,6 +1009,82 @@ class NativeCheck(unittest.TestCase):
         a, b = self.run_both(["eval", str(miss)])
         self.assertEqual(a, b)
         self.assertIn("holes in this part: diameter 22 mm through (0, 0, 0)", a[1] + a[2])
+
+    def test_gears_drawn_as_python_draws_them(self):
+        """cad.spur_gear (with a pressure angle, a shift and a helix) and cad.ring_gear in Veyra: the involute flanks as
+        splines, the tip and root arcs; and pointed teeth and a thin ring refused alike."""
+        if native.cad_worker() is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra")
+        f = self.dir / "gears.vey"
+        f.write_text("module t {\nexport @cad module c {\n    import std.cad as cad;\n"
+                     "    export const a = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm, bore: 8 mm);\n"
+                     "    export const b = cad.spur_gear(gear_module: 2 mm, teeth: 12, width: 10 mm, shift: 0.4, pressure_angle: 25 deg);\n"
+                     "    export const r = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 72 mm);\n"
+                     "    export const s = cad.ring_gear(gear_module: 1 mm, teeth: 24, width: 8 mm, outer: 34 mm);\n"
+                     "    export const h = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 16 mm, helix: 20 deg, bore: 8 mm);\n}\n}\n",
+                     encoding="utf-8")
+        a, b = self.run_both(["eval", str(f)])
+        self.assertEqual(a, b)
+        self.worked_out(f)
+        for want in ("volume 4.98621 cm^3", "volume 9.88418 cm^3", "volume 3.63223 cm^3", "volume 21.5016 cm^3"):
+            self.assertIn(want, a[1])
+        for body, why in (("cad.spur_gear(gear_module: 1 mm, teeth: 8, width: 5 mm, shift: 1.2)", "come to a point"),
+                          ("cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 5 mm, outer: 62 mm)", "beyond its tooth roots"),
+                          ("cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm, helix: 50 deg)", "under 45 deg")):
+            g = self.dir / "gear_bad.vey"
+            g.write_text("module t { export @cad module c {\n import std.cad as cad;\n"
+                         f"export const k = {body};\n}} }}\n", encoding="utf-8")
+            a, b = self.run_both(["eval", str(g)])
+            self.assertEqual(a, b)
+            self.assertIn(why, a[1] + a[2])
+
+    def test_cycloid_discs_drawn_as_python_draws_them(self):
+        """cad.cycloid_disc in Veyra: one spline a lobe through the same points, the bore, and cusps, undercut and
+        too large a bore refused alike."""
+        if native.cad_worker() is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra")
+        f = self.dir / "cycloid.vey"
+        f.write_text("module t {\nexport @cad module c {\n    import std.cad as cad;\n"
+                     "    export const d = cad.cycloid_disc(pins: 21, pin_circle: 80 mm, pin: 6 mm, eccentricity: 1.5 mm, "
+                     "width: 8 mm, bore: 20 mm);\n}\n}\n", encoding="utf-8")
+        a, b = self.run_both(["eval", str(f)])
+        self.assertEqual(a, b)
+        self.worked_out(f)
+        self.assertIn("volume 32.1225 cm^3", a[1])
+        for body, why in (("pins: 21, pin_circle: 80 mm, pin: 6 mm, eccentricity: 2 mm", "cusps"),
+                          ("pins: 21, pin_circle: 80 mm, pin: 14 mm, eccentricity: 1.5 mm", "undercut"),
+                          ("pins: 21, pin_circle: 80 mm, pin: 6 mm, eccentricity: 1.5 mm, bore: 75 mm", "bore is larger")):
+            g = self.dir / "cycloid_bad.vey"
+            g.write_text("module t { export @cad module c {\n import std.cad as cad;\n"
+                         f"export const k = cad.cycloid_disc({body}, width: 8 mm);\n}} }}\n", encoding="utf-8")
+            a, b = self.run_both(["eval", str(g)])
+            self.assertEqual(a, b)
+            self.assertIn(why, a[1] + a[2])
+
+    def test_edges_chosen_by_points_as_python_chooses_them(self):
+        """cad.edges_at in Veyra: fillets and a chamfer of three sizes on edges picked by a point on each (as veyra
+        import writes them), and a point on no edge, and one on two, refused alike."""
+        if native.cad_worker() is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra")
+        f = self.dir / "edges_at.vey"
+        f.write_text("module t {\nexport @cad module c {\n    import std.cad as cad;\n"
+                     "    const plain = cad.box(size: [60 mm, 40 mm, 15 mm]);\n"
+                     "    const a = cad.fillet(plain, edges: cad.edges_at(points: [[0 mm, 20 mm, 7.5 mm]]), radius: 3 mm);\n"
+                     "    const b = cad.fillet(a, edges: cad.edges_at(points: [[0 mm, -20 mm, -7.5 mm], [30 mm, 0 mm, -7.5 mm]]), radius: 1.5 mm);\n"
+                     "    export const c = cad.chamfer(b, edges: cad.edges_at(points: [[0 mm, 20 mm, -7.5 mm]]), size: 1 mm);\n"
+                     "    export const shown = cad.edges_at(points: [[0 mm, 20 mm, 7.5 mm]]);\n}\n}\n", encoding="utf-8")
+        a, b = self.run_both(["eval", str(f)])
+        self.assertEqual(a, b)
+        self.worked_out(f)
+        self.assertIn("Edges(at 1 point)", a[1])
+        for point, want in (("[0 mm, 19 mm, 7.5 mm]", "the point [0, 19, 7.5] mm is on no edge of the part"),
+                            ("[30 mm, 20 mm, 7.5 mm]", "the point [30, 20, 7.5] mm is on 3 edges of the part, not one")):
+            g = self.dir / "edges_off.vey"
+            g.write_text("module t { export @cad module c {\n import std.cad as cad;\nconst plain = cad.box(size: [60 mm, 40 mm, 15 mm]);\n"
+                         f"export const k = cad.fillet(plain, edges: cad.edges_at(points: [{point}]), radius: 1 mm);\n}} }}\n", encoding="utf-8")
+            a, b = self.run_both(["eval", str(g)])
+            self.assertEqual(a, b)
+            self.assertIn(want, a[1] + a[2])
 
     def test_root_fillets_built_as_python_builds_them(self):
         """cad.root_fillet in Veyra: each wall's root filleted by a swept rolling-ball section (BRepFill_PipeShell's

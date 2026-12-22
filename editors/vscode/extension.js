@@ -71,6 +71,8 @@ function activate(context) {
   require("./editview").register(context, launcher, output);
   // a 2D sketcher for the cad.outline(...) at the cursor (roadmap item 191b)
   require("./sketchview").register(context);
+  // a CAD file (a part or an assembly) into Veyra code, from the Explorer or the command palette (191j)
+  require("./importcad").register(context, launcher, output);
   // Restricted Mode: highlighting and the file icon still work (they need no code); the server runs a program,
   // possibly from this folder's src/veyra, so it waits until the folder is trusted.
   if (vscode.workspace.isTrusted) begin();

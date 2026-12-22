@@ -116,6 +116,9 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # named bore found in it by pointing near its axis
     "import_step": (("path", "text_literal", True),),
     "bore": (("part", "part", True), ("near", "length3", True), ("name", "name", True)),
+    # the edges through the given points (a fillet or chamfer on edges no named set picks, as veyra import writes
+    # a part from another CAD program): each point must lie on exactly one edge of the part it is used on
+    "edges_at": (("points", "points3", True),),
     "mass": (("part", "part", True), ("density", "density", True)),
     # sketches: closed 2D outlines on the XY plane, centered on (x, y)
     "rect": (("width", "length", True), ("height", "length", True), ("x", "length", False), ("y", "length", False)),
@@ -176,6 +179,19 @@ class FeatureVal:
     angle: float = 0.0  # slots: direction of the slot's length, radians from +X
     axis: tuple = (0.0, 0.0, 1.0)  # the direction the feature was cut from (out of its face); turned by asm.place
     thread: tuple | None = None  # tapped bores: (name "M3", pitch mm, major diameter mm, thread depth mm or None)
+
+
+@dataclass
+class EdgesAt:
+    """Edges chosen by a point on each (mm), resolved on the part a fillet or chamfer is given."""
+
+    points: tuple
+
+    def veyra_fmt(self) -> str:
+        return f"Edges(at {len(self.points)} point{'s' if len(self.points) != 1 else ''})"
+
+    def veyra_key(self):
+        return ("edges_at", self.points)
 
 
 @dataclass
@@ -949,6 +965,21 @@ def _select_edges(p: PartVal, sel, cq) -> list:
         surf = _surface(sel.tool)
         chosen = [e for e in edges if _on(surf, e.positionAt(0.5))]
         what = f"feature '{sel.name}'"
+    elif isinstance(sel, EdgesAt):
+        chosen = []
+        for pt in sel.points:
+            v = cq.Vertex.makeVertex(*pt)
+            on = [e for e in edges if e.distance(v) < 1e-4]
+            if len(on) != 1:
+                where = ", ".join(f"{c:g}" for c in pt)
+                raise CadError("EDGE_SELECTION_INVALID",
+                               (f"the point [{where}] mm is on no edge of the part" if not on else
+                                f"the point [{where}] mm is on {len(on)} edges of the part, not one"),
+                               help="each point of cad.edges_at must lie on exactly one edge of the part it is used "
+                                    "on: a point off every edge usually means a dimension changed since the points "
+                                    "were written")
+            chosen += [e for e in on if e not in chosen]
+        what = "the given points"
     elif sel == "all":
         chosen, what = list(edges), "the part"
     elif sel in ("top", "bottom"):
@@ -1141,7 +1172,7 @@ def export(part: PartVal, stem, formats=("stl", "step"), title: str = "") -> lis
         final = stem.with_suffix("." + fmt)
         tmp = stem.with_suffix(f".{fmt}.tmp")
         if fmt == "stl":
-            cq.exporters.export(part.shape, str(tmp), exportType="STL", tolerance=0.01, angularTolerance=0.1)
+            write_stl(part.shape, tmp, 0.01, 0.1)
         elif fmt == "3mf":
             cq.exporters.export(part.shape, str(tmp), exportType="3MF", tolerance=0.01, angularTolerance=0.1)
             _finish_3mf(tmp, part, title or stem.name)
@@ -1150,6 +1181,128 @@ def export(part: PartVal, stem, formats=("stl", "step"), title: str = "") -> lis
         os.replace(tmp, final)
         written.append(final)
     return written
+
+
+def _uv_angle(p, q, r):
+    """The smallest angle of a triangle in a face's parameters (u, v)."""
+    import math
+
+    def at(a, b, c):
+        ux, uy, vx, vy = b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]
+        d = math.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+        return math.acos(max(-1.0, min(1.0, (ux * vx + uy * vy) / d))) if d > 1e-300 else 0.0
+    return min(at(p, q, r), at(q, r, p), at(r, p, q))
+
+
+def _ties_settled(xyz, uv, tris):
+    """A face's triangles with every tied diagonal settled the same way, whichever the mesher took. On a face whose
+    points form a regular grid in its parameters (a revolved or swept face) each cell is a rectangle there, both of
+    its diagonals are as good, and Open CASCADE's mesher takes one by its own last bits: the native compiler's (the
+    Open CASCADE inside Gmsh) and CadQuery's take different ones on a third of a torus's cells. Here each pair of
+    triangles whose diagonal ties in (u, v) (their smallest angles within 1e-9 rad) gets the diagonal whose lower end
+    (its corners compared by x, y, z rounded to 1e-6 mm) comes first; the native compiler's STL writer does the
+    same (runtime/vy_occt.h, vy_occt_ties_settled). The winding is kept; each triangle is turned at most once."""
+    def key(i):
+        return (round(xyz[i][0] * 1e6), round(xyz[i][1] * 1e6), round(xyz[i][2] * 1e6))
+    tris = [list(t) for t in tris]
+    edges = {}
+    for k, t in enumerate(tris):
+        for e in range(3):
+            a, b = t[e], t[(e + 1) % 3]
+            edges.setdefault((min(a, b), max(a, b)), []).append(k)
+    order = sorted(edges, key=lambda ab: (min(key(ab[0]), key(ab[1])), max(key(ab[0]), key(ab[1]))))
+    turned = set()
+    for a, b in order:
+        ks = edges[(a, b)]
+        if len(ks) != 2 or ks[0] in turned or ks[1] in turned:
+            continue
+        k1, k2 = ks
+        c = [x for x in tris[k1] if x != a and x != b][0]
+        d = [x for x in tris[k2] if x != a and x != b][0]
+        if c == d:
+            continue
+        now = min(_uv_angle(uv[a], uv[b], uv[c]), _uv_angle(uv[a], uv[b], uv[d]))
+        other = min(_uv_angle(uv[c], uv[d], uv[a]), _uv_angle(uv[c], uv[d], uv[b]))
+        if abs(other - now) > 1e-9 or min(key(c), key(d)) >= min(key(a), key(b)):
+            continue
+        t1 = tris[k1]
+        i = t1.index(c)
+        x, y = t1[(i + 1) % 3], t1[(i + 2) % 3]  # t1 reads c, x, y: (x, y) the edge it shares with the other
+        tris[k1] = [c, x, d]
+        tris[k2] = [d, y, c]
+        turned.update((k1, k2))
+    return tris
+
+
+def _in_order(corners):
+    """Triangles in one order whichever mesher made them (the two list a face's triangles differently): each turned
+    to start at its lowest corner (by x, y, z rounded half to even to 1e-6 mm; the winding kept), then all sorted
+    by their corners so (runtime/vy_occt.h does the same)."""
+    def key(p):
+        return (round(p[0] * 1e6), round(p[1] * 1e6), round(p[2] * 1e6))
+    turned = []
+    for t in corners:
+        ks = [key(p) for p in t]
+        i = min(range(3), key=lambda j: ks[j])
+        turned.append(((ks[i], ks[(i + 1) % 3], ks[(i + 2) % 3]), [t[i], t[(i + 1) % 3], t[(i + 2) % 3]]))
+    turned.sort(key=lambda kt: kt[0])
+    return [t for _, t in turned]
+
+
+def write_stl(shape, path, tolerance: float, angular: float) -> int:
+    """A binary STL as CadQuery's exporter writes it (the shape meshed by BRepMesh_IncrementalMesh, relative and in
+    parallel, then each face's triangles in the order StlAPI_Writer takes them, each normal the unit cross product of
+    the corners, all in 32-bit floats), every tied diagonal settled (_ties_settled), so the native compiler writes the
+    same file. Returns the number of triangles."""
+    import struct
+
+    import cadquery as cq
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    whole = shape if isinstance(shape, cq.Shape) else cq.occ_impl.exporters.compound(*shape)  # as the exporter takes it
+    occ = whole.wrapped
+    BRepMesh_IncrementalMesh(occ, tolerance, True, angular, True)
+    corners = []
+    ex = TopExp_Explorer(occ, TopAbs_FACE)
+    while ex.More():
+        face = TopoDS.Face_s(ex.Current())
+        loc = TopLoc_Location()
+        poly = BRep_Tool.Triangulation_s(face, loc)
+        if poly is not None:
+            trsf = loc.Transformation()
+            xyz = [None] + [poly.Node(i).Transformed(trsf) for i in range(1, poly.NbNodes() + 1)]
+            xyz = [None] + [(p.X(), p.Y(), p.Z()) for p in xyz[1:]]
+            uv = [None] + ([(poly.UVNode(i).X(), poly.UVNode(i).Y()) for i in range(1, poly.NbNodes() + 1)]
+                           if poly.HasUVNodes() else [(0.0, 0.0)] * poly.NbNodes())
+            reverse = face.Orientation() == TopAbs_REVERSED
+            tris = []
+            for i in range(1, poly.NbTriangles() + 1):
+                n1, n2, n3 = poly.Triangle(i).Get()
+                tris.append([n1, n3, n2] if reverse else [n1, n2, n3])
+            if poly.HasUVNodes():
+                tris = _ties_settled(xyz, uv, tris)
+            corners += [[xyz[k] for k in t] for t in tris]
+        ex.Next()
+    # each coordinate to 1e-9 mm (half to even), so a point the two math libraries put a few 1e-13 mm off zero, or
+    # off each other, is written the same
+    corners = _in_order([[tuple(round(x * 1e9) / 1e9 for x in p) for p in t] for t in corners])
+    out = bytearray(b"STL Exported by Open CASCADE Technology [dev.opencascade.org]".ljust(80, b"\0"))
+    out += struct.pack("<I", len(corners))
+    for a, b, c in corners:
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        n = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+        m = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) ** 0.5
+        n = (n[0] / m, n[1] / m, n[2] / m) if m > 2.2250738585072014e-308 else (0.0, 0.0, 0.0)
+        out += struct.pack("<12fH", *n, *a, *b, *c, 0)
+    with open(path, "wb") as f:
+        f.write(out)
+    return len(corners)
 
 
 def _finish_3mf(path, part: PartVal, title: str) -> None:
@@ -1231,6 +1384,8 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         return T.ArrayType(T.ArrayType(T.ArrayType(T.QType(_units.dim(L=1)))))
     if fn == "surface":
         return T.OpaqueType("Surface")
+    if fn == "edges_at":
+        return T.OpaqueType("Edges")
     if fn in QUERIES:
         return T.ArrayType(T.SCALAR)
     if fn == "mass":
@@ -1366,6 +1521,8 @@ def call(ev, fn: str, e, env, owner):
         args[key] = ev.eval(a.value, env, owner)
     if fn == "surface" or fn in QUERIES:  # plain numbers in mm, no CAD kernel: asked hundreds of thousands of times
         return _query(fn, args, Q, units)
+    if fn == "edges_at":
+        return EdgesAt(tuple(tuple(_mm(c) for c in p) for p in args["points"]))
     from .evaluator import std_extremes
     std_extremes(args, e.span, cad=True)
     zero = Q(0.0, units.dim(L=1))

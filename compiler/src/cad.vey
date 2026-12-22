@@ -133,6 +133,26 @@ module cad {
     }
 
     export fn ask(worker: Text, statements: Array<Text>) -> Asked {
+        const kept = [if worker != "" && keepable(s) { kept_answer(worker, s) } else { "" } for s in statements];
+        const missing = [statements[k] for k in 0..len(statements) if kept[k] == ""];
+        const none_lines: Array<Text> = [];
+        const fresh = if len(missing) == 0 { Asked(lines: none_lines, code: "", message: "") } else { asked_worker(worker, missing) };
+        var lines: Array<Text> = [];
+        var m = 0;
+        if fresh.code == "" {
+            for k in 0..len(statements) {
+                if kept[k] != "" { lines = lines + [kept[k]]; }
+                else {
+                    lines = lines + [fresh.lines[m]];
+                    const wrote = keepable(statements[k]) && keep_answer(worker, statements[k], fresh.lines[m]);
+                    m = m + 1;
+                }
+            }
+        }
+        return if fresh.code != "" { fresh } else { Asked(lines: lines + [fresh.lines[j] for j in m..len(fresh.lines)], code: "", message: "") };
+    }
+
+    fn asked_worker(worker: Text, statements: Array<Text>) -> Asked {
         const request = join(statements, ";");
         return if worker == "" { Asked(lines: [], code: "NOT_EVALUATED", message: "std.cad parts need Gmsh set up for Veyra (veyra setup gmsh)") }
             else if len(request) > 30000 && !handed(worker, request) { Asked(lines: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker's request file could not be written beside it") }
@@ -141,6 +161,29 @@ module cad {
                 err(why) => Asked(lines: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker could not run: " + why),
             } };
     }
+
+    // The worker's answers kept beside it (roadmap item 188i): a question about a shape always gets the same answer
+    // from the same worker, so a rebuild after an edit asks only about the parts that changed. Kept only for questions
+    // that write nothing and read no file (not brep, fea, motor or mold, nor a shape read from a STEP file); each
+    // file is named by the question's SHA-256 and ends in a line "." so a half-written one is never read. The worker
+    // is in a folder named for the compiler and runtime it was built from, so a new worker starts with none.
+    const keepable_questions = ["measure", "volume", "inside", "faces", "edges", "inertia", "overhang", "flat", "facing", "bores", "outline"];
+
+    fn keepable(s: Text) -> Bool {
+        const w = words(s);
+        return len(w) > 0 && any([q == w[0] for q in keepable_questions]) && !any([x == "step" for x in w]);
+    }
+
+    fn answer_file(worker: Text, s: Text) -> Text = worker + "." + sha.hex(trim(s)) + ".answer";
+
+    fn kept_answer(worker: Text, s: Text) -> Text =
+        match io.read_text(answer_file(worker, s)) {
+            ok(t) => if ends_with(t, "\n.\n") && len(split(t, "\n")) == 3 { split(t, "\n")[0] } else { "" },
+            err(_) => "",
+        };
+
+    fn keep_answer(worker: Text, s: Text, line: Text) -> Bool =
+        match io.write_text(answer_file(worker, s), line + "\n.\n") { ok(_) => true, err(_) => false };
 
     fn answered(statements: Array<Text>, lines: Array<Text>, errors: Text) -> Asked =
         if len(lines) < len(statements) { Asked(lines: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker stopped: " + trim(errors)) }
@@ -200,7 +243,7 @@ module cad {
     // ---------------------------------------------------------------- surface queries (item 188g)
 
     /// cad.surface and the queries on it (surfq.vey): plain numbers in mm in and out, no CAD kernel needed.
-    export fn is_query(op: Text) -> Bool = op == "surface" || op == "nearest" || op == "in_shank" || op == "in_tool" || op == "holder_room";
+    export fn is_query(op: Text) -> Bool = op == "surface" || op == "edges_at" || op == "nearest" || op == "in_shank" || op == "in_tool" || op == "holder_room";
 
     fn sq_num(v: val.Value) -> Scalar = val.q_of(v).n;
 
@@ -208,6 +251,7 @@ module cad {
 
     export fn query(op: Text, a: Map<Text, val.Value>) -> mech.Out =
         if op == "surface" { made_surface(a) }
+        else if op == "edges_at" { edges_at(a) }
         else { match mech.arg(a, "surface") {
             val.Value.surface(s) => mech.gave(val.Value.seq(items: [val.number(val.scalar(x)) for x in asked(op, s, a)])),
             _ => mech.fail("TYPE_MISMATCH", "std.cad." + op + ": 'surface' must be a surface from cad.surface(...)"),
@@ -217,6 +261,14 @@ module cad {
         const pts = [sq_nums(p) for p in val.items_of(mech.arg(a, "points"))];
         const tris = [[sq_nums(c) for c in val.items_of(t)] for t in val.items_of(mech.arg(a, "triangles"))];
         return mech.gave(val.Value.surface(s: surfq.surface(pts, tris, sq_num(mech.arg(a, "cell")))));
+    }
+
+    /// cad.edges_at: the points (mm) kept as the CAD worker's selection words, "at N x y z ...".
+    fn edges_at(a: Map<Text, val.Value>) -> mech.Out {
+        const pts = [[mm(val.q_of(c)) for c in val.items_of(p)] for p in val.items_of(mech.arg(a, "points"))];
+        const words = "at " + text(len(pts)) + join(["" + join([" " + n(x) for x in p], "") for p in pts], "");
+        return mech.gave(val.Value.thing(cls: "Edges", shown: "Edges(at " + text(len(pts)) + " point" + (if len(pts) != 1 { "s" } else { "" }) + ")",
+                                         names: ["@at"], fields: [val.Value.words(t: words)]));
     }
 
     fn asked(op: Text, s: surfq.Surface, a: Map<Text, val.Value>) -> Array<Scalar> =
@@ -256,7 +308,7 @@ module cad {
         else if op == "as_built" { as_built(a) }
         else if op == "on_face" { on_face(a, worker) } else if op == "extrude_to" { extrude_to(a, worker) }
         else if op == "named" { named(a) } else if op == "rotate" { rotate(a, worker) } else if op == "mirror" { mirror(a, worker) }
-        else if op == "circular" || op == "linear" { pattern(op, a, worker) } else if op == "spur_gear" { spur_gear(a, worker) }
+        else if op == "circular" || op == "linear" { pattern(op, a, worker) } else if op == "spur_gear" || op == "ring_gear" { gear_part(op, a, worker) } else if op == "cycloid_disc" { cycloid_part(a, worker) }
         else if op == "extrude" { extrude(a, worker) } else if op == "revolve" { revolve(a, worker) }
         else if op == "loft" { loft(a, worker) } else if op == "sweep" { sweep(a, worker) } else if op == "tube" { tube(a, worker) } else if op == "shell" { shell(a, worker) }
         else if op == "union" || op == "cut" { combined(op, a, worker) } else if op == "intersect" { intersected(a, worker) }
@@ -1124,15 +1176,137 @@ module cad {
             else { made(shape, p.feats, worker) };
     }
 
-    fn spur_gear(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+    /// An involute gear's outline (cad_shapes.gear_outline, drawn the same way): the worker's "path" words,
+    /// counter-clockwise, each tooth a radial line from the root to the base circle (where the root is inside it),
+    /// the involute flank as a spline through 12 points, the tip arc, the other flank and the root arc to the next
+    /// tooth; or "fail why". add, ded: the tip's and root's distance from the pitch circle, in modules.
+    fn gear_outline(m: Scalar, z: Int, alpha_deg: Scalar, x: Scalar, add: Scalar, ded: Scalar) -> Text {
+        const a = alpha_deg * pi / 180.0;
+        const r = m * z / 2.0;
+        const rb = r * cos(a * 1 rad);
+        const ra = r + add * m;
+        const rf = r - ded * m;
+        const r0 = max(rb, rf);
+        const half = pi / (2.0 * z) + 2.0 * x * tan(a * 1 rad) / z + gear_inv(a);
+        const steps = 12;
+        const radii = [r0 + (ra - r0) * i / steps for i in 0..steps + 1];
+        const step = 2.0 * pi / z;
+        const sx = rf * cos(-gear_psi(half, rb, r0) * 1 rad);
+        const sy = rf * sin(-gear_psi(half, rb, r0) * 1 rad);
+        var segs: Array<Text> = [];
+        for k in 0..z {
+            const c = step * k;
+            if rf < r0 { segs = segs + ["L " + polar(r0, c - gear_psi(half, rb, r0))]; }
+            segs = segs + ["S " + text(steps) + " " + join([polar(radii[i], c - gear_psi(half, rb, radii[i])) for i in 1..steps + 1], " ")];
+            segs = segs + ["A " + polar(ra, c) + " " + polar(ra, c + gear_psi(half, rb, ra))];
+            segs = segs + ["S " + text(steps) + " " + join([polar(radii[steps - 1 - i], c + gear_psi(half, rb, radii[steps - 1 - i])) for i in 0..steps], " ")];
+            if rf < r0 { segs = segs + ["L " + polar(rf, c + gear_psi(half, rb, r0))]; }
+            const to = if k == z - 1 { n(sx) + " " + n(sy) } else { polar(rf, c + step - gear_psi(half, rb, r0)) };
+            segs = segs + ["A " + polar(rf, c + step / 2.0) + " " + to];
+        }
+        return if gear_psi(half, rb, ra) <= 0.0 { "fail the teeth come to a point before the tip circle: shift it less" }
+            else if gear_psi(half, rb, r0) >= pi / z { "fail the teeth meet at the root: shift it less" }
+            else if rf <= 0.0 { "fail the root circle is at the centre: give it more teeth" }
+            else { "path " + text(len(segs)) + " " + n(sx) + " " + n(sy) + " " + join(segs, " ") };
+    }
+
+    /// A helical gear's body: a smooth loft through the transverse outline at each section's height, turned by
+    /// z tan(beta) / r (the pitch helix), at most 0.05 rad between sections (cad_shapes.helix_sections).
+    fn helical_loft(outline: Text, w: Scalar, r: Scalar, beta: Scalar) -> Text {
+        const twist = abs(w * tan(beta * 1 rad) / r);
+        const count = max(2, ceil(twist / 0.05) + 1);
+        const zs = [-w / 2.0 + w * k / (count - 1) for k in 0..count];
+        const turns = [z * tan(beta * 1 rad) / r for z in zs];
+        return "loft 0 " + text(count) + " " + join(["0 0 " + n(zs[k]) + " " + n(cos(turns[k] * 1 rad)) + " " + n(sin(turns[k] * 1 rad)) + " 0 "
+                                                     + n(-sin(turns[k] * 1 rad)) + " " + n(cos(turns[k] * 1 rad)) + " 0 " + outline for k in 0..count], " ");
+    }
+
+    fn gear_inv(t: Scalar) -> Scalar = tan(t * 1 rad) - t;
+
+    fn gear_psi(half: Scalar, rb: Scalar, rr: Scalar) -> Scalar = half - gear_inv(acos(min(1.0, rb / rr)) / 1 rad);
+
+    fn polar(r: Scalar, t: Scalar) -> Text = n(r * cos(t * 1 rad)) + " " + n(r * sin(t * 1 rad));
+
+    /// cad.spur_gear and cad.ring_gear (cad_shapes, the same outline, checks and messages).
+    fn gear_part(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out {
         const m = mm(q(a, "gear_module"));
         const z = floor(q(a, "teeth").n + 0.5);
         const w = mm(q(a, "width"));
-        const body = "move 0 0 " + n(-w / 2.0) + " extrude 0 " + n(w) + " gear " + n(m) + " " + text(z);
+        const alpha = if given(a, "pressure_angle") { q(a, "pressure_angle").n * 180.0 / pi } else { 20.0 };
+        const x = if given(a, "shift") { q(a, "shift").n } else { 0.0 };
+        const what = if op == "spur_gear" { "a spur gear" } else { "a ring gear" };
+        const ok_size = z >= 6 && m > 0.0 && w > 0.0;
+        const beta = if given(a, "helix") { q(a, "helix").n } else { 0.0 };
+        const helix_ok = !(op == "spur_gear") || abs(beta) < 45.0 * pi / 180.0;
+        // a helical gear (ISO 21771's normal system): the transverse section a gear of module m / cos(beta), its
+        // pressure angle atan(tan(alpha) / cos(beta)), its shift and heights the same lengths (cad_shapes)
+        const cb = cos(beta * 1 rad);
+        const outline = if !ok_size || alpha < 14.0 || alpha > 30.0 || !helix_ok { "" }
+            else if op == "spur_gear" && beta != 0.0 { gear_outline(m / cb, z, atan(tan(alpha * pi / 180.0 * 1 rad) / cb) / 1 rad * 180.0 / pi, x * cb, (1.0 + x) * cb, (1.25 - x) * cb) }
+            else if op == "spur_gear" { gear_outline(m, z, alpha, x, 1.0 + x, 1.25 - x) } else { gear_outline(m, z, alpha, 0.0, 1.25, 1.0) };
+        const body = if op == "spur_gear" && beta != 0.0 { helical_loft(outline, w, m / cb * z / 2.0, beta) }
+            else { "move 0 0 " + n(-w / 2.0) + " extrude 0 " + n(w) + " " + outline };
         const b = if given(a, "bore") { mm(q(a, "bore")) } else { 0.0 };
-        const shape = if given(a, "bore") { "cut " + body + " move 0 0 " + n(-w / 2.0 - 1.0) + " extrude 0 " + n(w + 2.0) + " circle 0 0 " + n(b / 2.0) } else { body };
-        return if z < 6 || m <= 0.0 || w <= 0.0 { mech.fail("CAD_INVALID", "a spur gear needs at least 6 teeth and a positive module and width") }
-            else if given(a, "bore") && b >= 2.0 * (m * z / 2.0 - 1.25 * m) { mech.fail("CAD_INVALID", "a " + g(b) + " mm bore is larger than the gear's root circle") }
+        const outer = if op == "ring_gear" { mm(q(a, "outer")) } else { 0.0 };
+        const shape = if op == "ring_gear" { "cut move 0 0 " + n(-w / 2.0) + " extrude 0 " + n(w) + " circle 0 0 " + n(outer / 2.0) + " " + body }
+            else if given(a, "bore") { "cut " + body + " move 0 0 " + n(-w / 2.0 - 1.0) + " extrude 0 " + n(w + 2.0) + " circle 0 0 " + n(b / 2.0) }
+            else { body };
+        return if !ok_size { mech.fail("CAD_INVALID", what + " needs at least 6 teeth and a positive module and width") }
+            else if alpha < 14.0 || alpha > 30.0 { mech.fail("CAD_INVALID", what + "'s pressure angle is from 14 to 30 deg, not " + g(alpha) + " deg") }
+            else if !helix_ok { mech.fail("CAD_INVALID", "a helical gear's helix angle is under 45 deg, not " + g(beta * 180.0 / pi) + " deg") }
+            else if starts_with(outline, "fail ") { mech.fail("CAD_INVALID", what + " of " + text(z) + " teeth, module " + g(m) + " mm"
+                                                                + (if x != 0.0 { ", shift " + g(x) } else { "" }) + ": " + slice(outline, 5, len(outline))) }
+            else if op == "ring_gear" && outer / 2.0 <= m * z / 2.0 + 1.25 * m + 0.5 * m {
+                mech.fail("CAD_INVALID", "a ring gear's outside (" + g(outer) + " mm) must be beyond its tooth roots (" + g(m * z + 2.5 * m) + " mm) by a wall of at least half a module") }
+            else if op == "spur_gear" && given(a, "bore") && b >= 2.0 * (m * z / 2.0 - 1.25 * m) { mech.fail("CAD_INVALID", "a " + g(b) + " mm bore is larger than the gear's root circle") }
+            else { made(shape, [], worker) };
+    }
+
+    /// A cycloidal drive's disc profile at parameter f (Shin and Kwon; cad_shapes.cycloid_point): n pins on a circle
+    /// of radius r, each of radius rr, the eccentricity e; [x, y] in mm.
+    fn cycloid_point(r: Scalar, rr: Scalar, e: Scalar, pins: Int, f: Scalar) -> Array<Scalar> {
+        const s = (1 - pins) * f;
+        const psi = atan2(sin(s * 1 rad), r / (e * pins) - cos(s * 1 rad)) / 1 rad;
+        return [r * cos(f * 1 rad) - rr * cos((f + psi) * 1 rad) - e * cos(pins * f * 1 rad),
+                -r * sin(f * 1 rad) + rr * sin((f + psi) * 1 rad) + e * sin(pins * f * 1 rad)];
+    }
+
+    /// The disc's outline as the worker's "path" words (cad_shapes.cycloid_outline, drawn the same way): one spline
+    /// a lobe from lobe tip to lobe tip, each through 48 points; or "fail why".
+    fn cycloid_outline(pins: Int, r: Scalar, rr: Scalar, e: Scalar) -> Text {
+        const per = 48;
+        const lobes = pins - 1;
+        const total = lobes * per;
+        const tip = pi / lobes;
+        const fs = [tip + 2.0 * pi * i / total for i in 0..total];
+        const pts = [cycloid_point(r, rr, e, pins, f) for f in fs];
+        const h = 0.00001;
+        const undercut = len([f for f in fs if (cycloid_point(r, rr, e, pins, f + h)[0] - cycloid_point(r, rr, e, pins, f - h)[0])
+                                                  * (-r * sin(f * 1 rad) + e * pins * sin(pins * f * 1 rad))
+                                                + (cycloid_point(r, rr, e, pins, f + h)[1] - cycloid_point(r, rr, e, pins, f - h)[1])
+                                                  * (-r * cos(f * 1 rad) + e * pins * cos(pins * f * 1 rad)) <= 0.0]) > 0;
+        const segs = ["S " + text(per) + " " + join([n(pts[(k * per + i) % total][0]) + " " + n(pts[(k * per + i) % total][1]) for i in 1..per + 1], " ")
+                      for k in 0..lobes];
+        return if pins < 6 || r <= 0.0 || rr <= 0.0 || e <= 0.0 { "fail it needs at least 6 pins, and a positive pin circle, pin and eccentricity" }
+            else if e * pins / r >= 1.0 { "fail the eccentricity is too large: e pins / R = " + g(e * pins / r) + ", 1 or more, so the lobes come to cusps" }
+            else if undercut { "fail the profile loops back on itself (undercut): " + g(2.0 * rr) + " mm pins are too large for this eccentricity" }
+            else { "path " + text(len(segs)) + " " + n(pts[0][0]) + " " + n(pts[0][1]) + " " + join(segs, " ") };
+    }
+
+    /// cad.cycloid_disc (cad_shapes, the same outline, checks and messages).
+    fn cycloid_part(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const pins = floor(q(a, "pins").n + 0.5);
+        const pc = mm(q(a, "pin_circle"));
+        const pd = mm(q(a, "pin"));
+        const e = mm(q(a, "eccentricity"));
+        const w = mm(q(a, "width"));
+        const outline = cycloid_outline(pins, pc / 2.0, pd / 2.0, e);
+        const body = "move 0 0 " + n(-w / 2.0) + " extrude 0 " + n(w) + " " + outline;
+        const b = if given(a, "bore") { mm(q(a, "bore")) } else { 0.0 };
+        const shape = if given(a, "bore") { "cut " + body + " move 0 0 " + n(-w / 2.0 - 1.0) + " extrude 0 " + n(w + 2.0) + " circle 0 0 " + n(b / 2.0) }
+            else { body };
+        return if starts_with(outline, "fail ") { mech.fail("CAD_INVALID", "a cycloid disc for " + text(pins) + " pins: " + slice(outline, 5, len(outline))) }
+            else if given(a, "bore") && b >= 2.0 * (pc / 2.0 - e - pd / 2.0) { mech.fail("CAD_INVALID", "a " + g(b) + " mm bore is larger than the disc between its lobes") }
             else { made(shape, [], worker) };
     }
 
@@ -2337,11 +2511,12 @@ module cad {
         const sel = mech.arg(a, "edges");
         const word = val.text_value(sel);
         const is_feat = match sel { val.Value.thing(cls) => cls == "Feature", _ => false };
+        const is_at = match sel { val.Value.thing(cls) => cls == "Edges", _ => false };
         const f = if is_feat { feat_of(sel) } else { Feat(name: "", kind: "", x: zero(), y: zero(), diameter: [], width: [], length: [], depth: [], tool: "",
                                                          outline: "", angle: 0.0, thread: "", axis: [0.0, 0.0, 1.0]) };
         const mine = [x for x in p.feats if x.name == f.name];
         const own = len(mine) > 0 && feat_shown(mine[0]) == feat_shown(f) && mine[0].tool == f.tool;
-        const choice = if is_feat { "tool " + f.tool } else if any([w == word for w in edge_words]) { word } else { "straight" };
+        const choice = if is_feat { "tool " + f.tool } else if is_at { val.text_value(val.member_of(sel, "@at")) } else if any([w == word for w in edge_words]) { word } else { "straight" };
         return if size <= 0.0 { mech.fail("CAD_INVALID", op + " size must be positive") }
             else if is_feat && !own { mech.fail("FEATURE_REFERENCE_INVALID", "edges: feature '" + f.name + "' belongs to a different part than the one given" + mech.help_mark + "use this part's own feature: part.features." + f.name) }
             else if is_feat && f.tool == "" { mech.fail("CAD_INVALID", "feature '" + f.name + "' has no recorded geometry to select edges from") }
@@ -2350,7 +2525,10 @@ module cad {
 
     /// A fillet or chamfer OpenCascade could not make, said as Python says it (its StdFail_NotDone, then the help).
     fn edge_failed(op: Text, choice: Text, out: mech.Out) -> mech.Out =
-        if out.code == "CAD_OPERATION_FAILED" && starts_with(out.message, op + " of ") && !val.is_found(find(out.message, mech.help_mark)) {
+        if out.code == "EDGE_SELECTION_INVALID" && !val.is_found(find(out.message, mech.help_mark)) {
+            mech.fail(out.code, out.message + mech.help_mark + "each point of cad.edges_at must lie on exactly one edge of the part it is used on: a point off "
+                      + "every edge usually means a dimension changed since the points were written") }
+        else if out.code == "CAD_OPERATION_FAILED" && starts_with(out.message, op + " of ") && !val.is_found(find(out.message, mech.help_mark)) {
             mech.fail(out.code, out.message + " (BRep_API: command not done)" + mech.help_mark + "a " + op + " must be smaller than the faces next to the edges it changes."
                       + (if choice == "concave" { " For thin walls standing on a base (blades on a hub, ribs, fins), build the fillet with cad.root_fillet(base:, walls:, radius:) before joining them." } else { "" })) }
         else { out };

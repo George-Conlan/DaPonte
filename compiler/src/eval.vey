@@ -163,7 +163,7 @@ module eval {
         none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: ast.Decl.frame(span: ast.Span(start: 0, end: 0), name: "", name_span: ast.Span(start: 0, end: 0), exported: false, kind: "", doc: none)),
     };
 
-    fn type_of(cx: Cx, e: ast.Expr) -> types.Type = match get(cx.ck.node_types, key(ast.span_of(e))) { some(t) => t, none => types.Type.error };
+    fn type_of(cx: Cx, e: ast.Expr) -> types.Type = match get(cx.ck.at_types, checker.at_key(ast.span_of(e))) { some(t) => t, none => types.Type.error };
 
     fn callee_attr(callee: ast.Expr) -> Text = match callee { ast.Expr.member(attr) => attr, ast.Expr.name(ident) => ident, _ => "" };
 
@@ -239,7 +239,7 @@ module eval {
         else if q.kind == "temperature" && q.n < 0.0 { failure(ev, "NUMERIC_DOMAIN", span, "a temperature below absolute zero (0 K)") }  // item 179d
         else { done(ev, val.number(q)) };
 
-    fn named(cx: Cx, ev: Ev, span: ast.Span, ident: Text) -> R = match get(cx.ck.refs, key(span)) {
+    fn named(cx: Cx, ev: Ev, span: ast.Span, ident: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
         some(q) => if sym(cx, q).kind == "const" { constant(cx, ev, q) } else if sym(cx, q).kind == "fn" { done(ev, val.Value.func(q: q)) }
             else if sym(cx, q).kind == "frame" || sym(cx, q).kind == "clock" { done(ev, val.Value.frame(q: q, name: sym(cx, q).name)) } else { not_yet(ev, span, "the name " + q) },
         none => not_yet(ev, span, "the name " + ident),
@@ -260,6 +260,24 @@ module eval {
         return failure(ev, "CONST_CYCLE", span, "constant evaluation cycle: " + join(chain, " → "));
     }
 
+    /// A constant declared in a unit (`const d: [N*m/kg] = ...`) is shown in it, as evaluator.py shows it.
+    fn shown_in(v: val.Value, te: Option<ast.Type>) -> val.Value = match v {
+        val.Value.number(q) => match te {
+            some(t) => match t {
+                ast.Type.named(name, args) => if starts_with(name, "[") && len(args) > 0 {
+                    match args[0] {
+                        ast.TypeArg.of_expr(e) => match e {
+                            ast.Expr.quantity(unit) => if types.same_dim(unit.dim, q.dim) { val.number(val.Q(q, unit: some(unit))) } else { v },
+                            _ => v,
+                        },
+                        _ => v,
+                    } } else { v },
+            },
+            none => v,
+        },
+        _ => v,
+    };
+
     fn worked_out(cx: Cx, ev0: Ev, q: Text) -> R {
         const value = match sym(cx, q).decl { ast.Decl.constant(value) => value, _ => ast.Expr.nothing(span: ast.Span(start: 0, end: 0)) };
         // debugged, the constant is a frame: entered (and perhaps stopped at) before it is worked out, left after
@@ -267,11 +285,12 @@ module eval {
                                                                               line_at(cx.ck, checker.decl_span(sym(cx, q).decl).start), [:])]), [:]) } else { ev0 };
         const r0 = eval(cx, Ev(ev, progress: ev.progress + [q]), value, [:], q);
         const r = if debugging(ev0) && len(r0.ev.debug) > 0 { R(ev: Ev(r0.ev, debug: [failed_too(dap.pop(r0.ev.debug[0]), bad(r0), q)]), v: r0.v) } else { r0 };
-        const v = val.kinded(r.v, match get(cx.ck.types, q) { some(t) => t, none => types.Type.error });
+        const kinded = val.kinded(r.v, match get(cx.ck.types, q) { some(t) => t, none => types.Type.error });
+        const v = shown_in(kinded, match sym(cx, q).decl { ast.Decl.constant(type_expr) => type_expr, _ => none });
         return if bad(r) { R(ev: Ev(r.ev, progress: ev.progress), v: r.v) } else { R(ev: Ev(r.ev, progress: ev.progress, values: put(r.ev.values, q, v)), v: v) };
     }
 
-    fn member(cx: Cx, ev: Ev, span: ast.Span, obj: ast.Expr, attr: Text, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.refs, key(span)) {
+    fn member(cx: Cx, ev: Ev, span: ast.Span, obj: ast.Expr, attr: Text, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
         some(q) => if sym(cx, q).kind == "enum" { done(ev, val.Value.variant(q: q, name: sym(cx, q).name, tag: attr, names: [], fields: [])) }
             else if sym(cx, q).kind == "const" { constant(cx, ev, q) }
             else if sym(cx, q).kind == "fn" { done(ev, val.Value.func(q: q)) }
@@ -489,8 +508,14 @@ module eval {
 
     fn logic(r: R) -> R = if bad(r) { r } else { done(r.ev, val.Value.flag(b: val.bool_of(r.v))) };
 
-    fn combined(a: val.Value, b: R, op: Text, span: ast.Span) -> R = if bad(b) { b }
-        else if spatial.is_a(a, "Wrench") || spatial.is_a(a, "Twist") { from_out(b.ev, span, spatial.added(a, b.v)) }
+    fn combined(a: val.Value, b: R, op: Text, span: ast.Span) -> R = if bad(b) { b } else { match a {
+        // two numbers first: most of what a program works out, and neither is a wrench, twist, time or vector
+        val.Value.number(q: x) => match b.v { val.Value.number(q: y) => arithmetic(b.ev, x, y, op, span), _ => combined_other(a, b, op, span) },
+        _ => combined_other(a, b, op, span),
+    } };
+
+    fn combined_other(a: val.Value, b: R, op: Text, span: ast.Span) -> R =
+        if spatial.is_a(a, "Wrench") || spatial.is_a(a, "Twist") { from_out(b.ev, span, spatial.added(a, b.v)) }
         else if spatial.is_a(a, "Timestamp") || spatial.is_a(b.v, "Timestamp") { done(b.ev, spatial.time_binary(op, a, b.v)) }
         else if val.is_vec(a) || val.is_vec(b.v) { geometric(b.ev, a, b.v, op, span) } else { match a {
         val.Value.number(q: x) => match b.v { val.Value.number(q: y) => arithmetic(b.ev, x, y, op, span), _ => not_yet(b.ev, span, "this arithmetic") },
@@ -671,18 +696,21 @@ module eval {
 
     // ---------------------------------------------------------------- calls
 
-    fn call(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.refs, key(span)) {
-        some(q) => if sym(cx, q).kind == "fn" { fn_call(cx, ev, q, span, args, env, owner) }
-            else if sym(cx, q).kind == "record" { record_made(cx, ev, q, args, env, owner) }
-            else if sym(cx, q).kind == "enum" { variant_made(cx, ev, q, callee_attr(callee), args, env, owner) }
-            else { not_yet(ev, span, "a call of " + q) },
+    fn call(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
+        some(q) => called(cx, ev, q, sym(cx, q).kind, span, callee, args, env, owner),
         none => match callee {
             ast.Expr.name(ident) => if has(env, ident) { not_yet(ev, span, "a call of a local") } else { builtin(cx, ev, e, span, ident, args, env, owner) },
-            ast.Expr.member(obj, attr) => if has(cx.ck.std_ops, key(span)) { std_op(cx, ev, span, match get(cx.ck.std_ops, key(span)) { some(k) => k, none => "" }, args, env, owner) }
+            ast.Expr.member(obj, attr) => if has(cx.ck.at_ops, checker.at_key(span)) { std_op(cx, ev, span, match get(cx.ck.at_ops, checker.at_key(span)) { some(k) => k, none => "" }, args, env, owner) }
                 else if is_geometric(type_of(cx, obj)) { method(cx, ev, span, obj, attr, args, env, owner) } else { not_yet(ev, span, "the standard operation " + callee_attr(obj) + "." + attr) },
             _ => not_yet(ev, span, "this call"),
         },
     };
+
+    fn called(cx: Cx, ev: Ev, q: Text, kind: Text, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R =
+        if kind == "fn" { fn_call(cx, ev, q, span, args, env, owner) }
+        else if kind == "record" { record_made(cx, ev, q, args, env, owner) }
+        else if kind == "enum" { variant_made(cx, ev, q, callee_attr(callee), args, env, owner) }
+        else { not_yet(ev, span, "a call of " + q) };
 
     /// The labels of a laser job's parts: each part as written in the list ("parts.plate #1"), or "part #K".
     fn laser_labels(cx: Cx, args: Array<ast.Arg>, count: Int) -> Array<Text> {
@@ -809,7 +837,7 @@ module eval {
             else if ns == "std.board" { brd.call(name, bound, cx.kicad) }
             else if ns == "std.system" { system.call(name, bound) }
             else if op == "std.control.lag" || op == "std.control.inertia" { ctlstab.plant(name, bound) }
-            else if ns == "std.print3d" { fab.print_call(name, bound, cx.cad) }
+            else if ns == "std.print3d" { fab.print_call(name, bound, cx.cad, cx.mesh, cx.kicad.work) }
             else if ns == "std.laser" { fab.laser_call(name, bound, laser_labels(cx, args, len(val.items_of(match get(bound, "parts") { some(v) => v, none => val.Value.empty }))), cx.cad, cx.mesh, cx.kicad.work) }
             else if ns == "std.product" { product.call(name, bound, cx.cad) }
             else if ns == "std.tool" { tool.call(name, bound, file_paths(cx, bound), cx.kicad.work) }

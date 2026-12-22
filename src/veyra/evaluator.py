@@ -497,6 +497,10 @@ class Evaluator:
         declared = sym.type
         if isinstance(v, Q) and isinstance(declared, QType) and declared.kind:
             v = replace(v, kind=declared.kind)
+        te = getattr(node, "type_expr", None)
+        if (isinstance(v, Q) and te is not None and te.name.startswith("[") and te.args
+                and isinstance(te.args[0], QuantityLit) and te.args[0].unit.dim == v.dim):
+            v = replace(v, unit=te.args[0].unit)  # declared in a unit: shown in it (`const d: [N*m/kg] = ...`)
         self.values[sym] = v
         return v
 
@@ -957,14 +961,15 @@ class Evaluator:
         if e.op == "^":
             return self._power(e, a, env, owner)
         b = self.eval(e.right, env, owner)
-        from . import spatial as sp
-        from . import timing as tm
-        if isinstance(a, sp.SpatialVal):
-            return sp.add(a, b, e.span)  # type: ignore[arg-type]
-        if isinstance(a, tm.TimeVal) or isinstance(b, tm.TimeVal):
-            return tm.binary(e.op, a, b, e.span)
-        if isinstance(a, Vec3) or isinstance(b, Vec3):
-            return self._geom_binary(e, a, b)
+        if not (type(a) is Q and type(b) is Q):  # two plain quantities, by far the most common, skip these
+            from . import spatial as sp
+            from . import timing as tm
+            if isinstance(a, sp.SpatialVal):
+                return sp.add(a, b, e.span)  # type: ignore[arg-type]
+            if isinstance(a, tm.TimeVal) or isinstance(b, tm.TimeVal):
+                return tm.binary(e.op, a, b, e.span)
+            if isinstance(a, Vec3) or isinstance(b, Vec3):
+                return self._geom_binary(e, a, b)
         if e.op == "==":
             return a.n == b.n if isinstance(a, Q) else a == b  # type: ignore[union-attr]
         if e.op == "!=":

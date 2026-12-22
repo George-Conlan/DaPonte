@@ -2,9 +2,12 @@
 and its numbers land in the range published for hobby turbines of its size (about 100-140 N on a 66 mm compressor
 wheel, fuel consumption roughly 0.13-0.17 kg/(N h)). The blade checks need CadQuery, Gmsh and CalculiX.
 
-Item 193 added the shop: the shaft turned, the wheels milled on 5 axes, the combustor's liner printed. Planning
-those takes the Python evaluator hours, so the analysis here is evaluated without them; the shop is evaluated by
-the native compiler, as `veyra eval` runs it for everyone, and its checks must pass there."""
+Item 193 added the shop: the shaft turned, the wheels milled on 5 axes, the combustor's liner printed. Item 193b
+added the rest of the engine (casing, cover, diffuser, guide vanes, nozzle, bearings, tunnel, bellmouth), the
+assembly that checks they fit, and the checks that changed the design: the spool on O-ring mounts, the running tip
+gaps and the inducer's Mach number. Planning the shop takes the Python evaluator hours, so the analysis here is
+evaluated without it; the shop is evaluated by the native compiler, as `veyra eval` runs it for everyone, and its
+checks must pass there."""
 
 import math
 import unittest
@@ -33,6 +36,17 @@ def analysis() -> str:
     return module_cut(text, "    export @fabricate(process: print3d) module printed {")
 
 
+def planted(text: str) -> str:
+    """Three mistakes the checks must catch: the liner 3 mm too far forward (it runs into the diffuser), the
+    first design's 0.3 mm compressor gap (closed by heat and spin) and its 34 mm inducer (supersonic at the tip)."""
+    for old, new in (("export const z_liner = 53.3 mm;", "export const z_liner = 56.3 mm;"),
+                     ("export const compressor_gap = 0.4 mm;", "export const compressor_gap = 0.3 mm;"),
+                     ("export const inducer = 23 mm;", "export const inducer = 17 mm;")):
+        assert old in text, old
+        text = text.replace(old, new)
+    return text
+
+
 @unittest.skipUnless(OK, WHY)
 class Turbojet(unittest.TestCase):
     @classmethod
@@ -50,8 +64,19 @@ class Turbojet(unittest.TestCase):
         gas = 0.25 + v["engine.fuel"].n
         self.assertAlmostEqual(v["engine.nozzle"].mass_flow(), gas, delta=0.02 * gas)
         for k in ("engine.compressor_ok", "engine.turbine_drives_compressor", "blade.strong", "blade.creep",
-                  "blade.starts", "spool.clear"):
+                  "blade.starts", "spool.clear", "fit.no_overlaps", "inlet.fast_enough", "running.compressor_clear",
+                  "running.turbine_clear"):
             self.assertEqual(v[k].status, "pass", f"{k}: {v[k].message}")
+
+    def test_the_spool_sits_below_idle_on_its_o_rings(self):
+        # one critical speed, under the 35,000 rpm idle, so the engine never dwells on it
+        self.assertEqual(self.v["spool.clear"].status, "pass")
+
+    def test_planted_mistakes_are_caught(self):
+        v = values(planted(analysis()))
+        for k in ("fit.no_overlaps", "inlet.fast_enough", "running.compressor_clear"):
+            self.assertEqual(v[k].status, "fail", f"{k}: {v[k].message}")
+        self.assertEqual(v["running.turbine_clear"].status, "pass")
 
 
 @unittest.skipUnless(OK, WHY)
@@ -60,20 +85,23 @@ class Shop(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from veyra import native
+        from veyra import clibs, native
 
-        got = native.evaluate(FILE)
-        if got.code != 0 and "NOT_EVALUATED" in (got.errors or ""):
-            raise unittest.SkipTest(got.errors.strip().splitlines()[-1])
-        cls.got = got
+        if not clibs.occt_ready():
+            raise unittest.SkipTest("needs Gmsh and Open CASCADE set up for Veyra (veyra setup gmsh, veyra setup occt)")
+        # built here, so a worker that does not compile is an error, not a skip (native.evaluate leaves out a worker
+        # it cannot build, and the CAD then goes unevaluated)
+        native.cad_worker()
+        cls.got = native.evaluate(FILE)
 
     def test_the_shop_and_the_print_are_planned_and_pass(self):
         self.assertEqual(self.got.code, 0, self.got.errors[-3000:])
         out = self.got.out
-        for name in ("printed.ok", "engine.burner_ok"):
+        for name in ("printed.ok", "printed.vanes_ok", "printed.nozzle_ok", "engine.burner_ok"):
             line = next((l for l in out.splitlines() if l.startswith(name + " ")), "")
             self.assertIn("= pass", line, name)
-        for job in ("shop.shaft_job", "shop.compressor_job", "shop.turbine_job"):
+        for job in ("shop.shaft_job", "shop.compressor_job", "shop.turbine_job", "shop.cover_job", "shop.tunnel_job",
+                    "shop.spacer_job", "shop.diffuser_job", "sheet_metal.casing_cut", "plastic.bellmouth_print"):
             self.assertTrue(any(l.startswith(job + " ") for l in out.splitlines()), job)
         self.assertNotIn("MACHINING_", out)
 

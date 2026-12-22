@@ -160,11 +160,19 @@ extern "C" {
 #include <TopoDS_Face.hxx>
 #include <Interface_Static.hxx>
 #include <STEPControl_Writer.hxx>
+#include <array>
+#include <map>
+#include <algorithm>
+#include <gp_Pnt2d.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepGProp.hxx>
 #include <ShapeUpgrade_ShapeDivideContinuity.hxx>
 #include <GeomAbs_Shape.hxx>
 #include <BRepOffsetAPI_MakeOffset.hxx>
+#include <GeomConvert_ApproxCurve.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <Geom_TrimmedCurve.hxx>
+#include <TopoDS_Edge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepOffsetAPI_MakeOffsetShape.hxx>
@@ -280,6 +288,66 @@ static inline void vy_occt_put_float(std::FILE* f, double x) {
     std::fwrite(&v, sizeof v, 1, f);
 }
 
+/* A face's triangles with every tied diagonal settled the same way, whichever the mesher took (std_cad._ties_settled,
+   step for step): on a regular grid in a face's parameters each cell is a rectangle there, both its diagonals are as
+   good, and the Open CASCADE inside Gmsh and CadQuery's take different ones. Each pair of triangles whose diagonal
+   ties in (u, v) (their smallest angles within 1e-9 rad) gets the diagonal whose lower end (corners compared by x,
+   y, z rounded half to even to 1e-6 mm) comes first; the edges are visited in that order (stably, first seen
+   first); the winding is kept and each triangle turned at most once. Nodes and uv are counted from 1. */
+static inline double vy_occt_uv_angle(const gp_Pnt2d& p, const gp_Pnt2d& q, const gp_Pnt2d& r) {
+    auto at = [](const gp_Pnt2d& a, const gp_Pnt2d& b, const gp_Pnt2d& c) {
+        double ux = b.X() - a.X(), uy = b.Y() - a.Y(), vx = c.X() - a.X(), vy = c.Y() - a.Y();
+        double d = std::sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+        return d > 1e-300 ? std::acos(std::max(-1.0, std::min(1.0, (ux * vx + uy * vy) / d))) : 0.0;
+    };
+    return std::min(std::min(at(p, q, r), at(q, r, p)), at(r, p, q));
+}
+
+static inline void vy_occt_ties_settled(const std::vector<gp_Pnt>& xyz, const std::vector<gp_Pnt2d>& uv,
+                                        std::vector<std::array<int, 3>>& tris) {
+    auto key = [&](int i) {
+        return std::array<double, 3>{std::nearbyint(xyz[i].X() * 1e6), std::nearbyint(xyz[i].Y() * 1e6), std::nearbyint(xyz[i].Z() * 1e6)};
+    };
+    std::map<std::pair<int, int>, std::vector<int>> edges;
+    std::vector<std::pair<int, int>> seen;  // in the order first met, as a Python dict keeps them
+    for (size_t k = 0; k < tris.size(); ++k) {
+        for (int e = 0; e < 3; ++e) {
+            int a = tris[k][e], b = tris[k][(e + 1) % 3];
+            std::pair<int, int> ab(std::min(a, b), std::max(a, b));
+            auto it = edges.find(ab);
+            if (it == edges.end()) { edges[ab] = {(int)k}; seen.push_back(ab); } else { it->second.push_back((int)k); }
+        }
+    }
+    auto edge_key = [&](const std::pair<int, int>& ab) {
+        std::array<double, 3> ka = key(ab.first), kb = key(ab.second);
+        return std::make_pair(std::min(ka, kb), std::max(ka, kb));
+    };
+    std::vector<std::pair<std::pair<std::array<double, 3>, std::array<double, 3>>, size_t>> order;
+    for (size_t s = 0; s < seen.size(); ++s) order.push_back({edge_key(seen[s]), s});
+    std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    std::vector<bool> turned(tris.size(), false);
+    for (const auto& o : order) {
+        int a = seen[o.second].first, b = seen[o.second].second;
+        const std::vector<int>& ks = edges[seen[o.second]];
+        if (ks.size() != 2 || turned[ks[0]] || turned[ks[1]]) continue;
+        int k1 = ks[0], k2 = ks[1];
+        int c = -1, d = -1;
+        for (int x : tris[k1]) if (x != a && x != b) { c = x; break; }
+        for (int x : tris[k2]) if (x != a && x != b) { d = x; break; }
+        if (c < 0 || d < 0 || c == d) continue;
+        double now = std::min(vy_occt_uv_angle(uv[a], uv[b], uv[c]), vy_occt_uv_angle(uv[a], uv[b], uv[d]));
+        double other = std::min(vy_occt_uv_angle(uv[c], uv[d], uv[a]), vy_occt_uv_angle(uv[c], uv[d], uv[b]));
+        if (std::fabs(other - now) > 1e-9 || !(std::min(key(c), key(d)) < std::min(key(a), key(b)))) continue;
+        std::array<int, 3> t1 = tris[k1];
+        int i = t1[0] == c ? 0 : (t1[1] == c ? 1 : 2);
+        int x = t1[(i + 1) % 3], y = t1[(i + 2) % 3];  // t1 reads c, x, y: (x, y) the edge it shares with the other
+        tris[k1] = {c, x, d};
+        tris[k2] = {d, y, c};
+        turned[k1] = true;
+        turned[k2] = true;
+    }
+}
+
 static inline int64_t vy_occt_write_stl(const char* path, const char* out, double tolerance, double angular) {
     BRep_Builder builder;
     std::vector<TopoDS_Shape> shapes;
@@ -322,15 +390,44 @@ static inline int64_t vy_occt_write_stl(const char* path, const char* out, doubl
         if (poly.IsNull()) continue;
         gp_Trsf trsf = loc.Transformation();
         bool reverse = face.Orientation() == TopAbs_REVERSED;
+        std::vector<gp_Pnt> xyz(poly->NbNodes() + 1);
+        std::vector<gp_Pnt2d> uv(poly->NbNodes() + 1);
+        for (int i = 1; i <= poly->NbNodes(); ++i) {
+            xyz[i] = poly->Node(i).Transformed(trsf);
+            if (poly->HasUVNodes()) uv[i] = poly->UVNode(i);
+        }
+        std::vector<std::array<int, 3>> tris;
         for (int i = 1; i <= poly->NbTriangles(); ++i) {
             int n1, n2, n3;
             poly->Triangle(i).Get(n1, n2, n3);
             if (reverse) std::swap(n2, n3);
-            corners.push_back(poly->Node(n1).Transformed(trsf));
-            corners.push_back(poly->Node(n2).Transformed(trsf));
-            corners.push_back(poly->Node(n3).Transformed(trsf));
+            tris.push_back({n1, n2, n3});
         }
+        if (poly->HasUVNodes()) vy_occt_ties_settled(xyz, uv, tris);  // the same file as std_cad.write_stl
+        for (const auto& tri : tris) for (int n : tri) corners.push_back(xyz[n]);
     }
+    }
+    {
+        // in one order whichever mesher made them (std_cad._in_order): each triangle turned to start at its lowest
+        // corner (x, y, z rounded half to even to 1e-6 mm, the winding kept), then all sorted by their corners
+        auto key = [](const gp_Pnt& p) {
+            return std::array<double, 3>{std::nearbyint(p.X() * 1e6), std::nearbyint(p.Y() * 1e6), std::nearbyint(p.Z() * 1e6)};
+        };
+        // each coordinate to 1e-9 mm (half to even), so a point the two math libraries put a few 1e-13 mm off
+        // zero, or off each other, is written the same
+        // (+ 0.0: a -0.0 written as 0.0, as Python's round gives a whole number, which has no sign)
+        for (gp_Pnt& p : corners) p.SetCoord(std::nearbyint(p.X() * 1e9) / 1e9 + 0.0, std::nearbyint(p.Y() * 1e9) / 1e9 + 0.0, std::nearbyint(p.Z() * 1e9) / 1e9 + 0.0);
+        std::vector<std::pair<std::array<std::array<double, 3>, 3>, std::array<gp_Pnt, 3>>> turned;
+        for (size_t t = 0; t + 2 < corners.size(); t += 3) {
+            std::array<std::array<double, 3>, 3> ks = {key(corners[t]), key(corners[t + 1]), key(corners[t + 2])};
+            int i = 0;
+            if (ks[1] < ks[i]) i = 1;
+            if (ks[2] < ks[i]) i = 2;
+            turned.push_back({{ks[i], ks[(i + 1) % 3], ks[(i + 2) % 3]}, {corners[t + i], corners[t + (i + 1) % 3], corners[t + (i + 2) % 3]}});
+        }
+        std::stable_sort(turned.begin(), turned.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        corners.clear();
+        for (const auto& kt : turned) for (const gp_Pnt& p : kt.second) corners.push_back(p);
     }
     std::FILE* f = std::fopen(out, "wb");
     if (f == nullptr) return -1;
@@ -446,6 +543,28 @@ static inline int64_t vy_occt_offset_join(const char* back, double d, int64_t ok
                         s = it.More() ? it.Value() : TopoDS_Shape();
                     }
                     if (!s.IsNull() && s.ShapeType() == TopAbs_WIRE) {
+                        // each offset curve (the offset of a spline) made a B-spline in its edge, lines and arcs
+                        // kept, as cad_shapes._plain_curves does: a solid swept from an offset curve does not come
+                        // back from STEP. Gmsh's library leaves out BRepBuilderAPI_NurbsConvert, so the curve is
+                        // approximated (to 1e-7 mm, C2) and put in place in the edge, over the same range
+                        BRep_Builder eb;
+                        for (TopExp_Explorer ex(s, TopAbs_EDGE); ex.More(); ex.Next()) {
+                            TopoDS_Edge e = TopoDS::Edge(ex.Current());
+                            TopLoc_Location loc;
+                            Standard_Real f = 0, l = 0;
+                            Handle(Geom_Curve) c = BRep_Tool::Curve(e, loc, f, l);
+                            if (c.IsNull()) continue;
+                            Handle(Geom_Curve) basis = c;
+                            if (basis->IsKind("Geom_TrimmedCurve"))
+                                basis = static_cast<Geom_TrimmedCurve*>(basis.get())->BasisCurve();
+                            if (!basis->IsKind("Geom_OffsetCurve")) continue;
+                            Handle(Geom_Curve) piece = new Geom_TrimmedCurve(c, f, l);
+                            GeomConvert_ApproxCurve* ap = new GeomConvert_ApproxCurve(piece, 1e-7, GeomAbs_C2, 200, 14);
+                            if (!ap->HasResult()) continue;
+                            Handle(Geom_BSplineCurve) bs = ap->Curve();
+                            eb.UpdateEdge(e, bs, loc, BRep_Tool::Tolerance(e));
+                            eb.Range(e, bs->FirstParameter(), bs->LastParameter(), Standard_True);
+                        }
                         BRepBuilderAPI_MakeFace* mf = new BRepBuilderAPI_MakeFace(TopoDS::Wire(s), Standard_True);
                         if (mf->IsDone()) made = mf->Face();
                     }

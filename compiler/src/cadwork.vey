@@ -917,11 +917,28 @@ module cadwork {
         const bb = synced_bounds(shape);
         const faces = if w == "convex" || w == "concave" { tags_of(occ.gmshModelGetBoundary(pairs(3, shape), 0, 0, 0).dim_tags) } else { [] };
         return if w == "tool" { tool_edges(t, at + 1, all.dim_tags, synced + all.ierr + bb.ierr) }
+            else if w == "at" { at_edges(t, at, all.dim_tags, synced + all.ierr + bb.ierr) }
             else if w == "convex" || w == "concave" {
                 Chosen(tags: [c for c in all.dim_tags if corner_of(c, shape, faces) == w], next: at + 1, ierr: synced + all.ierr + bb.ierr, fail: "",
                        what: "the part (" + w + " edges)") }
             else { Chosen(tags: [c for c in all.dim_tags if wanted(w, c, bb)], next: at + 1, ierr: synced + all.ierr + bb.ierr, fail: "",
                           what: chosen_what(w)) };
+    }
+
+    /// cad.edges_at: "at N x y z ..." in mm; each point must be within 1e-4 mm of exactly one edge (std_cad._select_edges).
+    fn at_edges(t: Array<Text>, at: Int, edges: Array<Int>, ierr: Int) -> Chosen {
+        const count = floor(num(t, at + 1));
+        var out: Array<Int> = [];
+        var why = "";
+        for k in 0..count {
+            const p = [num(t, at + 2 + 3 * k), num(t, at + 3 + 3 * k), num(t, at + 4 + 3 * k)];
+            const on = [c for c in edges if dist(occ.gmshModelGetClosestPoint(1, c, p).coord, p) < 1.0e-4];
+            const where = "[" + join([g_text(x) for x in p], ", ") + "]";
+            if why == "" && len(on) == 0 { why = "EDGE_SELECTION_INVALID the point " + where + " mm is on no edge of the part"; }
+            else if why == "" && len(on) > 1 { why = "EDGE_SELECTION_INVALID the point " + where + " mm is on " + text(len(on)) + " edges of the part, not one"; }
+            for c in on { if !any([d == c for d in out]) { out = out + [c]; } }
+        }
+        return Chosen(tags: out, next: at + 2 + 3 * count, ierr: ierr, fail: why, what: "the given points");
     }
 
     fn chosen_what(w: Text) -> Text =
@@ -1036,7 +1053,8 @@ module cadwork {
     }
 
     /// Where a selection starting at t[at] ends: a word, or "tool" and a shape (skipped by parsing it as text).
-    fn selection_end(t: Array<Text>, at: Int) -> Int = if at < len(t) && t[at] == "tool" { skip_shape(t, at + 1) } else { at + 1 };
+    fn selection_end(t: Array<Text>, at: Int) -> Int =
+        if at < len(t) && t[at] == "tool" { skip_shape(t, at + 1) } else if at < len(t) && t[at] == "at" { at + 2 + 3 * floor(num(t, at + 1)) } else { at + 1 };
 
     /// Where the shape starting at t[at] ends, without building it.
     fn skip_shape(t: Array<Text>, at: Int) -> Int {
@@ -1584,11 +1602,19 @@ module cadwork {
         return if best < 0 { 1.0 } else { side(vols, tris[best], best_area) };
     }
 
+    /// A flat triangle's centre lies off a curved face by the mesh's sag, inside the solid where the face bulges out
+    /// and outside where it curves in, often by more than a micrometre: so both sides are probed, 0.001 mm out and
+    /// then 10 and 100 times further, until one point is inside the solid and the other is not.
     fn side(vols: Array<Int>, tri: Array<Array<Scalar>>, len_n: Scalar) -> Scalar {
         const n = cross3(minus3(tri[1], tri[0]), minus3(tri[2], tri[0]));
         const c = [(tri[0][k] + tri[1][k] + tri[2][k]) / 3.0 for k in 0..3];
-        const p = [c[k] + 0.001 * n[k] / len_n for k in 0..3];
-        return if any([occ.gmshModelIsInside(3, v, p, 0).on > 0 for v in vols]) { -1.0 } else { 1.0 };
+        var got = 0.0;
+        for h in [0.001, 0.01, 0.1] {
+            const fwd = any([occ.gmshModelIsInside(3, v, [c[k] + h * n[k] / len_n for k in 0..3], 0).on > 0 for v in vols]);
+            const back = any([occ.gmshModelIsInside(3, v, [c[k] - h * n[k] / len_n for k in 0..3], 0).on > 0 for v in vols]);
+            if got == 0.0 && fwd != back { got = if fwd { -1.0 } else { 1.0 }; }
+        }
+        return if got == 0.0 { 1.0 } else { got };
     }
 
     fn sum_of(xs: Array<Scalar>) -> Scalar {
@@ -1782,10 +1808,10 @@ module cadwork {
 
     // ---------------------------------------------------------------- a motor's cross-section (magnetics.py)
 
-    /// motor PATH SIZE ANGLE POLE_PAIRS SLOTS OUTER BORE SLOT_DEPTH SLOT_WIDTH AIRGAP MAGNET ARC SLOTLESS: the section
-    /// of a surface permanent-magnet motor meshed in triangles as magnetics.py's _mesh meshes it (lengths in m, the
-    /// rotor turned ANGLE rad), written to PATH as the node count, each node's x and y, the triangle count and each
-    /// triangle's three node indices.
+    /// motor PATH SIZE ANGLE POLE_PAIRS SLOTS OUTER BORE SLOT_DEPTH SLOT_WIDTH AIRGAP MAGNET ARC SLOTLESS OUTER_ROTOR
+    /// BACK_IRON: the section of a surface permanent-magnet motor meshed in triangles as magnetics.py's _mesh meshes it
+    /// (lengths in m, the rotor turned ANGLE rad), written to PATH as the node count, each node's x and y, the triangle
+    /// count and each triangle's three node indices. An outer rotor's stator is inside, its slots opening outwards.
     fn motor(t: Array<Text>) -> Text {
         const path = unescaped(if len(t) > 1 { t[1] } else { "" });
         const size = num(t, 2);
@@ -1797,11 +1823,24 @@ module cadwork {
         const depth = num(t, 8);
         const width = num(t, 9);
         const airgap = num(t, 10);
-        const r_mo = r_b - airgap;
-        const r_y = r_mo - num(t, 11);
+        const out = num(t, 14) != 0.0;
+        // the magnets run from r_y to r_mo: inside the gap for an inner rotor, outside it for an outer one
+        const r_mo = if out { r_so + airgap + num(t, 11) } else { r_b - airgap };
+        const r_y = if out { r_so + airgap } else { r_mo - num(t, 11) };
+        const r_out = if out { r_mo + num(t, 15) } else { r_so };
         const arc = num(t, 12);
-        const r_gap1 = r_mo + airgap * 0.25;
-        const r_gap2 = r_mo + airgap * 0.75;
+        const g0 = if out { r_so } else { r_mo };
+        const r_gap1 = g0 + airgap * 0.25;
+        const r_gap2 = g0 + airgap * 0.75;
+        const s0 = if out { r_so - depth } else { r_b };
+        // tooth tips: the slot narrows to opening over tip at the gap; the coil fills the body from c0 to c1
+        const opening = num(t, 16);
+        const tip = num(t, 17);
+        const c0 = if out { s0 } else { s0 + tip };
+        const c1 = if out { r_so - tip } else { s0 + depth };
+        const half = (c1 - c0) / 2.0;
+        // parallel-sided teeth this wide (0: parallel-sided slots)
+        const tooth = num(t, 18);
         const stopped = occ.gmshFinalize();
         const started = occ.gmshInitialize(0, 0, 0);
         var ierr = started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0);
@@ -1811,19 +1850,50 @@ module cadwork {
         ierr = ierr + stator.ierr + bore_hole.ierr + ring.ierr;
         var tools: Array<Int> = [];
         for k in 0..slots {
-            const rect = occ.gmshModelOccAddRectangle(r_b - 1.0e-4, -width / 2.0, 0.0, depth + 1.0e-4, width, -1, 0.0);
-            ierr = ierr + rect.ierr + occ.gmshModelOccRotate([2, rect.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
-            tools = tools + [2, rect.tag];
+            if tooth > 0.0 {
+                // a trapezoid between parallel-sided teeth
+                const lo = if tip > 0.0 { c0 } else if out { s0 } else { s0 - 1.0e-4 };
+                const hi = if tip > 0.0 { c1 } else if out { r_so + 1.0e-4 } else { s0 + depth };
+                const body = quad(tooth, slots, lo, hi);
+                ierr = ierr + body.ierr + occ.gmshModelOccRotate([2, body.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
+                tools = tools + [2, body.tag];
+                if tip > 0.0 {
+                    const t0 = if out { r_so - tip } else { r_b };
+                    const t1 = if out { r_so } else { r_b + tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
+                    const mouth = occ.gmshModelOccAddRectangle(if out { t0 } else { t0 - 1.0e-4 }, -opening / 2.0, 0.0, t1 - t0 + 1.0e-4, opening, -1, 0.0);
+                    ierr = ierr + mouth.ierr + occ.gmshModelOccRotate([2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
+                    tools = tools + [2, mouth.tag];
+                }
+            } else if tip > 0.0 {
+                const body = occ.gmshModelOccAddRectangle(c0, -width / 2.0, 0.0, c1 - c0, width, -1, 0.0);
+                const t0 = if out { r_so - tip } else { r_b };
+                const t1 = if out { r_so } else { r_b + tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
+                const mouth = occ.gmshModelOccAddRectangle(if out { t0 } else { t0 - 1.0e-4 }, -opening / 2.0, 0.0, t1 - t0 + 1.0e-4, opening, -1, 0.0);
+                ierr = ierr + body.ierr + mouth.ierr + occ.gmshModelOccRotate([2, body.tag, 2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
+                tools = tools + [2, body.tag, 2, mouth.tag];
+            } else {
+                const rect = occ.gmshModelOccAddRectangle(if out { s0 } else { s0 - 1.0e-4 }, -width / 2.0, 0.0, depth + 1.0e-4, width, -1, 0.0);
+                ierr = ierr + rect.ierr + occ.gmshModelOccRotate([2, rect.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
+                tools = tools + [2, rect.tag];
+            }
         }
         for k in 0..slots {
-            const inner = occ.gmshModelOccAddRectangle(r_b, -width / 2.0, 0.0, depth / 2.0, width, -1, 0.0);
-            const outer = occ.gmshModelOccAddRectangle(r_b + depth / 2.0, -width / 2.0, 0.0, depth / 2.0, width, -1, 0.0);
+            const inner = if tooth > 0.0 { quad(tooth, slots, c0, c0 + half) } else { slot_rect(c0, -width / 2.0, half, width) };
+            const outer = if tooth > 0.0 { quad(tooth, slots, c0 + half, c1) } else { slot_rect(c0 + half, -width / 2.0, half, width) };
             ierr = ierr + inner.ierr + outer.ierr + occ.gmshModelOccRotate([2, inner.tag, 2, outer.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
             tools = tools + [2, inner.tag, 2, outer.tag];
         }
-        const rotor = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_y, r_y, -1, [], []);
-        ierr = ierr + rotor.ierr;
-        tools = tools + [2, rotor.tag];
+        if out {
+            const rim = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_out, r_out, -1, [], []);
+            const rim_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_mo, r_mo, -1, [], []);
+            const rotor_ring = occ.gmshModelOccCut([2, rim.tag], [2, rim_hole.tag], -1, 1, 1);
+            ierr = ierr + rim.ierr + rim_hole.ierr + rotor_ring.ierr;
+            tools = tools + rotor_ring.dim_tags;
+        } else {
+            const rotor = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_y, r_y, -1, [], []);
+            ierr = ierr + rotor.ierr;
+            tools = tools + [2, rotor.tag];
+        }
         const pole = pi / pp;
         const span = pole * arc;
         for j in 0..2 * pp {
@@ -1835,18 +1905,40 @@ module cadwork {
         const gap_inner = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_gap1, r_gap1, -1, [], []);
         const gap_outer = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_gap2, r_gap2, -1, [], []);
         const band = occ.gmshModelOccCut([2, gap_outer.tag], [2, gap_inner.tag], -1, 1, 1);
-        const domain = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_so, r_so, -1, [], []);
+        const domain = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_out, r_out, -1, [], []);
         ierr = ierr + gap_inner.ierr + gap_outer.ierr + band.ierr + domain.ierr + occ.gmshModelOccSynchronize();
         const pieces = occ.gmshModelOccFragment([2, domain.tag], tools + band.dim_tags + ring.dim_tags, -1, 1, 1);
         ierr = ierr + pieces.ierr + occ.gmshModelOccSynchronize();
-        ierr = ierr + occ.gmshOptionSetNumber("Mesh.MeshSizeMax", size) + occ.gmshOptionSetNumber("Mesh.MeshSizeMin", size / 6.0);
+        // the gap's own size, a third of it, is never held back by the mesh's smallest (magnetics.py's solve)
+        ierr = ierr + occ.gmshOptionSetNumber("Mesh.MeshSizeMax", size) + occ.gmshOptionSetNumber("Mesh.MeshSizeMin", min(size / 6.0, airgap / 3.0));
         const distance = occ.gmshModelMeshFieldAdd("Distance", 1);
+        // the curves in the gap (the bore's arcs, the magnets' faces, the gap band), by their middle point's radius
         const curves = occ.gmshModelGetEntities(1).dim_tags;
-        ierr = ierr + distance.ierr + occ.gmshModelMeshFieldSetNumbers(1, "CurvesList", [0.0 + curves[2 * k + 1] for k in 0..floor(len(curves) / 2)]);
+        const mid_gap = (r_gap1 + r_gap2) / 2.0;
+        // and, at half the gap, the magnets' own curves (sides and backs): left coarse, the magnets' sampled field
+        // was noisy and a slotless machine showed eddy loss it does not have (magnetics.py's solve)
+        var gap_curves: Array<Scalar> = [];
+        var magnet_curves: Array<Scalar> = [];
+        for k in 0..floor(len(curves) / 2) {
+            const c_span = occ.gmshModelGetParametrizationBounds(1, curves[2 * k + 1]);
+            const c_at = occ.gmshModelGetValue(1, curves[2 * k + 1], [(c_span.low[0] + c_span.high[0]) / 2.0]);
+            const c_r = sqrt(c_at.coord[0] * c_at.coord[0] + c_at.coord[1] * c_at.coord[1]);
+            if abs(c_r - mid_gap) <= 0.6 * airgap { gap_curves = gap_curves + [0.0 + curves[2 * k + 1]]; }
+            else if c_r >= r_y - 1.0e-9 && c_r <= r_mo + 1.0e-9 { magnet_curves = magnet_curves + [0.0 + curves[2 * k + 1]]; }
+        }
+        ierr = ierr + distance.ierr + occ.gmshModelMeshFieldSetNumbers(1, "CurvesList", gap_curves);
         const threshold = occ.gmshModelMeshFieldAdd("Threshold", 2);
-        ierr = ierr + threshold.ierr + occ.gmshModelMeshFieldSetNumber(2, "InField", 1.0) + occ.gmshModelMeshFieldSetNumber(2, "SizeMin", airgap / 2.0)
+        ierr = ierr + threshold.ierr + occ.gmshModelMeshFieldSetNumber(2, "InField", 1.0) + occ.gmshModelMeshFieldSetNumber(2, "SizeMin", airgap / 3.0)
             + occ.gmshModelMeshFieldSetNumber(2, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(2, "DistMin", airgap)
-            + occ.gmshModelMeshFieldSetNumber(2, "DistMax", 6.0 * airgap) + occ.gmshModelMeshFieldSetAsBackgroundMesh(2);
+            + occ.gmshModelMeshFieldSetNumber(2, "DistMax", 6.0 * airgap);
+        const magnet_distance = occ.gmshModelMeshFieldAdd("Distance", 3);
+        ierr = ierr + magnet_distance.ierr + occ.gmshModelMeshFieldSetNumbers(3, "CurvesList", magnet_curves);
+        const magnet_threshold = occ.gmshModelMeshFieldAdd("Threshold", 4);
+        ierr = ierr + magnet_threshold.ierr + occ.gmshModelMeshFieldSetNumber(4, "InField", 3.0) + occ.gmshModelMeshFieldSetNumber(4, "SizeMin", airgap / 2.0)
+            + occ.gmshModelMeshFieldSetNumber(4, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(4, "DistMin", airgap)
+            + occ.gmshModelMeshFieldSetNumber(4, "DistMax", 6.0 * airgap);
+        const smallest = occ.gmshModelMeshFieldAdd("Min", 5);
+        ierr = ierr + smallest.ierr + occ.gmshModelMeshFieldSetNumbers(5, "FieldsList", [2.0, 4.0]) + occ.gmshModelMeshFieldSetAsBackgroundMesh(5);
         const meshed = if ierr == 0 { occ.gmshModelMeshGenerate(2) } else { 1 };
         const error = if ierr != 0 || meshed != 0 { occ.gmshLoggerGetLastError().name } else { "" };
         return if ierr != 0 || meshed != 0 { "fail MOTOR_INVALID Gmsh could not mesh the motor's section: " + error } else { motor_written(path) };
@@ -1872,6 +1964,28 @@ module cadwork {
     }
 
     /// An annular sector between radii r1..r2 and angles a0..a1, as a surface (magnetics.py's _sector).
+    /// A slot between parallel-sided teeth from x0 to x1 along its centre line (slot 0's frame): a trapezoid
+    /// (magnetics.py's _quad).
+    /// A rectangle in the plane, with its error count.
+    fn slot_rect(x: Scalar, y: Scalar, dx: Scalar, dy: Scalar) -> occ.Tagged = occ.gmshModelOccAddRectangle(x, y, 0.0, dx, dy, -1, 0.0);
+
+    fn quad(tooth: Scalar, slots: Int, x0: Scalar, x1: Scalar) -> occ.Tagged {
+        const phi = pi / slots;
+        const h0 = (x0 * sin(phi * 1 rad) - tooth / 2.0) / cos(phi * 1 rad);
+        const h1 = (x1 * sin(phi * 1 rad) - tooth / 2.0) / cos(phi * 1 rad);
+        const p1 = occ.gmshModelOccAddPoint(x0, -h0, 0.0, 0.0, -1);
+        const p2 = occ.gmshModelOccAddPoint(x1, -h1, 0.0, 0.0, -1);
+        const p3 = occ.gmshModelOccAddPoint(x1, h1, 0.0, 0.0, -1);
+        const p4 = occ.gmshModelOccAddPoint(x0, h0, 0.0, 0.0, -1);
+        const l1 = occ.gmshModelOccAddLine(p1.tag, p2.tag, -1);
+        const l2 = occ.gmshModelOccAddLine(p2.tag, p3.tag, -1);
+        const l3 = occ.gmshModelOccAddLine(p3.tag, p4.tag, -1);
+        const l4 = occ.gmshModelOccAddLine(p4.tag, p1.tag, -1);
+        const loop = occ.gmshModelOccAddCurveLoop([l1.tag, l2.tag, l3.tag, l4.tag], -1);
+        const s = occ.gmshModelOccAddPlaneSurface([loop.tag], -1);
+        return occ.Tagged(tag: s.tag, ierr: p1.ierr + p2.ierr + p3.ierr + p4.ierr + l1.ierr + l2.ierr + l3.ierr + l4.ierr + loop.ierr + s.ierr);
+    }
+
     fn sector(r1: Scalar, r2: Scalar, a0: Scalar, a1: Scalar) -> occ.Tagged {
         const c = occ.gmshModelOccAddPoint(0.0, 0.0, 0.0, 0.0, -1);
         const p1 = occ.gmshModelOccAddPoint(r1 * cos(a0 * 1 rad), r1 * sin(a0 * 1 rad), 0.0, 0.0, -1);

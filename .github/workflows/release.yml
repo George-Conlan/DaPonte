@@ -2,7 +2,9 @@
 #   veyra-VERSION-windows-x64.zip, veyra-VERSION-linux-x64.zip, veyra-VERSION-macos-arm64.zip (and each without its
 #   VERSION, for a link that always gives the newest)
 # each the compiler written in Veyra with its standard library, runtime and workers, which runs with no Python; and
-# the VS Code extension for each system with that Veyra inside it.
+# the VS Code extension for each system with that Veyra inside it; and the plugin for JetBrains IDEs (Android Studio,
+# IntelliJ IDEA, CLion, PyCharm, ...), veyra-jetbrains-VERSION.zip, which uses the Veyra installed beside it.
+# JetBrains Marketplace: published when the JETBRAINS_TOKEN secret is set; skipped otherwise.
 # Python is stage 0 here, on the build machine only: it builds the compiler, which then builds itself.
 # VS Code Marketplace: published by Trusted Publishing (the publisher georgeconlan trusts this workflow).
 # Open VSX: published when the OVSX_PAT secret is set; skipped otherwise.
@@ -77,6 +79,36 @@ jobs:
           path: |
             dist/*.zip
             dist/*.vsix
+
+  jetbrains:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.8.1"
+      - name: Build, test and verify the plugin
+        working-directory: editors/jetbrains
+        run: gradle --console=plain test verifyPlugin buildPlugin
+      - name: Attach it to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" editors/jetbrains/build/distributions/*.zip --clobber
+      - name: JetBrains Marketplace
+        if: github.event_name == 'release'
+        working-directory: editors/jetbrains
+        env:
+          PUBLISH_TOKEN: ${{ secrets.JETBRAINS_TOKEN }}
+        run: |
+          if [ -z "$PUBLISH_TOKEN" ]; then echo "JETBRAINS_TOKEN is not set: skipped"; exit 0; fi
+          gradle --console=plain publishPlugin
 
   extension:
     needs: standalone

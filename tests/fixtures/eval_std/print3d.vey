@@ -7,6 +7,13 @@ module print_demo {
         const bar = cad.translate(cad.extrude(cad.rect(60 mm, 20 mm), 5 mm), z: 20 mm);
         export const tee = cad.union(post, bar);
         export const holed = cad.cut(cad.box([30 mm, 30 mm, 8 mm]), cad.cylinder(radius: 5 mm, height: 20 mm));
+        // a flared lip (the turbojet's bellmouth): its outer curve overhangs, its inner curve faces up and in. The
+        // native measure once took the inner curve's triangles for inward-facing (a flat triangle's centre lies
+        // inside a curved face's bulge) and counted it too
+        export const lip = mat.assign(cad.revolve(cad.outline(start: [23.4 mm, 0 mm], segments: [
+            cad.line(to: [44 mm, 0 mm]), cad.line(to: [44 mm, 2 mm]), cad.line(to: [27.4 mm, 2 mm]),
+            cad.arc(to: [38 mm, 14 mm], through: [30.4 mm, 9.4 mm]), cad.line(to: [36 mm, 14 mm]),
+            cad.arc(to: [23.4 mm, 0 mm], through: [28.5 mm, 11 mm])])), mat.named("petg"));
     }
     @fabricate(process: print3d) module prints {
         import std.print3d as p3;
@@ -17,6 +24,7 @@ module print_demo {
         export const tee = p3.job(part: parts.tee, printer: mk4, settings: petg);
         export const tee_steep = p3.job(part: parts.tee, printer: mk4, settings: pla, max_overhang: 60 deg);
         export const holed = p3.job(part: parts.holed, printer: mk4, settings: pla);
+        export const lip = p3.job(part: parts.lip, printer: mk4, settings: pla);
         export const area = tee.overhang_area;
         export const report = tee.report;
     }
@@ -31,6 +39,7 @@ module print_demo {
     export const tee = prints.tee;
     export const tee_steep = prints.tee_steep;
     export const holed = prints.holed;
+    export const lip = prints.lip;
     export const area = prints.area;
     export const k40 = cuts.k40;
     export const ply = cuts.ply;

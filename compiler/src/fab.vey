@@ -51,7 +51,7 @@ module fab {
                                              fields: [words(material), num(layer), val.number(val.int_q(walls)), num(infill), val.Value.flag(b: supports)])) };
     }
 
-    fn job(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+    fn job(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
         const pr = mech.arg(a, "printer");
         const st = mech.arg(a, "settings");
         const layer = n_of(st, "@layer");
@@ -59,10 +59,32 @@ module fab {
         const deg = if mech.given(a, "max_overhang") { mech.degrees_of(val.q_of(mech.arg(a, "max_overhang")).n) } else { 45.0 };
         return if layer > nozzle * 0.8 {
                 mech.fail("PRINT_SETUP_INVALID", val.g_text(layer) + " mm layers are too thick for a " + val.g_text(nozzle) + " mm nozzle (at most 80% of the nozzle)") }
-            else { placed(mech.arg(a, "part"), pr, st, deg, worker) };
+            else { placed(mech.arg(a, "part"), pr, st, deg, worker, mesher, folder) };
     }
 
-    fn placed(part: val.Value, pr: val.Value, st: val.Value, deg: Scalar, worker: Text) -> mech.Out {
+    /// mm² of the part's downward faces steeper than allowed that do not rest on the bed (within 0.001 mm of its
+    /// lowest point), measured on the triangles CadQuery's tessellate(0.05, 0.2) gives (std_print3d.overhang_area),
+    /// in the same order, so both evaluators measure the same mesh.
+    fn overhang_of(tess: cad.Tess, limit: Scalar) -> Scalar {
+        var zmin = 0.0;
+        for k in 0..len(tess.nodes) { if k == 0 || tess.nodes[k][2] < zmin { zmin = tess.nodes[k][2]; } }
+        var total = 0.0;
+        for t in tess.tris {
+            const p = tess.nodes[t[0]];
+            const q = tess.nodes[t[1]];
+            const r = tess.nodes[t[2]];
+            const u = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            const w = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+            const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            const length = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            const area = length / 2.0;
+            const on_bed = max(p[2], max(q[2], r[2])) < zmin + 1e-3;
+            if area >= 1e-12 && n[2] / length < 0.0 - limit && !on_bed { total = total + area; }
+        }
+        return total;
+    }
+
+    fn placed(part: val.Value, pr: val.Value, st: val.Value, deg: Scalar, worker: Text, mesher: Text, folder: Text) -> mech.Out {
         const p = cad.part_of(part);
         const size = [p.high[k] - p.low[k] for k in 0..3];
         const bed = [val.q_of(x).n for x in val.items_of(val.member_of(pr, "@bed"))];
@@ -71,12 +93,10 @@ module fab {
         const shown_size = g4(size[0]) + " × " + g4(size[1]) + " × " + g4(size[2]) + " mm";
         const shown_bed = g4(bed[0]) + " × " + g4(bed[1]) + " × " + g4(bed[2]) + " mm";
         const limit = mech.r_cos(deg * (3.141592653589793 / 180.0));
-        const r = if fits { cad.ask(worker, ["overhang " + p.shape + " " + text(limit, exact: true)]) } else { cad.Asked(lines: [], code: "", message: "") };
-        const answer = if len(r.lines) > 0 { cad.words(r.lines[0]) } else { [] };
+        const tess = if fits { cad.tessellated(p, 0.05, 0.2, worker, mesher, folder) } else { cad.Tess(code: "", message: "", nodes: [], tris: []) };
         return if !fits { mech.fail("PRINT_TOO_LARGE", "the part (" + shown_size + ") does not fit " + name + "'s build volume (" + shown_bed + ") as oriented" + mech.help_mark + "rotate or split the part, or use a larger printer") }
-            else if r.code != "" { mech.fail(r.code, r.message) }
-            else if len(answer) > 0 && answer[0] == "fail" { mech.fail(if len(answer) > 1 { answer[1] } else { "CAD_OPERATION_FAILED" }, join([answer[k] for k in 2..len(answer)], " ")) }
-            else { mech.gave(job_value(part, pr, st, shown_size + " on " + name + " (" + shown_bed + ")", deg, if len(answer) > 1 { cad.num(answer[1]) } else { 0.0 })) };
+            else if tess.code != "" { mech.fail(tess.code, tess.message) }
+            else { mech.gave(job_value(part, pr, st, shown_size + " on " + name + " (" + shown_bed + ")", deg, overhang_of(tess, limit))) };
     }
 
     fn job_value(part: val.Value, pr: val.Value, st: val.Value, first: Text, deg: Scalar, over: Scalar) -> val.Value {
@@ -103,10 +123,10 @@ module fab {
                          words(mech.text_arg(a, "sheet", "")), words(report), mech.arg(a, "part")])) };
     }
 
-    export fn print_call(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
+    export fn print_call(op: Text, a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out =
         if op == "printer" { printer(a) }
         else if op == "settings" { settings(a) }
-        else if op == "job" { job(a, worker) }
+        else if op == "job" { job(a, worker, mesher, folder) }
         else if op == "build" { built(a) }
         else { mech.fail("NOT_EVALUATED", "the standard operation std.print3d." + op + " is not worked out by the evaluator in Veyra yet") };
 

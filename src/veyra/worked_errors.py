@@ -32,6 +32,10 @@ EXAMPLES: dict[str, tuple[str, str, str]] = {
         "a quantity needs a number in front of its unit",
         "const step = mm;",
         "const step = 1 mm;"),
+    "QUANTITY_RAISED": (
+        "put the unit and its power in brackets",
+        "const plate = 0.004 m^2;",
+        "const plate = 0.004 [m^2];"),
     "ANGLE_NEAR_PI": (
         "write the angle exactly, in degrees",
         "const joint_limit = 3.1416 rad;",
@@ -360,6 +364,10 @@ EXAMPLES.update({
 
 
 EXAMPLES.update({
+    "MODULE_NOT_A_VALUE": (
+        "name the module's members where they are used",
+        "module robot {\n    export module parts {\n        export const reach = 300 mm;\n    }\n    const p = parts;\n    export const arm = p.reach;\n}",
+        "module robot {\n    export module parts {\n        export const reach = 300 mm;\n    }\n    export const arm = parts.reach;\n}"),
     "MODULE_NOT_FOUND": (
         "import a file that exists next to this one (self.parts is parts.vey)",
         "import self.nowhere as n;\nconst a = 1;",
@@ -1317,6 +1325,14 @@ EXAMPLES.update({
               'outlet: 1100 K, loss: 0.01);'),
         _mech("combustor as comb", 'export const c = comb.can(air: 0.3 [kg/s], inlet: 450 K, pressure: 3 bar, '
               'outlet: 1100 K, loss: 0.05);')),
+    "GEAR_INVALID": (
+        "give each gear at least 5 teeth",
+        _mech("gear", 'export const p = gear.pair(m: 1 mm, pinion: 4, wheel: 30, face: 8 mm, torque: 1 [N*m]);'),
+        _mech("gear", 'export const p = gear.pair(m: 1 mm, pinion: 14, wheel: 30, face: 8 mm, torque: 1 [N*m]);')),
+    "THERMAL_INVALID": (
+        "link two different nodes",
+        _mech("thermal", 'export const l = thermal.link("stator", "stator", 2 [W/K]);'),
+        _mech("thermal", 'export const l = thermal.link("stator", "housing", 2 [W/K]);')),
     "HEAT_INVALID": (
         "make the core's walls at least 0.15 mm thick: thinner ones do not print gas tight",
         _mech("heat", 'export const core = heat.checkerboard(length: 100 mm, width: 60 mm, height: 60 mm, '

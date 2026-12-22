@@ -110,7 +110,8 @@ module workshop {                  // the root module
 ```
 
 - **Visibility.** Declarations are private unless marked `export`. A nested module's exports are reached through its
-  name (`helpers.double`). Code inside a nested module can use the enclosing module's names directly.
+  name (`helpers.double`). Code inside a nested module can use the enclosing module's names directly. A module is
+  not a value: `const h = helpers;` is an error, MODULE_NOT_A_VALUE; write `helpers.double` where it is used.
 - **Statements** end with `;`. Blocks `{ ... }` do not need one after them.
 - **Source files are UTF-8.** Brackets of any kind nest at most 1000 deep, and at most 1000 signs (`-`, `!`) stand in
   a row; deeper is a syntax error. A long chain such as `"a" + "b" + ...` has no limit.
@@ -165,6 +166,11 @@ export const film = Film(coefficient: 45 [W/m^2/K], conductivity: 0.026 [W/m/K])
 export const spring: [N/mm] = 2 [kN/m];     // 2 N/mm
 ```
 
+A constant declared in a unit is shown in that unit: `const density: [N*m/kg] = 1.2 [N*m] / 0.05 kg` prints as
+`24 N·m/kg`, not `24 m^2·s^-2`.
+
+`pi` and `tau` (2 pi) are built in: `2 * pi * 3 mm` is 18.8496 mm. A file that declares its own `pi` uses its own.
+
 ### What the checker enforces
 
 - **Dimensions.** `180 mm + 2 s` is `TYPE_UNIT_MISMATCH`.
@@ -178,6 +184,8 @@ export const spring: [N/mm] = 2 [kN/m];     // 2 N/mm
   fine (`-20 degC` is 253.15 K), but negating a temperature value (`-t`) is an error: it has no physical meaning.
   An absolute temperature is scaled on the kelvin scale, the one where scaling has a meaning: `2 * 20 degC` is
   586.3 K, shown as 313.15 degC, and `1 [W/K] * 20 degC` is 293.15 W.
+  A temperature worked out by multiplying or dividing (power times a thermal resistance) is a difference, so it
+  cannot be declared `Temperature`: declare it `TemperatureDifference`, or add it to one (`ambient + rise`).
 
 Named quantity types for declarations include `Length`, `Mass`, `Time`, `Angle`, `Force`, `Torque`, `Energy`,
 `Power`, `Voltage`, `Current`, `Resistance`, `Frequency`, `LinearSpeed`, `AngularVelocity`, `Acceleration`,
@@ -554,6 +562,22 @@ out the same way, to the last bit) because a 5-axis plan asks them hundreds of t
 Volumes, masses and inertias are measured three ways (Open CASCADE's Gauss rule, its adaptive rule, and the
 Gauss rule on a copy split at every knot), each of which is far out on some spline shapes, and the middle one
 kept, so lofted blades and thin spline outlines weigh what they should.
+
+Gears are drawn exactly: `cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm)` has involute flanks (splines
+through the involute, within about 1e-5 of a module), and round tips and roots; `pressure_angle:` (14 to 30 deg,
+20 by default) and `shift:` (a profile shift in modules, as std.gear rates it) change the tooth, `helix:` (under
+45 deg; negative for a left hand) makes it a helical gear in ISO 21771's normal system, the transverse outline
+lofted along the pitch helix within a micrometre of the involute helicoid, and `bore:` cuts a hole. `cad.ring_gear(gear_module:, teeth:, width:, outer:)` is the internal gear a planetary set's planets run in.
+Teeth that come to a point or meet at the root are refused (`CAD_INVALID`). `cad.cycloid_disc(pins: 21, pin_circle:
+80 mm, pin: 6 mm, eccentricity: 1.5 mm, width: 8 mm)` is a cycloidal drive's disc, one lobe fewer than pins, drawn
+through the same curve `gear.cycloidal` rates (within a micrometre); lobes that come to cusps, a profile that loops
+back on itself (pins too large) and a bore wider than the disc are refused.
+
+Edges no name picks out are chosen by a point on each: `cad.fillet(part, edges: cad.edges_at(points:
+[[0 mm, 20 mm, 7.5 mm]]), radius: 3 mm)` rounds the one edge that point lies on. A point must lie on exactly one
+edge of the part (`EDGE_SELECTION_INVALID` names the point otherwise), so a dimension changed since the points were
+written is caught instead of rounding some other edge. This is how `veyra import` writes fillets and chamfers of
+several sizes.
 
 Blades, ribs and fins standing on a base are joined with `cad.root_fillet(base: hub, walls: blades, radius: 1.5 mm)`:
 a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends.
@@ -1184,6 +1208,7 @@ annotation names:
 | `std.arm` | Seven-axis arms, precision gearboxes, two-arm cells | `@mechanics` |
 | `std.ground` | Car-like, skid-steer and tracked bases, on soil | `@mechanics` |
 | `std.gantry` | CNC machines, printers and plotters | `@mechanics` |
+| `std.gear` | Spur and helical gear pairs with profile shift, planetary sets, cycloidal and strain-wave (harmonic) drives: undercut, pointed tips, interference, contact and overlap ratios, ISO 6336 contact stress, Lewis bending, cycloid pin loads and contact stress, flexspline bending and fatigue | `@mechanics` |
 | `std.grip`, `std.safety` | Grippers and tool changers; collaborative robots beside people | `@mechanics` |
 | `std.cable`, `std.continuum` | Cable robots; bending trunks and snakes | `@mechanics` |
 | `std.balance`, `std.humanoid` | Self-balancers; humanoids (whole bodies, balance against a push) | `@mechanics` |
@@ -1514,6 +1539,47 @@ stays the one design, and SolidWorks gets its new shape from the next build. A g
 (`= "width" * 2`) is reported and left alone; a value worked out from others in Veyra has no global variable (change
 the numbers it comes from).
 
+**A part from another CAD program as code.** `veyra import part.step` reads a part that SolidWorks, Onshape,
+Fusion, NX, CATIA or any other CAD program exported as STEP and writes it as a Veyra file beside it (`--out FILE`
+for another place, `--force` to replace one). The part is written the way a person would model it: a plate as an
+extrusion with hole features, a bracket as bodies joined with slots and pockets cut, a turned part as its profile
+revolved (with its bolt holes, cross holes, flats and keyways as cuts), holes from the side or at any angle, flat
+cuts on tilted planes, countersinks, and fillets and chamfers as `cad.fillet` and `cad.chamfer`; a part drawn along
+X or Y is written on Z and turned back. Every written
+file is built again and compared with the STEP file (the volumes, the boxes, and what each has that the other has
+not); a part that cannot be written exactly, such as a freeform surface, is written as `cad.import_step("part.step")`
+with a comment saying why, so it still joins the design. The written file is the part from then on: change a number
+and the part changes.
+
+Run `veyra import` again after the part changes in the CAD program and the change is carried into the file without
+losing yours: constants you renamed, comments and lines you added stay, a moved hole takes its new place and a hole
+added in the CAD program arrives as code. If you and the CAD program changed the same number, nothing is written
+and the clash is listed. The result is built again and compared with the STEP file before it is written.
+
+`veyra sync part.step` does this both ways while you work: save the STEP file from the CAD program and the code
+follows; save the code and the part is rebuilt and written as the STEP file for the CAD program to reload. If both
+changed since they last agreed, neither is written.
+
+**A whole assembly.** Give `veyra import` an assembly's STEP file and it writes one file per distinct part in a
+folder beside it (`robot_parts/`), named as the CAD program named the part, and one file (`robot.vey`) that places
+every instance where the CAD file has it, under its name from the CAD tree: four copies of one standoff are one
+part placed four times, as `standoff_1` to `standoff_4`. The written assembly is built and each placement compared
+with the file's before it is kept. From there it is an assembly like any other: check it for overlaps, add joints,
+place a motor on a part's named holes.
+
+**Straight to the machine.** `veyra import part.step --cnc` also writes `part_cnc.vey`, a 3-axis milling job for each
+part (std.mill3d plans from the part's own surface, so a part kept as its STEP solid is milled the same). It is a
+start: the stock, the tools and the material (6061-T6) are there to change, and `veyra build part_cnc.vey` writes
+the G-code and a setup sheet saying what the job cannot reach. A job you have edited is kept when you import again.
+In VS Code, right-click a STEP file and choose **Convert CAD File to Veyra Code**.
+
+```
+veyra import bracket.step
+veyra import robot.step --cnc
+veyra sync bracket.step
+```
+
+
 ## 17. Common mistakes
 
 | You wrote | Problem | Write instead |
@@ -1530,6 +1596,9 @@ the numbers it comes from).
 | `Point<tool> - Point<base>` | Frames differ | transform one into the other first |
 | `Link(180 mm, 84 g)` | Positional record fields | `Link(length: 180 mm, mass: 84 g)` |
 | `-t` with `t` a temperature | A temperature value cannot be negated | `t - 20 delta_K`, or a literal `-20 degC` |
+| `const m = std.motor;` | A module is not a value | `import std.motor as m;` |
+| `5 N*m / 2 kg` | A compound unit needs brackets here too | `5 [N*m] / 2 kg` |
+| `fn rise(...) -> Temperature = p * r` | A product of temperatures is a difference | `-> TemperatureDifference` |
 
 When the checker reports an error, its code (`TYPE_UNIT_MISMATCH`, `MATCH_NOT_EXHAUSTIVE`, …) can be looked up with
 `veyra explain CODE`, and most messages include a `help:` line saying exactly what to write.

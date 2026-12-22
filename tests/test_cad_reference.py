@@ -280,3 +280,191 @@ class RootFillets(unittest.TestCase):
         self.assertIn("no two parallel flat sides",
                       message("cad.translate(cad.cylinder(radius: 3 mm, height: 10 mm), z: 6 mm)"))
         self.assertIn("does not meet the base", message("cad.translate(cad.box(size: [10 mm, 2 mm, 5 mm]), z: 20 mm)"))
+
+
+def _inv(t: float) -> float:
+    return math.tan(t) - t
+
+
+def _half_angle(m, z, alpha_deg, x, rr):
+    """A tooth's half angle at radius rr (ISO 21771), worked here apart from std.cad."""
+    a = math.radians(alpha_deg)
+    rb = m * z / 2 * math.cos(a)
+    return math.pi / (2 * z) + 2 * x * math.tan(a) / z + _inv(a) - _inv(math.acos(rb / rr))
+
+
+@unittest.skipUnless(HAVE_CQ, "needs CadQuery")
+class HelicalGear(unittest.TestCase):
+    """cad.spur_gear(helix:) against the involute helicoid itself: at 24 heights (between the loft's sections as
+    well as on them) a point just inside each flank is in the gear and just outside is not, the transverse profile
+    worked here from ISO 21771 (module m / cos(beta), pressure angle atan(tan(alpha) / cos(beta))) and turned by
+    z tan(beta) / r; both hands; and too large a helix refused."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.v = build("export const h = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 16 mm, helix: 20 deg);\n"
+                      "export const l = cad.spur_gear(gear_module: 1.5 mm, teeth: 15, width: 12 mm, helix: -30 deg, "
+                      "shift: 0.3, bore: 6 mm);")
+
+    def test_flanks_follow_the_helicoid(self):
+        for name, mn, z, an, deg, x, w in (("h", 2.0, 20, 20.0, 20.0, 0.0, 16.0), ("l", 1.5, 15, 20.0, -30.0, 0.3, 12.0)):
+            g, beta = self.v[name], math.radians(deg)
+            mt = mn / math.cos(beta)
+            at = math.degrees(math.atan(math.tan(math.radians(an)) / math.cos(beta)))
+            r = mt * z / 2
+            rb, ra, rf = r * math.cos(math.radians(at)), r + (1 + x) * mn, r - (1.25 - x) * mn
+            r0 = max(rb, rf)
+            for k in range(24):
+                zz = -w / 2 + w * (k + 0.5) / 24
+                turn = zz * math.tan(beta) / r
+                for i in range(1, 16):
+                    rr = r0 + (ra - r0) * i / 16
+                    psi = _half_angle(mt, z, at, x * math.cos(beta), rr)
+                    for side in (-1, 1):
+                        for d, want in ((-0.004, True), (0.004, False)):
+                            tt = side * (psi + d / rr) + turn
+                            p = cq.Vector(rr * math.cos(tt), rr * math.sin(tt), zz)
+                            self.assertEqual(g.isInside(p, 1e-6), want, f"{name} at z {zz:.2f}, r {rr:.3f}, {side}, {d}")
+
+    def test_too_large_a_helix_is_refused(self):
+        with self.assertRaises(Exception) as c:
+            build("export const x = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm, helix: 50 deg);")
+        self.assertIn("under 45 deg", str(c.exception))
+
+
+@unittest.skipUnless(HAVE_CQ, "needs CadQuery")
+class CycloidDisc(unittest.TestCase):
+    """cad.cycloid_disc against the profile itself: a point just inside the curve is in the disc and just outside
+    it is not, all the way round; its area against the curve's own (shoelace on 20,000 points); and the refusals."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.v = build("export const d = cad.cycloid_disc(pins: 21, pin_circle: 80 mm, pin: 6 mm, "
+                      "eccentricity: 1.5 mm, width: 8 mm);\n"
+                      "export const h = cad.cycloid_disc(pins: 11, pin_circle: 60 mm, pin: 8 mm, "
+                      "eccentricity: 1.2 mm, width: 10 mm, bore: 16 mm);")
+
+    @staticmethod
+    def _profile(n, r, rr, e, f):
+        s = (1 - n) * f
+        psi = math.atan2(math.sin(s), r / (e * n) - math.cos(s))
+        return (r * math.cos(f) - rr * math.cos(f + psi) - e * math.cos(n * f),
+                -r * math.sin(f) + rr * math.sin(f + psi) + e * math.sin(n * f))
+
+    def test_the_outline_is_the_cycloid(self):
+        for name, n, r, rr, e in (("d", 21, 40.0, 3.0, 1.5), ("h", 11, 30.0, 4.0, 1.2)):
+            g = self.v[name]
+            for i in range(400):
+                f = 2 * math.pi * (i + 0.37) / 400
+                a, b = self._profile(n, r, rr, e, f - 1e-6), self._profile(n, r, rr, e, f + 1e-6)
+                x, y = self._profile(n, r, rr, e, f)
+                tx, ty = b[0] - a[0], b[1] - a[1]
+                k = math.hypot(tx, ty)
+                nx, ny = -ty / k, tx / k  # the curve runs clockwise, so this normal points out
+                for d, want in ((-0.004, True), (0.004, False)):
+                    pt = cq.Vector(x + d * nx, y + d * ny, 0)
+                    self.assertEqual(g.isInside(pt, 1e-6), want, f"{name} at f {f:.4f}, {d}")
+
+    def test_the_face_is_the_curve_area(self):
+        for name, n, r, rr, e, w, bore in (("d", 21, 40.0, 3.0, 1.5, 8.0, 0.0), ("h", 11, 30.0, 4.0, 1.2, 10.0, 16.0)):
+            pts = [self._profile(n, r, rr, e, 2 * math.pi * i / 20000) for i in range(20000)]
+            area = abs(sum(pts[i][0] * pts[i - 1][1] - pts[i - 1][0] * pts[i][1] for i in range(20000))) / 2
+            want = area - math.pi * (bore / 2) ** 2
+            # the top face's area: Open CASCADE's volume integral on spline faces is off by 0.06 % (worse with a
+            # tighter tolerance), while its surface integral is not
+            from OCP.GProp import GProp_GProps
+            from OCP.BRepGProp import BRepGProp
+            top = [f for f in self.v[name].Faces() if f.normalAt().z > 0.9]
+            self.assertEqual(len(top), 1, name)
+            pr = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(top[0].wrapped, pr, 1e-9)
+            self.assertAlmostEqual(pr.Mass() / want, 1, delta=2e-5, msg=name)
+            bb = self.v[name].BoundingBox()
+            self.assertAlmostEqual(bb.zmax - bb.zmin, w, delta=1e-4, msg=name)
+
+    def test_impossible_discs_are_refused(self):
+        for call, why in (("pins: 21, pin_circle: 80 mm, pin: 6 mm, eccentricity: 2 mm", "cusps"),
+                          ("pins: 21, pin_circle: 80 mm, pin: 14 mm, eccentricity: 1.5 mm", "undercut"),
+                          ("pins: 21, pin_circle: 80 mm, pin: 6 mm, eccentricity: 1.5 mm, bore: 75 mm", "bore")):
+            with self.assertRaises(Exception) as c:
+                build(f"export const x = cad.cycloid_disc({call}, width: 8 mm);")
+            self.assertIn(why, str(c.exception))
+
+
+class ExactGears(unittest.TestCase):
+    """cad.spur_gear's flanks against the involute itself (a point just inside each flank is in the gear, just
+    outside it is not), a profile shift's thicker tooth, and cad.ring_gear meshing with a planet as they turn."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.v = build("export const a = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm);\n"
+                      "export const b = cad.spur_gear(gear_module: 2 mm, teeth: 12, width: 10 mm, shift: 0.4, "
+                      "pressure_angle: 25 deg);\n"
+                      "export const r = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 72 mm);\n"
+                      "export const p = cad.spur_gear(gear_module: 1 mm, teeth: 20, width: 8 mm);")
+
+    def test_flanks_follow_the_involute(self):
+        for name, m, z, alpha, x in (("a", 2.0, 20, 20.0, 0.0), ("b", 2.0, 12, 25.0, 0.4)):
+            g = self.v[name]
+            rb = m * z / 2 * math.cos(math.radians(alpha))
+            r0, ra = max(rb, m * z / 2 - (1.25 - x) * m), m * z / 2 + (1 + x) * m
+            for i in range(1, 20):
+                rr = r0 + (ra - r0) * i / 20
+                psi = _half_angle(m, z, alpha, x, rr)
+                for side in (-1, 1):  # the tooth at angle 0: its flanks at -psi and +psi
+                    for d, want in ((-0.004, True), (0.004, False)):  # toward the tooth's middle: in the gear
+                        t = side * (psi + d / rr)
+                        p = cq.Vector(rr * math.cos(t), rr * math.sin(t), 0)
+                        self.assertEqual(g.isInside(p, 1e-6), want, f"{name} at r {rr:.3f}, side {side}, {d}")
+
+    def test_a_shift_thickens_the_tooth_at_the_pitch_circle(self):
+        r, d = 12.0, 0.02
+        ring = cq.Solid.makeCylinder(r + d, 10, cq.Vector(0, 0, -5)).cut(cq.Solid.makeCylinder(r - d, 10, cq.Vector(0, 0, -5)))
+        want = 0.5 + 2 * 0.4 * math.tan(math.radians(25)) / math.pi
+        self.assertAlmostEqual(self.v["b"].intersect(ring).Volume() / ring.Volume(), want, delta=0.003)
+
+    def test_ring_and_planet_mesh_as_they_turn(self):
+        zr, zp, m = 60, 20, 1.0
+        c = m * (zr - zp) / 2
+        axis = cq.Vector(0, 0, 1)
+        # the planet's tooth at angle 0 points out along +x into the ring's tooth space at angle 0
+        p0 = self.v["p"].translate(cq.Vector(c, 0, 0))
+
+        def overlap(turn_r: float, ahead: float = 0.0) -> int:
+            """Points of the contact zone in both parts. Not a boolean: gears in mesh touch along whole lines, and
+            Open CASCADE's common then fails (it takes the whole planet for inside the ring)."""
+            from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+            from OCP.gp import gp_Pnt
+            from OCP.TopAbs import TopAbs_IN
+
+            ring = BRepClass3d_SolidClassifier(self.v["r"].rotate(cq.Vector(0, 0, 0), axis, turn_r).wrapped)
+            planet = BRepClass3d_SolidClassifier(
+                p0.rotate(cq.Vector(c, 0, 0), cq.Vector(c, 0, 1), turn_r * zr / zp + ahead).wrapped)
+
+            def inside(k, q):
+                k.Perform(q, 1e-7)
+                return k.State() == TopAbs_IN
+
+            hits = 0
+            for i in range(25):  # where the teeth meet: 28.8 to 31.3 mm from the ring's centre, 15 deg either side
+                rr = 28.8 + 2.5 * i / 24
+                for j in range(61):
+                    th = math.radians(-15 + 30 * j / 60)
+                    q = gp_Pnt(rr * math.cos(th), rr * math.sin(th), 0)
+                    hits += inside(ring, q) and inside(planet, q)
+            return hits
+
+        for t in (0.0, 1.5, 3.0, 4.5):  # past one ring tooth (6 deg)
+            self.assertEqual(overlap(t), 0, f"ring and planet overlap at {t} deg")
+        self.assertGreater(overlap(2.0, ahead=3.0), 20)  # the planet turned ahead drives into the ring's teeth,
+        self.assertGreater(overlap(2.0, ahead=-3.0), 20)  # and behind, into the other flanks
+
+    def test_refused(self):
+        for body, why in (("cad.spur_gear(gear_module: 1 mm, teeth: 8, width: 5 mm, shift: 1.2)", "come to a point"),
+                          ("cad.spur_gear(gear_module: 1 mm, teeth: 20, width: 5 mm, pressure_angle: 35 deg)", "14 to 30"),
+                          ("cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 5 mm, outer: 62 mm)", "beyond its tooth roots")):
+            r = check_text("module t { export @cad module c {\n import std.cad as cad;\nexport const g = " + body + ";\n} }")
+            self.assertTrue(r.ok)
+            evaluate(r)
+            self.assertIn("CAD_INVALID", r.diags.codes(), body)
+            self.assertTrue(any(why in d.message for d in r.diags), [d.message for d in r.diags])

@@ -314,7 +314,27 @@ module numwork {
     // ---------------------------------------------------------------- a motor's magnetic field (magnetics.py)
 
     record Machine { pp: Int; slots: Int; phases: Int; r_so: Scalar; r_b: Scalar; depth: Scalar; width: Scalar; gap: Scalar; magnet: Scalar;
-                     arc: Scalar; rem: Scalar; mu_m: Scalar; turns: Int; length: Scalar; slotless: Bool; }
+                     arc: Scalar; rem: Scalar; mu_m: Scalar; turns: Int; length: Scalar; slotless: Bool; outer: Bool; back: Scalar;
+                     opening: Scalar; tip: Scalar; tooth: Scalar; }
+
+    /// Where the potential is held at zero: the outermost steel (magnetics.py's boundary).
+    fn boundary(m: Machine) -> Scalar = if m.outer { m.r_so + m.gap + m.magnet + m.back } else { m.r_so };
+
+    /// The slots' radial extent (magnetics.py's slot_span).
+    fn slot_lo(m: Machine) -> Scalar = if m.outer { m.r_so - m.depth } else { m.r_b };
+
+    /// The coil's radial extent: the slot less its tooth tips (magnetics.py's coil_span).
+    fn coil_lo(m: Machine) -> Scalar = if m.outer { slot_lo(m) } else { m.r_b + m.tip };
+    fn coil_hi(m: Machine) -> Scalar = if m.outer { m.r_so - m.tip } else { m.r_b + m.depth };
+
+    /// The slot's half-width at x along its centre line: half its width, or between parallel-sided teeth
+    /// (magnetics.py's half_width).
+    fn half_width(m: Machine, x: Scalar) -> Scalar =
+        if m.tooth > 0.0 { (x * rs(pi / m.slots) - m.tooth / 2.0) / rc(pi / m.slots) } else { m.width / 2.0 };
+
+    /// Whether a point in a slot's own frame is in the opening between the tooth tips (on the gap side).
+    fn in_mouth(m: Machine, x: Scalar, y: Scalar) -> Bool =
+        m.tip > 0.0 && abs(y) <= m.opening / 2.0 && (if m.outer { x > m.r_so - m.tip } else { x < m.r_b + m.tip });
 
     const mu0 = 4.0e-7 * 3.141592653589793;
 
@@ -333,16 +353,19 @@ module numwork {
         return if d - (0.0 + f) > 0.5 { f + 1 } else { f };
     }
 
-    /// Phase A's coil-side signs, at 2 * slot + layer (magnetics.py's winding).
-    fn winding(m: Machine) -> Array<Scalar> {
+    /// Phase `which`'s coil-side signs (0 is A), at 2 * slot + layer (magnetics.py's winding): each coil side goes to
+    /// the phase band its EMF phasor falls in, the phase's axis a third of an electrical period after the one before.
+    /// Worked in whole numbers (a unit of 2 pi / (4 phases slots)), so a phasor on a band's edge always falls the same way.
+    fn winding(m: Machine, which: Int) -> Array<Scalar> {
         var out: Array<Scalar> = [];
-        const pitch = max(1, py_round((0.0 + m.slots) / (0.0 + 2 * m.pp)));
-        for k in 0..m.slots {
+        const n = m.slots;
+        const pitch = max(1, py_round((0.0 + n) / (0.0 + 2 * m.pp)));
+        for k in 0..n {
             for layer in 0..2 {
-                const slot = if layer == 0 { k } else { (k - pitch) % m.slots };
+                const slot = if layer == 0 { k } else { (k - pitch + n) % n };
                 const sgn = if layer == 0 { 1.0 } else { -1.0 };
-                const elec = (0.0 + m.pp * 2) * pi * slot / m.slots % (2.0 * pi);
-                const band = floordiv((elec + pi / (0.0 + 2 * m.phases)) % (2.0 * pi), pi / m.phases);
+                const x = (4 * m.phases * m.pp * slot + 4 * n * (m.phases - which) + n) % (4 * m.phases * n);
+                const band = floor((0.0 + x) / (0.0 + 2 * n));
                 const rev = floor(band / m.phases) % 2;
                 out = out + [if band % m.phases == 0 { sgn * (if rev == 0 { 1.0 } else { -1.0 }) } else { 0.0 }];
             }
@@ -350,12 +373,8 @@ module numwork {
         return out;
     }
 
-    /// Phase `which`'s signs: phase A's layout shifted by `which` thirds of an electrical period (magnetics.py's phases).
-    fn phase(m: Machine, which: Int) -> Array<Scalar> {
-        const a = winding(m);
-        const shift = (0.0 + m.slots) / (0.0 + m.pp * m.phases);
-        return if which == 0 { a } else { [a[2 * (py_round(floor(k / 2) - which * shift) % m.slots) + k % 2] for k in 0..2 * m.slots] };
-    }
+    /// Phase `which`'s signs (magnetics.py's phases).
+    fn phase(m: Machine, which: Int) -> Array<Scalar> = winding(m, which);
 
     record Mesh { x: Array<Scalar>; y: Array<Scalar>; t: Array<Int>; }
 
@@ -462,9 +481,10 @@ module numwork {
     fn magnet(t: Array<Text>) -> Text {
         const m = Machine(pp: int_at(t, 2), slots: int_at(t, 3), phases: 3, r_so: num_at(t, 4), r_b: num_at(t, 5), depth: num_at(t, 6), width: num_at(t, 7),
                           gap: num_at(t, 8), magnet: num_at(t, 9), arc: num_at(t, 10), rem: num_at(t, 11), mu_m: num_at(t, 12), turns: int_at(t, 13),
-                          length: num_at(t, 14), slotless: num_at(t, 15) != 0.0);
-        const angle = num_at(t, 16);
-        const currents = [num_at(t, 17), num_at(t, 18), num_at(t, 19)];
+                          length: num_at(t, 14), slotless: num_at(t, 15) != 0.0, outer: num_at(t, 16) != 0.0, back: num_at(t, 17),
+                          opening: num_at(t, 18), tip: num_at(t, 19), tooth: num_at(t, 20));
+        const angle = num_at(t, 21);
+        const currents = [num_at(t, 22), num_at(t, 23), num_at(t, 24)];
         return match io.read_text(unescaped(if len(t) > 1 { t[1] } else { "" })) {
             ok(s) => field(m, mesh_read(s), angle, currents),
             err(why) => "fail MOTOR_INVALID could not read the motor's mesh: " + why,
@@ -474,10 +494,13 @@ module numwork {
     fn field(m: Machine, mesh: Mesh, angle: Scalar, currents: Array<Scalar>) -> Text {
         const n = len(mesh.x);
         const ne = floor(len(mesh.t) / 3);
-        const r_mo = m.r_b - m.gap;
-        const r_y = r_mo - m.magnet;
-        const g1 = r_mo + m.gap * 0.25;
-        const g2 = r_mo + m.gap * 0.75;
+        // inner rotor: the magnets from r_y to r_mo; outer rotor: from r_so + gap to that plus the magnet
+        const r_mo = if m.outer { m.r_so + m.gap + m.magnet } else { m.r_b - m.gap };
+        const r_y = if m.outer { m.r_so + m.gap } else { r_mo - m.magnet };
+        const g0 = if m.outer { m.r_so } else { r_mo };
+        const g1 = g0 + m.gap * 0.25;
+        const g2 = g0 + m.gap * 0.75;
+        const s0 = slot_lo(m);
         const pole = pi / m.pp;
         const span = pole * m.arc;
         // classify every element by its centroid (_mesh)
@@ -489,10 +512,15 @@ module numwork {
         const k_near = [py_round(th0[e] / sp) % m.slots for e in 0..ne];
         const xl = [r0[e] * rc(th0[e] - k_near[e] * sp) for e in 0..ne];
         const yl = [r0[e] * rs(th0[e] - k_near[e] * sp) for e in 0..ne];
-        const in_slot = [!m.slotless && r0[e] >= m.r_b && abs(yl[e]) <= m.width / 2.0 && xl[e] <= m.r_b + m.depth for e in 0..ne];
-        const kind = [kind_of(m, r0[e], th0[e], angle, in_slot[e], r_y, r_mo, g1, g2) for e in 0..ne];
+        const in_slot = [!m.slotless && r0[e] >= m.r_b && (!m.outer || r0[e] <= m.r_so) && abs(yl[e]) <= half_width(m, xl[e])
+                         && (if m.outer { xl[e] >= s0 && xl[e] <= coil_hi(m) } else { (m.tip == 0.0 || xl[e] >= coil_lo(m)) && xl[e] <= s0 + m.depth }) for e in 0..ne];
+        // the opening between the tooth tips stays air
+        const mouth = [!m.slotless && !in_slot[e] && r0[e] >= m.r_b && (!m.outer || r0[e] <= m.r_so) && in_mouth(m, xl[e], yl[e]) for e in 0..ne];
+        const kind = [if mouth[e] { 7 } else { kind_of(m, r0[e], th0[e], angle, in_slot[e], r_y, r_mo, g1, g2) } for e in 0..ne];
         const coil = [if in_slot[e] { k_near[e] } else { -1 } for e in 0..ne];
-        const layer = [if in_slot[e] { if xl[e] > m.r_b + m.depth / 2.0 { 1 } else { 0 } } else { -1 } for e in 0..ne];
+        // layer 0 is the half next to the gap
+        const mid = (coil_lo(m) + coil_hi(m)) / 2.0;
+        const layer = [if in_slot[e] { if (if m.outer { xl[e] < mid } else { xl[e] > mid }) { 1 } else { 0 } } else { -1 } for e in 0..ne];
         // the elements turned counter-clockwise, their areas and shape-function gradients (solve)
         const flip = [(mesh.x[mesh.t[3 * e + 1]] - mesh.x[mesh.t[3 * e]]) * (mesh.y[mesh.t[3 * e + 2]] - mesh.y[mesh.t[3 * e]])
                       - (mesh.x[mesh.t[3 * e + 2]] - mesh.x[mesh.t[3 * e]]) * (mesh.y[mesh.t[3 * e + 1]] - mesh.y[mesh.t[3 * e]]) < 0.0 for e in 0..ne];
@@ -517,10 +545,10 @@ module numwork {
         const brx = [if sgn[e] != 0.0 { sgn[e] * m.rem * rc(th[e]) } else { 0.0 } for e in 0..ne];
         const bry = [if sgn[e] != 0.0 { sgn[e] * m.rem * rs(th[e]) } else { 0.0 } for e in 0..ne];
         const iron = [kind[e] == 1 || kind[e] == 2 for e in 0..ne];
-        var mu_r = [if iron[e] { 4000.0 } else if sgn[e] != 0.0 { m.mu_m } else { 1.0 } for e in 0..ne];
+        const mu_r = [if iron[e] { 4000.0 } else if sgn[e] != 0.0 { m.mu_m } else { 1.0 } for e in 0..ne];
         // the free nodes: on an element, inside the stator's outer surface
         const used = sums(tri, [1.0 for x in tri], n);
-        const free = [used[v] > 0.0 && sqrt(mesh.x[v] * mesh.x[v] + mesh.y[v] * mesh.y[v]) < m.r_so * (1.0 - 1.0e-6) for v in 0..n];
+        const free = [used[v] > 0.0 && sqrt(mesh.x[v] * mesh.x[v] + mesh.y[v] * mesh.y[v]) < boundary(m) * (1.0 - 1.0e-6) for v in 0..n];
         const order = rcm(free, tri, n);
         const nf = len(order);
         const rank = sums(order, [0.0 + k for k in 0..nf], n);
@@ -532,27 +560,46 @@ module numwork {
         var kd = 0;
         for k in 0..len(rows) { if rows[k] - cols[k] > kd { kd = rows[k] - cols[k]; } }
         const source = [j[floor(k / 3)] * area[floor(k / 3)] / 3.0 for k in 0..3 * ne];
-        var a = [0.0 for v in 0..n];
-        var iterations = 0;
-        var done = false;
-        var info = 0;
-        for it in 1..41 {
+        // the magnets' term, their reluctivity fixed; with the currents', the sources
+        const w0 = [1.0 / (mu0 * mu_r[e]) * area[e] for e in 0..ne];
+        const fm = [w0[floor(k / 3)] * (brx[floor(k / 3)] * cc[k] - bry[floor(k / 3)] * bc[k]) for k in 0..3 * ne];
+        const f = sums(tri + tri, source + fm, n);
+        const space = Space(tri: tri, bc: bc, cc: cc, area: area, iron: iron, mu: mu_r, f: f, free: free, n: n, ne: ne);
+        // Newton-Raphson on the potential (magnetics.py's solve): the first step is the linear solve with the iron
+        // at mu_r 4000; each step after solves the Jacobian K(nu) + 2 nu' (S a)(S a)^T and halves the step while
+        // that does not lower the residual
+        const first = la.vy_pbsv(rows, cols, [w0[floor(k / 9)] * (bc[3 * floor(k / 9) + floor(k / 3) % 3] * bc[3 * floor(k / 9) + k % 3] + cc[3 * floor(k / 9) + floor(k / 3) % 3] * cc[3 * floor(k / 9) + k % 3]) for k in entries],
+                                 [f[v] for v in order], nf, kd);
+        var info = first.info;
+        var a = [if pos[v] >= 0 && first.info == 0 { first.out[pos[v]] } else { 0.0 } for v in 0..n];
+        var st = newton_state(space, a);
+        var iterations = 1;
+        var done = info != 0;
+        for it in 2..41 {
             if !done {
-                const w = [1.0 / (mu0 * mu_r[e]) * area[e] for e in 0..ne];
-                const vals = [w[floor(k / 9)] * (bc[3 * floor(k / 9) + floor(k / 3) % 3] * bc[3 * floor(k / 9) + k % 3] + cc[3 * floor(k / 9) + floor(k / 3) % 3] * cc[3 * floor(k / 9) + k % 3]) for k in entries];
-                const fm = [w[floor(k / 3)] * (brx[floor(k / 3)] * cc[k] - bry[floor(k / 3)] * bc[k]) for k in 0..3 * ne];
-                const f = sums(tri + tri, source + fm, n);
-                const solved = la.vy_pbsv(rows, cols, vals, [f[v] for v in order], nf, kd);
+                const vals = [st.area_nu[floor(k / 9)] * (bc[3 * floor(k / 9) + floor(k / 3) % 3] * bc[3 * floor(k / 9) + k % 3] + cc[3 * floor(k / 9) + floor(k / 3) % 3] * cc[3 * floor(k / 9) + k % 3])
+                              + st.area_dnu2[floor(k / 9)] * st.g[3 * floor(k / 9) + floor(k / 3) % 3] * st.g[3 * floor(k / 9) + k % 3] for k in entries];
+                const solved = la.vy_pbsv(rows, cols, vals, [0.0 - st.r[v] for v in order], nf, kd);
                 info = solved.info;
-                const a_new = [if pos[v] >= 0 && solved.info == 0 { solved.out[pos[v]] } else { 0.0 } for v in 0..n];
-                const bmag = [sqrt(flux_x(cc, a_new, tri, e) * flux_x(cc, a_new, tri, e) + flux_x(bc, a_new, tri, e) * flux_x(bc, a_new, tri, e)) for e in 0..ne];
-                const target = [1.0 + 3999.0 / (1.0 + eighth(bmag[e] / 1.55)) for e in 0..ne];
-                var change = 0.0;
-                for e in 0..ne { if iron[e] && abs(target[e] - mu_r[e]) / mu_r[e] > change { change = abs(target[e] - mu_r[e]) / mu_r[e]; } }
-                a = a_new;
-                mu_r = [if iron[e] { 0.5 * mu_r[e] + 0.5 * target[e] } else { mu_r[e] } for e in 0..ne];
+                const step = [if pos[v] >= 0 && solved.info == 0 { solved.out[pos[v]] } else { 0.0 } for v in 0..n];
+                var scale = 1.0;
+                var trial = newton_state(space, [a[v] + step[v] for v in 0..n]);
+                for halving in 0..7 {
+                    if !(trial.norm < st.norm) && scale >= 0.01 {
+                        scale = scale / 2.0;
+                        trial = newton_state(space, [a[v] + scale * step[v] for v in 0..n]);
+                    }
+                }
+                a = [a[v] + scale * step[v] for v in 0..n];
+                st = trial;
                 iterations = it;
-                if change < 1.0e-3 || solved.info != 0 { done = true; }
+                var big = 0.0;
+                var moved = 0.0;
+                for v in 0..n {
+                    if abs(a[v]) > big { big = abs(a[v]); }
+                    if abs(scale * step[v]) > moved { moved = abs(scale * step[v]); }
+                }
+                if moved <= 1.0e-7 * big || solved.info != 0 { done = true; }
             }
         }
         const bx = [flux_x(cc, a, tri, e) for e in 0..ne];
@@ -571,11 +618,114 @@ module numwork {
         const g_bt = [-bx[gap_e[k]] * rs(gth[k]) + by[gap_e[k]] * rc(gth[k]) for k in 0..len(gap_e)];
         var total = 0.0;
         for k in 0..len(gap_e) { total = total + sqrt(gx[k] * gx[k] + gy[k] * gy[k]) * g_br[k] * g_bt[k] * area[gap_e[k]]; }
-        const torque = m.length / (mu0 * (g2 - g1)) * total;
+        // Arkkio's gives the torque on what is inside the band: an outer rotor takes the reaction
+        const torque = (if m.outer { -1.0 } else { 1.0 }) * m.length / (mu0 * (g2 - g1)) * total;
         const gap = percentile([abs(x) for x in g_br], 95.0);
         const iron_peak = percentile([sqrt(bx[e] * bx[e] + by[e] * by[e]) for e in 0..ne if iron[e]], 99.0);
+        // the flux density at the iron-loss sample points: the stator-iron element with the nearest centre (sampled_b)
+        const stator = [e for e in 0..ne if kind[e] == 1];
+        const scx = [(x1[e] + x2[e] + x3[e]) / 3.0 for e in stator];
+        const scy = [(y1[e] + y2[e] + y3[e]) / 3.0 for e in stator];
+        const pts = loss_points(m);
+        var sampled: Array<Scalar> = [];
+        for k in 0..floor(len(pts) / 2) {
+            var best = 0;
+            var near = 1.0e300;
+            for s in 0..len(stator) {
+                const d = (scx[s] - pts[2 * k]) * (scx[s] - pts[2 * k]) + (scy[s] - pts[2 * k + 1]) * (scy[s] - pts[2 * k + 1]);
+                if d < near { near = d; best = s; }
+            }
+            sampled = sampled + (if len(stator) > 0 { [bx[stator[best]], by[stator[best]]] } else { [0.0, 0.0] });
+        }
+        // the radial flux density across pole 0's magnet (magnetics.py's magnet_br): 3 radii by 24 angles from the
+        // pole's centre, each point that of the magnet triangle with the nearest centre, the radii averaged
+        const mags = [e for e in 0..ne if kind[e] == 3 || kind[e] == 4];
+        const mcx = [(x1[e] + x2[e] + x3[e]) / 3.0 for e in mags];
+        const mcy = [(y1[e] + y2[e] + y3[e]) / 3.0 for e in mags];
+        const m_span = m.arc * pi / m.pp;
+        var across: Array<Scalar> = [];
+        for mj in 0..24 {
+            var sum = 0.0;
+            for i in 0..3 {
+                const r = r_y + (0.0 + i + 0.5) * (r_mo - r_y) / 3.0;
+                const mth = (-m_span / 2.0 + (0.0 + mj + 0.5) * m_span / 24.0) + angle;
+                const px = r * rc(mth);
+                const py = r * rs(mth);
+                var best = 0;
+                var near = 1.0e300;
+                for s in 0..len(mags) {
+                    const d = (mcx[s] - px) * (mcx[s] - px) + (mcy[s] - py) * (mcy[s] - py);
+                    if d < near { near = d; best = s; }
+                }
+                sum = sum + (if len(mags) > 0 { bx[mags[best]] * rc(mth) + by[mags[best]] * rs(mth) } else { 0.0 });
+            }
+            across = across + [sum / 3.0];
+        }
         return if info != 0 { "fail MOTOR_INVALID the magnetic field could not be solved (LAPACK dpbsv " + text(info) + ")" }
-            else { "magnet " + join([exact(x) for x in psis + [torque, gap, iron_peak]], " ") + " " + text(iterations) };
+            else { "magnet " + join([exact(x) for x in psis + [torque, gap, iron_peak]], " ") + " " + text(iterations) + " "
+                   + text(floor(len(sampled) / 2)) + (if len(sampled) > 0 { " " + join([exact(x) for x in sampled], " ") } else { "" })
+                   + " " + text(len(across)) + " " + join([exact(x) for x in across], " ") + " " + exact(worst_h(m, kind, bx, by, area, x1, x2, x3, y1, y2, y3, ne)) };
+    }
+
+    /// The field strength along the magnetisation (A/m) below which a hundredth of the magnets' area lies
+    /// (magnetics.py's h_along and worst_h): H = (B . u - Br) / (mu0 mu_r), u radial, out on the north poles.
+    fn worst_h(m: Machine, kind: Array<Int>, bx: Array<Scalar>, by: Array<Scalar>, area: Array<Scalar>, x1: Array<Scalar>, x2: Array<Scalar>, x3: Array<Scalar>,
+               y1: Array<Scalar>, y2: Array<Scalar>, y3: Array<Scalar>, ne: Int) -> Scalar {
+        const es = [e for e in 0..ne if kind[e] == 3] + [e for e in 0..ne if kind[e] == 4];
+        const hs = [(if kind[e] == 3 { 1.0 } else { -1.0 }) * (bx[e] * rc(ang((y1[e] + y2[e] + y3[e]) / 3.0, (x1[e] + x2[e] + x3[e]) / 3.0))
+                    + by[e] * rs(ang((y1[e] + y2[e] + y3[e]) / 3.0, (x1[e] + x2[e] + x3[e]) / 3.0))) for e in es];
+        const h = [(hs[k] - m.rem) / (mu0 * m.mu_m) for k in 0..len(es)];
+        const order = order_by(h);
+        var total = 0.0;
+        for e in es { total = total + area[e]; }
+        var cum = 0.0;
+        var out = 0.0;
+        var found = false;
+        for k in order {
+            cum = cum + area[es[k]];
+            if !found && cum >= 0.01 * total { out = h[k]; found = true; }
+        }
+        return if len(es) == 0 { 0.0 } else { out };
+    }
+
+    /// The indices of keys in ascending order of their keys (a merge sort).
+    fn order_by(keys: Array<Scalar>) -> Array<Int> = order_of(keys, [k for k in 0..len(keys)]);
+
+    fn order_of(keys: Array<Scalar>, ix: Array<Int>) -> Array<Int> {
+        const n = len(ix);
+        const h = floor(n / 2);
+        return if n < 2 { ix } else { merged_order(keys, order_of(keys, [ix[k] for k in 0..h]), order_of(keys, [ix[k] for k in h..n])) };
+    }
+
+    fn merged_order(keys: Array<Scalar>, a: Array<Int>, b: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        var i = 0;
+        var j = 0;
+        for k in 0..len(a) + len(b) {
+            const take_a = j >= len(b) || (i < len(a) && keys[a[i]] <= keys[b[j]]);
+            out = out + [if take_a { a[i] } else { b[j] }];
+            if take_a { i = i + 1; } else { j = j + 1; }
+        }
+        return out;
+    }
+
+    /// The iron-loss sample points in one slot pitch of stator iron, slot 0 at its middle, x then y of each
+    /// (magnetics.py's loss_points: 10 radii, 24 angles, those in the slot left out).
+    fn loss_points(m: Machine) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        const pitch = 2.0 * pi / m.slots;
+        const dr = (m.r_so - m.r_b) / 10.0;
+        const dt = pitch / 24.0;
+        for i in 0..10 {
+            const r = m.r_b + (0.0 + i + 0.5) * dr;
+            for j in 0..24 {
+                const th = -pitch / 2.0 + (0.0 + j + 0.5) * dt;
+                const x = r * rc(th);
+                const y = r * rs(th);
+                if m.slotless || !(x >= coil_lo(m) && x <= coil_hi(m) && abs(y) <= half_width(m, x) || in_mouth(m, x, y) && x >= slot_lo(m) && x <= slot_lo(m) + m.depth) { out = out + [x, y]; }
+            }
+        }
+        return out;
     }
 
     /// dN/dx of node i of a triangle from its y's (and minus dN/dy from its x's), before the division by twice its area.
@@ -599,6 +749,31 @@ module numwork {
         return psi * m.length;
     }
 
+    /// What the Newton steps need of a section: its elements, sources and free nodes.
+    record Space { tri: Array<Int>; bc: Array<Scalar>; cc: Array<Scalar>; area: Array<Scalar>; iron: Array<Bool>; mu: Array<Scalar>;
+                   f: Array<Scalar>; free: Array<Bool>; n: Int; ne: Int; }
+
+    /// The field at a potential: each element's reluctivity times its area, twice its derivative by B squared times
+    /// its area (zero outside the iron), S a (three per element), the residual K(nu) a - f, and its size on the free nodes.
+    record Newton { area_nu: Array<Scalar>; area_dnu2: Array<Scalar>; g: Array<Scalar>; r: Array<Scalar>; norm: Scalar; }
+
+    fn newton_state(sp: Space, a: Array<Scalar>) -> Newton {
+        const bd = [flux_x(sp.bc, a, sp.tri, e) for e in 0..sp.ne];
+        const cd = [flux_x(sp.cc, a, sp.tri, e) for e in 0..sp.ne];
+        const b2 = [bd[e] * bd[e] + cd[e] * cd[e] for e in 0..sp.ne];
+        // mu_r = 1 + 3999 / (1 + (B / 1.55)^8); d nu / d(B^2) = 4 * 3999 B^6 / (1.55^8 mu0 mu_r^2 (1 + (B / 1.55)^8)^2)
+        const s = [eighth(sqrt(b2[e]) / 1.55) for e in 0..sp.ne];
+        const mu = [if sp.iron[e] { 1.0 + 3999.0 / (1.0 + s[e]) } else { sp.mu[e] } for e in 0..sp.ne];
+        const area_nu = [sp.area[e] / (mu0 * mu[e]) for e in 0..sp.ne];
+        const area_dnu2 = [if sp.iron[e] { 2.0 * sp.area[e] * 4.0 * 3999.0 * b2[e] * b2[e] * b2[e] / (eighth(1.55) * mu0 * mu[e] * mu[e] * (1.0 + s[e]) * (1.0 + s[e])) } else { 0.0 } for e in 0..sp.ne];
+        const g = [sp.bc[k] * bd[floor(k / 3)] + sp.cc[k] * cd[floor(k / 3)] for k in 0..3 * sp.ne];
+        const kr = sums(sp.tri, [area_nu[floor(k / 3)] * g[k] for k in 0..3 * sp.ne], sp.n);
+        const r = [kr[v] - sp.f[v] for v in 0..sp.n];
+        var sq = 0.0;
+        for v in 0..sp.n { if sp.free[v] { sq = sq + r[v] * r[v]; } }
+        return Newton(area_nu: area_nu, area_dnu2: area_dnu2, g: g, r: r, norm: sqrt(sq));
+    }
+
     /// An element's region: 1 stator iron, 2 rotor iron, 3 magnet (+), 4 magnet (-), 5 a coil side, 6 the gap band,
     /// 7 other air.
     fn kind_of(m: Machine, r: Scalar, th: Scalar, angle: Scalar, in_slot: Bool, r_y: Scalar, r_mo: Scalar, g1: Scalar, g2: Scalar) -> Int {
@@ -606,7 +781,13 @@ module numwork {
         const rel = (th - angle + pole / 2.0) % pole - pole / 2.0;
         const polei = floor((th - angle + pole / 2.0) % (2.0 * pi) / pole);
         const in_arc = r > r_y && r < r_mo && abs(rel) <= pole * m.arc / 2.0 * (1.0 + 1.0e-6);
-        return if r >= m.r_b { if in_slot { 5 } else { 1 } }
+        return if m.outer {
+                if r >= r_mo { 2 }
+                else if in_arc { if polei % 2 == 0 { 3 } else { 4 } }
+                else if r >= g1 && r <= g2 { 6 }
+                else if r >= m.r_b && r <= m.r_so { if in_slot { 5 } else { 1 } }
+                else { 7 } }
+            else if r >= m.r_b { if in_slot { 5 } else { 1 } }
             else if r >= g1 && r <= g2 { 6 }
             else if in_arc { if polei % 2 == 0 { 3 } else { 4 } }
             else if r <= r_y { 2 } else { 7 };

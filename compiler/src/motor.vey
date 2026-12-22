@@ -181,14 +181,43 @@ module motor {
         const arc = n_arg(a, "magnet_arc", 0.85);
         const br = n_arg(a, "remanence", 0.0);
         const yoke = bore - gap - magnet;
-        return if !(0.0 < yoke && bore + depth < outer && width > 0.0 && gap > 0.0 && 0.0 < arc && arc <= 1.0 && br > 0.0 && floor(slots) % 3 == 0 && pp >= 1.0) {
+        const out = match mech.arg(a, "outer_rotor") { val.Value.flag(b) => b, _ => false };
+        const has_back = match get(a, "back_iron") { some(v) => true, none => false };
+        const back = n_arg(a, "back_iron", 0.0);
+        const has_opening = match get(a, "slot_opening") { some(v) => true, none => false };
+        const has_tip = match get(a, "tip_depth") { some(v) => true, none => false };
+        const opening = n_arg(a, "slot_opening", 0.0);
+        const tip = n_arg(a, "tip_depth", 0.0);
+        const has_width = match get(a, "slot_width") { some(v) => true, none => false };
+        const has_tooth = match get(a, "tooth_width") { some(v) => true, none => false };
+        const tooth = n_arg(a, "tooth_width", 0.0);
+        // the slot's half-width at x along its centre line (magnetics.py's half_width), at its narrow end and at the gap
+        const narrow = if out { outer - depth } else { bore };
+        const gap_side = if out { outer - tip } else { bore + tip };
+        const shape = (if has_tooth { ["parallel teeth " + val.g_text(tooth * 1000.0) + " mm"] } else { [] }) + (if has_tip { ["openings " + val.g_text(opening * 1000.0) + " mm"] } else { [] });
+        const tips = if len(shape) > 0 { " (" + join(shape, ", ") + ")" } else { "" };
+        const where = if out { "outer rotor, stator " + val.g_text(outer * 2000.0) + " mm, back iron " + val.g_text(back * 1000.0) + " mm" } else { "bore " + val.g_text(bore * 2000.0) + " mm" };
+        return if has_width == has_tooth { fail("give the slots' shape one way: slot_width for parallel-sided slots, or tooth_width for parallel-sided teeth with the slots widening between them") }
+            else if has_tooth && !(tooth > 0.0 && half_width(slots, width, tooth, narrow) > 0.0) { fail("the teeth do not fit: at the slots' narrow end the teeth would fill the whole slot pitch") }
+            else if out && !(back > 0.0) { fail("an outer rotor needs its back_iron: the steel ring the magnets sit on, e.g. 3 mm") }
+            else if !out && has_back { fail("back_iron is the outer rotor's ring: an inner rotor is solid steel inside its magnets") }
+            else if has_opening != has_tip { fail("tooth tips need both slot_opening (the gap between the tips) and tip_depth (how deep they are)") }
+            else if has_tip && !(0.0 < opening && opening < 2.0 * half_width(slots, width, tooth, gap_side) && 0.0 < tip && tip <= depth / 2.0) {
+                fail("tooth tips: slot_opening between zero and the slot width, tip_depth above zero and at most half the slot depth") }
+            else if has_tip && slotless(a) { fail("a slotless stator has no tooth tips") }
+            else if !((out || 0.0 < yoke) && bore + depth < outer && (width > 0.0 || tooth > 0.0) && gap > 0.0 && 0.0 < arc && arc <= 1.0 && br > 0.0 && floor(slots) % 3 == 0 && pp >= 1.0) {
                 fail("the section does not fit: the rotor yoke, magnets, gap, slots and stator back must all have room, the magnet arc in (0, 1], and the slot count a multiple of three") }
-            else { mech.gave(val.thing("MotorSection", "MotorSection(" + text(2 * floor(pp)) + " poles, " + text(floor(slots)) + " slots, bore " + val.g_text(bore * 2000.0) + " mm, gap "
+            else { mech.gave(val.thing("MotorSection", "MotorSection(" + text(2 * floor(pp)) + " poles, " + text(floor(slots)) + " slots" + tips + ", " + where + ", gap "
                                        + val.g_text(gap * 1000.0) + " mm, magnets " + val.g_text(magnet * 1000.0) + " mm at " + val.g_text(br) + " T)",
                                        put(val.no_values, "@m", val.Value.seq(items: [num(x) for x in [0.0 + floor(pp), 0.0 + floor(slots), outer, bore, depth, width, gap, magnet, arc, br,
                                                                                                     n_arg(a, "magnet_mu_r", 1.05), 0.0 + floor(n_arg(a, "turns", 0.0)), n_arg(a, "length", 0.0),
-                                                                                                    if slotless(a) { 1.0 } else { 0.0 }]])))) };
+                                                                                                    if slotless(a) { 1.0 } else { 0.0 }, if out { 1.0 } else { 0.0 }, back, opening, tip, tooth]])))) };
     }
+
+    /// A slot's half-width at x along its centre line: half its width, or between parallel-sided teeth
+    /// (magnetics.py's half_width).
+    fn half_width(slots: Scalar, width: Scalar, tooth: Scalar, x: Scalar) -> Scalar =
+        if tooth > 0.0 { (x * mech.r_sin(pi / floor(slots)) - tooth / 2.0) / mech.r_cos(pi / floor(slots)) } else { width / 2.0 };
 
     fn slotless(a: Map<Text, val.Value>) -> Bool = match mech.arg(a, "slotless") { val.Value.flag(b) => b, _ => false };
 
@@ -198,8 +227,9 @@ module motor {
     record Workers { cad: Text; num: Text; work: Text; }
 
     /// What one solve reads from the field: the three phases' flux linkages, the torque, the gap's radial flux
-    /// density (95th percentile) and the iron's (99th); or a failure.
-    record Solve { psi: Array<Scalar>; torque: Scalar; gap: Scalar; iron: Scalar; code: Text; message: Text; }
+    /// density (95th percentile) and the iron's (99th), or a failure;
+    /// and the stator's flux density (x then y) at the iron-loss sample points.
+    record Solve { psi: Array<Scalar>; torque: Scalar; gap: Scalar; iron: Scalar; b: Array<Scalar>; mb: Array<Scalar>; h: Scalar; code: Text; message: Text; }
 
     fn ex(x: Scalar) -> Text = text(x, exact: true);
 
@@ -212,7 +242,7 @@ module motor {
 
     fn word_num(ws: Array<Text>, k: Int) -> Scalar = if k < len(ws) { match parse_number(ws[k]) { some(x) => x, none => 0.0 } } else { 0.0 };
 
-    fn broken(ws: Array<Text>, code: Text, message: Text) -> Solve = Solve(psi: [], torque: 0.0, gap: 0.0, iron: 0.0, code: code, message: message);
+    fn broken(ws: Array<Text>, code: Text, message: Text) -> Solve = Solve(psi: [], torque: 0.0, gap: 0.0, iron: 0.0, b: [], mb: [], h: 0.0, code: code, message: message);
 
     fn failure_of(ws: Array<Text>) -> Solve =
         broken(ws, if len(ws) > 1 { ws[1] } else { "MOTOR_INVALID" }, join([ws[k] for k in 2..len(ws)], " "));
@@ -220,10 +250,14 @@ module motor {
     /// The field at a rotor angle (mechanical, rad) with the phase currents given (magnetics.py's solve).
     fn solved(w: Workers, m: Array<Scalar>, size: Scalar, angle: Scalar, i: Array<Scalar>) -> Solve {
         const path = escaped(w.work + "/motor-section.txt");
-        const meshed = ask(w.cad, "motor " + path + " " + ex(size) + " " + ex(angle) + " " + join([ex(m[k]) for k in 0..9], " ") + " " + ex(m[13]));
+        const meshed = ask(w.cad, "motor " + path + " " + ex(size) + " " + ex(angle) + " " + join([ex(m[k]) for k in 0..9], " ") + " " + ex(m[13]) + " " + ex(m[14]) + " " + ex(m[15]) + " " + ex(m[16]) + " " + ex(m[17]) + " " + ex(m[18]));
         const got = if len(meshed) > 0 && meshed[0] == "motor" {
                 ask(w.num, "magnet " + path + " " + join([ex(x) for x in m], " ") + " " + ex(angle) + " " + join([ex(x) for x in i], " ")) } else { meshed };
-        return if len(got) > 7 && got[0] == "magnet" { Solve(psi: [word_num(got, 1), word_num(got, 2), word_num(got, 3)], torque: word_num(got, 4), gap: word_num(got, 5), iron: word_num(got, 6), code: "", message: "") }
+        return if len(got) > 7 && got[0] == "magnet" { Solve(psi: [word_num(got, 1), word_num(got, 2), word_num(got, 3)], torque: word_num(got, 4), gap: word_num(got, 5), iron: word_num(got, 6),
+                                                                 b: [word_num(got, 9 + k) for k in 0..2 * floor(word_num(got, 8))],
+                                                                 mb: [word_num(got, 10 + 2 * floor(word_num(got, 8)) + k) for k in 0..floor(word_num(got, 9 + 2 * floor(word_num(got, 8))))],
+                                                                 h: word_num(got, 10 + 2 * floor(word_num(got, 8)) + floor(word_num(got, 9 + 2 * floor(word_num(got, 8))))),
+                                                                 code: "", message: "") }
             else if len(got) > 0 && got[0] == "fail" { failure_of(got) }
             else { broken(got, "MOTOR_INVALID", "the magnetic field could not be solved") };
     }
@@ -252,30 +286,61 @@ module motor {
         const m = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "section"), "@m"))];
         const current = n_arg(a, "current", 0.0);
         const n = floor(n_arg(a, "positions", 6.0));
-        const size = n_arg(a, "mesh", max(m[3] / 8.0, 0.002));
+        const size = n_arg(a, "mesh", max((if m[14] != 0.0 { m[2] } else { m[3] }) / 8.0, 0.002));
+        const has_skew = match get(a, "skew") { some(v) => true, none => false };
+        const has_skew_steps = match get(a, "skew_steps") { some(v) => true, none => false };
+        const skew = n_arg(a, "skew", 0.0);
+        const steps = floor(n_arg(a, "skew_steps", if has_skew { 3.0 } else { 1.0 }));
         return if w.cad == "" || w.num == "" || w.work == "" { mech.fail("NOT_EVALUATED", "std.motor.analyze needs the CAD and numeric workers and a work folder in the evaluator in Veyra") }
             else if n < 4 || size <= 0.0 { fail("at least 4 rotor positions and a positive mesh size") }
-            else { analyzed(m, current, n, size, w) };
+            else if has_skew_steps && !has_skew { fail("skew_steps needs the skew: the angle the rotor's slices are spread over, e.g. one cogging period, "
+                                                       + val.g_sig(cogging_period(m) * 180.0 / pi, 4) + " deg here") }
+            else if skew < 0.0 || steps < 1 || (has_skew && steps < 2) { fail("a skew is a positive angle over at least 2 steps") }
+            else { analyzed(m, current, n, size, skew, steps, w) };
     }
 
-    fn analyzed(m: Array<Scalar>, current: Scalar, n: Int, size: Scalar, w: Workers) -> mech.Out {
+    /// The cogging torque's period, mechanical rad: 2 pi over the least common multiple of slots and poles.
+    fn cogging_period(m: Array<Scalar>) -> Scalar = 2.0 * pi / (floor(m[1]) * floor(2.0 * m[0]) / gcd_of(floor(m[1]), floor(2.0 * m[0])));
+
+    /// The rotor slices' angles about the mean for a step skew (magnetics.py's skew_offsets).
+    fn skew_offsets(skew: Scalar, steps: Int) -> Array<Scalar> = if steps <= 1 { [0.0] } else { [skew * ((0.0 + j + 0.5) / steps - 0.5) for j in 0..steps] };
+
+    /// Every slice solved at the rotor angle plus its offset, the stator's currents the same.
+    fn sliced(w: Workers, m: Array<Scalar>, size: Scalar, th: Scalar, i: Array<Scalar>, offs: Array<Scalar>) -> Array<Solve> =
+        [solved(w, m, size, th + o, i) for o in offs];
+
+    fn first_failed(fs: Array<Solve>) -> Solve {
+        var out = broken([], "", "");
+        for f in fs { if out.code == "" && f.code != "" { out = f; } }
+        return out;
+    }
+
+    fn mean_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s / len(xs);
+    }
+
+    fn psi_mean(fs: Array<Solve>) -> Array<Scalar> = [mean_of([f.psi[k] for f in fs]) for k in 0..3];
+
+    fn analyzed(m: Array<Scalar>, current: Scalar, n: Int, size: Scalar, skew: Scalar, steps: Int, w: Workers) -> mech.Out {
         const p = m[0];
         const period = 2.0 * pi / p;
+        const offs = skew_offsets(skew, steps);
         var psis: Array<Scalar> = [];
-        var cog: Array<Scalar> = [];
         var bpeak = 0.0;
         var gap = 0.0;
         var bad = broken([], "", "");
-        var first = broken([], "", "");
+        const none_yet: Array<Array<Scalar>> = [];
+        var samples: Array<Array<Array<Scalar>>> = [none_yet for o in offs];
         for k in 0..n {
             if bad.code == "" {
-                const f = solved(w, m, size, k * period / n, [0.0, 0.0, 0.0]);
-                if f.code != "" { bad = f; } else {
-                    if k == 0 { first = f; }
-                    psis = psis + [f.psi[0]];
-                    cog = cog + [f.torque];
-                    bpeak = max(bpeak, f.iron);
-                    gap = max(gap, f.gap);
+                const fs = sliced(w, m, size, k * period / n, [0.0, 0.0, 0.0], offs);
+                const f0 = first_failed(fs);
+                if f0.code != "" { bad = f0; } else {
+                    samples = [samples[j] + [fs[j].b] for j in 0..len(offs)];
+                    for f in fs { bpeak = max(bpeak, f.iron); gap = max(gap, f.gap); }
+                    psis = psis + [mean_of([f.psi[0] for f in fs])];
                 }
             }
         }
@@ -287,24 +352,43 @@ module motor {
         s = s * 2.0 / len(psis);
         const amp = nav.py_hypot(c, s);
         const ph = val.r_atan2(s, c);
+        const cp = cogging_period(m);
+        var cog: Array<Scalar> = [];
+        for k in 0..n {
+            if bad.code == "" {
+                const fs = sliced(w, m, size, k * cp / n, [0.0, 0.0, 0.0], offs);
+                const f0 = first_failed(fs);
+                if f0.code != "" { bad = f0; } else { cog = cog + [mean_of([f.torque for f in fs])]; }
+            }
+        }
         var torques: Array<Scalar> = [];
+        var min_h = 1.0e300;
         for k in 0..n {
             if bad.code == "" {
                 const th = k * (pi / (3.0 * p)) / n;
-                const f = solved(w, m, size, th, currents(0.0, current, p * th - ph));
-                if f.code != "" { bad = f; } else { torques = torques + [f.torque]; }
+                const fs = sliced(w, m, size, th, currents(0.0, current, p * th - ph), offs);
+                const f0 = first_failed(fs);
+                if f0.code != "" { bad = f0; } else {
+                    torques = torques + [mean_of([f.torque for f in fs])];
+                    for f in fs { min_h = min(min_h, f.h); }
+                }
             }
         }
-        const dd = if bad.code == "" && current > 0.0 { solved(w, m, size, 0.0, currents(current, 0.0, -ph)) } else { first };
-        const qq = if bad.code == "" && dd.code == "" && current > 0.0 { solved(w, m, size, 0.0, currents(0.0, current, -ph)) } else { first };
-        const failed = if bad.code != "" { bad } else if dd.code != "" { dd } else { qq };
+        const z0 = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, [0.0, 0.0, 0.0], offs) } else { [] };
+        const dd = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, currents(current, 0.0, -ph), offs) } else { [] };
+        const qq = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, currents(0.0, current, -ph), offs) } else { [] };
+        const failed = if bad.code != "" { bad } else if first_failed(z0).code != "" { first_failed(z0) } else if first_failed(dd).code != "" { first_failed(dd) } else { first_failed(qq) };
+        var loss: Array<Scalar> = [];
+        if failed.code == "" { for j in 0..len(offs) { loss = loss + loss_terms(m, samples[j], 1.0 / len(offs)); } }
         return if failed.code != "" { mech.fail(failed.code, failed.message) }
-            else { mech.gave(analysis(m, current, size, amp, cog, torques, gap, bpeak,
-                                      if current > 0.0 { (park(dd.psi, -ph)[0] - park(first.psi, -ph)[0]) / current } else { sqrt(-1.0) },
-                                      if current > 0.0 { (park(qq.psi, -ph)[1] - park(first.psi, -ph)[1]) / current } else { sqrt(-1.0) })) };
+            else { mech.gave(analysis(m, current, size, amp, ph, cog, torques, gap, bpeak, loss,
+                                      if current > 0.0 { (park(psi_mean(dd), -ph)[0] - park(psi_mean(z0), -ph)[0]) / current } else { sqrt(-1.0) },
+                                      if current > 0.0 { (park(psi_mean(qq), -ph)[1] - park(psi_mean(z0), -ph)[1]) / current } else { sqrt(-1.0) },
+                                      min_h, skew, len(offs), n * cp / (pi / (3.0 * p)))) };
     }
 
-    fn analysis(m: Array<Scalar>, current: Scalar, size: Scalar, amp: Scalar, cog: Array<Scalar>, torques: Array<Scalar>, gap: Scalar, bpeak: Scalar, ld: Scalar, lq: Scalar) -> val.Value {
+    fn analysis(m: Array<Scalar>, current: Scalar, size: Scalar, amp: Scalar, ph: Scalar, cog: Array<Scalar>, torques: Array<Scalar>, gap: Scalar, bpeak: Scalar, loss: Array<Scalar>, ld: Scalar, lq: Scalar,
+                min_h: Scalar, skew: Scalar, steps: Int, per_cogging: Scalar) -> val.Value {
         var total = 0.0;
         for x in torques { total = total + x; }
         const mean_t = total / len(torques);
@@ -316,11 +400,18 @@ module motor {
             + val.g_text(current) + " A (ripple " + (if ripple != ripple { "nan" } else { val.fixed_text(ripple * 100.0, 0) }) + "%), cogging " + g_or_nan(cogging * 1000.0, 3) + " mN*m, Ld "
             + g_or_nan(ld * 1000.0, 4) + " mH, Lq " + g_or_nan(lq * 1000.0, 4) + " mH, air gap " + g_or_nan(gap, 3) + " T, iron peak "
             + g_or_nan(bpeak, 3) + " T" + (if bpeak > 1.6 { " (saturating)" } else { "" }) + "; 2D magnetostatic FEA "
-            + "(vector potential, nonlinear iron with an approximate steel curve), " + val.g_text(size * 1000.0) + " mm mesh, no end effects, skew, eddy currents or iron losses";
+            + "(vector potential, nonlinear iron with an approximate steel curve), " + val.g_text(size * 1000.0) + " mm mesh"
+            + (if steps > 1 { ", " + text(steps) + "-step skew over " + g_or_nan(skew * 180.0 / pi, 4) + " deg" } else { "" })
+            + ", no end effects or eddy currents (iron loss: mot.iron_loss, magnet loss: mot.magnet_loss)"
+            + (if per_cogging < 4.0 { "; the ripple sweep samples a cogging period only " + g_or_nan(per_cogging, 2) + " times: give more positions for the ripple" } else { "" });
         var members = put(put(put(val.no_values, "flux", q(amp, "mWb", "")), "ke", qd(ke, "Wb")), "torque", q(mean_t, "N*m", ""));
         members = put(put(put(members, "ripple", num(ripple)), "cogging", q(cogging, "N*m", "")), "ld", q(ld, "mH", ""));
         members = put(put(put(members, "lq", q(lq, "mH", "")), "gap_flux", qd(gap, "T")), "iron_peak", qd(bpeak, "T"));
         members = put(put(members, "report", words(rep)), "@fea", val.Value.seq(items: [num(x) for x in [m[0], amp, ld, lq]]));
+        members = put(members, "@loss", val.Value.seq(items: [num(x) for x in [0.0 + len(cog), m[0], m[12]] + loss]));
+        members = put(members, "@magnet", val.Value.seq(items: [num(x) for x in [ph, current, size] + m]));
+        members = put(put(members, "torque_wave", val.Value.seq(items: [q(x, "N*m", "") for x in torques])), "cogging_wave", val.Value.seq(items: [q(x, "N*m", "") for x in cog]));
+        members = put(put(members, "min_h", qd(if current > 0.0 { min_h } else { sqrt(-1.0) }, "A/m")), "@demag", val.Value.seq(items: [num(x) for x in [min_h, current]]));
         return val.thing("MagneticAnalysis", "MagneticAnalysis(" + rep + ")", members);
     }
 
@@ -336,11 +427,223 @@ module motor {
         return out;
     }
 
-    /// A machine from an analysis: its flux and inductances (it must have been analysed with current).
-    fn from_fea(a: Map<Text, val.Value>) -> mech.Out {
+    /// The iron-loss sample points' areas, of the whole stator (magnetics.py's loss_points, numwork's).
+    fn loss_areas(m: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        const slots = floor(m[1]);
+        const pitch = 2.0 * pi / slots;
+        const dr = (m[2] - m[3]) / 10.0;
+        const dt = pitch / 24.0;
+        for i in 0..10 {
+            const r = m[3] + (0.0 + i + 0.5) * dr;
+            for j in 0..24 {
+                const th = -pitch / 2.0 + (0.0 + j + 0.5) * dt;
+                const x = r * mech.r_cos(th);
+                const y = r * mech.r_sin(th);
+                const s0 = if m[14] != 0.0 { m[2] - m[4] } else { m[3] };
+                // the coil's body, and the opening between the tooth tips (numwork's loss_points)
+                const c0 = if m[14] != 0.0 { s0 } else { s0 + m[17] };
+                const c1 = if m[14] != 0.0 { m[2] - m[17] } else { s0 + m[4] };
+                const mouth = m[17] > 0.0 && abs(y) <= m[16] / 2.0 && x >= s0 && x <= s0 + m[4] && (if m[14] != 0.0 { x > m[2] - m[17] } else { x < m[3] + m[17] });
+                if m[13] != 0.0 || !(x >= c0 && x <= c1 && abs(y) <= half_width(m[1], m[5], m[18], x) || mouth) { out = out + [r * dr * dt * slots]; }
+            }
+        }
+        return out;
+    }
+
+    /// From each sample point's flux density over the no-load sweep: its area, the peak of its magnitude (rebuilt
+    /// from its harmonics below the sweep's Nyquist rate, at 360 phases), the sums over harmonics h of h^2 B_h^2 and
+    /// h^1.5 B_h^1.5, each component counted (magnetics.py's loss_terms), four numbers a point.
+    fn loss_terms(m: Array<Scalar>, samples: Array<Array<Scalar>>, share: Scalar) -> Array<Scalar> {
+        const n = len(samples);
+        const areas = loss_areas(m);
+        const top = floor((n - 1) / 2);
+        var out: Array<Scalar> = [];
+        for j in 0..len(areas) {
+            const xs = [if 2 * j + 1 < len(samples[k]) { samples[k][2 * j] } else { 0.0 } for k in 0..n];
+            const ys = [if 2 * j + 1 < len(samples[k]) { samples[k][2 * j + 1] } else { 0.0 } for k in 0..n];
+            const cx = [dft(xs, h, true) for h in 0..top + 1];
+            const sx = [dft(xs, h, false) for h in 0..top + 1];
+            const cy = [dft(ys, h, true) for h in 0..top + 1];
+            const sy = [dft(ys, h, false) for h in 0..top + 1];
+            const ax = [2.0 * nav.py_hypot(cx[h], sx[h]) / n for h in 0..top + 1];
+            const ay = [2.0 * nav.py_hypot(cy[h], sy[h]) / n for h in 0..top + 1];
+            var s2 = 0.0;
+            var s15 = 0.0;
+            for h in 1..top + 1 {
+                s2 = s2 + (0.0 + h * h) * (ax[h] * ax[h] + ay[h] * ay[h]);
+                s15 = s15 + pw(0.0 + h, 1.5) * (pw(ax[h], 1.5) + pw(ay[h], 1.5));
+            }
+            var peak = 0.0;
+            for k in 0..360 {
+                const phi = 2.0 * pi * k / 360.0;
+                var rx = cx[0] / n;
+                var ry = cy[0] / n;
+                for h in 1..top + 1 {
+                    rx = rx + ax[h] * mech.r_cos(h * phi + val.r_atan2(sx[h], cx[h]));
+                    ry = ry + ay[h] * mech.r_cos(h * phi + val.r_atan2(sy[h], cy[h]));
+                }
+                peak = max(peak, sqrt(rx * rx + ry * ry));
+            }
+            out = out + [areas[j] * share, peak, s2, s15];
+        }
+        return out;
+    }
+
+    /// The real part (cosine) or imaginary part of harmonic h of numpy's forward transform, sum x_k e^(-2 pi i h k / n).
+    fn dft(xs: Array<Scalar>, h: Int, real: Bool) -> Scalar {
+        var out = 0.0;
+        const n = len(xs);
+        for k in 0..n {
+            const a = 2.0 * pi * h * k / n;
+            out = out + (if real { xs[k] * mech.r_cos(a) } else { -xs[k] * mech.r_sin(a) });
+        }
+        return out;
+    }
+
+    // thyssenkrupp powercore traction 035-220Y300 (NO35-22, 0.35 mm), its typical loss tables fitted to
+    // kh f B^alpha + kc f^2 B^2 + ke (f B)^1.5 in W/kg (magnetics.py's STEEL)
+    const steel = [0.016448, 1.9448, 4.1605e-05, 7.8916e-04, 7650.0];
+
+    /// Stator iron loss (W) at a mechanical speed (magnetics.py's iron_loss).
+    fn iron_watts(loss: Array<Scalar>, speed: Scalar, build: Scalar) -> Scalar {
+        const f = loss[1] * abs(speed) / (2.0 * pi);
+        var total = 0.0;
+        for k in 0..floor((len(loss) - 3) / 4) {
+            const at = 3 + 4 * k;
+            total = total + loss[at] * (steel[0] * f * pw(loss[at + 1], steel[1]) + steel[2] * f * f * loss[at + 2] + steel[3] * pw(f, 1.5) * loss[at + 3]);
+        }
+        return build * steel[4] * loss[2] * total;
+    }
+
+    // ---------------------------------------------------------------- magnet eddy loss (magnetics.py's)
+
+    /// The magnets' eddy loss (W) at a speed: pole 0's magnet's radial flux density followed over one period of the
+    /// machine, 2 pi / gcd(slots, pole pairs), the analysis's current on the q axis (magnetics.py's magnet_sweep), a
+    /// long strip's resistance-limited loss from it (strip_loss), corrected for the segments' length (plate_factor).
+    fn magnet_loss(a: Map<Text, val.Value>, w: Workers) -> mech.Out {
+        const got = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "analysis"), "@magnet"))];
+        const ph = got[0];
+        const current = got[1];
+        const size = got[2];
+        const m = [got[3 + k] for k in 0..len(got) - 3];
+        const steps = floor(n_arg(a, "steps_per_slot", 8.0));
+        const segments = floor(n_arg(a, "segments", 1.0));
+        const rho = n_arg(a, "resistivity", 1.5e-6);
+        const p = floor(m[0]);
+        const s = floor(m[1]);
+        const t = gcd_of(s, p);
+        const runs = !(w.cad == "" || w.num == "" || w.work == "" || steps < 4 || segments < 1 || rho <= 0.0 || !(current > 0.0));
+        const k = if runs { floor(steps * s / t) } else { 0 };
+        var rows: Array<Array<Scalar>> = [];
+        var bad = broken([], "", "");
+        for i in 0..k {
+            if bad.code == "" {
+                const th = i * (2.0 * pi / t) / k;
+                const f = solved(w, m, size, th, currents(0.0, current, p * th - ph));
+                if f.code != "" { bad = f; } else { rows = rows + [f.mb]; }
+            }
+        }
+        const outer = m[14] != 0.0;
+        const r0 = if outer { m[2] + m[6] } else { m[3] - m[6] - m[7] };
+        const r1 = if outer { r0 + m[7] } else { m[3] - m[6] };
+        const width = m[8] * pi / m[0] * (r0 + r1) / 2.0;
+        return if w.cad == "" || w.num == "" || w.work == "" { mech.fail("NOT_EVALUATED", "std.motor.magnet_loss needs the CAD and numeric workers and a work folder in the evaluator in Veyra") }
+            else if steps < 4 || segments < 1 || rho <= 0.0 { fail("at least 4 steps a slot pitch and 1 segment, and a positive resistivity") }
+            else if !(current > 0.0) { fail("magnet loss needs the analysis's current (the winding's harmonics heat the magnets): analyse it with a current above zero") }
+            else if bad.code != "" { mech.fail(bad.code, bad.message) }
+            else { mech.gave(q(strip_loss(rows, width, abs(n_arg(a, "speed", 0.0)) * t, 1.0 / rho) * m[7] * m[12]
+                                * plate_factor(width, m[12] / segments) * 2.0 * m[0], "W", "")) };
+    }
+
+    /// The worst field in the magnets over the coercivity at a temperature (std_motor's demag): above 1 the worst
+    /// hundredth of the magnets' area is past its knee.
+    fn demag(a: Map<Text, val.Value>) -> mech.Out {
+        const got = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "analysis"), "@demag"))];
+        const k = n_arg(a, "coefficient", -0.006);
+        const hcj = n_arg(a, "hcj", 0.0) * (1.0 + k * (n_arg(a, "temperature", 0.0) - 293.15));
+        return if n_arg(a, "hcj", 0.0) <= 0.0 || hcj <= 0.0 { fail("the coercivity is positive at that temperature (hcj, and hcj (1 + coefficient (T - 20 degC)))") }
+            else if !(got[1] > 0.0) { fail("demagnetisation needs the analysis's current: analyse it at the current to check") }
+            else { mech.gave(num(max(0.0, -got[0]) / hcj)) };
+    }
+
+    fn gcd_of(a: Int, b: Int) -> Int = if b == 0 { a } else { gcd_of(b, a % b) };
+
+    /// A long strip's eddy loss, W per metre of length and of thickness (magnetics.py's strip_loss): br[k][j] its
+    /// normal flux density at k instants of one period (fundamental omega1) and j points across it.
+    fn strip_loss(br: Array<Array<Scalar>>, width: Scalar, omega1: Scalar, sigma: Scalar) -> Scalar {
+        const k = len(br);
+        const j = len(br[0]);
+        const dx = width / j;
+        var loss = 0.0;
+        for h in 1..floor((k - 1) / 2) + 1 {
+            // the h-th harmonic's complex amplitude at each point across, then its flux from the edge
+            var re: Array<Scalar> = [];
+            var im: Array<Scalar> = [];
+            for x in 0..j {
+                var c = 0.0;
+                var s = 0.0;
+                for i in 0..k {
+                    c = c + br[i][x] * cos(2.0 * pi * h * i / k * 1 rad);
+                    s = s - br[i][x] * sin(2.0 * pi * h * i / k * 1 rad);
+                }
+                re = re + [2.0 * c / k];
+                im = im + [2.0 * s / k];
+            }
+            var sr = 0.0;
+            var si = 0.0;
+            var pr: Array<Scalar> = [];
+            var pi_: Array<Scalar> = [];
+            for x in 0..j {
+                sr = sr + re[x];
+                si = si + im[x];
+                pr = pr + [sr * dx - re[x] * dx / 2.0];
+                pi_ = pi_ + [si * dx - im[x] * dx / 2.0];
+            }
+            var mr = 0.0;
+            var mi = 0.0;
+            for x in 0..j { mr = mr + pr[x]; mi = mi + pi_[x]; }
+            mr = mr / j;
+            mi = mi / j;
+            var sq = 0.0;
+            for x in 0..j { sq = sq + (pr[x] - mr) * (pr[x] - mr) + (pi_[x] - mi) * (pi_[x] - mi); }
+            loss = loss + sigma * (h * omega1) * (h * omega1) / 2.0 * sq * dx;
+        }
+        return loss;
+    }
+
+    /// A w by length plate's eddy loss over a long strip's, by the rectangle's torsion constant (magnetics.py's
+    /// plate_factor, Saint-Venant's series).
+    fn plate_factor(w: Scalar, length: Scalar) -> Scalar {
+        const a = min(w, length);
+        const b = max(w, length);
+        var s = 0.0;
+        for i in 0..100 {
+            const n = 2 * i + 1;
+            const x = n * pi * b / (2.0 * a);
+            const e = exp(-2.0 * x);
+            s = s + (1.0 - e) / (1.0 + e) / (n * n * n * n * n);
+        }
+        return a * a * a * b / 3.0 * (1.0 - 192.0 * a / (pi * pi * pi * pi * pi * b) * s) / (w * w * w * length / 3.0);
+    }
+
+    /// Iron loss at a speed, or a machine from an analysis: its flux and inductances (it must have been analysed
+    /// with current), and with iron_at, the iron-loss coefficient that gives the analysis's loss at that speed.
+    fn from_fea(a: Map<Text, val.Value>, op: Text) -> mech.Out {
         const r = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "analysis"), "@fea"))];
-        return if !(len(r) == 4 && r[2] > 0.0 && r[3] > 0.0) { fail("the analysis has no inductances: analyse it with a current above zero") }
-            else { mech.gave(pmsm_value(Pmsm(name: mech.text_arg(a, "name", ""), p: [r[0], r[1], r[2], r[3], n_arg(a, "resistance", 0.0), n_arg(a, "max_current", 0.0), 0.0, 0.0]))) };
+        const loss = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "analysis"), "@loss"))];
+        const build = n_arg(a, "build_factor", 1.0);
+        const iron_at = match get(a, "iron_at") { some(v) => true, none => false };
+        const speed = if op == "iron_loss" { n_arg(a, "speed", 0.0) } else { n_arg(a, "iron_at", 0.0) };
+        const watts = if op == "iron_loss" || iron_at { iron_watts(loss, speed, build) } else { 0.0 };
+        return if build < 1.0 { fail("the build factor is at least 1 (what punching and assembly add to the steel's loss; 1.3 to 2 is usual in built motors)") }
+            else if (op == "iron_loss" || iron_at) && loss[0] < 12.0 {
+                fail("iron loss needs the analysis to sweep at least 12 rotor positions (harmonics up to the 5th); it has " + text(floor(loss[0])) + ", and 6 gave 11% too little on a test motor") }
+            else if op == "from_fea" && iron_at && speed <= 0.0 { fail("iron_at is a speed above zero") }
+            else if op == "iron_loss" { mech.gave(q(watts, "W", "")) }
+            else if !(len(r) == 4 && r[2] > 0.0 && r[3] > 0.0) { fail("the analysis has no inductances: analyse it with a current above zero") }
+            else { mech.gave(pmsm_value(Pmsm(name: mech.text_arg(a, "name", ""), p: [r[0], r[1], r[2], r[3], n_arg(a, "resistance", 0.0), n_arg(a, "max_current", 0.0),
+                                                                                    if iron_at { watts / (pw(speed, 1.5) * r[1] * r[1]) } else { 0.0 }, 0.0]))) };
     }
 
     export fn call(op: Text, a: Map<Text, val.Value>, cad: Text, num_worker: Text, work: Text) -> mech.Out {
@@ -356,7 +659,9 @@ module motor {
             }
             else if op == "section" { section(a) }
             else if op == "analyze" { analyze(a, Workers(cad: cad, num: num_worker, work: work)) }
-            else if op == "from_fea" { from_fea(a) }
+            else if op == "from_fea" || op == "iron_loss" { from_fea(a, op) }
+            else if op == "magnet_loss" { magnet_loss(a, Workers(cad: cad, num: num_worker, work: work)) }
+            else if op == "demag" { demag(a) }
             else if dc <= 0.0 { fail("the DC voltage is positive") }
             else if op == "envelope" {
                 if n_arg(a, "max_speed", 0.0) <= 0.0 { fail("max_speed is positive") } else { mech.gave(envelope(m, dc, n_arg(a, "max_speed", 0.0))) }

@@ -37,34 +37,92 @@ module turbojet {
 
         // the compressor wheel, 66 mm across with 12 backswept blades (engine.compressor below): a revolved hub
         // (x the radius, y the height), the blades walls trimmed to the shroud line, which narrows from the
-        // 17 mm inducer to 4 mm wide at the tip
+        // 46 mm inducer (inlet.fast_enough checks it) to 4 mm wide at the tip; bored 10 mm for the shaft
+        export const inducer = 23 mm;         // the compressor's inlet radius at the blade tips (inlet.fast_enough)
+        // the shroud line, from the blade tips at the outlet (33 mm out, 7 mm up) to the inducer at the top: a cubic
+        // Bezier curve sampled at 17 points. The blades are trimmed to a spline through them, and the shop finishes
+        // the passages up to the same points (std.mill3d joins them with straight lines, which lie within 0.02 mm of
+        // the spline, inside the 0.05 mm its last slice keeps under the shroud)
+        fn shroud_at(t: Scalar) -> Array<Length> {
+            const u = 1.0 - t;
+            return [u * u * u * 33 mm + 3.0 * u * u * t * 27.1 mm + 3.0 * u * t * t * (inducer + 0.5 mm) + t * t * t * inducer,
+                    u * u * u * 7 mm + 3.0 * u * u * t * 10.1 mm + 3.0 * u * t * t * 17 mm + t * t * t * 24 mm];
+        }
+        export const shroud_points = [shroud_at(i / 16.0) for i in 0..17];
         const hub = cad.revolve(cad.outline(start: [0 mm, 0 mm], segments: [
             cad.line(to: [33 mm, 0 mm]), cad.line(to: [33 mm, 3 mm]),
             cad.spline(to: [7 mm, 24 mm], through: [[20 mm, 5 mm], [11 mm, 11 mm]]),
             cad.line(to: [0 mm, 24 mm])]));
-        const shroud = cad.revolve(cad.outline(start: [0 mm, 0 mm], segments: [
+        const shroud_line = cad.outline(start: [0 mm, 0 mm], segments: [
             cad.line(to: [33 mm, 0 mm]), cad.line(to: [33 mm, 7 mm]),
-            cad.spline(to: [17 mm, 24 mm], through: [[24 mm, 10 mm], [19 mm, 16 mm]]),
-            cad.line(to: [0 mm, 24 mm])]));
+            cad.spline(to: shroud_points[16], through: [shroud_points[i] for i in 1..16]),
+            cad.line(to: [0 mm, 24 mm])]);
+        const shroud = cad.revolve(shroud_line);
+        // the same line, starting off the axis so that grown by the gap it still stays clear of it (the inlet's bore
+        // takes the middle)
+        const shroud_core = cad.outline(start: [2 * compressor_gap, 0 mm], segments: [
+            cad.line(to: [33 mm, 0 mm]), cad.line(to: [33 mm, 7 mm]),
+            cad.spline(to: shroud_points[16], through: [shroud_points[i] for i in 1..16]),
+            cad.line(to: [2 * compressor_gap, 24 mm])]);
         const wall = cad.extrude(cad.outline(start: [6.5 mm, 0.6 mm], segments: [
             cad.arc(to: [34 mm, -9.4 mm], through: [20 mm, -2.4 mm]), cad.line(to: [34 mm, -10.6 mm]),
             cad.arc(to: [6.5 mm, -0.6 mm], through: [20 mm, -3.6 mm])]), 25 mm);
-        export const wheel = mat.assign(cad.union(hub, cad.circular(cad.intersect(wall, shroud), count: 12)),
+        export const wheel = mat.assign(cad.cut(cad.union(hub, cad.circular(cad.intersect(wall, shroud), count: 12)),
+                                                cad.cylinder(radius: 5 mm, height: 60 mm)),
                                         mat.named("7075-t6"));
 
-        // the turbine wheel: 15 of the blade above round a disc, cut from one piece (a blisk). The platforms
-        // overlap into a closed rim, so the wheel is one body.
-        export const turbine_wheel = mat.assign(cad.union(cad.translate(cad.cylinder(radius: 19.5 mm, height: 15 mm), z: -0.5 mm),
-                                                          cad.circular(blade, count: 15)),
+        // the turbine wheel: 15 of the blade above round a disc, cut from one piece (a blisk), bored for the shaft.
+        // The platforms overlap into a closed rim, so the wheel is one body.
+        export const turbine_wheel = mat.assign(cad.cut(cad.union(cad.translate(cad.cylinder(radius: 19.5 mm, height: 15 mm), z: -0.5 mm),
+                                                                  cad.circular(blade, count: 15)),
+                                                        cad.cylinder(radius: 5 mm, height: 40 mm)),
                                                 mat.named("inconel-718"));
 
-        // the shaft, 10 mm across for the spool's 90 mm between the wheels (spool below), with an M8 x 1 thread
-        // for the compressor wheel's nut and a relief behind it. Radius and height, the threaded end at the top.
+        // ------------------------------------------------------------------ where everything sits
+        // Along the spin axis z, up toward the inlet: the air comes in at the top and leaves at the bottom. The
+        // rotor is clamped together on the shaft, which is a tie-bolt: its head at the bottom, then the turbine wheel,
+        // a spacer, the rear bearing, a long spacer, the front bearing, a short spacer and the compressor wheel, all
+        // drawn up by the nut on top. Each number below is where a part starts (its lowest face).
+        export const z_turbine = 3 mm;        // the turbine wheel's 15 mm disc, on the shaft's head
+        export const z_rear_bearing = 21 mm;  // a 6000 bearing (10 x 26 x 8 mm)
+        export const z_vanes = 19.5 mm;       // the nozzle guide vanes, 12 mm deep, just ahead of the turbine
+        export const z_liner = 53.3 mm;       // the combustor's outlet
+        export const z_front_bearing = 129.5 mm;
+        export const z_diffuser = 136 mm;     // the diffuser's underside
+        export const z_wheel = 139 mm;        // the compressor wheel's back face
+        export const z_cover = z_wheel + 7 mm;  // the cover's underside, on the diffuser vanes (the wheel's tip height)
+        export const tip_gap = 0.3 mm;        // between the turbine's blade tips and the band round them, cold
+        export const compressor_gap = 0.4 mm; // between the compressor's blade tips and the cover, cold (running.compressor_clear)
+        const half_turn = 180 deg / 1 rad;    // pi
+
+        // the reference annulus the combustor was sized in (engine.burner.casing deep, round its mean diameter): the
+        // outer casing is its outside, and the bearing tunnel stays inside its inside
+        export const casing_radius = engine.combustor_diameter / 2 + engine.burner.casing / 2;
+        export const tunnel_radius = 18 mm;
+
+        // the shaft, 10 mm across: a 14 mm head at the turbine end, an M8 x 1 thread for the nut at the compressor
+        // end with a relief below it (radius and height)
         export const shaft = mat.assign(cad.revolve(cad.polygon([
-            [0 mm, 0 mm], [5 mm, 0 mm], [5 mm, 90 mm],
-            [3.35 mm, 90 mm], [3.35 mm, 92.5 mm],  // the thread relief
-            [4 mm, 92.5 mm], [4 mm, 101.5 mm], [3.5 mm, 102 mm],  // the M8 thread, chamfered at its end
-            [0 mm, 102 mm]])), steel);
+            [0 mm, 0 mm], [7 mm, 0 mm], [7 mm, 3 mm], [5 mm, 3 mm], [5 mm, 161 mm],
+            [3.35 mm, 161 mm], [3.35 mm, 163.5 mm],  // the thread relief
+            [4 mm, 163.5 mm], [4 mm, 172.5 mm], [3.5 mm, 173 mm],  // the M8 thread, chamfered at its end
+            [0 mm, 173 mm]])), steel);
+
+        fn ring(inner: Length, outer: Length, height: Length) -> Part =
+            cad.revolve(cad.polygon([[inner, 0 mm], [outer, 0 mm], [outer, height], [inner, height]]));
+
+        // the spacers that set the bearings' places on the shaft (bore 10 mm, 14 mm across)
+        export const rear_spacer = mat.assign(ring(5 mm, 7 mm, z_rear_bearing - (z_turbine + 15 mm)), steel);
+        export const long_spacer = mat.assign(ring(5 mm, 7 mm, z_front_bearing - (z_rear_bearing + 8 mm)), steel);
+        export const front_spacer = mat.assign(ring(5 mm, 7 mm, z_wheel - (z_front_bearing + 8 mm)), steel);
+
+        // bought parts, drawn as their envelopes: two 6000 bearings, the O-rings they sit in (two each, a 26 x 1.5 mm
+        // ring squeezed to 1 mm) and the M8 x 1 nut (13 mm across its flats)
+        export const bearing = mat.assign(ring(5 mm, 13 mm, 8 mm), steel);
+        export const o_ring = mat.assign(ring(13 mm, 14 mm, 1.5 mm), mat.named("hdpe"));
+        export const nut = mat.assign(cad.cut(cad.extrude(cad.polygon([
+            [7.5056 mm, 0 mm], [3.7528 mm, 6.5 mm], [-3.7528 mm, 6.5 mm], [-7.5056 mm, 0 mm], [-3.7528 mm, -6.5 mm],
+            [3.7528 mm, -6.5 mm]]), 6.5 mm), cad.cylinder(radius: 4 mm, height: 20 mm)), steel);
 
         // the combustor's liner, drawn from its layout (engine.burner): an annulus round the shaft with 1 mm walls,
         // closed at the head end round eight openings for the fuel injectors and swirlers (a third of the annulus
@@ -94,6 +152,131 @@ module turbojet {
         const dz = engine.burner.dilution;
         export const liner = mat.assign(row(row(row(cup, pz.length / 2, pz), pz.length + sz.length / 2, sz), pz.length + sz.length + dz.length / 3, dz),
                                         mat.named("inconel-718"));
+
+        // ------------------------------------------------------------------ the parts that do not turn
+        // each wheel's mass, centre of mass and inertia, from its geometry and material (for the spool below)
+        export const wheel_mass = mat.properties(wheel);
+        export const turbine_mass = mat.properties(turbine_wheel);
+
+        // the compressor cover, turned from 7075 bar: it closes the diffuser's vanes from above and runs round the
+        // wheel's blades compressor_gap clear of them, cut by the wheel's own shroud line grown by the gap, so the gap is the
+        // same all along the blade; the inlet above it is straight, the bellmouth in front of it a separate part.
+        // Drawn with the wheel's back face at z = 0, as the wheel is.
+        export const cover = mat.assign(cad.cut(cad.cut(
+            cad.translate(cad.cylinder(radius: 64 mm, height: 23 mm), z: 18.5 mm),
+            cad.revolve(cad.offset(shroud_core, distance: compressor_gap))),
+            cad.translate(cad.cylinder(radius: inducer + compressor_gap, height: 60 mm), z: 18.5 mm)), mat.named("7075-t6"));
+
+        // the cover as the lathe holds it, the wheel's side toward the tailstock (shop.cover_job)
+        export const cover_turned = cad.rotate(cover, axis: "x", angle: 180 deg);
+
+        // the vaned diffuser, milled from 7075 plate: 17 straight vanes (17 against the wheel's 12, so no two line
+        // up at once) from 35 to 52 mm out, as tall as the wheel's tip (4 mm), turning the air from the wheel's
+        // swirl toward the casing; under the wheel a recess tip_gap below its back face; the air goes down to the
+        // combustor through 12 slots outside the vanes; a rim the casing slides over. Drawn with its underside at 0.
+        fn polar(r: Length, a: Angle) -> Array<Length> = [r * cos(a), r * sin(a)];
+        const vane = cad.extrude(cad.polygon([polar(35 mm, -0.6 deg), polar(52 mm, 68 deg), polar(52 mm, 72.5 deg), polar(35 mm, 0.6 deg)]), 4 mm);
+        const slot = cad.extrude(cad.rounded_rect(width: 20 mm, height: 5 mm, radius: 2.4 mm, y: 55.8 mm), 6 mm);
+        const plate = cad.cut(cad.cut(cad.cut(
+            cad.translate(cad.cylinder(radius: casing_radius, height: 6 mm), z: 3 mm),
+            cad.translate(cad.cylinder(radius: 33.5 mm, height: 4 mm), z: z_wheel - z_diffuser - tip_gap + 2 mm)),
+            cad.cylinder(radius: tunnel_radius, height: 20 mm)),
+            cad.circular(slot, count: 12));
+        const rim = cad.translate(cad.cut(cad.cylinder(radius: casing_radius, height: 4 mm), cad.cylinder(radius: 59.5 mm, height: 4 mm)), z: 8 mm);
+        export const diffuser = mat.assign(cad.union(cad.union(plate, rim), cad.translate(cad.circular(vane, count: 17), z: 6 mm)),
+                                           mat.named("7075-t6"));
+
+        // the bearing tunnel, turned from 1018 bar: a tube from just above the turbine to the diffuser, bored
+        // through to 28 mm, 1 mm round each bearing for the O-rings it sits in, its top in the diffuser's centre
+        export const tunnel = mat.assign(ring(14 mm, tunnel_radius, z_wheel - tip_gap - (z_rear_bearing - 1 mm)), steel);
+
+        // the nozzle guide vanes, printed in Inconel 718: 19 vanes (against the turbine's 15) between an inner and an
+        // outer band, the outer band carried on down over the turbine wheel tip_gap clear of its blades; cones above
+        // lead the gas in from the combustor's annulus; a rim at the top the casing slides over. The vanes take the
+        // gas in axially from the combustor and turn it to the angle the turbine stage below wants
+        // (jet.angles(...).vane_outlet, by free vortex at each radius). Drawn in place.
+        fn vane_section(r: Length) -> Sketch =
+            cad.on(cad.blade_section(chord: 12 mm, inlet: 0 deg, outlet: jet.angles(engine.turbine, radius: r).vane_outlet,
+                                     thickness: 0.15, edge: 0.6 mm),
+                   plane: "xy", at: r);
+        const ngv_vane = cad.rotate(cad.loft([vane_section(19.6 mm), vane_section(26 mm), vane_section(32.7 mm)]), axis: "y", angle: 90 deg);
+        const tip = 32 mm + tip_gap;  // the turbine's blades reach 32 mm
+        const ngv_outer = cad.revolve(cad.polygon([[tip, 2 mm], [tip + 1 mm, 2 mm], [tip + 1 mm, 30.8 mm], [57 mm, 51.3 mm],
+            [casing_radius - 2 mm, 51.3 mm], [casing_radius - 2 mm, 47.3 mm], [casing_radius, 47.3 mm], [casing_radius, z_liner],
+            [55.5 mm, z_liner], [tip, 31.5 mm]]));
+        const ngv_inner = cad.revolve(cad.polygon([[19 mm, z_vanes], [20 mm, z_vanes], [20 mm, 31.5 mm], [24.5 mm, z_liner],
+            [23.5 mm, z_liner], [19 mm, 31.5 mm]]));
+        export const ngv = mat.assign(cad.union(cad.union(ngv_outer, ngv_inner),
+                                                cad.circular(cad.translate(ngv_vane, z: z_vanes + 6 mm), count: 19)),
+                                      mat.named("inconel-718"));
+
+        // the exhaust nozzle, printed in Inconel 718: a cone from the turbine's outer band down to the throat the
+        // cycle asked for (engine.nozzle's throat_area), 1 mm thick. Drawn in place.
+        export const throat_radius = sqrt(engine.nozzle_throat / half_turn);
+        export const nozzle = mat.assign(cad.revolve(cad.polygon([[tip, 2 mm], [throat_radius, -40 mm], [throat_radius + 1 mm, -40 mm], [tip + 1 mm, 2 mm]])),
+                                         mat.named("inconel-718"));
+
+        // the outer casing: 0.8 mm stainless sheet, laser cut flat with its screw holes and rolled into a tube
+        // round the reference annulus, from the guide vanes' rim to the diffuser's; 12 screws at each end, whose
+        // holes in the rims are drilled through the casing's at assembly
+        export const sheet = 0.8 mm;
+        const casing_length = z_diffuser + 10 mm - (z_liner - 6 mm);
+        const casing_holes = 12;
+        export const casing_blank = mat.assign(screw_holes(cad.box(size: [2 * half_turn * (casing_radius + sheet / 2), casing_length, sheet]), casing_holes),
+                                               mat.named("304"));
+        fn screw_holes(p: Part, n: Int) -> Part {
+            const w = 2 * half_turn * (casing_radius + sheet / 2);
+            var out = p;
+            for i in 0..n {
+                const x = -w / 2 + (i + 0.5) * w / n;
+                out = cad.cut(cad.cut(out, cad.translate(cad.cylinder(radius: 1.7 mm, height: 4 mm), x: x, y: casing_length / 2 - 4 mm)),
+                              cad.translate(cad.cylinder(radius: 1.7 mm, height: 4 mm), x: x, y: -casing_length / 2 + 4 mm));
+            }
+            return out;
+        }
+        fn radial(z: Length) -> Part = cad.circular(cad.rotate(cad.translate(cad.cylinder(radius: 1.7 mm, height: 6 mm), z: casing_radius),
+                                                               axis: "y", angle: 90 deg), count: casing_holes);
+        export const casing = mat.assign(cad.cut(cad.cut(ring(casing_radius, casing_radius + sheet, casing_length),
+                                                         radial(4 mm)), radial(casing_length - 4 mm)), mat.named("304"));
+
+        // the bellmouth, printed in PETG: the inlet's rounded lip, 2 mm thick, on a flange that sits on the cover
+        export const bellmouth = mat.assign(cad.revolve(cad.outline(start: [inducer + compressor_gap, 0 mm], segments: [
+            cad.line(to: [44 mm, 0 mm]), cad.line(to: [44 mm, 2 mm]), cad.line(to: [27.4 mm, 2 mm]),
+            cad.arc(to: [38 mm, 14 mm], through: [30.4 mm, 9.4 mm]), cad.line(to: [36 mm, 14 mm]),
+            cad.arc(to: [inducer + compressor_gap, 0 mm], through: [28.5 mm, 11 mm])])), mat.named("petg"));
+    }
+
+    // the whole engine put together, each part where it sits (parts above), and checked that no two parts take up
+    // the same space: the rotor's parts touch along the shaft, the casing's on their rims, and the gaps round the
+    // blades are tip_gap
+    export @cad module built {
+        import std.assembly as asm;
+
+        export const engine_assembly = asm.assembly([
+            asm.place(parts.shaft, id: "shaft"),
+            asm.place(parts.turbine_wheel, id: "turbine_wheel", at: [0 mm, 0 mm, parts.z_turbine + 8 mm]),
+            asm.place(parts.rear_spacer, id: "rear_spacer", at: [0 mm, 0 mm, parts.z_turbine + 15 mm]),
+            asm.place(parts.bearing, id: "rear_bearing", at: [0 mm, 0 mm, parts.z_rear_bearing]),
+            asm.place(parts.o_ring, id: "rear_o_ring_1", at: [0 mm, 0 mm, parts.z_rear_bearing + 1 mm]),
+            asm.place(parts.o_ring, id: "rear_o_ring_2", at: [0 mm, 0 mm, parts.z_rear_bearing + 5.5 mm]),
+            asm.place(parts.long_spacer, id: "long_spacer", at: [0 mm, 0 mm, parts.z_rear_bearing + 8 mm]),
+            asm.place(parts.bearing, id: "front_bearing", at: [0 mm, 0 mm, parts.z_front_bearing]),
+            asm.place(parts.o_ring, id: "front_o_ring_1", at: [0 mm, 0 mm, parts.z_front_bearing + 1 mm]),
+            asm.place(parts.o_ring, id: "front_o_ring_2", at: [0 mm, 0 mm, parts.z_front_bearing + 5.5 mm]),
+            asm.place(parts.front_spacer, id: "front_spacer", at: [0 mm, 0 mm, parts.z_front_bearing + 8 mm]),
+            asm.place(parts.wheel, id: "compressor_wheel", at: [0 mm, 0 mm, parts.z_wheel]),
+            asm.place(parts.nut, id: "nut", at: [0 mm, 0 mm, parts.z_wheel + 24 mm]),
+            asm.place(parts.tunnel, id: "tunnel", at: [0 mm, 0 mm, parts.z_rear_bearing - 1 mm]),
+            asm.place(parts.ngv, id: "guide_vanes"),
+            asm.place(parts.nozzle, id: "nozzle"),
+            asm.place(parts.liner, id: "liner", at: [0 mm, 0 mm, parts.z_liner + engine.burner.length / 2], orientation: rot_x(180 deg)),
+            asm.place(parts.diffuser, id: "diffuser", at: [0 mm, 0 mm, parts.z_diffuser]),
+            asm.place(parts.cover, id: "cover", at: [0 mm, 0 mm, parts.z_wheel]),
+            asm.place(parts.casing, id: "casing", at: [0 mm, 0 mm, parts.z_liner - 6 mm]),
+            asm.place(parts.bellmouth, id: "bellmouth", at: [0 mm, 0 mm, parts.z_wheel + 30 mm])]);
+
+        /// No two parts may occupy the same space.
+        export const fits = asm.overlap(engine_assembly);
     }
 
     export module engine {
@@ -106,7 +289,8 @@ module turbojet {
                                                   inlet_temp: 288.15 K, efficiency: 0.75);
         export const compressor_ok = jet.stage_check(compressor);
 
-        export const core = jet.turbojet(name: "hobby turbojet", mass_flow: 0.25 [kg/s], compressor: compressor,
+        export const mass_flow = 0.25 [kg/s];
+        export const core = jet.turbojet(name: "hobby turbojet", mass_flow: mass_flow, compressor: compressor,
                                          turbine_inlet: 1100 K, eta_turbine: 0.8);
         export const ground = jet.run(core, mach: 0, altitude: 0 m);
         export const thrust = ground.thrust;
@@ -123,12 +307,13 @@ module turbojet {
         // compressor (the cycle's station 3), heating it to the turbine inlet: sized by Lefebvre and Ballal's
         // method, its holes laid out row by row
         export const combustor_diameter = 80 mm;
-        export const burner = comb.annular(air: 0.25 [kg/s], mean_diameter: combustor_diameter, inlet: ground.compressor_outlet_temperature,
+        export const burner = comb.annular(air: mass_flow, mean_diameter: combustor_diameter, inlet: ground.compressor_outlet_temperature,
                                        pressure: ground.compressor_outlet_pressure, outlet: 1100 K, fuel: "kerosene");
         export const burner_ok = comb.check(burner);
 
         // the convergent nozzle chokes or not; 1D theory for a throat after the turbine (about 1.7 bar, 960 K)
-        export const nozzle = jet.nozzle(throat_area: 12 [cm^2], exit_area: 12 [cm^2], supply: 1.67 bar,
+        export const nozzle_throat = 12 [cm^2];
+        export const nozzle = jet.nozzle(throat_area: nozzle_throat, exit_area: nozzle_throat, supply: 1.67 bar,
                                          supply_temp: 960 K, back: 1.01325 bar, gamma: 1.333);
     }
 
@@ -146,15 +331,70 @@ module turbojet {
     export module spool {
         import std.rotor as rot;
 
-        // compressor wheel overhung at the front, turbine wheel at the back, two ball bearings between them
+        // the compressor wheel overhung at the front, the turbine wheel at the back, the two bearings between them,
+        // each where the parts put it; the wheels' masses and inertias come from their own geometry. Rotor
+        // stations are measured down the axis from the compressor wheel's centre of mass. The shaft is taken alone:
+        // the spacers clamped round it stiffen it, which this leaves out, the cautious side. The bearings sit in
+        // O-rings (about 1e6 N/m each, an estimate to measure), so the rotor's rigid-body critical speed falls below
+        // idle: it passes through it once while starting, the O-rings damping it, and never runs near it. Held
+        // stiffly (2e8 N/m) the same rotor has one at 81,000 rpm, in the middle of the running range, and a thicker
+        // shaft would push the bearings past what small ball bearings can do (bore times speed: a 10 mm bore at
+        // 120,000 rpm is 1.2 million, for hybrid ceramic bearings lubricated by oil in the fuel).
+        const cw = parts.wheel_mass;
+        const tw = parts.turbine_mass;
+        const top = parts.z_wheel + cw.com[2];
+        export const front = top - (parts.z_front_bearing + 4 mm);
+        export const rear = top - (parts.z_rear_bearing + 4 mm);
+        export const turbine = top - (parts.z_turbine + 8 mm + tw.com[2]);
         export const shaft = rot.rotor(name: "spool", material: parts.steel,
-            shafts: [rot.shaft(length: 10 mm, diameter: 10 mm), rot.shaft(length: 70 mm, diameter: 10 mm),
-                     rot.shaft(length: 10 mm, diameter: 10 mm)],
-            discs: [rot.disc(at: 0 mm, mass: 0.12 kg, polar: 0.0000653 [kg*m^2], diametral: 0.0000327 [kg*m^2]),
-                    rot.disc(at: 90 mm, mass: 0.15 kg, polar: 0.0000675 [kg*m^2], diametral: 0.0000338 [kg*m^2])],
-            bearings: [rot.bearing(at: 10 mm, stiffness: 2e8 [N/m]), rot.bearing(at: 80 mm, stiffness: 2e8 [N/m])]);
+            shafts: [rot.shaft(length: front, diameter: 10 mm), rot.shaft(length: rear - front, diameter: 10 mm),
+                     rot.shaft(length: turbine - rear, diameter: 10 mm)],
+            discs: [rot.disc(at: 0 mm, mass: cw.mass, polar: cw.inertia.izz, diametral: cw.inertia.ixx),
+                    rot.disc(at: turbine, mass: tw.mass, polar: tw.inertia.izz, diametral: tw.inertia.ixx)],
+            bearings: [rot.bearing(at: front, stiffness: 1e6 [N/m]), rot.bearing(at: rear, stiffness: 1e6 [N/m])]);
         export const diagram = rot.campbell(shaft, max_speed: 200000 rpm, orders: [1]);
         export const clear = rot.critical_check(diagram, operating: [35000 rpm, 120000 rpm], margin: 0.15);
+    }
+
+    // the engine put together: no two parts take up the same space
+    export @test module fit {
+        import std.test as t;
+
+        export const no_overlaps = t.at_most(built.fits, 0 [cm^3]);
+    }
+
+    // the compressor's inlet: the air reaching the inducer (between the hub's 7 mm and the shroud's radius)
+    // at the engine's mass flow and sea-level density, and its speed relative to the blade tips there; near the
+    // speed of sound (340 m/s at 288 K) the inducer chokes
+    export @test module inlet {
+        import std.test as t;
+
+        export const axial = engine.mass_flow / (1.225 [kg/m^3] * (parts.inducer * parts.inducer - 7 mm * 7 mm) * half_turn);
+        const half_turn = 180 deg / 1 rad;
+        const blade = 120000 rpm / 1 rad * parts.inducer;
+        export const relative_mach = sqrt(axial * axial + blade * blade) / 340.3 [m/s];
+        export const fast_enough = t.at_most(relative_mach, 1.0);
+    }
+
+    // the gaps round the blades at full speed. Each wheel's rim grows outward as it heats and as it spins (a solid
+    // disc's rim, (3 + nu) rho w^2 r^3 / (4 E), Timoshenko and Goodier; a bladed wheel's tips carry less and grow
+    // less, so this is the cautious side), and the casing round it grows as it heats. Temperatures: the compressor
+    // wheel all at the compressor's outlet temperature and its cover cold, both cautious; the turbine wheel at the
+    // creep test's 950 K and the guide vanes' outer band at 1000 K, its stiffness there 170 GPa (Inconel 718 near
+    // 650 C). Expansion: the material table's (7075 23.4e-6 /K, Inconel 718 13.0e-6 /K).
+    export @test module running {
+        import std.test as t;
+
+        const w = 120000 rpm / 1 rad;
+        fn spin(r: Length, rho: Density, e: Pressure, nu: Scalar) -> Length = (3 + nu) * rho * w * w * r * r * r / (4 * e);
+        fn heat(r: Length, alpha: Scalar, hot: Temperature) -> Length = r * alpha * (hot - 293 K) / 1 K;
+
+        export const compressor_gap = parts.compressor_gap - heat(33 mm, 23.4e-6, engine.ground.compressor_outlet_temperature)
+                                      - spin(33 mm, 2.81 [g/cm^3], 71.7 GPa, 0.33);
+        export const turbine_gap = parts.tip_gap - heat(32 mm, 13.0e-6, 950 K) - spin(32 mm, 8.19 [g/cm^3], 170 GPa, 0.29)
+                                   + heat(32 mm + parts.tip_gap, 13.0e-6, 1000 K);
+        export const compressor_clear = t.at_least(compressor_gap, 0.03 mm);
+        export const turbine_clear = t.at_least(turbine_gap, 0.03 mm);
     }
 
     export @fabricate(process: cnc) module shop {
@@ -162,9 +402,10 @@ module turbojet {
         import std.mill3d as mill3d;
 
         // the shaft, from 16 mm bar: faced, roughed and finished, the relief grooved, the thread cut into it, parted
-        // off. It stands 6.8 diameters out of the chuck, so the setup sheet asks for the tailstock.
+        // off below its head. It stands more than 11 diameters out of the chuck, so the setup sheet asks for the
+        // tailstock.
         const lathe_2axis = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm, max_feed: 5000 [mm/min], power: 7.5 kW);
-        export const shaft_job = lathe.job(part: parts.shaft, stock: lathe.bar(diameter: 16 mm, length: 130 mm, material: "1018"),
+        export const shaft_job = lathe.job(part: parts.shaft, stock: lathe.bar(diameter: 16 mm, length: 200 mm, material: "1018"),
             machine: lathe_2axis, steps: [
                 lathe.face(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
                 lathe.rough(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
@@ -173,20 +414,62 @@ module turbojet {
                 lathe.thread(tool: lathe.threading_tool(number: 4), diameter: 8 mm, pitch: 1 mm, length: 8.9 mm, start: 0.5 mm),
                 lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
 
+        // the compressor cover from 130 mm 7075 bar, faced on the side the wheel turns in (stood on its head, so the
+        // bore narrows away from the end the lathe works from): drilled, bored along the shroud line, turned, parted off
+        export const cover_job = lathe.job(part: parts.cover_turned,
+            stock: lathe.bar(diameter: 130 mm, length: 100 mm, material: "7075-t6"), machine: lathe_2axis, steps: [
+                lathe.face(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.drill(tool: lathe.drill_bit(number: 5, diameter: 20 mm)),
+                lathe.bore(tool: lathe.boring_bar(number: 6, min_bore: 18 mm)),
+                lathe.rough(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.finish(tool: lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm)),
+                lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
+
+        // the bearing tunnel from 40 mm 1018 bar, drilled and bored through to 28 mm
+        export const tunnel_job = lathe.job(part: parts.tunnel,
+            stock: lathe.bar(diameter: 40 mm, length: 160 mm, material: "1018"), machine: lathe_2axis, steps: [
+                lathe.face(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.drill(tool: lathe.drill_bit(number: 5, diameter: 20 mm)),
+                lathe.bore(tool: lathe.boring_bar(number: 6, min_bore: 18 mm)),
+                lathe.rough(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.finish(tool: lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm)),
+                lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
+
+        // the long spacer between the bearings, from 16 mm 1018 bar, drilled 9.5 mm and bored to 10 mm
+        export const spacer_job = lathe.job(part: parts.long_spacer,
+            stock: lathe.bar(diameter: 16 mm, length: 150 mm, material: "1018"), machine: lathe_2axis, steps: [
+                lathe.face(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.drill(tool: lathe.drill_bit(number: 5, diameter: 9.5 mm)),
+                lathe.bore(tool: lathe.boring_bar(number: 6, min_bore: 9 mm)),
+                lathe.rough(tool: lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm)),
+                lathe.finish(tool: lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm)),
+                lathe.part_off(tool: lathe.parting_tool(number: 7, width: 3 mm))]);
+
+        // the diffuser from 7075 plate on a 3-axis mill: it has no slopes (its vanes, slots, recess and rim stand
+        // square), so a 3 mm end mill roughs it to size, through the 5 mm slots and between the vanes
+        const vmc = mill3d.machine(name: "VMC", travel: [500 mm, 400 mm, 300 mm], max_spindle: 12000 rpm,
+                                   max_feed: 8000 [mm/min], power: 7.5 kW);
+        export const diffuser_job = mill3d.job(part: parts.diffuser,
+            stock: mill3d.block(size: [126 mm, 126 mm, 12 mm], material: "7075-t6"), machine: vmc,
+            steps: [mill3d.rough(tool: mill3d.flat_mill(number: 8, diameter: 4 mm, reach: 14 mm, holder: 10 mm), stepdown: 2 mm,
+                                stepover: 2.4 mm, allowance: 0 mm)]);
+
         // a 5-axis machine whose table tilts and turns (A from -35 to 120 degrees)
         const umc = mill3d.trunnion(name: "5-axis UMC", travel: [500 mm, 400 mm, 400 mm], tilt: [-35 deg, 120 deg],
                                     max_spindle: 15000 rpm, max_feed: 6000 [mm/min]);
 
         // the compressor wheel from 7075 block: roughed from the top (its blade walls stand upright, so a 3 mm end
         // mill reaches down every passage), then each passage finished along its flow lines with a 2 mm ball-nose.
-        // The hub and shroud are the wheel's own meridional curves (the points its splines pass through), from the
-        // inducer to the tip. The 12 passages are alike: one is planned and turned round for the rest (copies).
+        // The hub is the wheel's own meridional curve (the points its spline passes through) and the shroud the 17
+        // points its blades are trimmed to, both from the inducer to the tip, each run on 1 mm past the wheel at
+        // both ends: so every slice crosses the blades' top and outlet faces, and none runs along them. The 12
+        // passages are alike: one is planned and turned round for the rest (copies).
         export const compressor_job = mill3d.job(part: parts.wheel,
             stock: mill3d.block(size: [70 mm, 70 mm, 30 mm], material: "7075-t6"), machine: umc,
             steps: [mill3d.rough(tool: mill3d.flat_mill(number: 1, diameter: 3 mm, reach: 26 mm, holder: 12 mm), stepdown: 1.5 mm),
                     mill3d.impeller(tool: mill3d.ball_mill(number: 2, diameter: 2 mm, reach: 26 mm, holder: 10 mm),
-                                    hub: [[7 mm, 24 mm], [11 mm, 11 mm], [20 mm, 5 mm], [33 mm, 3 mm]],
-                                    shroud: [[17 mm, 24 mm], [19 mm, 16 mm], [24 mm, 10 mm], [33 mm, 7 mm]],
+                                    hub: [[7 mm, 25 mm], [7 mm, 24 mm], [11 mm, 11 mm], [20 mm, 5 mm], [33 mm, 3 mm], [34 mm, 3 mm]],
+                                    shroud: [[parts.inducer, 25 mm]] + [parts.shroud_points[16 - i] for i in 0..17] + [[34 mm, 7 mm]],
                                     low: 0.1, high: 1.0, floor: 0 mm, scallop: 0.05 mm, tolerance: 0.02 mm, copies: 12)]);
 
         // the turbine wheel from Inconel 718 block: roughed from the top, then its blades and the rim between them
@@ -209,5 +492,32 @@ module turbojet {
                                       turn: some([0 deg, 0 deg]), tolerance: 0.2 mm);
         export const ok = lpbf.check(plan);
         export const liner_build = lpbf.job(plan);
+
+        // the guide vanes and the nozzle, each stood the way that needs least support (lpbf.plan's own choice)
+        export const vanes_plan = lpbf.plan(part: parts.ngv, machine: machine, alloy: "inconel-718", tolerance: 0.2 mm);
+        export const vanes_ok = lpbf.check(vanes_plan);
+        export const vanes_build = lpbf.job(vanes_plan);
+        export const nozzle_plan = lpbf.plan(part: parts.nozzle, machine: machine, alloy: "inconel-718", tolerance: 0.2 mm);
+        export const nozzle_ok = lpbf.check(nozzle_plan);
+        export const nozzle_build = lpbf.job(nozzle_plan);
+    }
+
+    // the casing's blank, cut flat from 0.8 mm stainless sheet on a fiber laser, then rolled round and welded along
+    // its seam
+    export @fabricate(process: laser) module sheet_metal {
+        import std.laser as laser;
+
+        const fiber = laser.cutter(name: "1.5 kW fiber laser", bed: [1500 mm, 3000 mm], kerf: 0.15 mm);
+        const steel_sheet = laser.sheet(size: [1250 mm, 2500 mm], thickness: parts.sheet, material: "304 stainless");
+        export const casing_cut = laser.job(parts: [parts.casing_blank], sheet: steel_sheet, cutter: fiber);
+    }
+
+    // the bellmouth, printed in PETG: the inlet sees only outside air
+    export @fabricate(process: print3d) module plastic {
+        import std.print3d as p3;
+
+        const printer = p3.printer(name: "250 mm printer", bed: [250 mm, 210 mm, 220 mm], nozzle: 0.4 mm);
+        export const bellmouth_print = p3.job(part: parts.bellmouth, printer: printer,
+                                              settings: p3.settings(material: "PETG", layer: 0.2 mm, walls: 3, infill: 0.25, supports: true));
     }
 }

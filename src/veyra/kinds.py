@@ -60,13 +60,14 @@ def check_kind(ck, ref, pname: str, kind: str, arg, at) -> bool:
                                      f"found {len(item.items)}", item.span)
                     return False
     if kind == "edges":
-        if isinstance(at, T.FeatureType):
+        if isinstance(at, T.FeatureType) or (isinstance(at, T.OpaqueType) and at.kind == "Edges"):
             return True
         from .cad_shapes import EDGE_SETS
 
         if not (isinstance(arg.value, TextLit) and arg.value.value in EDGE_SETS):
             ck.diags.error("EDGE_SELECTION_INVALID", f"{ref}: '{pname}' must be a feature of the part "
-                             "(e.g. part.features.bore) or one of " + ", ".join(f'"{x}"' for x in EDGE_SETS),
+                             "(e.g. part.features.bore), cad.edges_at(points: ...) or one of "
+                             + ", ".join(f'"{x}"' for x in EDGE_SETS),
                              arg.span,
                              notes=["edges are chosen by name so a later edit cannot silently pick different ones "
                                     "(spec 7.3)"])

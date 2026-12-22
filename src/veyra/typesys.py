@@ -662,6 +662,11 @@ def assignable(src: QType, dst: QType) -> tuple[str, str] | None:
             f"expected {dst.with_tol(False)}, found {src.with_tol(False)}: same dimensions "
             f"({units.describe_dim(src.dim)}) but a different kind of quantity",
         )
+    if dst.kind == units.TEMPERATURE and src.kind is None:
+        return ("TYPE_KIND_MISMATCH", f"expected {dst.with_tol(False)}, found a temperature with no kind: " + (
+            "a temperature worked out by multiplying or dividing (power times thermal resistance, say) is a temperature "
+            "difference, not an absolute temperature; declare it TemperatureDifference, or add it to a temperature "
+            "(ambient + rise)"))
     if src.dim == DIMLESS:
         # Scalar <-> Angle must be converted explicitly.
         return (

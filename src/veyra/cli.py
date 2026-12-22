@@ -801,6 +801,77 @@ def cmd_docs(args) -> int:
     return 0
 
 
+def cmd_import(args) -> int:
+    """A part from another CAD program (a STEP file) written as Veyra source (roadmap item 191d); a file an earlier
+    import wrote is updated instead, the CAD change carried in and the person's edits kept (191f)."""
+    from pathlib import Path
+
+    step = Path(args.step)
+    if not step.is_file():
+        print(f"error: {args.step}: no such file", file=sys.stderr)
+        return 1
+    try:
+        from . import cad_sync
+    except ImportError:
+        print("error: veyra import needs CadQuery (pip install cadquery)", file=sys.stderr)
+        return 1
+    out = Path(args.out) if args.out else step.with_suffix(".vey")
+    from . import cad_assembly
+
+    try:
+        r = cad_assembly.convert_assembly(step, out, budget=args.time, force=args.force, cnc=args.cnc)
+        print(r.said)
+        return 0
+    except cad_assembly.NotAssembly:
+        pass  # one part: the part converter below
+    except (FileExistsError, RuntimeError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    rc, said = cad_sync.imported(step, out, module=args.module, part=args.part, force=args.force, budget=args.time)
+    print(said, file=sys.stderr if rc else sys.stdout)
+    if rc == 0 and args.cnc:
+        import re
+
+        from .cad_connect import write_cnc
+        from .cad_import import _solid
+
+        text = out.read_text(encoding="utf-8")
+        module = re.search(r"(?m)^module (\w+)", text).group(1)
+        part = re.findall(r"(?m)^ +export const (\w+) =", text)[-1]
+        f, new = write_cnc(out, module, part, _solid(step))
+        print(f"{'wrote' if new else 'kept your'} {f}: a milling job for {part} (veyra build it for G-code)")
+    return rc
+
+
+def cmd_sync(args) -> int:
+    """A STEP file and the Veyra source made from it kept one design, both ways, while either is edited (191f)."""
+    import time
+    from pathlib import Path
+
+    step = Path(args.step)
+    out = Path(args.out) if args.out else step.with_suffix(".vey")
+    try:
+        from . import cad_sync
+    except ImportError:
+        print("error: veyra sync needs CadQuery (pip install cadquery)", file=sys.stderr)
+        return 1
+    if not (step.is_file() or out.is_file()):
+        print(f"error: neither {step} nor {out} exists", file=sys.stderr)
+        return 1
+    if not args.once:
+        print(f"keeping {step.name} and {out.name} one design (Ctrl+C to stop)")
+    while True:
+        rc, said = cad_sync.synced(step, out, args.time)
+        if said:
+            print(said, file=sys.stderr if rc else sys.stdout, flush=True)
+        if args.once:
+            return rc
+        try:
+            time.sleep(1.0)
+        except KeyboardInterrupt:
+            return 0
+
+
 def cmd_pull(args) -> int:
     """Dimensions changed in SolidWorks (its global variables) written back into the .vey file it was built from."""
     import tempfile
@@ -2676,6 +2747,29 @@ def _main(argv: list[str] | None = None) -> int:
     pl.add_argument("--source", help="the .vey file to write into (default: the document's Veyra source property)")
     pl.add_argument("--python", action="store_true", help="pull with Python instead of the compiler written in Veyra")
     pl.set_defaults(fn=cmd_pull)
+
+    im = sub.add_parser("import", help="write a part from another CAD program (a STEP file) as Veyra source")
+    im.add_argument("step", help="the .step or .stp file: one part, or a whole assembly (a file of its parts and "
+                    "one placing them)")
+    im.add_argument("--out", help="the .vey file to write (default: beside the STEP file)")
+    im.add_argument("--cnc", action="store_true", help="also write PART_cnc.vey beside each part: a 3-axis milling "
+                    "job for it, a start to edit (an existing one is kept)")
+    im.add_argument("--module", help="the module's name (default: from the file's name)")
+    im.add_argument("--part", help="the part constant's name (default: from the file's name)")
+    im.add_argument("--force", action="store_true", help="replace the .vey file if it exists (else a file written "
+                    "by an earlier import is updated: the CAD changes carried in, your edits kept)")
+    im.add_argument("--time", type=float, default=300.0, metavar="SECONDS",
+                    help="how long to look for an exact way of writing the part before keeping it as the STEP "
+                         "file's solid (default 300)")
+    im.set_defaults(fn=cmd_import)
+
+    sy = sub.add_parser("sync", help="keep a STEP file and the Veyra source made from it one design, both ways")
+    sy.add_argument("step", help="the .step or .stp file the CAD program writes and reads")
+    sy.add_argument("--out", help="the .vey file (default: beside the STEP file)")
+    sy.add_argument("--once", action="store_true", help="sync once and stop, instead of watching both files")
+    sy.add_argument("--time", type=float, default=300.0, metavar="SECONDS",
+                    help="how long an import may look for an exact way of writing the part (default 300)")
+    sy.set_defaults(fn=cmd_sync)
 
     fm = sub.add_parser("fmt", help="rewrite .vey files in the canonical layout (comments and meaning kept)")
     fm.add_argument("paths", nargs="*", default=["."], help="files or folders (default: .)")

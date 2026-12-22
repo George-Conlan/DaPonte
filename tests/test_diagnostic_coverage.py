@@ -77,7 +77,7 @@ class Language(unittest.TestCase):
         self.assertEqual(codes(wrap("    const r = rot_z(90 deg);\n    const q = r.inverse;")), ["METHOD_NOT_CALLED"])
 
     def test_expressions(self):
-        self.assertEqual(codes(wrap("    const n = 2;\n    const v = 3 m ^ n;")), ["EXPONENT_NOT_CONSTANT"])
+        self.assertEqual(codes(wrap("    const n = 2;\n    const d = 3 m;\n    const v = d ^ n;")), ["EXPONENT_NOT_CONSTANT"])
         self.assertEqual(codes(wrap("    const a = (1 mm ± 0.1 mm) ± 0.1 mm;")), ["TOLERANCE_NESTED"])
         self.assertEqual(codes(wrap("    const a = 1 mm ± (0.1 mm ± 0.01 mm);")), ["TOLERANCE_NESTED"])
         self.assertEqual(codes(wrap("    const a = mm;")), ["UNIT_WITHOUT_VALUE"])

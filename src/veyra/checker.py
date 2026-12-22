@@ -1308,7 +1308,7 @@ class Checker:
                 isinstance(declared, T.DictType) and type(node.value).__name__ == "MapLit" and not node.value.entries):
             value_t = declared  # an empty list or map takes its types from the declaration
         else:
-            value_t = self.infer(node.value, ctx)
+            value_t = self._not_a_module(self.infer(node.value, ctx), node.value.span)
         result: T.Type = value_t
         if declared is not None and self._wants_file(declared) and not T.is_error(value_t):
             from types import SimpleNamespace
@@ -1325,6 +1325,19 @@ class Checker:
             sym.type = result
             sym.state = "done"
         return sym.type or T.ERROR
+
+    def _not_a_module(self, t: T.Type, span) -> T.Type:
+        """A constant holding a module: a module is named where its members are used, never held."""
+        if isinstance(t, ModuleRef):
+            name = t.scope.name
+            self.diags.error("MODULE_NOT_A_VALUE", f"'{name}' is a module, not a value: a constant cannot hold it", span,
+                             help=f"name its members where they are used: {name}.member")
+            return T.ERROR
+        if isinstance(t, StdFnRef):
+            self.diags.error("MODULE_NOT_A_VALUE", f"'{t.name()}' is an operation, not a value: a constant cannot hold it",
+                             span, help=f"call it where it is used: {t.name()}(...)")
+            return T.ERROR
+        return t
 
     def _provenance_wrapper(self, sym: Symbol, te: TypeExpr, ctx: Ctx) -> TypeExpr | None:
         """`const s: Catalog<Torque> = …`: check the value as a Torque, and record that it must rest on catalog
@@ -1704,7 +1717,7 @@ class Checker:
                 empty = st.type_expr is not None and (
                     (isinstance(st.value, ArrayLit) and not st.value.items)
                     or (type(st.value).__name__ == "MapLit" and not st.value.entries))
-                t = self.resolve_type(st.type_expr, ctx) if empty else self.infer(st.value, ctx)
+                t = self.resolve_type(st.type_expr, ctx) if empty else self._not_a_module(self.infer(st.value, ctx), st.value.span)
                 if st.type_expr is not None and not empty:
                     dt = self.resolve_type(st.type_expr, ctx)
                     if not T.is_error(dt) and not T.is_error(t):
@@ -2732,7 +2745,22 @@ class Checker:
             return T.ERROR
         return T.ERROR
 
+    def _quantity_raised(self, e: Binary) -> None:
+        """`0.004 m^2` is (0.004 m)^2, the number raised too: warn, unless the literal is in parentheses."""
+        if not isinstance(e.left, QuantityLit):
+            return
+        raw = e.span.text
+        lit = e.left.span.text
+        num, unit = _split_literal(lit)
+        if ")" in raw[:raw.rindex("^")] or num == "" or unit == "" or unit.startswith("["):
+            return
+        k = e.right.span.text
+        self.diags.warning("QUANTITY_RAISED", f"`{raw}` raises the number with its unit: it is ({lit})^{k}, not {num} {unit}^{k}",
+                           e.span, help=f"for {num} {unit}^{k} write `{num} [{unit}^{k}]`; for the power of the quantity "
+                                        f"write `({lit})^{k}`")
+
     def _infer_power(self, e: Binary, lt: T.Type, ctx: Ctx) -> T.Type:
+        self._quantity_raised(e)
         exp = e.right
         neg = False
         if isinstance(exp, Unary) and exp.op == "-":
@@ -4370,3 +4398,18 @@ def _near_pi(v) -> int:
     k = math.floor(v / (math.pi / 2) + 0.5)
     exact = k * math.pi / 2
     return k if 1 <= k <= 8 and 0 < abs(v - exact) < 0.001 * exact else 0
+
+def _split_literal(text: str) -> tuple[str, str]:
+    """A quantity literal's number and unit as written: "0.004 m" -> ("0.004", "m"), "1e-3mm" -> ("1e-3", "mm")."""
+    i = 0
+    while i < len(text) and (text[i].isdigit() or text[i] in "._"):
+        i += 1
+    if i < len(text) and text[i] in "eE":
+        j = i + 1
+        if j < len(text) and text[j] in "+-":
+            j += 1
+        if j < len(text) and text[j].isdigit():
+            i = j
+            while i < len(text) and text[i].isdigit():
+                i += 1
+    return text[:i], text[i:].strip()

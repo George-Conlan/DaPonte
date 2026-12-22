@@ -125,8 +125,8 @@ module kinds {
         else if kind == "sketch" { if opaque_is(at, "Sketch") { fine } else { bad(s, r + "must be a sketch, e.g. cad.rect(40 mm, 20 mm) or cad.circle(5 mm), found " + n) } }
         else if kind == "points2" || kind == "points3" { points(ref, r, s, v, at, if kind == "points2" { 2 } else { 3 }) }
         else if kind == "edges" {
-                if types.is_dom(at, "Feature") || one_of(v, catalog.edge_sets) { fine }
-                else { bad_noted("EDGE_SELECTION_INVALID", s, r + "must be a feature of the part (e.g. part.features.bore) or one of " + quoted(catalog.edge_sets), "",
+                if types.is_dom(at, "Feature") || opaque_is(at, "Edges") || one_of(v, catalog.edge_sets) { fine }
+                else { bad_noted("EDGE_SELECTION_INVALID", s, r + "must be a feature of the part (e.g. part.features.bore), cad.edges_at(points: ...) or one of " + quoted(catalog.edge_sets), "",
                                  ["edges are chosen by name so a later edit cannot silently pick different ones (spec 7.3)"]) } }
         else if kind == "position" {
                 if types.is_dom(at, "Feature") { fine }

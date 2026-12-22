@@ -40,12 +40,32 @@ def parse_expression(source: SourceFile) -> Expr:
     return e
 
 
+BUILTIN_CONSTANTS = {"pi": 3.141592653589793, "tau": 6.283185307179586}
+
+
+def builtin_constants(toks: list) -> dict:
+    """The built-in constants a file can use: pi and tau, each unless the file names it itself (a constant, variable,
+    function, parameter, loop variable or field called pi, or any `pi:`), so a file that declares its own keeps it."""
+    out = dict(BUILTIN_CONSTANTS)
+    for k, t in enumerate(toks):
+        if t.kind != "IDENT" or t.text not in out:
+            continue
+        before = toks[k - 1] if k else None
+        after = toks[k + 1] if k + 1 < len(toks) else None
+        if ((before is not None and before.kind == "KEYWORD" and before.text in ("const", "var", "fn", "for"))
+                or (before is not None and before.text == "as")
+                or (after is not None and after.kind == "PUNCT" and after.text == ":")):
+            del out[t.text]
+    return out
+
+
 class Parser:
     def __init__(self, source: SourceFile) -> None:
         self.source = source
         self.toks = tokenize(source)
         self.i = 0
         self._docs_used: set[int] = set()  # ids of tokens whose `///` text was attached to a declaration
+        self.constants = builtin_constants(self.toks)
 
     def _take_doc(self, node, tok: Token):
         """Attach the `///` text before `tok` (if any) to a declaration, field or variant."""
@@ -711,6 +731,8 @@ class Parser:
             return NoneLit(t.span)
         if t.kind == "IDENT":
             self.advance()
+            if t.text in self.constants:  # pi and tau, unless the file names them itself
+                return NumberLit(t.span, self.constants[t.text])
             return Name(t.span, t.text)
         if self.at_p("("):
             self.advance()

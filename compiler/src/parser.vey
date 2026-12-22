@@ -849,6 +849,23 @@ module parser {
             else { PArgs(args: sofar + [arg], at: expect_p(ts, v.at, ")")) };
     }
 
+    /// Whether the file names `name` itself (a constant, variable, function, parameter, loop variable or field called
+    /// it, or any `name:`): then pi and tau are the file's own, not the built-in constants (as parser.py decides).
+    fn names_itself(ts: Array<lexer.Token>, name: Text) -> Bool {
+        var found = false;
+        for k in 0..len(ts) {
+            const t = ts[k];
+            if t.kind == "IDENT" && t.text == name {
+                const before = if k > 0 { ts[k - 1].kind == "KEYWORD" && (ts[k - 1].text == "const" || ts[k - 1].text == "var"
+                                          || ts[k - 1].text == "fn" || ts[k - 1].text == "for" || ts[k - 1].text == "as") }
+                               else { false };
+                const after = k + 1 < len(ts) && ts[k + 1].kind == "PUNCT" && ts[k + 1].text == ":";
+                found = found || before || after;
+            }
+        }
+        return found;
+    }
+
     fn primary(ts: Array<lexer.Token>, a: At) -> PExpr {
         const t = tok(ts, a);
         return if t.kind == "NUMBER" { maybe_unit(ts, advance(ts, a), t) }
@@ -859,6 +876,9 @@ module parser {
             else if is_tok(t, "KEYWORD", "if") { if_expr(ts, a) }
             else if is_tok(t, "KEYWORD", "match") { match_expr(ts, a) }
             else if is_tok(t, "KEYWORD", "none") { PExpr(e: ast.Expr.nothing(span: tspan(t)), at: advance(ts, a)) }
+            else if t.kind == "IDENT" && (t.text == "pi" || t.text == "tau") && !names_itself(ts, t.text) {
+                PExpr(e: ast.Expr.number(span: tspan(t), digits: if t.text == "pi" { "3.141592653589793" } else { "6.283185307179586" },
+                                         whole: false), at: advance(ts, a)) }
             else if t.kind == "IDENT" { PExpr(e: ast.Expr.name(span: tspan(t), ident: t.text), at: advance(ts, a)) }
             else if at_p(ts, a, "(") { parenthesized(ts, expr(ts, advance(ts, a))) }
             else if at_p(ts, a, "[") { bracketed(ts, advance(ts, a), tspan(t)) }

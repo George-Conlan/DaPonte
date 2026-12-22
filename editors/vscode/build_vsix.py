@@ -15,7 +15,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
-FILES = ["package.json", "extension.js", "editview.js", "dragedit.js", "dragpage.js", "sketchview.js", "sketchedit.js", "sketchpage.js", "language-configuration.json", "syntaxes/veyra.tmLanguage.json",
+FILES = ["package.json", "extension.js", "editview.js", "dragedit.js", "dragpage.js", "sketchview.js", "sketchedit.js", "sketchpage.js", "importcad.js", "language-configuration.json", "syntaxes/veyra.tmLanguage.json",
          "README.md", "icons/veyra-light.svg", "icons/veyra-dark.svg", "icon.png"]
 
 pkg = json.loads((HERE / "package.json").read_text(encoding="utf-8"))

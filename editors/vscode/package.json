@@ -50,7 +50,8 @@
   "activationEvents": [
     "onDebug",
     "onDebugResolve:veyra",
-    "onLanguage:veyra"
+    "onLanguage:veyra",
+    "onCommand:veyra.importCad"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -139,6 +140,10 @@
         "title": "Veyra: Sketch Outline (draw the cad.outline at the cursor)"
       },
       {
+        "command": "veyra.importCad",
+        "title": "Veyra: Convert CAD File to Veyra Code (STEP part or assembly)"
+      },
+      {
         "command": "veyra.pullSolidWorks",
         "title": "Veyra: Pull Dimensions from SolidWorks (the values changed there, into this file)"
       },
@@ -209,6 +214,13 @@
         {
           "command": "veyra.pullSolidWorks",
           "when": "resourceLangId == veyra",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "veyra.importCad",
+          "when": "resourceExtname =~ /^\\.(step|stp|STEP|STP)$/",
           "group": "navigation"
         }
       ]

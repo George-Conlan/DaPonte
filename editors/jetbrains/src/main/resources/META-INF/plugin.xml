@@ -1,0 +1,33 @@
+<idea-plugin>
+  <id>dev.veyra.lang</id>
+  <name>Veyra</name>
+  <vendor url="https://veyra.georgeconlan.com">Veyra</vendor>
+  <description><![CDATA[
+    <p>Veyra is a programming language for designing robots and machines: the CAD, machining, FEA, wiring and firmware
+    of a design in one file, with units, fits and loads checked before anything is made.</p>
+    <p>This plugin gives <code>.vey</code> files colouring, and through the Veyra language server: errors and
+    warnings as you type, hover with units, tolerances and where a value came from, go to definition, find
+    references, completion, and each constant's worked-out value shown above it.</p>
+    <p>It needs Veyra itself (<a href="https://veyra.georgeconlan.com">veyra.georgeconlan.com</a>): the plugin finds
+    <code>veyra</code> on your PATH or where the installer puts it, or set its path in
+    <b>Settings &gt; Languages &amp; Frameworks &gt; Veyra</b>.</p>
+  ]]></description>
+
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.redhat.devtools.lsp4ij</depends>
+  <depends>org.jetbrains.plugins.textmate</depends>
+
+  <extensions defaultExtensionNs="com.intellij">
+    <textmate.bundleProvider implementation="dev.veyra.jetbrains.VeyraBundle"/>
+    <applicationConfigurable parentId="language" instance="dev.veyra.jetbrains.VeyraSettings"
+                             id="dev.veyra.settings" displayName="Veyra"/>
+    <notificationGroup id="Veyra" displayType="BALLOON"/>
+  </extensions>
+
+  <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
+    <server id="veyra" name="Veyra" factoryClass="dev.veyra.jetbrains.VeyraServerFactory">
+      <description><![CDATA[The Veyra language server (veyra lsp).]]></description>
+    </server>
+    <fileNamePatternMapping patterns="*.vey" serverId="veyra" languageId="veyra"/>
+  </extensions>
+</idea-plugin>

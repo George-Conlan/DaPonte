@@ -535,9 +535,10 @@ def export(assembly: AssemblyVal, stem, formats=("stl", "step")) -> list:
             step_assembly(assembly, stem.name, cq).export(str(tmp), exportType="STEP")
             _name_products(tmp, assembly)
         else:
+            from .std_cad import write_stl  # tied diagonals settled, as the native compiler writes it
+
             whole = cq.Compound.makeCompound([i.placed.shape.val() for i in assembly.instances])
-            cq.exporters.export(cq.Workplane("XY").newObject([whole]), str(tmp), exportType="STL",
-                                tolerance=0.01, angularTolerance=0.1)
+            write_stl(cq.Workplane("XY").newObject([whole]), tmp, 0.01, 0.1)
         os.replace(tmp, final)
         written.append(final)
     return written

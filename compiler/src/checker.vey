@@ -124,6 +124,11 @@ module checker {
         keep_types: Bool;
         node_types: Map<Text, types.Type>;
         refs: Map<Text, Text>;
+        /// the same three by the span as one number (at_key): the evaluator looks these up for every name, member,
+        /// call and expression it works out, and a number is found without writing out a text first
+        at_types: Map<Int, types.Type>;
+        at_refs: Map<Int, Text>;
+        at_ops: Map<Int, Text>;
         /// each text literal given where a File is expected, by where it starts: the file's path, read from the
         /// folder of the file the literal is written in
         file_at: Map<Text, Text>;
@@ -581,8 +586,8 @@ module checker {
     fn imported_path(d: ast.Decl) -> Array<Text> = match d { ast.Decl.imported(path) => path, _ => [] };
 
     /// The standard modules written in Veyra (src/veyra/stdlib): importing one loads it.
-    const veyra_stdlib = ["std.chip", "std.combustor", "std.elastic", "std.gantry", "std.grip", "std.ground", "std.hardware", "std.heat", "std.lathe", "std.lattice", "std.linkage", "std.lpbf",
-                          "std.mill3d", "std.naval", "std.safety", "std.solid", "std.space", "std.wiring"];
+    const veyra_stdlib = ["std.chip", "std.combustor", "std.elastic", "std.gantry", "std.gear", "std.grip", "std.ground", "std.hardware", "std.heat", "std.lathe", "std.lattice", "std.linkage",
+                          "std.lpbf", "std.mill3d", "std.naval", "std.safety", "std.solid", "std.space", "std.thermal", "std.wiring"];
 
     /// Each folder and the file named exactly as written (item 179d-4): Windows and macOS find `e.vey` for
     /// `import self.E`, and the same package then fails on Linux.
@@ -1145,6 +1150,11 @@ module checker {
             else if q_kind(src) != "" && q_kind(dst) != "" {
                 some(Problem(code: "TYPE_KIND_MISMATCH", message: "expected " + qname(dst) + ", found " + qname(src)
                              + ": same dimensions (" + types.describe_dim(sdim) + ") but a different kind of quantity")) }
+            else if q_kind(dst) == "temperature" && q_kind(src) == "" {
+                some(Problem(code: "TYPE_KIND_MISMATCH", message: "expected " + qname(dst) + ", found a temperature with no kind: "
+                             + "a temperature worked out by multiplying or dividing (power times thermal resistance, say) is a temperature "
+                             + "difference, not an absolute temperature; declare it TemperatureDifference, or add it to a temperature "
+                             + "(ambient + rise)")) }
             else if types.same_dim(sdim, units.dimless) {
                 some(Problem(code: "TYPE_KIND_MISMATCH", message: "expected " + qname(dst) + ", found " + qname(src)
                              + "; angle/scalar conversion must be explicit")) }
@@ -1577,7 +1587,8 @@ module checker {
             ast.Expr.map(entries) => len(entries) == 0 && match declared.t { types.Type.map => true, _ => false },
             _ => false,
         };
-        const value_t = if has_declared && takes { declared } else { infer(declared.ck, value, ctx) };
+        const inferred = if has_declared && takes { declared } else { infer(declared.ck, value, ctx) };
+        const value_t = if has_declared && takes { inferred } else { not_a_module(inferred.ck, inferred.t, ast.span_of(value)) };
         const result = if has_declared && wants_file(declared.t) && !types.is_error(value_t.t) {
                 TI(t: declared.t, ck: file_arg(value_t.ck, declared.t, value_t.t, ast.Arg(name: none, value: value, span: ast.span_of(value)), "constant '" + s.name + "'")) }
             else if has_declared && !types.is_error(value_t.t) && !types.is_error(declared.t) {
@@ -1595,6 +1606,16 @@ module checker {
     }
 
     fn slice_list(xs: Array<Text>, n: Int) -> Array<Text> = [xs[i] for i in 0..n];
+
+    /// A constant holding a module: a module is named where its members are used, never held.
+    fn not_a_module(ck: Ck, t: types.Type, span: ast.Span) -> TI =
+        match t {
+            types.Type.dom(cls, kind) => if cls == "Ref" && starts_with(kind, "module ") {
+                    TI(t: types.Type.error, ck: error_help(ck, "MODULE_NOT_A_VALUE", span, "'" + slice(kind, 7, len(kind)) + "' is a module, not a value: a constant cannot hold it",
+                                                          "name its members where they are used: " + slice(kind, 7, len(kind)) + ".member")) }
+                else { TI(t: t, ck: ck) },
+            _ => TI(t: t, ck: ck),
+        };
 
     /// A value of type value_t where `declared` is written.
     fn check_declared(ck: Ck, declared: types.Type, value_t: types.Type, span: ast.Span, transparent: Bool) -> TI {
@@ -1817,10 +1838,10 @@ module checker {
 
     /// An expression's type kept for the back end, when it is wanted.
     fn typed_at(ti: TI, e: ast.Expr) -> TI =
-        if ti.ck.keep_types { TI(t: ti.t, ck: Ck(ti.ck, node_types: put(ti.ck.node_types, span_key(ast.span_of(e)), ti.t))) } else { ti };
+        if ti.ck.keep_types { TI(t: ti.t, ck: Ck(ti.ck, node_types: put(ti.ck.node_types, span_key(ast.span_of(e)), ti.t), at_types: put(ti.ck.at_types, at_key(ast.span_of(e)), ti.t))) } else { ti };
 
     /// A name or member that stands for a declaration, kept for the back end.
-    fn referred(ck: Ck, span: ast.Span, q: Text) -> Ck = if ck.keep_types { Ck(ck, refs: put(ck.refs, span_key(span), q)) } else { ck };
+    fn referred(ck: Ck, span: ast.Span, q: Text) -> Ck = if ck.keep_types { Ck(ck, refs: put(ck.refs, span_key(span), q), at_refs: put(ck.at_refs, at_key(span), q)) } else { ck };
 
     fn infer_raw(ck: Ck, e: ast.Expr, ctx: Ctx) -> TI = match e {
         ast.Expr.number(span, digits, whole) => number_type(ck, span, digits, whole),
@@ -2845,7 +2866,8 @@ module checker {
         const typed = match type_expr { some(_) => true, none => false };
         const te = match type_expr { some(x) => x, none => ast.Type.named(span: nowhere, name: "", args: [], named: []) };
         const empty = typed && empty_literal(value);
-        const v = if empty { resolve_type(ss.ck, te, ss.ctx) } else { infer(ss.ck, value, ss.ctx) };
+        const v0 = if empty { resolve_type(ss.ck, te, ss.ctx) } else { infer(ss.ck, value, ss.ctx) };
+        const v = if empty { v0 } else { not_a_module(v0.ck, v0.t, ast.span_of(value)) };
         const d = if typed && !empty { resolve_type(v.ck, te, ss.ctx) } else { v };
         const t = if typed && !empty && !types.is_error(d.t) && !types.is_error(v.t) { check_declared(d.ck, d.t, v.t, ast.span_of(value), mutable) }
             else { TI(t: v.t, ck: d.ck) };
@@ -3608,6 +3630,7 @@ module checker {
         return match named {
             some(s) => if s.kind == "enum" { variant_member(used(ck, ctx, s.qualified), s, attr, attr_span, span) }
                 else if s.kind == "module" { module_member(ck, s, attr, attr_span, span, ctx) }
+                else if s.kind == "import" && has(ck.stds, s.qualified) { std_not_a_value(ck, match get(ck.stds, s.qualified) { some(x) => x, none => "" }, attr, attr_span, span) }
                 else if s.kind == "const" { value_member(typed_at(ensure_const(referred(used(ck, ctx, s.qualified), ast.span_of(obj), s.qualified), s.qualified), obj), attr, attr_span, span, ctx.owner) }
                 else { quiet(used(ck, ctx, s.qualified)) },
             none => reached_member(infer(ck, obj, ctx), attr, attr_span, span, ctx),
@@ -3968,6 +3991,14 @@ module checker {
         _ => false,
     };
 
+    /// A standard operation named without being called (`m.pmsm`): it is not a value (checker._not_a_module).
+    fn std_not_a_value(ck: Ck, ns: Text, attr: Text, attr_span: ast.Span, span: ast.Span) -> TI =
+        match catalog.std_sig(ns, attr) {
+            none => fail_help(ck, "MEMBER_UNDEFINED", attr_span, ns + " has no operation '" + attr + "'", did_you_mean(attr, catalog.std_ops(ns), "available: " + join(catalog.std_ops(ns), ", "))),
+            some(sig) => TI(t: types.Type.error, ck: error_help(ck, "MODULE_NOT_A_VALUE", span, "'" + ns + "." + attr + "' is an operation, not a value: a constant cannot hold it",
+                                                               "call it where it is used: " + ns + "." + attr + "(...)")),
+        };
+
     fn std_call(ck0: Ck, span: ast.Span, ns: Text, attr: Text, attr_span: ast.Span, args: Array<ast.Arg>, ctx: Ctx) -> TI {
         const key = ns + "." + attr;
         return match catalog.std_sig(ns, attr) {
@@ -4051,12 +4082,16 @@ module checker {
         const all_known = all([known_t(at.ts[k]) for k in values(bound)]);
         const called = good && sure && !errs && all_known;
         const r0 = if called { std_ret(Ck(ck_p, root: root_at(ck_p, span)), span, key, bound, args, at.ts, owner) } else { quiet(ck_p) };
-        const r = TI(t: r0.t, ck: Ck(r0.ck, root: ck_p.root, std_ops: if r0.ck.keep_types { put(r0.ck.std_ops, span_key(span), key) } else { r0.ck.std_ops }));
+        const r = TI(t: r0.t, ck: Ck(r0.ck, root: ck_p.root, std_ops: if r0.ck.keep_types { put(r0.ck.std_ops, span_key(span), key) } else { r0.ck.std_ops },
+                                            at_ops: if r0.ck.keep_types { put(r0.ck.at_ops, at_key(span), key) } else { r0.ck.at_ops }));
         const ck_c = if called { Ck(r.ck, std_calls: put(r.ck.std_calls, span_key(span), true)) } else { r.ck };
         return TI(t: r.t, ck: if types.is_error(r.t) { ck_c } else { Ck(ck_c, std_types: put(ck_c.std_types, span_key(span), r.t)) });
     }
 
     fn span_key(s: ast.Span) -> Text = text(s.start) + ":" + text(s.end);
+
+    /// A span as one number, for at_types, at_refs and at_ops: every file loaded is far shorter than 2^26 characters.
+    export fn at_key(s: ast.Span) -> Int = s.start * 67108864 + s.end;
 
     fn frame_kind(ck: Ck, key: Text, a: ast.Arg, t: types.Type) -> kinds.Verdict = match t {
         types.Type.frame_ref => verdict_ok,
@@ -4507,7 +4542,7 @@ module checker {
     fn with_material(t: types.Type, material: Text) -> types.Type = part_t(dom_names(t), dom_tags(t), material);
 
     const cad_shape_ops = ["line", "arc", "tangent", "spline", "outline", "rounded_rect", "offset", "round_corners", "on", "on_face", "airfoil", "blade_section", "extrude_to",
-                           "loft", "sweep", "tube", "shell", "rotate", "mirror", "circular", "linear", "named", "spur_gear"];
+                           "loft", "sweep", "tube", "shell", "rotate", "mirror", "circular", "linear", "named", "spur_gear", "ring_gear", "cycloid_disc"];
 
     /// std.cad's result types; a part keeps the material of the part (or parts) it was made from.
     fn cad_ret(ck: Ck, span: ast.Span, fn_name: Text, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {
@@ -4528,6 +4563,7 @@ module checker {
             else if (fn_name == "section" || fn_name == "drop" || fn_name == "triangles") { ok(ck, types.Type.array(elem: types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true), known: true)) }
             else if fn_name == "bounds" { ok(ck, types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true)) }
             else if fn_name == "surface" { ok(ck, types.opaque("Surface", "")) }
+            else if fn_name == "edges_at" { ok(ck, types.opaque("Edges", "")) }
             else if any([x == fn_name for x in ["nearest", "in_shank", "in_tool", "holder_room"]]) { ok(ck, types.Type.array(elem: quantity(units.dimless, "", false, false), known: true)) }
             else if any([x == fn_name for x in ["box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"]]) { ok(ck, blank_part) }
             else if any([x == fn_name for x in ["rect", "circle", "polygon"]]) { ok(ck, types.opaque("Sketch", "")) }
@@ -5099,6 +5135,14 @@ module checker {
                 ], opaque_t("Pmsm")) }
             else if fn_name == "section" { rules_ret(ck, span, c, [like(c, "remanence", dim(0, 1, -2, -1, 0), "remanence is a flux density, e.g. 1.2 T")], opaque_t("MotorSection")) }
             else if fn_name == "analyze" { rules_ret(ck, span, c, [made_by(c, "section", "MotorSection", "'section' is from mot.section(...)")], opaque_t("MagneticAnalysis")) }
+            else if fn_name == "iron_loss" { rules_ret(ck, span, c, [made_by(c, "analysis", "MagneticAnalysis", "'analysis' is from mot.analyze(...)")], quantity(dim(2, 1, -3, 0, 0), "", false, false)) }
+            else if fn_name == "demag" {
+                rules_ret(ck, span, c, [made_by(c, "analysis", "MagneticAnalysis", "'analysis' is from mot.analyze(...)"),
+                                        like(c, "hcj", dim(-1, 0, 0, 1, 0), "hcj is a field strength, like 955 [kA/m]"),
+                                        like(c, "temperature", dim(0, 0, 0, 0, 1), "temperature is like 100 degC")], types.scalar) }
+            else if fn_name == "magnet_loss" {
+                rules_ret(ck, span, c, [made_by(c, "analysis", "MagneticAnalysis", "'analysis' is from mot.analyze(...)"),
+                                        like(c, "resistivity", dim(3, 1, -3, -2, 0), "resistivity is like 1.5e-6 [ohm*m]")], quantity(dim(2, 1, -3, 0, 0), "", false, false)) }
             else if fn_name == "from_fea" {
                 rules_ret(ck, span, c, [made_by(c, "analysis", "MagneticAnalysis", "'analysis' is from mot.analyze(...)"),
                                         like(c, "resistance", ohm_dim, "resistance is like 20 mohm")], opaque_t("Pmsm")) }
@@ -8121,7 +8165,48 @@ module checker {
 
     // ---------------------------------------------------------------- layer 4: powers
 
-    fn power_type(ck: Ck, l: TI, op_span: ast.Span, left: ast.Expr, right: ast.Expr, ctx: Ctx) -> TI {
+    /// `0.004 m^2` is (0.004 m)^2, the number raised too: a warning, unless the literal is in parentheses
+    /// (checker.py's _quantity_raised).
+    fn quantity_raised(ck: Ck, span: ast.Span, left: ast.Expr, right: ast.Expr) -> Ck =
+        if match left { ast.Expr.quantity => true, _ => false } { literal_raised(ck, span, left, right) } else { ck };
+
+    fn literal_raised(ck: Ck, span: ast.Span, left: ast.Expr, right: ast.Expr) -> Ck {
+        const raw = text_of(ck, span);
+        const parts = split(raw, "^");
+        const before = join([parts[k] for k in 0..len(parts) - 1], "^");
+        const lit = text_of(ck, ast.span_of(left));
+        const cut = number_end(lit);
+        const num = slice(lit, 0, cut);
+        const unit = trim(slice(lit, cut, len(lit)));
+        const k = text_of(ck, ast.span_of(right));
+        return if len(split(before, ")")) > 1 || num == "" || unit == "" || starts_with(unit, "[") { ck }
+            else { error_help(ck, "QUANTITY_RAISED", span, "`" + raw + "` raises the number with its unit: it is (" + lit + ")^" + k + ", not " + num + " " + unit + "^" + k,
+                              "for " + num + " " + unit + "^" + k + " write `" + num + " [" + unit + "^" + k + "]`; for the power of the quantity write `(" + lit + ")^" + k + "`") };
+    }
+
+    /// Where a quantity literal's number ends: digits, '.', '_', then an exponent (checker.py's _split_literal).
+    fn number_end(t: Text) -> Int {
+        var i = 0;
+        var going = true;
+        for step in 0..len(t) {
+            if going && (is_digit(slice(t, i, i + 1)) || slice(t, i, i + 1) == "." || slice(t, i, i + 1) == "_") { i = i + 1; } else { going = false; }
+        }
+        if i < len(t) && (slice(t, i, i + 1) == "e" || slice(t, i, i + 1) == "E") {
+            var j = i + 1;
+            if j < len(t) && (slice(t, j, j + 1) == "+" || slice(t, j, j + 1) == "-") { j = j + 1; }
+            if j < len(t) && is_digit(slice(t, j, j + 1)) {
+                i = j;
+                var more = true;
+                for step in 0..len(t) {
+                    if more && i < len(t) && is_digit(slice(t, i, i + 1)) { i = i + 1; } else { more = false; }
+                }
+            }
+        }
+        return i;
+    }
+
+    fn power_type(ck: Ck, raised: TI, op_span: ast.Span, left: ast.Expr, right: ast.Expr, ctx: Ctx) -> TI {
+        const l = TI(t: raised.t, ck: quantity_raised(raised.ck, op_span, left, right));
         const neg = match right { ast.Expr.unary(op) => op == "-", _ => false };
         const exp = match right { ast.Expr.unary(op, operand) => if op == "-" { operand } else { right }, _ => right };
         const literal = match exp { ast.Expr.number => true, _ => false };
@@ -8567,7 +8652,7 @@ module checker {
                     types: [:], states: [:], stack: [], records: [:], sigs: [:], bodies: [:], variants: [:], generics: [:],
                     deps: [:], prov: [:], prov_decls: [], stds: [:], std_types: [:], part_bodies: [:], prov_unknown: [:], root: folder, chooses: [], std_calls: [:], std_ops: [:],
                     stdlib: stdlib, units: [], unit_state: [:], import_units: [:], has_manifest: pkg.manifest, entry_size: len(source), late: [],
-                    keep_types: keep_types, node_types: [:], refs: [:], file_at: [:], reads: [:], generic_calls: [:], control_marks: [], captures: [:], lifted: [:], fn_locals: [:], overrides: overrides, limits: [:]);
+                    keep_types: keep_types, node_types: [:], refs: [:], at_types: [:], at_refs: [:], at_ops: [:], file_at: [:], reads: [:], generic_calls: [:], control_marks: [], captures: [:], lifted: [:], fn_locals: [:], overrides: overrides, limits: [:]);
         ck = if pkg.manifest { Ck(with_manifest(ck, pkg.info), limits: pkg.info.limits) } else { ck };
         const lead = ck.diags;
         ck = collect(Ck(ck, diags: [], unit_state: put(ck.unit_state, entry.file, "visiting")), root, "", "");
@@ -8714,7 +8799,7 @@ module checker {
                 pad + " | " + repeat(" ", at[1] - 1) + carets + (if label != "" { " " + label } else { "" })];
     }
 
-    fn warning_code(code_name: Text) -> Bool = code_name == "UNIT_SHADOWS_NAME" || code_name == "ANGLE_NEAR_PI" || code_name == "QUANTITY_EQUALITY_EXACT" || code_name == "ANGLE_CONVERTED_BY_HAND" || code_name == "URDF_AXIS_FLIPPED" || code_name == "DOC_COMMENT_DETACHED";
+    fn warning_code(code_name: Text) -> Bool = code_name == "UNIT_SHADOWS_NAME" || code_name == "QUANTITY_RAISED" || code_name == "ANGLE_NEAR_PI" || code_name == "QUANTITY_EQUALITY_EXACT" || code_name == "ANGLE_CONVERTED_BY_HAND" || code_name == "URDF_AXIS_FLIPPED" || code_name == "DOC_COMMENT_DETACHED";
 
     /// A place in the source, or in a file loaded beside it: that file's lines and the place within them.
     record Placed { f: Lines; start: Int; end: Int; }

@@ -18,7 +18,8 @@ straight runs from point to point joined by bends of one radius (`cad.tube(path:
 a bent rod; the bend is the radius of the tube's centre line, twice its diameter unless given, or `bends:` one
 radius for each corner, in order: the conductors of a flat cable, each bent round the same centre); shell a part to a wall thickness, open
 on one side or closed; rotate, mirror (keeping the original unless told not to), circular and linear patterns;
-an involute spur gear (20 deg pressure angle) from its module and tooth count.
+an involute spur gear from its module and tooth count (a pressure angle and a profile shift if given), and an
+internal (ring) gear; their flanks are splines through the involute, their tips and roots arcs.
 
 A part made by these keeps its material; features (named bores, pockets, slots) carry through operations that do
 not move them (shell, union with a pattern's copies) and are dropped by those that do (rotate, mirror), which say
@@ -71,7 +72,12 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "linear": (("part", "part", True), ("count", "count", True), ("step", "length3", True)),
     "named": (("part", "part", True), ("name", "text", True)),
     "spur_gear": (("gear_module", "length", True), ("teeth", "count", True), ("width", "length", True),
-                  ("bore", "length", False)),
+                  ("bore", "length", False), ("pressure_angle", "angle", False), ("shift", "number", False),
+                  ("helix", "angle", False)),
+    "ring_gear": (("gear_module", "length", True), ("teeth", "count", True), ("width", "length", True),
+                  ("outer", "length", True), ("pressure_angle", "angle", False)),
+    "cycloid_disc": (("pins", "count", True), ("pin_circle", "length", True), ("pin", "length", True),
+                     ("eccentricity", "length", True), ("width", "length", True), ("bore", "length", False)),
 }
 SEGMENTS = ("line", "arc", "tangent", "spline")
 SKETCH_OPS = ("outline", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section")
@@ -371,8 +377,8 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
     if op == "offset":
         s = a["sketch"]
         d = _mm(a["distance"])
-        out = sketch_val(s.kind, lambda wp, s=s, d=d: s.draw(wp).offset2D(d, "arc"), s.x, s.y, s.width, s.height,
-                         s.xmin_mm - max(d, 0.0))
+        out = sketch_val(s.kind, lambda wp, s=s, d=d: _plain_curves(s.draw(wp).offset2D(d, "arc"), cq), s.x, s.y,
+                         s.width, s.height, s.xmin_mm - max(d, 0.0))
         out.plane = getattr(s, "plane", ("xy", 0.0))
         return out
     if op == "round_corners":
@@ -537,12 +543,51 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
         out = part_val(p.shape, dict(p.features), p.material)
         out.title = name
         return out
-    if op == "spur_gear":
+    if op == "cycloid_disc":
+        n, pc, pd, e, w = _int(a["pins"]), _mm(a["pin_circle"]), _mm(a["pin"]), _mm(a["eccentricity"]), _mm(a["width"])
+        start, segs, why = cycloid_outline(n, pc / 2, pd / 2, e)
+        if why:
+            raise cad_error("CAD_INVALID", f"a cycloid disc for {n} pins: {why}")
+        shape = _gear_extrude(start, segs, w, cq)
+        if a.get("bore") is not None:
+            b = _mm(a["bore"])
+            if b >= 2 * (pc / 2 - e - pd / 2):
+                raise cad_error("CAD_INVALID", f"a {b:g} mm bore is larger than the disc between its lobes")
+            shape = shape.cut(cq.Workplane("XY").circle(b / 2).extrude(w + 2).translate((0, 0, -w / 2 - 1)))
+        return part_val(shape)
+    if op in ("spur_gear", "ring_gear"):
         m, z, w = _mm(a["gear_module"]), _int(a["teeth"]), _mm(a["width"])
+        alpha = math.degrees(a["pressure_angle"].n) if a.get("pressure_angle") is not None else 20.0
+        x = float(getattr(a["shift"], "n", a["shift"])) if a.get("shift") is not None else 0.0
+        what = "a spur gear" if op == "spur_gear" else "a ring gear"
         if z < 6 or m <= 0 or w <= 0:
-            raise cad_error("CAD_INVALID", "a spur gear needs at least 6 teeth and a positive module and width")
-        pts = gear_profile(m, z)
-        shape = cq.Workplane("XY").polyline(pts).close().extrude(w).translate((0, 0, -w / 2))
+            raise cad_error("CAD_INVALID", f"{what} needs at least 6 teeth and a positive module and width")
+        if not 14.0 <= alpha <= 30.0:
+            raise cad_error("CAD_INVALID", f"{what}'s pressure angle is from 14 to 30 deg, not {alpha:g} deg")
+        beta = a["helix"].n if a.get("helix") is not None else 0.0
+        if op == "spur_gear" and not abs(beta) < math.radians(45):
+            raise cad_error("CAD_INVALID", f"a helical gear's helix angle is under 45 deg, not {math.degrees(beta):g} deg")
+        if op == "spur_gear" and beta != 0:
+            # ISO 21771's normal system: the transverse section is a gear of module m / cos(beta), its pressure
+            # angle atan(tan(alpha) / cos(beta)), its shift and tip and root heights the same lengths as the
+            # normal module's
+            cb = math.cos(beta)
+            mt, at = m / cb, math.degrees(math.atan(math.tan(math.radians(alpha)) / cb))
+            start, segs, why = gear_outline(mt, z, at, x * cb, (1.0 + x) * cb, (1.25 - x) * cb)
+        elif op == "spur_gear":
+            start, segs, why = gear_outline(m, z, alpha, x, 1.0 + x, 1.25 - x)
+        else:  # the ring's tooth spaces are shaped as an external gear's teeth reaching 1.25 m out and 1 m in
+            start, segs, why = gear_outline(m, z, alpha, 0.0, 1.25, 1.0)
+        if why:
+            raise cad_error("CAD_INVALID", f"{what} of {z} teeth, module {m:g} mm{f', shift {x:g}' if x else ''}: {why}")
+        shape = _gear_extrude(start, segs, w, cq) if beta == 0 else _gear_twisted(start, segs, w, m / math.cos(beta) * z / 2, beta, cq)
+        if op == "ring_gear":
+            outer = _mm(a["outer"])
+            if outer / 2 <= m * z / 2 + 1.25 * m + 0.5 * m:
+                raise cad_error("CAD_INVALID", f"a ring gear's outside ({outer:g} mm) must be beyond its tooth roots "
+                                f"({m * z + 2.5 * m:g} mm) by a wall of at least half a module")
+            body = cq.Workplane("XY").circle(outer / 2).extrude(w).translate((0, 0, -w / 2))
+            return part_val(body.cut(shape))
         if a.get("bore") is not None:
             b = _mm(a["bore"])
             if b >= 2 * (m * z / 2 - 1.25 * m):
@@ -600,6 +645,37 @@ def _sharp_vertices(wire, cq, degrees: float = 1.0) -> list:
         if math.degrees(math.acos(cos)) > degrees:
             out.append(v)
     return out
+
+
+def _plain_curves(wp, cq):
+    """An offset outline with each offset curve (the offset of a spline) made a B-spline, its lines and arcs kept.
+
+    Open CASCADE offsets a spline as an offset curve, and a solid with a face swept from one (a revolve of it) is
+    valid but does not come back from STEP: the reader gives an open shell. Converted, the solid is the same to the
+    last cubic millimetre and reads back whole."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeWire, BRepBuilderAPI_NurbsConvert
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_OffsetCurve
+    from OCP.TopoDS import TopoDS
+
+    out = []
+    changed = False
+    for w in wp.ctx.pendingWires:
+        mw = BRepBuilderAPI_MakeWire()
+        ex = BRepTools_WireExplorer(w.wrapped)
+        while ex.More():
+            e = ex.Current()
+            if BRepAdaptor_Curve(e).GetType() == GeomAbs_OffsetCurve:
+                e = TopoDS.Edge_s(BRepBuilderAPI_NurbsConvert(e, True).Shape())
+                changed = True
+            mw.Add(e)
+            ex.Next()
+        out.append(cq.Wire(mw.Wire()) if mw.IsDone() else w)
+    if not changed:
+        return wp
+    wp.ctx.pendingWires = out
+    return wp.newObject(out)
 
 
 def _round_corners(s, r: float, sketch_val, cad_error, cq):
@@ -676,6 +752,135 @@ def _sketch_of(kind, draw, pts, sketch_val):
 
     return sketch_val(kind, draw, q((min(xs) + max(xs)) / 2), q((min(ys) + max(ys)) / 2), q(max(xs) - min(xs)),
                       q(max(ys) - min(ys)), min(xs))
+
+
+GEAR_FLANK_POINTS = 12  # spline points a flank above the start: the involute followed to about 1e-5 of a module
+
+
+def gear_outline(m: float, z: int, alpha_deg: float, x: float, add: float, ded: float) -> tuple:
+    """An involute gear's outline as (start, segments, why-not): segments ("line", to), ("arc", to, through) and
+    ("spline", [points..., to]), counter-clockwise, each tooth a radial line from the root up to the base circle
+    (where the root is inside it), the involute flank as a spline, the tip arc, the other flank, and the root arc to
+    the next tooth. add and ded: the tip's and root's distance from the pitch circle, in modules. The tooth's half
+    angle at radius rr is pi / (2 z) + 2 x tan(alpha) / z + inv(alpha) - inv(acos(rb / rr)) (ISO 21771). The
+    compiler written in Veyra draws it the same way (cad.vey gear_outline)."""
+    a = math.radians(alpha_deg)
+    inv = lambda t: math.tan(t) - t  # noqa: E731
+    r = m * z / 2
+    rb = r * math.cos(a)
+    ra = r + add * m
+    rf = r - ded * m
+    r0 = max(rb, rf)
+    half = math.pi / (2 * z) + 2 * x * math.tan(a) / z + inv(a)
+
+    def psi(rr):
+        return half - inv(math.acos(min(1.0, rb / rr)))
+
+    if psi(ra) <= 0:
+        return None, None, "the teeth come to a point before the tip circle: shift it less"
+    if psi(r0) >= math.pi / z:
+        return None, None, "the teeth meet at the root: shift it less"
+    if rf <= 0:
+        return None, None, "the root circle is at the centre: give it more teeth"
+    radii = [r0 + (ra - r0) * i / GEAR_FLANK_POINTS for i in range(GEAR_FLANK_POINTS + 1)]
+    step = 2 * math.pi / z
+    start = _polar(rf, -psi(r0))
+    segs = []
+    for k in range(z):
+        c = step * k
+        if rf < r0:
+            segs.append(("line", _polar(r0, c - psi(r0))))
+        segs.append(("spline", [_polar(rr, c - psi(rr)) for rr in radii[1:]]))
+        segs.append(("arc", _polar(ra, c + psi(ra)), _polar(ra, c)))
+        segs.append(("spline", [_polar(rr, c + psi(rr)) for rr in reversed(radii[:-1])]))
+        if rf < r0:
+            segs.append(("line", _polar(rf, c + psi(r0))))
+        to = start if k == z - 1 else _polar(rf, c + step - psi(r0))
+        segs.append(("arc", to, _polar(rf, c + step / 2)))
+    return start, segs, None
+
+
+CYCLOID_LOBE_POINTS = 48  # spline points a lobe
+
+
+def cycloid_point(r: float, rr: float, e: float, n: int, f: float) -> tuple:
+    """A cycloidal drive's disc profile at parameter f (Shin and Kwon), in the disc's own frame (mm); n pins on a
+    circle of radius r, of radius rr, the eccentricity e. std.gear's cycloidal() draws the same curve."""
+    s = (1 - n) * f
+    psi = math.atan2(math.sin(s), r / (e * n) - math.cos(s))
+    return (r * math.cos(f) - rr * math.cos(f + psi) - e * math.cos(n * f),
+            -r * math.sin(f) + rr * math.sin(f + psi) + e * math.sin(n * f))
+
+
+def cycloid_outline(n: int, r: float, rr: float, e: float) -> tuple:
+    """The disc's outline as (start, segments, why-not): one spline a lobe, from lobe tip to lobe tip (where the
+    profile curves gently), each through CYCLOID_LOBE_POINTS points. The compiler written in Veyra draws the same."""
+    if n < 6 or r <= 0 or rr <= 0 or e <= 0:
+        return None, None, "it needs at least 6 pins, and a positive pin circle, pin and eccentricity"
+    if e * n / r >= 1:
+        return None, None, (f"the eccentricity is too large: e pins / R = {e * n / r:.3g}, 1 or more, so the lobes "
+                            "come to cusps")
+    lobes = n - 1
+    total = lobes * CYCLOID_LOBE_POINTS
+    tip = math.pi / lobes  # the lobe tips are where (n - 1) f is an odd multiple of pi
+    pts = [cycloid_point(r, rr, e, n, tip + 2 * math.pi * i / total) for i in range(total)]
+    h = 1e-5
+    for i in range(total):  # undercut: the profile running back against the pin centres' path
+        f = tip + 2 * math.pi * i / total
+        a, b = cycloid_point(r, rr, e, n, f - h), cycloid_point(r, rr, e, n, f + h)
+        tx, ty = -r * math.sin(f) + e * n * math.sin(n * f), -r * math.cos(f) + e * n * math.cos(n * f)
+        if (b[0] - a[0]) * tx + (b[1] - a[1]) * ty <= 0:
+            return None, None, (f"the profile loops back on itself (undercut): {2 * rr:g} mm pins are too large for "
+                                "this eccentricity")
+    start = pts[0]
+    segs = []
+    for k in range(lobes):
+        chunk = pts[k * CYCLOID_LOBE_POINTS + 1:(k + 1) * CYCLOID_LOBE_POINTS] + [pts[((k + 1) * CYCLOID_LOBE_POINTS) % total]]
+        segs.append(("spline", chunk))
+    return start, segs, None
+
+
+def helix_sections(w: float, r: float, beta: float) -> list:
+    """The heights and turns of a helical gear's sections, w wide with its pitch circle of radius r: the turn at
+    height z is z tan(beta) / r (the pitch helix), at most HELIX_STEP between sections, so a loft through them
+    follows the helicoid within a micrometre."""
+    twist = abs(w * math.tan(beta) / r)
+    n = max(2, math.ceil(twist / HELIX_STEP) + 1)
+    return [(-w / 2 + w * k / (n - 1), (-w / 2 + w * k / (n - 1)) * math.tan(beta) / r) for k in range(n)]
+
+
+HELIX_STEP = 0.05  # rad between a helical gear's sections
+
+
+def _gear_twisted(start, segs, w: float, r: float, beta: float, cq):
+    """A helical gear: a smooth loft through the transverse outline at each section's height, turned with the
+    helix (as cad.loft lofts)."""
+    wires = []
+    for z, turn in helix_sections(w, r, beta):
+        pl = cq.Plane(origin=(0, 0, z), xDir=(math.cos(turn), math.sin(turn), 0), normal=(0, 0, 1))
+        wp = cq.Workplane(pl).moveTo(*start)
+        for s in segs:
+            if s[0] == "line":
+                wp = wp.lineTo(*s[1])
+            elif s[0] == "arc":
+                wp = wp.threePointArc(s[2], s[1])
+            else:
+                wp = wp.spline(list(s[1]), includeCurrent=True)
+        wires.append(wp.close().val())
+    return cq.Workplane("XY").newObject([cq.Solid.makeLoft(wires, False)])
+
+
+def _gear_extrude(start, segs, w: float, cq):
+    """The outline extruded w, centred on z = 0, drawn as cad.outline draws (the same CadQuery calls)."""
+    wp = cq.Workplane("XY").moveTo(*start)
+    for s in segs:
+        if s[0] == "line":
+            wp = wp.lineTo(*s[1])
+        elif s[0] == "arc":
+            wp = wp.threePointArc(s[2], s[1])
+        else:
+            wp = wp.spline(list(s[1]), includeCurrent=True)
+    return wp.close().extrude(w).translate((0, 0, -w / 2))
 
 
 def gear_profile(m: float, z: int, pressure_deg: float = 20.0, steps: int = 10) -> list:

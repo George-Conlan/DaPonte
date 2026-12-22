@@ -1881,15 +1881,36 @@
     /// A ring resampled at even steps along it, at most `ds` apart, each point with the normal of the piece of the
     /// ring it lies on (a slice through a mesh can give points a thousandth of a millimetre apart, where a seam of
     /// the surface meets the plane: even steps keep the lines through them from turning on nothing).
+    /// How many halvings last_at_or_before needs for indices 0 to top.
+    fn halvings(top: Int) -> Int {
+        var bits = 1;
+        for k in 0..64 { if 2 ^ k <= top { bits = k + 2; } }
+        return bits;
+    }
+
+    /// The last index from 0 to top whose length is at or before `at`, found by halving `bits` times (`lengths`
+    /// only grows, so this is the index a scan along it finds, in a few steps rather than one per entry).
+    fn last_at_or_before(lengths: Array<Scalar>, at: Scalar, top: Int, bits: Int) -> Int {
+        var lo = 0;
+        var hi = top;
+        for step in 0..bits {
+            if lo < hi {
+                const mid = floor((lo + hi + 1) / 2);
+                if lengths[mid] <= at { lo = mid; } else { hi = mid - 1; }
+            }
+        }
+        return lo;
+    }
+
     fn resampled(ring: Array<Array<Scalar>>, ds: Scalar) -> Array<Array<Scalar>> {
         const lengths = ring_lengths(ring);
         const total = lengths[len(lengths) - 1];
         const m = max(ceil(total / ds), 8);
         var out: Array<Array<Scalar>> = [];
-        var lo = 0;
+        const bits = halvings(len(ring) - 1);
         for q in 0..m {
             const at = total * q / m;
-            for step in 0..len(ring) { if lo + 1 < len(ring) && lengths[lo + 1] <= at { lo = lo + 1; } }
+            const lo = last_at_or_before(lengths, at, len(ring) - 1, bits);
             const a = ring[lo];
             const b = ring[(lo + 1) % len(ring)];
             const w = if lengths[lo + 1] - lengths[lo] > 1.0e-12 { (at - lengths[lo]) / (lengths[lo + 1] - lengths[lo]) } else { 0.0 };
@@ -2315,10 +2336,10 @@
         for i in 0..(len(c) - 1) { lengths = lengths + [lengths[i] + sqrt((c[i + 1][0] - c[i][0]) * (c[i + 1][0] - c[i][0]) + (c[i + 1][1] - c[i][1]) * (c[i + 1][1] - c[i][1]))]; }
         const total = lengths[len(c) - 1];
         var out: Array<Array<Scalar>> = [];
-        var lo = 0;
+        const bits = halvings(len(c) - 2);
         for q in 0..n {
             const at = total * q / (n - 1);
-            for step in 0..len(c) { if lo + 2 < len(c) && lengths[lo + 1] <= at { lo = lo + 1; } }
+            const lo = last_at_or_before(lengths, at, len(c) - 2, bits);
             const w = if lengths[lo + 1] - lengths[lo] > 1.0e-12 { min(max((at - lengths[lo]) / (lengths[lo + 1] - lengths[lo]), 0.0), 1.0) } else { 0.0 };
             out = out + [[c[lo][0] + (c[lo + 1][0] - c[lo][0]) * w, c[lo][1] + (c[lo + 1][1] - c[lo][1]) * w]];
         }
@@ -2448,8 +2469,11 @@
             }
             if len(cut) == 2 {
                 const nn = vunit(vcross(vsub(t[1], t[0]), vsub(t[2], t[0])));
-                const side = vcross(flow_up(f, vmul(vadd(cut[0], cut[1]), 0.5), ax, ay), nn);
-                const fwd = vdot(vsub(cut[1], cut[0]), side) >= 0.0;
+                // the higher side lies to the left of the piece, seen from outside: n × (q - p) points to the
+                // triangle's highest corner. The triangle's own values and winding decide it, so two triangles that
+                // share an edge always agree (the flow field's up, only close to the true rise, turned slivers round)
+                const hi = if d[0] >= d[1] && d[0] >= d[2] { 0 } else { if d[1] >= d[2] { 1 } else { 2 } };
+                const fwd = vdot(vcross(nn, vsub(cut[1], cut[0])), vsub(t[hi], cut[0])) >= 0.0;
                 const p = if fwd { cut[0] } else { cut[1] };
                 const q = if fwd { cut[1] } else { cut[0] };
                 if vlen(vsub(p, q)) > 1.0e-12 { segs = segs + [p + q + nn]; }
@@ -2508,23 +2532,37 @@
 
     /// Pieces [start, end, normal] (each three numbers) joined end to start into closed rings of points
     /// [x, y, z, nx, ny, nz].
+    /// Segments [p, q, n] (each from p to q, n its triangle's normal) joined end to start into rings. A segment
+    /// that points the wrong way (a sliver triangle's normal, nearly no area, can point either way) would break its
+    /// ring in two: where no segment starts at a ring's end, one that ends there is taken, turned round.
     fn joined3(segs: Array<Array<Scalar>>) -> Array<Array<Array<Scalar>>> {
         var starts: Map<Text, Int> = [:];
-        for i in 0..len(segs) { starts = put(starts, text(round(segs[i][0] * 1.0e7)) + ":" + text(round(segs[i][1] * 1.0e7)) + ":" + text(round(segs[i][2] * 1.0e7)), i); }
+        var ends: Map<Text, Array<Int>> = [:];
+        for i in 0..len(segs) {
+            starts = put(starts, seg_key(segs[i], 0), i);
+            const ke = seg_key(segs[i], 3);
+            ends = put(ends, ke, (match get(ends, ke) { some(x) => x, none => [] }) + [i]);
+        }
         var used: Map<Int, Bool> = [:];
         var rings: Array<Array<Array<Scalar>>> = [];
         for s0 in 0..len(segs) {
             if !has(used, s0) {
                 var ring: Array<Array<Scalar>> = [];
                 var cur = s0;
+                var back = false;
                 var open = true;
                 for step in 0..len(segs) {
                     if open {
                         used = put(used, cur, true);
                         const g = segs[cur];
-                        ring = ring + [[g[0], g[1], g[2], g[6], g[7], g[8]]];
-                        const next = match get(starts, text(round(g[3] * 1.0e7)) + ":" + text(round(g[4] * 1.0e7)) + ":" + text(round(g[5] * 1.0e7))) { some(x) => x, none => -1 };
-                        if next < 0 || next == s0 || has(used, next) { open = false; } else { cur = next; }
+                        const from = if back { 3 } else { 0 };
+                        const to = if back { 0 } else { 3 };
+                        ring = ring + [[g[from], g[from + 1], g[from + 2], g[6], g[7], g[8]]];
+                        const next = match get(starts, seg_key(g, to)) { some(x) => x, none => -1 };
+                        const turned_round = if next >= 0 { [] } else { [i for i in (match get(ends, seg_key(g, to)) { some(x) => x, none => [] }) if i != cur && (i == s0 || !has(used, i))] };
+                        if next >= 0 && next != s0 && !has(used, next) { cur = next; back = false; }
+                        else if len(turned_round) > 0 && turned_round[0] != s0 { cur = turned_round[0]; back = true; }
+                        else { open = false; }
                     }
                 }
                 if len(ring) >= 3 { rings = rings + [ring]; }
@@ -2532,6 +2570,8 @@
         }
         return rings;
     }
+
+    fn seg_key(g: Array<Scalar>, at: Int) -> Text = text(round(g[at] * 1.0e7)) + ":" + text(round(g[at + 1] * 1.0e7)) + ":" + text(round(g[at + 2] * 1.0e7));
 
     /// A ring of points [x, y, z, nx, ny, nz] resampled at even steps along it (in space), at most `ds` apart,
     /// each with the normal of the piece it lies on.
@@ -2542,10 +2582,10 @@
         const total = lengths[m0];
         const m = max(ceil(total / ds), 8);
         var out: Array<Array<Scalar>> = [];
-        var lo = 0;
+        const bits = halvings(m0 - 1);
         for q in 0..m {
             const at = total * q / m;
-            for step in 0..m0 { if lo + 1 < m0 && lengths[lo + 1] <= at { lo = lo + 1; } }
+            const lo = last_at_or_before(lengths, at, m0 - 1, bits);
             const a = ring[lo];
             const b = ring[(lo + 1) % m0];
             const w = if lengths[lo + 1] - lengths[lo] > 1.0e-12 { (at - lengths[lo]) / (lengths[lo + 1] - lengths[lo]) } else { 0.0 };
