@@ -199,6 +199,11 @@ class HostGen:
                         f"{self.e(given_input) if given_input is not None else 'vy::Text()'}, "
                         f"{self.num(limit) if limit is not None else repr(DEFAULT_RUN_LIMIT)}"
                         f"{', ' + self.e(folder) if folder is not None else ''})")
+            if x.fn == "run_each":  # several at once, within `jobs` (1 when left out)
+                prog, runs, limit, jobs = x.args
+                return (f"vy::run_each<{self.ctype(x.type.elem.elem)}>({self.e(prog)}, {self.e(runs)}, "  # type: ignore[union-attr]
+                        f"{self.num(limit) if limit is not None else repr(DEFAULT_RUN_LIMIT)}, "
+                        f"(int64_t)({self.e(jobs) if jobs is not None else '1'}))")
             if x.fn == "run_attached":
                 prog, args, folder = x.args
                 return (f"vy::run_attached({self.e(prog)}, "

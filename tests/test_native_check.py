@@ -766,6 +766,8 @@ class NativeCheck(unittest.TestCase):
                          "    export const m = mot.from_fea(fea, name: \"fea motor\", resistance: 50 mohm, max_current: 15 A);\n"),
         }
         loaded = cases["loaded"]
+        # two solves side by side (io.run_each in Veyra, a process pool in Python): the same numbers
+        cases["jobs"] = loaded.replace("mesh: 6 mm);", "mesh: 6 mm, jobs: 2);", 1)
         # an outer rotor, and slots with tooth tips: other sections, the same questions
         others = {
             "outer": ("    export const sec = mot.section(pole_pairs: 4, slots: 24, outer: 40 mm, bore: 10 mm, slot_depth: 10 mm,\n"

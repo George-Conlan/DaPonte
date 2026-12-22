@@ -102,7 +102,24 @@ class Machine:
         return (s1 - self.tip_depth, s1) if self.outer_rotor else (s0, s0 + self.tip_depth)
 
 
+_MESHES: dict = {}  # the last few meshes made, by (machine, angle, size): an analysis meets angle 0 several times
+
+
 def _mesh(m: Machine, angle: float, size: float):
+    """The section's mesh at a rotor angle: made once for each (machine, angle, size), the arrays read-only."""
+    key = (m, float(angle), float(size))
+    if key not in _MESHES:
+        made = _made_mesh(m, angle, size)
+        for arr in made:
+            if isinstance(arr, np.ndarray):
+                arr.setflags(write=False)
+        while len(_MESHES) >= 8:
+            _MESHES.pop(next(iter(_MESHES)))
+        _MESHES[key] = made
+    return _MESHES[key]
+
+
+def _made_mesh(m: Machine, angle: float, size: float):
     """Triangle mesh of the section with region tags: 1 stator iron, 2 rotor iron, 3 magnet (+), 4 magnet (-),
     5 slot coil sides (with their slot index and layer), 6 air gap annulus (for torque), 7 other air."""
     import gmsh
@@ -633,7 +650,13 @@ def worst_h(h: np.ndarray, w: np.ndarray) -> float:
     return float(h[order][np.searchsorted(cum, DEMAG_SHARE * cum[-1])])
 
 
-def analyze(m: Machine, current: float, positions: int, size: float, skew: float = 0.0, steps: int = 1) -> dict:
+def _solve_task(task):
+    """One solve for a worker process of analyze's pool: (machine, angle, ia, ib, ic, size)."""
+    return solve(*task)
+
+
+def analyze(m: Machine, current: float, positions: int, size: float, skew: float = 0.0, steps: int = 1,
+            jobs: int = 1) -> dict:
     """Flux linkage over an electrical period with no current (its fundamental gives the magnet flux and the
     back-EMF constant); cogging over one cogging period (2 pi / lcm(slots, poles)), also with no current; then
     average torque and ripple with q-axis current over a sixth of a period (the ripple period of a 3-phase machine),
@@ -648,11 +671,36 @@ def analyze(m: Machine, current: float, positions: int, size: float, skew: float
     px, py, pa = loss_points(m)
     bs = [[] for _ in offs]
 
-    def sliced(th, ia, ib, ic):
-        return [solve(m, th + o, ia, ib, ic, size) for o in offs]
+    solved: dict = {}
+
+    def sliced(th, ia, ib, ic):  # each rotor angle and set of currents solved once (angle 0 recurs in every sweep)
+        key = (th, ia, ib, ic)
+        if key not in solved:
+            solved[key] = [solve(m, th + o, ia, ib, ic, size) for o in offs]
+        return solved[key]
+
+    def ahead(keys):
+        """With jobs above 1, the solves these sweeps will ask for, side by side in that many processes (each solve
+        is independent; the answers are the same as one at a time)."""
+        if jobs <= 1:
+            return
+        todo = [k for k in dict.fromkeys(keys) if k not in solved]
+        tasks = [(m, th + o, ia, ib, ic, size) for th, ia, ib, ic in todo for o in offs]
+        if len(tasks) < 2:
+            return
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=min(jobs, len(tasks)), mp_context=mp.get_context("spawn")) as pool:
+            fields = list(pool.map(_solve_task, tasks))
+        for i, key in enumerate(todo):
+            solved[key] = fields[i * len(offs):(i + 1) * len(offs)]
 
     def mean(xs):
         return sum(xs) / len(xs)
+    cp = cogging_period(m)
+    ahead([(k * period / positions, 0.0, 0.0, 0.0) for k in range(positions)]
+          + [(k * cp / positions, 0.0, 0.0, 0.0) for k in range(positions)])
     for k in range(positions):
         fs = sliced(k * period / positions, 0.0, 0.0, 0.0)
         for j, f in enumerate(fs):
@@ -665,13 +713,16 @@ def analyze(m: Machine, current: float, positions: int, size: float, skew: float
     c = sum(v * math.cos(2 * math.pi * k / n) for k, v in enumerate(psis)) * 2 / n
     s = sum(v * math.sin(2 * math.pi * k / n) for k, v in enumerate(psis)) * 2 / n
     amp, ph = math.hypot(c, s), math.atan2(s, c)
-    cp = cogging_period(m)
     cog = [mean([torque(m, f) for f in sliced(k * cp / positions, 0.0, 0.0, 0.0)]) for k in range(positions)]
 
     def theta_d(th):  # psi_a = amp cos(p th - ph): the d axis sits at electrical angle p th - ph from phase a
         return p * th - ph
     torques = []
     min_h = math.inf
+    loaded = [(k * (math.pi / (3 * p)) / positions,) for k in range(positions)]
+    ahead([(th, *currents(0.0, current, theta_d(th))) for (th,) in loaded]
+          + ([(0.0, *currents(current, 0.0, theta_d(0.0))), (0.0, *currents(0.0, current, theta_d(0.0)))]
+             if current > 0 else []))
     for k in range(positions):
         th = k * (math.pi / (3 * p)) / positions
         fs = sliced(th, *currents(0.0, current, theta_d(th)))

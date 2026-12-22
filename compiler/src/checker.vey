@@ -6378,6 +6378,7 @@ module checker {
             else if fn_name == "read_line" || fn_name == "read_input" { ok(ck, types.Type.result(ok: types.Type.text, ok_known: true, err: failing, err_known: true)) }
             else if fn_name == "make_dir" || fn_name == "remove" || fn_name == "rename" || fn_name == "remove_tree" || fn_name == "copy" || fn_name == "link" || fn_name == "size" { ok(ck, types.Type.result(ok: types.int, ok_known: true, err: failing, err_known: true)) }
             else if fn_name == "run" { run_ret(ck, bound, args, ts) }
+            else if fn_name == "run_each" { each_ret(ck, bound, args, ts) }
             else if fn_name == "run_attached" { attached_ret(ck, bound, args, ts) }
             else if fn_name == "write_bytes" { bytes_ret(ck, bound, args, ts) }
             else { ok(ck, types.int) };
@@ -6391,6 +6392,17 @@ module checker {
         return if has(bound, "args") && !texts { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "args").span, "io.run: 'args' must be a list of Text, found " + types.name(at)) }
             else { ok(ck, types.Type.result(ok: types.opaque("ProgramRun", ""), ok_known: true, err: types.Type.text, err_known: true)) };
     }
+
+    /// io.run_each: one program run once for each list of arguments, at most `jobs` at a time; what each gives.
+    fn each_ret(ck: Ck, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {
+        const rt = bound_t(bound, ts, "runs");
+        const lists = match rt { types.Type.array(elem, known) => !known || text_list(elem), _ => false };
+        return if !lists { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "runs").span, "io.run_each: 'runs' must be a list of lists of Text, found " + types.name(rt)) }
+            else { ok(ck, types.Type.array(elem: types.Type.result(ok: types.opaque("ProgramRun", ""), ok_known: true, err: types.Type.text, err_known: true), known: true)) };
+    }
+
+    /// Whether a type is a list of Text (or one whose items are not known yet).
+    fn text_list(t: types.Type) -> Bool = match t { types.Type.array(elem, known) => !known || match elem { types.Type.text => true, _ => false }, _ => false };
 
     /// io.run_attached: another program run with this one's input and output; its exit status.
     fn attached_ret(ck: Ck, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {

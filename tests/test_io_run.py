@@ -25,6 +25,10 @@ if mode == "where":
     import os
     sys.stdout.write(os.path.basename(os.getcwd()))
     sys.exit(0)
+if mode == "nap":  # a second's work, then its argument back
+    time.sleep(1.0)
+    sys.stdout.write("done " + sys.argv[2])
+    sys.exit(int(sys.argv[3]) if len(sys.argv) > 3 else 0)
 if mode == "hang":
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # a child that outlives it
     time.sleep(60)
@@ -86,7 +90,51 @@ class BothWays(unittest.TestCase):
         self.assertIn("cannot be started", py[1])
 
 
+EACH = '''module p { import std.io as io;
+    fn shown(r: Result<ProgramRun, Text>) -> Text = match r {
+        ok(x) => "status " + text(x.status) + " [" + x.output + "]",
+        err(why) => "err " + why,
+    };
+    export fn main(args: Array<Text>) -> Int {
+        const runs = [[args[1], "nap", "a"], [args[1], "nap", "b", "2"], [args[1], "nap", "c"], [args[1], "nap", "d"]];
+        const got = io.run_each(args[0], runs: runs, limit: 30 s, jobs: 4);
+        for r in got { io.print(shown(r)); }
+        const gone = io.run_each("no_such_program_veyra", runs: [["x"], ["y"]], jobs: 2);
+        for r in gone { io.print(shown(r)); }
+        const none_given: Array<Array<Text>> = [];
+        io.print(text(len(io.run_each(args[0], runs: none_given, jobs: 3))));
+        return 0;
+    }
+}
+'''
+
+
+@unittest.skipUnless(HAVE_GXX, "needs g++")
+class Each(unittest.TestCase):
+    def test_runs_side_by_side_in_order(self):
+        """io.run_each runs one program once for each list of arguments, at most `jobs` at a time: four one-second
+        runs at four at once take about a second, not four, and come back in the lists' order, each as io.run
+        gives it (a status other than 0, a program that cannot be started), the same by `veyra run` and natively."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            child = Path(d) / "child.py"
+            child.write_text(CHILD, encoding="utf-8")
+            t = time.time()
+            py, native = both(EACH, sys.executable, str(child))
+            took = time.time() - t
+        self.assertEqual(py, native)
+        lines = py[1].replace("\r", "").strip().split("\n")
+        self.assertEqual(lines, ["status 0 [done a]", "status 2 [done b]", "status 0 [done c]", "status 0 [done d]",
+                                 "err no_such_program_veyra: cannot be started",
+                                 "err no_such_program_veyra: cannot be started", "0"])
+        self.assertLess(took, 40)  # both ways, with a native build: serial naps alone would add 8 s
+
+
 class Checks(unittest.TestCase):
+    def test_runs_are_lists_of_text(self):
+        self.assertIn("TYPE_MISMATCH", codes('module t { import std.io as io;\n'
+                                             '    export fn main(args: Array<Text>) -> Int {\n'
+                                             '        const r = io.run_each("x", runs: ["a", "b"]);\n        return 0;\n    }\n}'))
+
     def test_only_in_a_program(self):
         self.assertIn("IO_OUTSIDE_PROGRAM", codes('module t { import std.io as io; export const r = io.run("x"); }'))
 

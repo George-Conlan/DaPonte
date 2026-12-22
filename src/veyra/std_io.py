@@ -85,6 +85,9 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # another program (item 178i): its arguments, what it reads on its input, and how long it may take
     "run": (("program", "text", True), ("args", "any", False), ("input", "text", False), ("limit", "time", False),
             ("folder", "text", False)),  # the folder it runs in (its working directory)
+    # one program run once for each list of arguments, at most `jobs` at a time (1 if left out): what each gives, in
+    # the lists' order, as io.run gives it
+    "run_each": (("program", "text", True), ("runs", "any", True), ("limit", "time", False), ("jobs", "count", False)),
     # another program run with this one's input, output and errors (a command-line tool starting a program): its
     # exit status, when it ends; no time limit
     "run_attached": (("program", "text", True), ("args", "any", False), ("folder", "text", False)),
@@ -107,6 +110,13 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         if not (isinstance(at, T.ArrayType) and (at.elem is None or isinstance(at.elem, T.TextType))):
             ck.diags.error("TYPE_MISMATCH", f"io.{fn}: 'args' must be a list of Text, found {at}", arg.span)
             return T.ERROR
+    if fn == "run_each":
+        arg, rt = bound["runs"]
+        if not (isinstance(rt, T.ArrayType) and (rt.elem is None or (isinstance(rt.elem, T.ArrayType)
+                                                                      and (rt.elem.elem is None or isinstance(rt.elem.elem, T.TextType))))):
+            ck.diags.error("TYPE_MISMATCH", f"io.run_each: 'runs' must be a list of lists of Text, found {rt}", arg.span)
+            return T.ERROR
+        return T.ArrayType(T.ResultType(T.OpaqueType("ProgramRun"), T.TEXT))
     if fn == "write_bytes":
         arg, bt = bound["bytes"]
         if not (isinstance(bt, T.ArrayType) and (bt.elem is None or (isinstance(bt.elem, T.QType) and bt.elem.integer))):
@@ -486,6 +496,16 @@ def call(ev, fn: str, e, env, owner):
     if fn == "run":
         limit = a["limit"].n if "limit" in a else DEFAULT_LIMIT_S
         return _run(a["program"], list(a.get("args") or []), a.get("input") or "", limit, a.get("folder") or "")
+    if fn == "run_each":
+        limit = a["limit"].n if "limit" in a else DEFAULT_LIMIT_S
+        jobs = max(1, int(a["jobs"].n)) if "jobs" in a else 1
+        runs = [list(r) for r in (a.get("runs") or [])]
+        if jobs == 1 or len(runs) <= 1:
+            return [_run(a["program"], r, "", limit) for r in runs]
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(runs))) as pool:
+            return list(pool.map(lambda r: _run(a["program"], r, "", limit), runs))
     out = sys.stdout if fn == "print" else sys.stderr
     out.write(a["line"] + "\n")
     out.flush()

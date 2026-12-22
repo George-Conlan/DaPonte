@@ -266,7 +266,8 @@ class HostLowerer(Lowerer):
                 given[a.name or names[pos]] = a.value
                 pos += a.name is None
             # an optional argument left out is None: the runtime has its default (io.run's args, input and limit)
-            wants = {"args": IRType("array", elem=TEXT)}  # so that an empty [] is a list of Text
+            wants = {"args": IRType("array", elem=TEXT),  # so that an empty [] is a list of Text
+                     "runs": IRType("array", elem=IRType("array", elem=TEXT))}
             return StdCall(t, std[1], [self.expr(given[n], local_names, wants.get(n)) if n in given else None
                                        for n in names])
         if (isinstance(e.callee, Name) and id(e.callee) not in self.ck.resolved and e.callee.ident in BUILTINS

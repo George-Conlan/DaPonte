@@ -126,6 +126,24 @@ class Magnetics(unittest.TestCase):
         self.assertAlmostEqual(d, 3.0, places=12)
         self.assertAlmostEqual(q, 4.0, places=12)
 
+    def test_solves_side_by_side(self):
+        """jobs: 2 solves the same fields in two processes: every number the same to the bit as one at a time,
+        skewed slices too; and jobs below 1 is refused."""
+        for skew, steps in ((0.0, 1), (math.radians(7.5), 2)):
+            with self.subTest(steps=steps):
+                one = M.analyze(SLOTTED, 10.0, 4, 0.006, skew, steps, jobs=1)
+                two = M.analyze(SLOTTED, 10.0, 4, 0.006, skew, steps, jobs=2)
+                self.assertEqual(sorted(one), sorted(two))
+                import pickle
+                for k in one:
+                    self.assertEqual(pickle.dumps(one[k]), pickle.dumps(two[k]), k)
+        bad = check_text(wrap("""    import std.motor as mot;
+    const sec = mot.section(pole_pairs: 4, slots: 24, outer: 60 mm, bore: 35 mm, slot_depth: 12 mm,
+                            slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20, length: 50 mm);
+    const fea = mot.analyze(sec, current: 10 A, positions: 4, mesh: 6 mm, jobs: 0);"""))
+        evaluate(bad)
+        self.assertEqual(bad.diags.codes(), ["MOTOR_INVALID"])
+
     def test_language(self):
         v = values(wrap("""    import std.motor as mot;
     export const sec = mot.section(pole_pairs: 4, slots: 24, outer: 60 mm, bore: 35 mm, slot_depth: 12 mm,

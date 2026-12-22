@@ -30,6 +30,7 @@
 #endif
 #include <thread>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <charconv>
@@ -1130,7 +1131,7 @@ inline bool run_program(const Text& program, const List<Text>& args, const std::
 template <typename R>
 inline Res<R, Text> run(const Text& program, const List<Text>& args, const Text& input, double limit, const Text& folder = Text()) {
     if (!(limit > 0)) return Res<R, Text>::Err(program + U": the time limit must be longer than nothing");
-    static int counter = 0;
+    static std::atomic<int> counter{0};  // io.run_each runs several at once: each its own folder
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::temp_directory_path(ec) /
         ("veyra-run-" + std::to_string((long long)std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++counter));
@@ -1147,6 +1148,33 @@ inline Res<R, Text> run(const Text& program, const List<Text>& args, const Text&
     std::filesystem::remove_all(dir, ec);
     if (!fine) return Res<R, Text>::Err(why);
     return Res<R, Text>::Ok(R{got.status, got.output, got.errors});
+}
+
+// one program run once for each list of arguments, at most `jobs` at a time (std.io.run_each): the results in the
+// lists' order, each as io.run gives it. The threads only read the lists (by reference: a list's shared handle
+// counts its holders without atomics) and each run writes only its own slot.
+template <typename R>
+inline List<Res<R, Text>> run_each(const Text& program, const List<List<Text>>& runs, double limit, int64_t jobs) {
+    const size_t n = runs.size();
+    std::vector<std::optional<Res<R, Text>>> got(n);
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        for (;;) {
+            const size_t k = next.fetch_add(1);
+            if (k >= n) return;
+            got[k] = run<R>(program, runs[k], Text(), limit);
+        }
+    };
+    const size_t width = std::min(n, (size_t)(jobs < 1 ? 1 : jobs));
+    if (width <= 1) work();
+    else {
+        std::vector<std::thread> threads;
+        for (size_t t = 0; t < width; ++t) threads.emplace_back(work);
+        for (std::thread& t : threads) t.join();
+    }
+    List<Res<R, Text>> out;
+    for (auto& g : got) out.push_back(std::move(*g));
+    return out;
 }
 
 // another program run with this program's own input, output and errors, waited for: its exit status

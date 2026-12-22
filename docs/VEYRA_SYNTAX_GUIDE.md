@@ -1306,6 +1306,9 @@ module count_lines {
   `Result<ProgramRun, Text>`: its `.status`, `.output` and `.errors`, or an `err` when it cannot be started
   or runs past its limit (60 s if none is given), when it is stopped with everything it started. `folder:` runs it in
   that folder (its working folder) instead of the program's own.
+- `io.run_each(program, runs: [["a"], ["b"]], limit: 30 s, jobs: 4)` runs one program once for each list of
+  arguments, at most `jobs` at a time (1 if none is given), and gives one `Result<ProgramRun, Text>` per run, in
+  the order of `runs` whichever finishes first. Each run is as `io.run` would make it, with the same limit.
 - `io.run_attached(program, args: [...])` runs another program on this one's own input, output and errors (what it
   prints appears as it prints it) and gives a `Result<Int, Text>`: its exit status when it ends, or an `err` when it
   cannot be started. It has no time limit; `folder:` works as for `io.run`. A command-line tool uses it to start

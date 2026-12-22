@@ -131,7 +131,8 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                 ("back_iron", "length", False), ("slot_opening", "length", False), ("tip_depth", "length", False),
                 ("tooth_width", "length", False)),
     "analyze": (("section", "any", True), ("current", "current", True), ("positions", "count", False),
-                ("mesh", "length", False), ("skew", "angle", False), ("skew_steps", "count", False)),
+                ("mesh", "length", False), ("skew", "angle", False), ("skew_steps", "count", False),
+                ("jobs", "count", False)),  # solves side by side, at most this many (1 if left out)
     "demag": (("analysis", "any", True), ("hcj", "any", True), ("temperature", "any", True),
               ("coefficient", "scalar", False)),
     "from_fea": (("analysis", "any", True), ("name", "text", True), ("resistance", "any", True),
@@ -364,9 +365,12 @@ def _fea_call(fn, a, fail, e):
                        f"period, {math.degrees(MG.cogging_period(m)):.4g} deg here")
         if skew < 0 or steps < 1 or ("skew" in a and steps < 2):
             raise fail("a skew is a positive angle over at least 2 steps")
-        key = (m, a["current"].n, n, size, skew, steps)
+        jobs = int(a["jobs"].n) if "jobs" in a else 1
+        if jobs < 1:
+            raise fail("jobs is how many solves run side by side: at least 1")
+        key = (m, a["current"].n, n, size, skew, steps)  # the answer is the same whatever jobs is
         if key not in _FEA:
-            _FEA[key] = AnalysisVal(m, MG.analyze(m, a["current"].n, n, size, skew, steps), size)
+            _FEA[key] = AnalysisVal(m, MG.analyze(m, a["current"].n, n, size, skew, steps, jobs), size)
         return _FEA[key]
     r = a["analysis"].r
     m = a["analysis"].m
