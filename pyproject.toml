@@ -33,8 +33,8 @@ Issues = "https://github.com/George-Conlan/Veyra/issues"
 cad = ["cadquery>=2.4"]
 sim = ["mujoco>=3.0"]
 # analysis: meshing for std.fea (the solvers themselves are separate installs)
-analysis = ["gmsh>=4.11"]
-all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11"]
+analysis = ["gmsh>=4.11,<5"]
+all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11,<5"]
 dev = ["pytest>=8", "pypdf>=4"]
 
 [project.scripts]

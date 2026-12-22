@@ -202,6 +202,14 @@ STUDIES = (
 
 
 @unittest.skipUnless(shutil.which("g++"), "needs g++")
+
+def _same_advice(text: str) -> str:
+    """Output with each compiler's install hint for a missing CAD back end as one: Veyra builds CAD with Gmsh
+    (`veyra setup gmsh`), the Python evaluator with CadQuery (`pip install cadquery`), so where neither is set up
+    (CI's core run) they rightly advise different installs."""
+    return (text.replace("veyra setup gmsh", "<set up CAD>").replace("pip install cadquery", "<set up CAD>")
+            .replace("veyra setup mujoco", "<set up MuJoCo>").replace("pip install mujoco", "<set up MuJoCo>"))
+
 class NativeCheck(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -385,7 +393,7 @@ class NativeCheck(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli_main(argv + extra)
-            shown.append((code, out.getvalue(), err.getvalue()))
+            shown.append((code, _same_advice(out.getvalue()), _same_advice(err.getvalue())))
         return shown
 
     def test_targets_and_annotations_listed_as_python_lists_them(self):

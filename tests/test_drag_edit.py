@@ -28,6 +28,7 @@ class DragEdit(unittest.TestCase):
     def test_scanner_handles_and_values(self):
         self.node(ROOT / "tests" / "drag_edit_check.js", timeout=120)
 
+    @helpers.needs_cad  # the forearm's @cad module checks only where CadQuery is
     def test_the_editor_side_on_the_forearm(self):
         with tempfile.TemporaryDirectory() as tmp:
             pkg = Path(tmp) / "forearm"

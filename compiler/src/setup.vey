@@ -107,8 +107,10 @@ module setup {
     // ---------------------------------------------------------------- gmsh
 
     fn setup_gmsh(python: Text) -> Done {
-        const said = asked(python, "import gmsh, sys; print(gmsh.libpath); print(sys.prefix)");
-        return if len(said) < 2 { failed("Gmsh is not installed: pip install gmsh") } else { gmsh_found(said[0], said[1]) };
+        const said = asked(python, "import gmsh, sys; print(gmsh.libpath); print(sys.prefix); print(gmsh.__version__)");
+        return if len(said) < 2 { failed("Gmsh is not installed: pip install gmsh") }
+            else if len(said) > 2 && !starts_with(said[2], "4.") { failed("Gmsh " + said[2] + " is installed; Veyra builds against Gmsh 4 (its C API changed in 5): pip install \"gmsh<5\"") }
+            else { gmsh_found(said[0], said[1]) };
     }
 
     fn gmsh_found(library: Text, prefix: Text) -> Done {

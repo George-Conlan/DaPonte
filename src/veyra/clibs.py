@@ -72,6 +72,10 @@ def setup_gmsh() -> list:
         import gmsh  # noqa: PLC0415  (pip install gmsh)
     except (ImportError, OSError) as e:  # pragma: no cover  (depends on the computer)
         raise LookupError("Gmsh is not installed: pip install gmsh") from e
+    version = str(getattr(gmsh, "__version__", ""))
+    if version and not version.startswith("4."):
+        raise LookupError(f'Gmsh {version} is installed; Veyra builds against Gmsh 4 (its C API changed in 5): '
+                          f'pip install "gmsh<5"')
     library = Path(gmsh.libpath)
     candidates = [library.parent.parent / "include" / "gmshc.h", Path(sys.prefix) / "include" / "gmshc.h",
                   library.parent / "include" / "gmshc.h"]

@@ -25,13 +25,13 @@ class SketchEdit(unittest.TestCase):
                                text=True, encoding="utf-8", timeout=120)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(r.stdout.strip().splitlines()[-1], "ok", r.stdout + r.stderr)
+            try:
+                import cadquery  # noqa: F401
+            except ImportError:  # without it @cad is not in the build, so the drawn files do not check either
+                self.skipTest("checking and building the outlines needs CadQuery")
             for f in (out, out.with_name("drawn_named.vey")):
                 res = check_file(f)
                 self.assertTrue(res.ok, f"{f.name}: " + "; ".join(d.message for d in res.diags))
-            try:
-                import cadquery  # noqa: F401
-            except ImportError:
-                self.skipTest("building the outlines needs CadQuery")
             ev = evaluate(check_file(out))
             self.assertTrue(ev.ok)
             vol = {s.name: v for s, v in ev.values}["vol"]
