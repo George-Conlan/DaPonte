@@ -37,7 +37,7 @@ def run_failure(body: str) -> list[str]:
 class Characters(unittest.TestCase):
     def test_index_code_and_char(self):
         v = run('''
-    export const word = "Da Ponte ±";
+    export const word = "Ponte ±";
     export const first = word[0];
     export const last = word[6];
     export const n = code("A");
@@ -46,7 +46,7 @@ class Characters(unittest.TestCase):
     export const count = len(word);
 ''')
         self.assertEqual([plain(v[k]) for k in ("first", "last", "n", "pm", "back", "count")],
-                         ["V", "±", 65, 177, "A±", 7])  # positions count characters, not bytes
+                         ["P", "±", 65, 177, "A±", 7])  # positions count characters, not bytes
 
     def test_a_lexer_loop(self):
         # the shape a lexer takes: walk the characters, classify each by its code
