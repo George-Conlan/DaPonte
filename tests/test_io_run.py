@@ -129,6 +129,28 @@ class Each(unittest.TestCase):
         self.assertLess(took, 40)  # both ways, with a native build: serial naps alone would add 8 s
 
 
+SLEEP = '''module p { import std.io as io;
+    export fn main(args: Array<Text>) -> Int {
+        const w = io.sleep(1.2 s);
+        const z = io.sleep(0 s);
+        io.print("slept " + text(w + z));
+        return 0;
+    }
+}
+'''
+
+
+@unittest.skipUnless(HAVE_GXX, "needs g++")
+class Sleep(unittest.TestCase):
+    def test_sleep_waits_both_ways(self):
+        """io.sleep waits the time it is given (a watch loop's pause), by `veyra run` and natively alike."""
+        t = time.time()
+        py, native = both(SLEEP)
+        self.assertEqual(py, native)
+        self.assertIn("slept 0", py[1])
+        self.assertGreater(time.time() - t, 2.3)  # 1.2 s each way at the least
+
+
 class Checks(unittest.TestCase):
     def test_runs_are_lists_of_text(self):
         self.assertIn("TYPE_MISMATCH", codes('module t { import std.io as io;\n'

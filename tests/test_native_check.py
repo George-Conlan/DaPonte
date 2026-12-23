@@ -239,7 +239,14 @@ class NativeCheck(unittest.TestCase):
         folder = self.dir / "corpus"
         folder.mkdir()
         wrong = []
+        # where only one compiler has a back end (CI's core run: Veyra's Gmsh worker but no CadQuery for Python),
+        # each rightly answers @cad (or @sim) differently, so those sources are compared only where both have it
+        from veyra import std_cad, std_sim
+        differ = [a for a, py, nat in (("@cad", std_cad.available(), native.cad_worker() is not None),
+                                       ("@sim", std_sim.available(), native.sim_worker() is not None)) if py != nat]
         for k, src in enumerate(picked):
+            if any(a in src for a in differ):
+                continue
             f = folder / f"s{k}.vey"
             f.write_bytes(src.encode("utf-8"))
             if python_check(f) != native_check(f):
@@ -768,6 +775,8 @@ class NativeCheck(unittest.TestCase):
         loaded = cases["loaded"]
         # two solves side by side (io.run_each in Veyra, a process pool in Python): the same numbers
         cases["jobs"] = loaded.replace("mesh: 6 mm);", "mesh: 6 mm, jobs: 2);", 1)
+        # the whole section meshed again at each rotor angle, as before the moving band
+        cases["remesh"] = loaded.replace("mesh: 6 mm);", "mesh: 6 mm, remesh: true);", 1)
         # an outer rotor, and slots with tooth tips: other sections, the same questions
         others = {
             "outer": ("    export const sec = mot.section(pole_pairs: 4, slots: 24, outer: 40 mm, bore: 10 mm, slot_depth: 10 mm,\n"
@@ -786,11 +795,13 @@ class NativeCheck(unittest.TestCase):
                 a, b = self.run_both(["eval", str(f)])
                 self.assertEqual(a, b)
                 self.assertIn("2D magnetostatic FEA" if name != "unloaded" else "the analysis has no inductances", a[1] + a[2])
+                if name == "remesh":
+                    self.assertIn("meshed again at each rotor angle", a[1])
 
     def test_magnet_loss_as_python_finds_it(self):
         """std.motor.magnet_loss in Veyra: the sweep over one period of the machine with the q current on, pole 0's
-        magnet sampled by the numeric worker, the strip's loss and the plate factor; an outer rotor too; and the
-        refusals alike."""
+        magnet sampled by the numeric worker, each piece's loss as a plate (cut along and across); an outer rotor
+        too; and the refusals alike."""
         import importlib.util
 
         if native.cad_worker() is None or native.num_worker() is None or importlib.util.find_spec("gmsh") is None:
@@ -805,7 +816,8 @@ class NativeCheck(unittest.TestCase):
                 f.write_text("module t {\n    import std.motor as mot;\n"
                              f"    export const sec = mot.section(pole_pairs: 4, slots: 24, {sec});\n"
                              "    export const fea = mot.analyze(sec, current: 10 A, positions: 4, mesh: 6 mm);\n"
-                             "    export const p = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 4, segments: 3);\n}\n",
+                             "    export const p = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 4, segments: 3);\n"
+                             "    export const q = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 4, across: 2);\n}\n",
                              encoding="utf-8")
                 a, b = self.run_both(["eval", str(f)])
                 self.assertEqual(a, b)
@@ -1031,22 +1043,50 @@ class NativeCheck(unittest.TestCase):
                      "    export const b = cad.spur_gear(gear_module: 2 mm, teeth: 12, width: 10 mm, shift: 0.4, pressure_angle: 25 deg);\n"
                      "    export const r = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 72 mm);\n"
                      "    export const s = cad.ring_gear(gear_module: 1 mm, teeth: 24, width: 8 mm, outer: 34 mm);\n"
-                     "    export const h = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 16 mm, helix: 20 deg, bore: 8 mm);\n}\n}\n",
+                     "    export const h = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 16 mm, helix: 20 deg, bore: 8 mm);\n"
+                     "    export const hr = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 72 mm, helix: 20 deg);\n}\n}\n",
                      encoding="utf-8")
         a, b = self.run_both(["eval", str(f)])
         self.assertEqual(a, b)
         self.worked_out(f)
-        for want in ("volume 4.98621 cm^3", "volume 9.88418 cm^3", "volume 3.63223 cm^3", "volume 21.5016 cm^3"):
+        for want in ("volume 4.98621 cm^3", "volume 9.88418 cm^3", "volume 3.63223 cm^3", "volume 21.5016 cm^3", "volume 6.87695 cm^3"):
             self.assertIn(want, a[1])
         for body, why in (("cad.spur_gear(gear_module: 1 mm, teeth: 8, width: 5 mm, shift: 1.2)", "come to a point"),
                           ("cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 5 mm, outer: 62 mm)", "beyond its tooth roots"),
-                          ("cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm, helix: 50 deg)", "under 45 deg")):
+                          ("cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm, helix: 50 deg)", "under 45 deg"),
+                          ("cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 67 mm, helix: 20 deg)", "tooth roots (66.3")):
             g = self.dir / "gear_bad.vey"
             g.write_text("module t { export @cad module c {\n import std.cad as cad;\n"
                          f"export const k = {body};\n}} }}\n", encoding="utf-8")
             a, b = self.run_both(["eval", str(g)])
             self.assertEqual(a, b)
             self.assertIn(why, a[1] + a[2])
+
+    def test_a_sweep_runs_as_python_runs_it(self):
+        """std.sweep in a program built by the compiler written in Veyra, its cases run the same way (each a
+        `veyra run`), against the Python evaluator running both: the same table, the same failed case, the same
+        best; and the sweep the same as each case worked out one at a time in the program."""
+        import sys
+
+        from test_sweep import PROGRAM
+
+        prog = self.dir / "magnets.vey"
+        prog.write_text(PROGRAM, encoding="utf-8")
+        runner = self.dir / "sweep_case.py"
+        runner.write_text("import sys\nsys.path.insert(0, %r)\nfrom veyra.cli import main\n"
+                          "sys.exit(main(['run', sys.argv[1]] + (['--python'] if sys.argv[2] == 'python' else []) + ['--'] + sys.argv[3:]))\n"
+                          % str(ROOT / "src"), encoding="utf-8")
+        shown = []
+        for side in ("native", "python"):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli_main(["run", str(prog)] + (["--python"] if side == "python" else [])
+                                + ["--", sys.executable, str(runner), str(prog), side])
+            shown.append((code, out.getvalue().replace("\r\n", "\n"), err.getvalue()))
+        self.assertEqual(shown[0], shown[1])
+        for want in ("same as worked out here: true", "same one at a time: true", "exact: 18 of 18", "in order: true"):
+            self.assertIn(want, shown[0][1])
+        self.assertIn("did not finish: exit status 1: error[NUMERIC_DIVISION_BY_ZERO]", shown[0][1])
 
     def test_cycloid_discs_drawn_as_python_draws_them(self):
         """cad.cycloid_disc in Veyra: one spline a lobe through the same points, the bore, and cusps, undercut and

@@ -14,6 +14,11 @@
 ///     export const rated = th.rating(links, heats, [th.fixed("air", 25 degC)], node: "winding", limit: 120 degC,
 ///                                    scaled: "winding");     // the winding's heat that brings it to 120 degC
 ///
+/// A part that makes heat through its volume (a winding, a stator yoke, a rotor) is `th.layer` (cylindrical) or
+/// `th.flat_layer`: three links that make the part's node its mean temperature and its two faces nodes of their
+/// own, exact for conduction through the part with the heat spread evenly. Checked against the exact radial
+/// solution and a 3D CalculiX FEA of a motor section (tests/test_thermal_fea.py).
+///
 /// The network is solved exactly for fixed conductances; a free-convection or radiation link depends on the
 /// temperatures at its ends, so the solve repeats with each link's conductance at the last temperatures until no
 /// node moves by more than 1e-6 K. A heat with a coefficient grows with its node's temperature,
@@ -40,7 +45,8 @@ module thermal {
     // ------------------------------------------------------------------------------------------ the parts
 
     /// Two nodes joined: a fixed conductance (kind "fixed"), or free convection from a horizontal cylinder or a
-    /// vertical plate, or radiation, worked out from the temperatures at its ends.
+    /// vertical plate, or radiation, worked out from the temperatures at its ends, or a heated layer's negative
+    /// link from its node to its star point (kind "mean", made only by `layer` and `flat_layer`).
     export record Link {
         a: Text; b: Text; conductance: [W/K]; kind: Text; size: Length; area: Area; emissivity: Scalar;
     }
@@ -103,6 +109,171 @@ module thermal {
         return h * area;
     }
 
+    // ------------------------------------------------------------------------------------------ joints
+
+    /// A metal for a pressed joint: its conductivity and its Vickers microhardness, H = c1 (d / 1 um)^c2 for an
+    /// indent of diagonal d (c2 = 0 is one hardness at every size).
+    export record Metal { name: Text; k: [W/m/K]; c1: Pressure; c2: Scalar; }
+
+    /// The metals std.thermal knows, at room temperature:
+    ///     "stainless"  AISI 304,      k 16.2,  H = 1427 MPa (d / 387 um)^-0.26
+    ///     "nickel"     Nickel 200,    k 70.2,  H = 1668 MPa (d / 157 um)^-0.26
+    ///                  (both from Song and Yovanovich, J. Thermophysics 2 (1), 1988, Table 2, from Hegazy's tests:
+    ///                  c1 = Hb db^0.26, 6.72 and 6.21 GPa)
+    ///     "steel"      AISI 1045,     k 49.8,  Brinell 1.67 GPa, through `brinell` below
+    ///     "titanium"   Ti-6Al-4V,     k 6.7,   Brinell 3.34 GPa, through `brinell`
+    ///     "aluminium"  6061-T6,       k 167,   1.05 GPa at every size (its Vickers hardness, HV 107)
+    ///     "copper"     C110 half hard, k 388,  0.88 GPa at every size (HV 90)
+    /// Aluminium and copper are softer than the Brinell fit covers (1.3 to 7.6 GPa), so they take their bulk
+    /// hardness; a measured c1 and c2 is better: write `th.Metal(name:, k:, c1:, c2:)`.
+    export fn metal(name: Text) -> Metal {
+        const known = ["stainless", "nickel", "steel", "titanium", "aluminium", "copper"];
+        const ok = fail_if(!any([x == name for x in known]), "the metals known are " + listed(known) + ", not \"" + name
+                           + "\" (or write th.Metal(name:, k:, c1:, c2:), or th.brinell(name, k:, hardness:))");
+        return if name == "stainless" { Metal(name: name, k: 16.2 [W/m/K], c1: 1427 MPa * 387 ^ 0.26, c2: -0.26) }
+            else if name == "nickel" { Metal(name: name, k: 70.2 [W/m/K], c1: 1668 MPa * 157 ^ 0.26, c2: -0.26) }
+            else if name == "steel" { brinell(name, k: 49.8 [W/m/K], hardness: 1.67 GPa) }
+            else if name == "titanium" { brinell(name, k: 6.7 [W/m/K], hardness: 3.34 GPa) }
+            else if name == "aluminium" { Metal(name: name, k: 167 [W/m/K], c1: 1.05 GPa, c2: 0.0) }
+            else { Metal(name: name, k: 388 [W/m/K], c1: 0.88 GPa, c2: 0.0) };
+    }
+
+    /// A metal from its Brinell hardness, by Hegazy and Yovanovich's fit for the Vickers coefficients (for Brinell
+    /// hardness 1.3 to 7.6 GPa): with x = HB / 3.178 GPa, c1 = 3.178 GPa (4.0 - 5.77 x + 4.0 x^2 - 0.61 x^3) and
+    /// c2 = -0.37 + 0.442 HB / c1.
+    export fn brinell(name: Text, k: [W/m/K], hardness: Pressure) -> Metal {
+        const ok = fail_if(!(k / 1 [W/m/K] > 0 && hardness / 1 GPa > 0), "k and the hardness are above zero");
+        const x = hardness / (3.178 GPa);
+        const c1 = 3.178 * (4.0 - 5.77 * x + 4.0 * x * x - 0.61 * x * x * x);
+        return Metal(name: name, k: k, c1: c1 * 1 GPa, c2: -0.37 + 0.442 * (hardness / 1 GPa) / c1);
+    }
+
+    /// One side of a joint: its metal, its RMS roughness and its mean absolute asperity slope (0 when not known:
+    /// the joint then estimates it from the roughness).
+    export record Surface { metal: Metal; roughness: Length; slope: Scalar; }
+
+    export fn surface(metal: Metal, roughness: Length, slope: Scalar = 0.0) -> Surface {
+        const ok = fail_if(!(roughness / 1 m > 0 && slope >= 0), "the roughness is above zero and the slope not negative");
+        return Surface(metal: metal, roughness: roughness, slope: slope);
+    }
+
+    /// A pressed joint: its conductance per area `h`, the part through the touching spots (`solid`) and the part
+    /// through the gas between them (`gap`), the relative pressure P/Hc, the softer side's microhardness at it,
+    /// the combined roughness and slope, and the gap's mean thickness.
+    export record Joint {
+        h: [W/m^2/K]; solid: [W/m^2/K]; gap: [W/m^2/K]; relative: Scalar; hardness: Pressure; roughness: Length;
+        slope: Scalar; separation: Length;
+    }
+
+    /// The conductance of a pressed joint between two flat rough metal surfaces (Yovanovich's model, as in the
+    /// Heat Transfer Handbook, ch. 4):
+    ///   - the touching spots, Cooper, Mikic and Yovanovich's plastic contact: h_c = 1.25 k_s (m / sigma) (P/Hc)^0.95,
+    ///     k_s = 2 k1 k2 / (k1 + k2), sigma and m the two sides' combined in quadrature; when a slope is not given,
+    ///     m = 0.125 (sigma / 1 um)^0.402 (Antonetti, for sigma 0.2 to 10 um);
+    ///   - the softer side's microhardness at the pressure (Song and Yovanovich):
+    ///     P/Hc = (P / (c1 (1.62 (sigma / 1 um) / m)^c2))^(1 / (1 + 0.071 c2));
+    ///   - the gas: h_g = k_g / (Y + M), the mean gap Y = 1.53 sigma (P/Hc)^-0.097, and M = 2 (2 - a) / a
+    ///     2 gamma / (1 + gamma) / Pr Lambda the gas's jump distance, its mean free path Lambda growing with the
+    ///     temperature and falling with the gas's pressure, a the accommodation coefficient (Song and Yovanovich's
+    ///     M* / (6.8 + M*) at room temperature). `gas` is "air", "nitrogen", "helium", "argon" or "vacuum".
+    /// The plastic model holds for 1e-6 < P/Hc < 0.02; at light loads (P/Hc under about 1e-4) measured joints are
+    /// often better than it says (up to twice), so it is the safe side for a motor's temperature. It takes the faces
+    /// as flat: a soft joint pressed hard (aluminium or copper at 10 MPa) comes out 3 to 60 times better than
+    /// handbook joints, whose waviness and flatness then set the resistance, so an h above about 1e5 W/m^2/K is
+    /// not to be trusted.
+    export fn joint(a: Surface, b: Surface, pressure: Pressure, gas: Text = "air", gas_pressure: Pressure = 101325 Pa,
+                    temperature: Temperature = 300 K) -> Joint {
+        const gases = ["air", "nitrogen", "helium", "argon", "vacuum"];
+        const ok = fail_if(!(pressure / 1 Pa > 0), "the joint's pressure is above zero")
+                   && fail_if(!any([x == gas for x in gases]), "the gas is " + listed(gases) + ", not \"" + gas + "\"")
+                   && fail_if(!(gas_pressure / 1 Pa > 0) && gas != "vacuum", "the gas's pressure is above zero");
+        const s1 = a.roughness / 1 m;
+        const s2 = b.roughness / 1 m;
+        const rough = sqrt(s1 * s1 + s2 * s2);
+        const sl = if a.slope > 0 && b.slope > 0 { sqrt(a.slope * a.slope + b.slope * b.slope) }
+                  else { 0.125 * (rough * 1e6) ^ 0.402 };
+        const p = pressure / 1 Pa;
+        const r1 = relative_pressure(a.metal, p, rough, sl);
+        const r2 = relative_pressure(b.metal, p, rough, sl);
+        const rel = max(r1, r2);   // the softer side yields
+        const k1 = a.metal.k / 1 [W/m/K];
+        const k2 = b.metal.k / 1 [W/m/K];
+        const ks = 2 * k1 * k2 / (k1 + k2);
+        const hc = 1.25 * ks * (sl / rough) * rel ^ 0.95;
+        const y = 1.53 * rough * rel ^ (0 - 0.097);
+        const hg = if gas == "vacuum" { 0.0 } else { gas_k(gas) / (y + jump(gas, gas_pressure / 1 Pa, temperature / 1 K)) };
+        return Joint(h: (hc + hg) * 1 [W/m^2/K], solid: hc * 1 [W/m^2/K], gap: hg * 1 [W/m^2/K], relative: rel,
+                     hardness: (p / rel) * 1 Pa, roughness: rough * 1 m, slope: sl, separation: y * 1 m);
+    }
+
+    /// P/Hc on one side (Song and Yovanovich).
+    fn relative_pressure(x: Metal, p: Scalar, rough: Scalar, sl: Scalar) -> Scalar =
+        (p / ((x.c1 / 1 Pa) * (1.62 * rough * 1e6 / sl) ^ x.c2)) ^ (1 / (1 + 0.071 * x.c2));
+
+    /// A gas's conductivity near room temperature (W/m/K).
+    fn gas_k(gas: Text) -> Scalar =
+        if gas == "air" { 0.0263 } else if gas == "nitrogen" { 0.0259 } else if gas == "helium" { 0.152 } else { 0.0177 };
+
+    /// The gas's jump distance M (m) at a pressure (Pa) and temperature (K): 2 (2 - a) / a 2 gamma / (1 + gamma)
+    /// / Pr times the mean free path, which is (air 0.064, nitrogen 0.0628, helium 0.186, argon 0.0666) um at
+    /// 288 K and one atmosphere.
+    fn jump(gas: Text, pg: Scalar, t: Scalar) -> Scalar {
+        // molar mass (diatomic gases' times 1.4), gamma, Prandtl number, mean free path at 288 K and 1 atm
+        const mass = if gas == "air" { 1.4 * 28.97 } else if gas == "nitrogen" { 1.4 * 28.01 } else if gas == "helium" { 4.003 } else { 39.95 };
+        const gamma = if gas == "air" || gas == "nitrogen" { 1.4 } else { 5 / 3 };
+        const pr = if gas == "air" { 0.707 } else if gas == "nitrogen" { 0.716 } else if gas == "helium" { 0.68 } else { 0.67 };
+        const free = if gas == "air" { 0.064 } else if gas == "nitrogen" { 0.0628 } else if gas == "helium" { 0.186 } else { 0.0666 };
+        const acc = mass / (6.8 + mass);
+        return 2 * (2 - acc) / acc * (2 * gamma / (1 + gamma)) / pr * free * 1e-6 * (t / 288) * (101325 / pg);
+    }
+
+    // ------------------------------------------------------------------------------------------ heated layers
+
+    /// A cylindrical layer that makes heat through its volume (a winding, a stator yoke), between two radii, as a
+    /// T: its inside face node joins a star point, which joins its outside face node, and the layer's own node
+    /// hangs off the star point through a negative resistance (Mellor, Roberts and Turner, 1991). The layer's node
+    /// is then exactly its mean temperature, and the faces exactly theirs, for radial conduction with the heat spread
+    /// evenly; the heat put in at the node (th.heat) is the layer's. A face node with nothing else linked to it is
+    /// a face that lets no heat through (a winding's bore side with no rotor to take heat).
+    ///     inside to star:  (2 b^2 ln(b/a) - (b^2 - a^2)) / (4 pi k L (b^2 - a^2))
+    ///     star to outside: ((b^2 - a^2) - 2 a^2 ln(b/a)) / (4 pi k L (b^2 - a^2))
+    ///     node to star:    (a^4 - b^4 + 4 a^2 b^2 ln(b/a)) / (8 pi k L (b^2 - a^2)^2), below zero
+    /// The first two add to the shell's ln(b/a) / (2 pi k L). The star point is named node + ".star".
+    export fn layer(node: Text, inside: Text, outside: Text, k: [W/m/K], inner: Length, outer: Length,
+                    length: Length) -> Array<Link> {
+        const ok = fail_if(!(k / 1 [W/m/K] > 0 && inner / 1 m > 0 && outer > inner && length / 1 m > 0),
+                           "k and the length are above zero and the outer radius is beyond the inner")
+                   && fail_if(node == inside || node == outside || inside == outside,
+                              "the layer's node and its two faces are three different nodes");
+        const a = inner / 1 m;
+        const b = outer / 1 m;
+        const kl = (k / 1 [W/m/K]) * (length / 1 m);
+        const span = b * b - a * a;
+        const lg = ln(b / a);
+        const r1 = (2 * b * b * lg - span) / (4 * pi * kl * span);
+        const r2 = (span - 2 * a * a * lg) / (4 * pi * kl * span);
+        const r3 = (a ^ 4 - b ^ 4 + 4 * a * a * b * b * lg) / (8 * pi * kl * span * span);
+        return star(node, inside, outside, r1, r2, r3);
+    }
+
+    /// A flat layer that makes heat through its volume (an end cap, a pad), of a thickness and an area, as a T like
+    /// `layer`: t / (2 k A) from each face to the star point and -t / (6 k A) from the star point to the node, so
+    /// the node is exactly the layer's mean temperature for conduction through its thickness.
+    export fn flat_layer(node: Text, inside: Text, outside: Text, k: [W/m/K], area: Area, thickness: Length) -> Array<Link> {
+        const ok = fail_if(!(k / 1 [W/m/K] > 0 && area / 1 [m^2] > 0 && thickness / 1 m > 0), "k, area and thickness are above zero")
+                   && fail_if(node == inside || node == outside || inside == outside,
+                              "the layer's node and its two faces are three different nodes");
+        const r = (thickness / 1 m) / ((k / 1 [W/m/K]) * (area / 1 [m^2]));
+        return star(node, inside, outside, r / 2, r / 2, 0 - r / 6);
+    }
+
+    fn star(node: Text, inside: Text, outside: Text, r1: Scalar, r2: Scalar, r3: Scalar) -> Array<Link> {
+        const mid = node + ".star";
+        return [Link(a: inside, b: mid, conductance: (1 / r1) * 1 [W/K], kind: "fixed", size: 0 m, area: 0 [m^2], emissivity: 0.0),
+                Link(a: mid, b: outside, conductance: (1 / r2) * 1 [W/K], kind: "fixed", size: 0 m, area: 0 [m^2], emissivity: 0.0),
+                Link(a: node, b: mid, conductance: (1 / r3) * 1 [W/K], kind: "mean", size: 0 m, area: 0 [m^2], emissivity: 0.0)];
+    }
+
     // ------------------------------------------------------------------------------------------ free convection
 
     /// Churchill and Chu's h (W/m^2/K) for a horizontal cylinder or a vertical plate at surface and air temperatures (K).
@@ -131,7 +302,7 @@ module thermal {
 
     /// A link's conductance (W/K) with its ends at ta and tb (K).
     fn g_of(l: Link, ta: Scalar, tb: Scalar) -> Scalar =
-        if l.kind == "fixed" { l.conductance / 1 [W/K] }
+        if l.kind == "fixed" || l.kind == "mean" { l.conductance / 1 [W/K] }
         else { if l.kind == "radiation" { l.emissivity * sigma * (ta * ta + tb * tb) * (ta + tb) * (l.area / 1 [m^2]) }
         else { h_free(l.kind, l.size / 1 m, max(ta, tb) + 1e-9, min(ta, tb)) * (l.area / 1 [m^2]) } };
 
@@ -205,6 +376,7 @@ module thermal {
         const ia = [index_of(nodes, l.a) for l in links];
         const ib = [index_of(nodes, l.b) for l in links];
         const t0 = (fixed[0].temperature / 1 K);
+        const hung = [any([l.kind == "mean" && l.a == x for l in links]) for x in nodes];
         var t = [if held[i] >= 0 { fixed[held[i]].temperature / 1 K } else { t0 + 10 } for i in 0..n];
         var moving = true;
         var stable = true;
@@ -238,15 +410,22 @@ module thermal {
                         rhs = [if r == i { q } else { rhs[r] } for r in 0..n];
                     }
                 }
-                // a node whose own heat grows faster than its links carry it away has no steady state
-                for i in 0..n { if held[i] < 0 && !(m[i][i] > 0) { stable = false; } }
+                // a node whose own heat grows faster than its links carry it away has no steady state; a heated
+                // layer's node (on a negative link) is first folded into its star point
+                for i in 0..n {
+                    if held[i] < 0 && !hung[i] {
+                        const fold = sum([if hung[j] && j != i { m[i][j] * m[j][i] / m[j][j] } else { 0.0 } for j in 0..n]);
+                        if !(m[i][i] - fold > 0) { stable = false; }
+                    }
+                    if held[i] < 0 && hung[i] && !(m[i][i] < 0) { stable = false; }
+                }
                 if stable {
                     const next = solved(m, rhs);
                     if any([!(x > 0) for x in next]) { stable = false; }
                     var change = 0.0;
                     for i in 0..n { change = max(change, abs(next[i] - t[i])); }
                     // damped for the links that depend on temperature; exact at once when none do
-                    t = if any([l.kind != "fixed" for l in links]) { [0.5 * t[i] + 0.5 * next[i] for i in 0..n] } else { next };
+                    t = if any([l.kind != "fixed" && l.kind != "mean" for l in links]) { [0.5 * t[i] + 0.5 * next[i] for i in 0..n] } else { next };
                     if change < 1e-6 { moving = false; }
                 }
             }
@@ -295,8 +474,10 @@ module thermal {
         const ib = [index_of(nodes, l.b) for l in links];
         const q = [sum([(h.power / 1 W) * factor(h, scale, scaled) * (1 + (h.coefficient / 1 [1/K]) * (t[i] - h.reference / 1 K)) for h in heats if h.node == nodes[i]])
                    for i in 0..len(nodes)];
-        var hot = 0;
-        for i in 0..len(nodes) { if t[i] > t[hot] { hot = i; } }
+        // a heated layer's star point is not a place in the part: never the hottest
+        const real = [!any([l.kind == "mean" && l.b == x for l in links]) for x in nodes];
+        var hot = -1;
+        for i in 0..len(nodes) { if real[i] && (hot < 0 || t[i] > t[hot]) { hot = i; } }
         return Network(nodes: nodes, temperatures: [base + (x - b0) * 1 delta_K for x in t], heats: [x * 1 W for x in q],
                        flows: [g_of(links[k], t[ia[k]], t[ib[k]]) * (t[ia[k]] - t[ib[k]]) * 1 W for k in 0..len(links)],
                        hottest: nodes[hot], peak: base + (t[hot] - b0) * 1 delta_K, total: sum(q) * 1 W, problems: [], ok: true);

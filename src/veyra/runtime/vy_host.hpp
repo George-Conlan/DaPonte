@@ -1017,6 +1017,12 @@ inline int64_t watch_process(int64_t id) {
     }).detach();
     return 0;
 }
+// io.sleep: the program waits that long, in seconds (a negative time is a failure the checker cannot see).
+inline int64_t sleep(double s) {
+    if (!(s >= 0)) vy::fail("IO_FAILED", "io.sleep needs a time of zero or more");
+    std::this_thread::sleep_for(std::chrono::duration<double>(s));
+    return 0;
+}
 struct RunOut { int64_t status = 0; Text output, errors; };
 #ifdef _WIN32
 inline std::wstring wide_of(const Text& t) {

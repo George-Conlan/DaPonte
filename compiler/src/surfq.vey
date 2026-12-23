@@ -228,4 +228,11 @@ module surfq {
         }
         return least;
     }
+
+    /// The queries by the names std.mill3d's shape module gives them (millk.vey calls them as std.mill3d does).
+    export fn in_shank(s: Surface, at: Array<Scalar>, axis: Array<Scalar>, radius: Scalar, length: Scalar) -> Array<Scalar> = shank(s, at, axis, radius, length);
+
+    export fn in_tool(s: Surface, tip: Array<Scalar>, axis: Array<Scalar>, radius: Scalar, reach: Scalar) -> Array<Scalar> = tool(s, tip, axis, radius, reach);
+
+    export fn holder_room(s: Surface, tip: Array<Scalar>, axis: Array<Scalar>, radius: Scalar, reach: Scalar) -> Array<Scalar> = holder(s, tip, axis, radius, reach);
 }

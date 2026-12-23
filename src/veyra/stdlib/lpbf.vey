@@ -172,6 +172,14 @@
     // ------------------------------------------------------------------------------------------ thin walls
 
     /// Möller and Trumbore: how far along the ray from p in direction d the triangle is (or -1).
+    fn same(p: Array<Scalar>, q: Array<Scalar>) -> Bool =
+        abs(p[0] - q[0]) < 1.0e-9 && abs(p[1] - q[1]) < 1.0e-9 && abs(p[2] - q[2]) < 1.0e-9;
+
+    /// Whether two facets share a corner.
+    fn touches(f: Facet, g: Facet) -> Bool =
+        same(f.a, g.a) || same(f.a, g.b) || same(f.a, g.c) || same(f.b, g.a) || same(f.b, g.b) || same(f.b, g.c)
+        || same(f.c, g.a) || same(f.c, g.b) || same(f.c, g.c);
+
     fn hit(p: Array<Scalar>, d: Array<Scalar>, f: Facet) -> Scalar {
         const e1 = sub(f.b, f.a);
         const e2 = sub(f.c, f.a);
@@ -228,7 +236,9 @@
                             const g = fs[j];
                             // only a face turned within 60 deg of opposite is the wall's other side: a hole's
                             // side, square to the wall, is not
-                            const t = if j == i || dot(g.n, f.n) > -0.5 { -1.0 } else { hit(p, d, g) };
+                            // nor is a face that shares a corner with this one: where two faces meet at a
+                            // crease the ray can graze the other a hair away, and that is the edge, not a wall
+                            const t = if j == i || dot(g.n, f.n) > -0.5 || touches(f, g) { -1.0 } else { hit(p, d, g) };
                             if t > 0 && t <= reach && (best < 0 || t < best) { best = t; }
                         }
                     }

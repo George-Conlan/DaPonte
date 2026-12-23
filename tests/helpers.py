@@ -23,6 +23,34 @@ needs_sim = unittest.skipUnless(importlib.util.find_spec("mujoco") is not None, 
 needs_yaml = unittest.skipUnless(importlib.util.find_spec("yaml") is not None, "PyYAML is not installed")
 
 
+
+def native_occt() -> tuple:
+    """The Open CASCADE version Veyra's CAD worker is built against ((7, 8, 1)), or () when it is not set up: the
+    headers `veyra setup occt` placed (on Linux the system's own, Ubuntu 24.04's 7.6; elsewhere the one inside
+    Gmsh)."""
+    import re
+
+    from veyra import clibs
+
+    f = clibs.include() / "occt" / "Standard_Version.hxx"
+    if not f.is_file():
+        return ()
+    m = re.search(r'#define\s+OCC_VERSION_COMPLETE\s+"(\d+)\.(\d+)\.(\d+)"', f.read_text(encoding="utf-8", errors="replace"))
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def meshes_alike() -> str:
+    """Why the two compilers' meshes of a curved face may differ here ("" when they should not): the native
+    compiler meshes with its own Open CASCADE, Python with CadQuery's. 7.8 and 7.9 split every face of the tests'
+    parts the same way (checked on Windows: 7.8.1 against CadQuery's 7.9.3); Ubuntu's 7.6 splits a twisted ruled
+    loft differently, so a toolpath that follows the mesh, or an STL's bytes, rightly differ there."""
+    v = native_occt()
+    if v and v[:2] < (7, 8):
+        return (f"the native compiler meshes with Open CASCADE {'.'.join(map(str, v))}, older than CadQuery's, "
+                "whose mesher splits some faces differently")
+    return ""
+
+
 def codes(src: str) -> list[str]:
     return check_text(src).diags.codes()
 

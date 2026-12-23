@@ -1237,14 +1237,18 @@ module cad {
         const what = if op == "spur_gear" { "a spur gear" } else { "a ring gear" };
         const ok_size = z >= 6 && m > 0.0 && w > 0.0;
         const beta = if given(a, "helix") { q(a, "helix").n } else { 0.0 };
-        const helix_ok = !(op == "spur_gear") || abs(beta) < 45.0 * pi / 180.0;
+        const helix_ok = abs(beta) < 45.0 * pi / 180.0;
         // a helical gear (ISO 21771's normal system): the transverse section a gear of module m / cos(beta), its
-        // pressure angle atan(tan(alpha) / cos(beta)), its shift and heights the same lengths (cad_shapes)
+        // pressure angle atan(tan(alpha) / cos(beta)), its shift and heights the same lengths (cad_shapes); a
+        // helical ring's tooth spaces the external teeth of a helical gear of the same hand
         const cb = cos(beta * 1 rad);
+        const mt = m / cb;
+        const at = atan(tan(alpha * pi / 180.0 * 1 rad) / cb) / 1 rad * 180.0 / pi;
         const outline = if !ok_size || alpha < 14.0 || alpha > 30.0 || !helix_ok { "" }
-            else if op == "spur_gear" && beta != 0.0 { gear_outline(m / cb, z, atan(tan(alpha * pi / 180.0 * 1 rad) / cb) / 1 rad * 180.0 / pi, x * cb, (1.0 + x) * cb, (1.25 - x) * cb) }
-            else if op == "spur_gear" { gear_outline(m, z, alpha, x, 1.0 + x, 1.25 - x) } else { gear_outline(m, z, alpha, 0.0, 1.25, 1.0) };
-        const body = if op == "spur_gear" && beta != 0.0 { helical_loft(outline, w, m / cb * z / 2.0, beta) }
+            else if op == "spur_gear" && beta != 0.0 { gear_outline(mt, z, at, x * cb, (1.0 + x) * cb, (1.25 - x) * cb) }
+            else if op == "spur_gear" { gear_outline(m, z, alpha, x, 1.0 + x, 1.25 - x) }
+            else if beta != 0.0 { gear_outline(mt, z, at, 0.0, 1.25 * cb, 1.0 * cb) } else { gear_outline(m, z, alpha, 0.0, 1.25, 1.0) };
+        const body = if beta != 0.0 { helical_loft(outline, w, mt * z / 2.0, beta) }
             else { "move 0 0 " + n(-w / 2.0) + " extrude 0 " + n(w) + " " + outline };
         const b = if given(a, "bore") { mm(q(a, "bore")) } else { 0.0 };
         const outer = if op == "ring_gear" { mm(q(a, "outer")) } else { 0.0 };
@@ -1256,9 +1260,9 @@ module cad {
             else if !helix_ok { mech.fail("CAD_INVALID", "a helical gear's helix angle is under 45 deg, not " + g(beta * 180.0 / pi) + " deg") }
             else if starts_with(outline, "fail ") { mech.fail("CAD_INVALID", what + " of " + text(z) + " teeth, module " + g(m) + " mm"
                                                                 + (if x != 0.0 { ", shift " + g(x) } else { "" }) + ": " + slice(outline, 5, len(outline))) }
-            else if op == "ring_gear" && outer / 2.0 <= m * z / 2.0 + 1.25 * m + 0.5 * m {
-                mech.fail("CAD_INVALID", "a ring gear's outside (" + g(outer) + " mm) must be beyond its tooth roots (" + g(m * z + 2.5 * m) + " mm) by a wall of at least half a module") }
-            else if op == "spur_gear" && given(a, "bore") && b >= 2.0 * (m * z / 2.0 - 1.25 * m) { mech.fail("CAD_INVALID", "a " + g(b) + " mm bore is larger than the gear's root circle") }
+            else if op == "ring_gear" && outer / 2.0 <= mt * z / 2.0 + 1.25 * m + 0.5 * m {
+                mech.fail("CAD_INVALID", "a ring gear's outside (" + g(outer) + " mm) must be beyond its tooth roots (" + g(mt * z + 2.5 * m) + " mm) by a wall of at least half a module") }
+            else if op == "spur_gear" && given(a, "bore") && b >= 2.0 * (mt * z / 2.0 - 1.25 * m) { mech.fail("CAD_INVALID", "a " + g(b) + " mm bore is larger than the gear's root circle") }
             else { made(shape, [], worker) };
     }
 
@@ -1476,7 +1480,7 @@ module cad {
     }
 
     /// The version of Veyra its files say made them (src/veyra/__init__.py's __version__).
-    export const veyra_version = "0.6.0";
+    export const veyra_version = "0.7.0";
 
     /// A part as 3MF, as CadQuery's exporter writes it and std_cad._finish_3mf finishes it: the part triangulated
     /// (0.01 mm, 0.1 rad) as one mesh object inside a component, with its title, Veyra's version and a description
@@ -1603,7 +1607,7 @@ module cad {
         var turns: Array<Scalar> = [];
         for k in 0..len(starts) { const sp = if len(spins) > 0 { spins[k] } else { 0.0 }; if len([x for x in turns if x == sp]) == 0 { turns = turns + [sp]; } }
         const turned = [if sp == 0.0 { corners } else { [spun_corner(v, cos(sp * 1 rad), sin(sp * 1 rad)) for v in corners] } for sp in turns];
-        const ixs = [dropcut.index(c, r, max(r, 1.0)) for c in turned];
+        const ixs = [dropcut.index(c, r) for c in turned];
         const lows = [if given(a, "floor") { mm(q(a, "floor")) } else if turns[n] == 0.0 { round6(p.low[2]) } else { lowest_corner(turned[n]) } for n in 0..len(turns)];
         const lines = if bad || t.code != "" || (has_corner && (corner0 <= 0.0 || corner0 > r)) { [] }
             else { [line_dropped(ixs, lows, turns, if len(spins) > 0 { spins[k] } else { 0.0 }, starts[k], ends[k], len(corners) == 0, r, ball, corner, step, tol) for k in 0..len(starts)] };

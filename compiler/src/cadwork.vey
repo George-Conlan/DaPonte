@@ -28,6 +28,9 @@
 ///     motor PATH SIZE ANGLE POLE_PAIRS SLOTS OUTER BORE SLOT_DEPTH SLOT_WIDTH AIRGAP MAGNET ARC SLOTLESS
 ///                             -> motor NODES TRIANGLES   (a motor's cross-section meshed as magnetics.py meshes it,
 ///                                written to PATH for the numeric worker; lengths in m)
+///     motor_part PATH SIZE SIDE NODES POLE_PAIRS ...  -> motor NODES TRIANGLES   (one side of the moving band, SIDE 1
+///                                inside and 0 outside, its circle in NODES pieces, meshed once with the rotor at
+///                                angle 0: magnetics.py's _part_mesh)
 ///
 /// Shapes: rootfillet R BASE WALLS (the walls filleted to the base, as cad.root_fillet), step PATH (the solids of a STEP file), cylaxis R X Y Z DX DY DZ (from the point along D, as long as D),
 /// box X Y Z (centred), cyl R H (centred, about Z), sphere R, cylat R H X Y Z (up Z from the point),
@@ -67,6 +70,19 @@ module cadwork {
         export fn vy_occt_bores(x: Scalar, y: Scalar, z: Scalar) -> Bores;
         export fn vy_occt_props() -> Bores;
         export fn vy_occt_root_fillet(r: Scalar, solids: Array<Scalar>, nbase: Int) -> Hollowed;
+        export fn vy_occt_import_faces() -> Bores;
+        export fn vy_occt_import_loops(kind: Int, a: Scalar, x0: Scalar, y0: Scalar) -> Numbers;
+        export fn vy_occt_import_differ(a: Text, b: Text) -> Bores;
+        export fn vy_occt_import_extents() -> Bores;
+        export fn vy_occt_import_defeatured(path: Text, faces: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_states(points: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_edge_points(base: Text, groups: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_facets(points: Int) -> Bores;
+        export fn vy_occt_import_floors(walls: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_pieces(a: Text, b: Text, prefix: Text, fuzzy: Scalar) -> Bores;
+        export fn vy_occt_import_topo() -> Bores;
+        export fn vy_occt_import_areas(a: Scalar) -> Bores;
+        export fn vy_occt_import_assembly(step: Text, prefix: Text) -> Int;
     }
 
     @native(header: "<gmshc.h>", libraries: ["gmsh"], free: "gmshFree")
@@ -163,6 +179,7 @@ module cadwork {
         export fn gmshModelMeshFieldSetNumber(tag: Int, option: Text, value: Scalar) -> Int;
         export fn gmshModelMeshFieldSetNumbers(tag: Int, option: Text, values: Array<Scalar>) -> Int;
         export fn gmshModelMeshFieldSetAsBackgroundMesh(tag: Int) -> Int;
+        export fn gmshModelMeshSetTransfiniteCurve(tag: Int, num_nodes: Int, mesh_type: Text, coef: Scalar) -> Int;
     }
 
     const pi = 3.141592653589793;
@@ -1672,6 +1689,160 @@ module cadwork {
         return if why != "" { why } else if wrote != 0 { "fail CAD_OPERATION_FAILED could not write the part to " + path } else { "brep " + path };
     }
 
+    /// veyra import (cad_import.py): `described SHAPE`, the shape's solids, its first solid's box and each face's
+    /// kind, direction, point and size (vy_occt_import_faces): "described N" and the numbers.
+    fn described(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_faces() } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["described", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `loops KIND A X0 Y0 SHAPE`: the shape's first solid cut by a level plane (KIND 0, at z = A) or the half plane
+    /// from the axis through (X0, Y0) (KIND 1), its section's faces as loops (vy_occt_import_loops): "loops", the
+    /// counts, "|" and the numbers.
+    fn loops(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 5);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_loops(floor(num(t, 1)), num(t, 2), num(t, 3), num(t, 4)) } else { occt.Numbers(count: -1, nums: [], counts: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED the section through the part failed" }
+            else { join(["loops"] + [text(c) for c in got.counts] + ["|"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `differ A B`: two BREP files' first solids compared (vy_occt_import_differ): "differ" and their volumes, what
+    /// each has that the other has not, their boxes' gap and the points that disagree.
+    fn differ(t: Array<Text>) -> Text {
+        const got = occt.vy_occt_import_differ(unescaped(if len(t) > 1 { t[1] } else { "" }), unescaped(if len(t) > 2 { t[2] } else { "" }));
+        return if got.count < 0 { "fail CAD_IMPORT_FAILED a part to compare could not be read" }
+            else { join(["differ"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `extents SHAPE`: for each face of the shape's first solid its box (x0 y0 z0 x1 y1 z1) and a torus's minor or a
+    /// cone's reference radius (vy_occt_import_extents): "extents" and the numbers.
+    fn extents(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_extents() } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["extents"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `defeature PATH N F1 .. FN SHAPE`: the shape's first solid with faces F1 .. FN (from 1) removed, written to
+    /// PATH (vy_occt_import_defeatured): "defeature", the solids the result holds, the part's volume and the result's.
+    fn defeature(t: Array<Text>) -> Text {
+        const n = floor(num(t, 2));
+        const faces = [num(t, 3 + k) for k in 0..n];
+        const cleared = fresh();
+        const b = build(t, 3 + n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_defeatured(unescaped(if len(t) > 1 { t[1] } else { "" }), faces) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED the part without those faces could not be made" }
+            else { join(["defeature", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `states N X1 Y1 Z1 .. SHAPE`: where each of N points lies against the shape's first solid, to 1e-6
+    /// (vy_occt_import_states): "states" and 0 inside, 1 outside, 2 on it, 3 unknown for each.
+    fn states(t: Array<Text>) -> Text {
+        const n = floor(num(t, 1));
+        const pts = [num(t, 2 + k) for k in 0..3 * n];
+        const cleared = fresh();
+        const b = build(t, 2 + 3 * n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_states(pts) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["states"] + [text(floor(x + 0.5)) for x in got.nums], " ") };
+    }
+
+    /// `edgepoints BASE N G1 .. GN SHAPE`: the edges of the solid in BASE not on the shape's first solid, each by
+    /// its middle and the group (G, one for each face of the shape) nearest it (vy_occt_import_edge_points).
+    fn edgepoints(t: Array<Text>) -> Text {
+        const n = floor(num(t, 2));
+        const groups = [num(t, 3 + k) for k in 0..n];
+        const cleared = fresh();
+        const b = build(t, 3 + n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_edge_points(unescaped(if len(t) > 1 { t[1] } else { "" }), groups) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part without its fillets and chamfers could not be read" }
+            else { join(["edgepoints"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `facets P SHAPE`: the shape's first solid's volume and centre of mass, then for each face whether it is
+    /// reversed, whether a round face is a hole's, its span of U, its area, a cone's or torus's second radius and (P
+    /// 1) 65 points along each of its edges (vy_occt_import_facets): "facets" and the numbers.
+    fn facets(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_facets(floor(num(t, 1))) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["facets"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `floors N W1 .. WN SHAPE`: the faces of the shape's first solid every edge of which is an edge of faces W1 ..
+    /// WN (from 1) (vy_occt_import_floors): "floors" and their numbers.
+    fn floors(t: Array<Text>) -> Text {
+        const n = floor(num(t, 1));
+        const walls = [num(t, 2 + k) for k in 0..n];
+        const cleared = fresh();
+        const b = build(t, 2 + n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_floors(walls) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["floors"] + [text(floor(x + 0.5)) for x in got.nums], " ") };
+    }
+
+    /// `pieces A B PREFIX [FUZZY]`: what the solid in BREP file A has that B's has not (faces within FUZZY of each
+    /// other as one, 1e-4 when not given), each solid of it written to PREFIX and its number (vy_occt_import_pieces):
+    /// "pieces", how many and their volumes.
+    fn cut_pieces(t: Array<Text>) -> Text {
+        const got = occt.vy_occt_import_pieces(unescaped(if len(t) > 1 { t[1] } else { "" }), unescaped(if len(t) > 2 { t[2] } else { "" }),
+                                               unescaped(if len(t) > 3 { t[3] } else { "" }), if len(t) > 4 { num(t, 4) } else { 1.0e-4 });
+        return if got.count < 0 { "fail CAD_OPERATION_FAILED the boolean between the turned body and the part failed" }
+            else { join(["pieces", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `topo SHAPE`: how the faces of the shape's first solid meet and their outer wires (vy_occt_import_topo): "topo"
+    /// and the numbers.
+    fn topo(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_topo() } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["topo"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `areas A SHAPE`: the area of each face of the shape's first solid's section at z = A (vy_occt_import_areas).
+    fn areas(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_areas(num(t, 1)) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED the section through the part failed" }
+            else { join(["areas", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `assembly STEP PREFIX`: the STEP file's product tree, its parts written beside PREFIX and the list of them
+    /// and their instances to PREFIX + "assembly.txt" (vy_occt_import_assembly): "assembly" and how many instances.
+    fn assembly(t: Array<Text>) -> Text {
+        const n = occt.vy_occt_import_assembly(unescaped(if len(t) > 1 { t[1] } else { "" }), unescaped(if len(t) > 2 { t[2] } else { "" }));
+        return if n < 0 { "fail CAD_IMPORT_FAILED the STEP file could not be read" } else { "assembly " + text(n) };
+    }
+
     /// Python's format(x, "g").
     fn g_text(x: Scalar) -> Text {
         const s = text(x, significant: 6);
@@ -1808,6 +1979,151 @@ module cadwork {
 
     // ---------------------------------------------------------------- a motor's cross-section (magnetics.py)
 
+    /// A motor's section as the requests give it (lengths in m): magnetics.py's Machine.
+    record Section {
+        pp: Int; slots: Int; r_so: Scalar; r_b: Scalar; depth: Scalar; width: Scalar; airgap: Scalar; out: Bool;
+        r_y: Scalar; r_mo: Scalar; r_out: Scalar; arc: Scalar; opening: Scalar; tip: Scalar; tooth: Scalar;
+    }
+
+    /// The section from a motor request's words, from POLE_PAIRS (t[4]) on.
+    fn section_of(t: Array<Text>) -> Section {
+        const out = num(t, 14) != 0.0;
+        const r_so = num(t, 6);
+        const r_b = num(t, 7);
+        const airgap = num(t, 10);
+        // the magnets run from r_y to r_mo: inside the gap for an inner rotor, outside it for an outer one
+        const r_mo = if out { r_so + airgap + num(t, 11) } else { r_b - airgap };
+        return Section(pp: floor(num(t, 4)), slots: if num(t, 13) != 0.0 { 0 } else { floor(num(t, 5)) }, r_so: r_so, r_b: r_b, depth: num(t, 8),
+                       width: num(t, 9), airgap: airgap, out: out, r_y: if out { r_so + airgap } else { r_mo - num(t, 11) }, r_mo: r_mo,
+                       r_out: if out { r_mo + num(t, 15) } else { r_so }, arc: num(t, 12), opening: num(t, 16), tip: num(t, 17), tooth: num(t, 18));
+    }
+
+    /// The band in the middle of the gap, from a quarter of it to three quarters (magnetics.py's _gap_radii).
+    fn gap_radii(m: Section) -> Array<Scalar> {
+        const g0 = if m.out { m.r_so } else { m.r_mo };
+        return [g0 + m.airgap * 0.25, g0 + m.airgap * 0.75];
+    }
+
+    /// Pieces of a section in Gmsh: the dim-tags the fragment takes (the ring's apart, as it goes last), Gmsh's
+    /// errors summed.
+    record Pieces { tools: Array<Int>; ring: Array<Int>; ierr: Int; }
+
+    /// The stator's ring, its slots and their coil layers (magnetics.py's _stator_geometry, in its order).
+    fn stator_pieces(m: Section) -> Pieces {
+        const s0 = if m.out { m.r_so - m.depth } else { m.r_b };
+        // tooth tips: the slot narrows to opening over tip at the gap; the coil fills the body from c0 to c1
+        const c0 = if m.out { s0 } else { s0 + m.tip };
+        const c1 = if m.out { m.r_so - m.tip } else { s0 + m.depth };
+        const half = (c1 - c0) / 2.0;
+        const stator = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_so, m.r_so, -1, [], []);
+        const bore_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_b, m.r_b, -1, [], []);
+        const ring = occ.gmshModelOccCut([2, stator.tag], [2, bore_hole.tag], -1, 1, 1);
+        var ierr = stator.ierr + bore_hole.ierr + ring.ierr;
+        var tools: Array<Int> = [];
+        for k in 0..m.slots {
+            if m.tooth > 0.0 {
+                // a trapezoid between parallel-sided teeth
+                const lo = if m.tip > 0.0 { c0 } else if m.out { s0 } else { s0 - 1.0e-4 };
+                const hi = if m.tip > 0.0 { c1 } else if m.out { m.r_so + 1.0e-4 } else { s0 + m.depth };
+                const body = quad(m.tooth, m.slots, lo, hi);
+                ierr = ierr + body.ierr + occ.gmshModelOccRotate([2, body.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                tools = tools + [2, body.tag];
+                if m.tip > 0.0 {
+                    const t0 = if m.out { m.r_so - m.tip } else { m.r_b };
+                    const t1 = if m.out { m.r_so } else { m.r_b + m.tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
+                    const mouth = occ.gmshModelOccAddRectangle(if m.out { t0 } else { t0 - 1.0e-4 }, -m.opening / 2.0, 0.0, t1 - t0 + 1.0e-4, m.opening, -1, 0.0);
+                    ierr = ierr + mouth.ierr + occ.gmshModelOccRotate([2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                    tools = tools + [2, mouth.tag];
+                }
+            } else if m.tip > 0.0 {
+                const body = occ.gmshModelOccAddRectangle(c0, -m.width / 2.0, 0.0, c1 - c0, m.width, -1, 0.0);
+                const t0 = if m.out { m.r_so - m.tip } else { m.r_b };
+                const t1 = if m.out { m.r_so } else { m.r_b + m.tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
+                const mouth = occ.gmshModelOccAddRectangle(if m.out { t0 } else { t0 - 1.0e-4 }, -m.opening / 2.0, 0.0, t1 - t0 + 1.0e-4, m.opening, -1, 0.0);
+                ierr = ierr + body.ierr + mouth.ierr + occ.gmshModelOccRotate([2, body.tag, 2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                tools = tools + [2, body.tag, 2, mouth.tag];
+            } else {
+                const rect = occ.gmshModelOccAddRectangle(if m.out { s0 } else { s0 - 1.0e-4 }, -m.width / 2.0, 0.0, m.depth + 1.0e-4, m.width, -1, 0.0);
+                ierr = ierr + rect.ierr + occ.gmshModelOccRotate([2, rect.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                tools = tools + [2, rect.tag];
+            }
+        }
+        for k in 0..m.slots {
+            const inner = if m.tooth > 0.0 { quad(m.tooth, m.slots, c0, c0 + half) } else { slot_rect(c0, -m.width / 2.0, half, m.width) };
+            const outer = if m.tooth > 0.0 { quad(m.tooth, m.slots, c0 + half, c1) } else { slot_rect(c0 + half, -m.width / 2.0, half, m.width) };
+            ierr = ierr + inner.ierr + outer.ierr + occ.gmshModelOccRotate([2, inner.tag, 2, outer.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+            tools = tools + [2, inner.tag, 2, outer.tag];
+        }
+        return Pieces(tools: tools, ring: ring.dim_tags, ierr: ierr);
+    }
+
+    /// The rotor's steel and its magnets turned to angle (magnetics.py's _rotor_geometry).
+    fn rotor_pieces(m: Section, angle: Scalar) -> Pieces {
+        var ierr = 0;
+        var tools: Array<Int> = [];
+        if m.out {
+            const rim = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_out, m.r_out, -1, [], []);
+            const rim_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_mo, m.r_mo, -1, [], []);
+            const rotor_ring = occ.gmshModelOccCut([2, rim.tag], [2, rim_hole.tag], -1, 1, 1);
+            ierr = ierr + rim.ierr + rim_hole.ierr + rotor_ring.ierr;
+            tools = tools + rotor_ring.dim_tags;
+        } else {
+            const rotor = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_y, m.r_y, -1, [], []);
+            ierr = ierr + rotor.ierr;
+            tools = tools + [2, rotor.tag];
+        }
+        const pole = pi / m.pp;
+        const span = pole * m.arc;
+        for j in 0..2 * m.pp {
+            const c = angle + j * pole;
+            const s = sector(m.r_y, m.r_mo, c - span / 2.0, c + span / 2.0);
+            ierr = ierr + s.ierr;
+            tools = tools + [2, s.tag];
+        }
+        return Pieces(tools: tools, ring: [], ierr: ierr);
+    }
+
+    /// A curve's middle point's distance from the centre.
+    fn curve_radius(c: Int) -> Scalar {
+        const c_span = occ.gmshModelGetParametrizationBounds(1, c);
+        const c_at = occ.gmshModelGetValue(1, c, [(c_span.low[0] + c_span.high[0]) / 2.0]);
+        return sqrt(c_at.coord[0] * c_at.coord[0] + c_at.coord[1] * c_at.coord[1]);
+    }
+
+    /// The mesh's sizes (magnetics.py's _size_fields): at most size, a third of the gap at the gap's curves, half
+    /// of it at the magnets'.
+    fn size_fields(m: Section, size: Scalar) -> Int {
+        // the gap's own size, a third of it, is never held back by the mesh's smallest (magnetics.py's solve)
+        var ierr = occ.gmshOptionSetNumber("Mesh.MeshSizeMax", size) + occ.gmshOptionSetNumber("Mesh.MeshSizeMin", min(size / 6.0, m.airgap / 3.0));
+        const distance = occ.gmshModelMeshFieldAdd("Distance", 1);
+        // the curves in the gap (the bore's arcs, the magnets' faces, the gap band), by their middle point's radius
+        const curves = occ.gmshModelGetEntities(1).dim_tags;
+        const g = gap_radii(m);
+        const mid_gap = (g[0] + g[1]) / 2.0;
+        // and, at half the gap, the magnets' own curves (sides and backs): left coarse, the magnets' sampled field
+        // was noisy and a slotless machine showed eddy loss it does not have (magnetics.py's solve)
+        var gap_curves: Array<Scalar> = [];
+        var magnet_curves: Array<Scalar> = [];
+        for k in 0..floor(len(curves) / 2) {
+            const c_r = curve_radius(curves[2 * k + 1]);
+            if abs(c_r - mid_gap) <= 0.6 * m.airgap { gap_curves = gap_curves + [0.0 + curves[2 * k + 1]]; }
+            else if c_r >= m.r_y - 1.0e-9 && c_r <= m.r_mo + 1.0e-9 { magnet_curves = magnet_curves + [0.0 + curves[2 * k + 1]]; }
+        }
+        ierr = ierr + distance.ierr + occ.gmshModelMeshFieldSetNumbers(1, "CurvesList", gap_curves);
+        const threshold = occ.gmshModelMeshFieldAdd("Threshold", 2);
+        ierr = ierr + threshold.ierr + occ.gmshModelMeshFieldSetNumber(2, "InField", 1.0) + occ.gmshModelMeshFieldSetNumber(2, "SizeMin", m.airgap / 3.0)
+            + occ.gmshModelMeshFieldSetNumber(2, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(2, "DistMin", m.airgap)
+            + occ.gmshModelMeshFieldSetNumber(2, "DistMax", 6.0 * m.airgap);
+        const magnet_distance = occ.gmshModelMeshFieldAdd("Distance", 3);
+        ierr = ierr + magnet_distance.ierr + occ.gmshModelMeshFieldSetNumbers(3, "CurvesList", magnet_curves);
+        const magnet_threshold = occ.gmshModelMeshFieldAdd("Threshold", 4);
+        ierr = ierr + magnet_threshold.ierr + occ.gmshModelMeshFieldSetNumber(4, "InField", 3.0) + occ.gmshModelMeshFieldSetNumber(4, "SizeMin", m.airgap / 2.0)
+            + occ.gmshModelMeshFieldSetNumber(4, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(4, "DistMin", m.airgap)
+            + occ.gmshModelMeshFieldSetNumber(4, "DistMax", 6.0 * m.airgap);
+        const smallest = occ.gmshModelMeshFieldAdd("Min", 5);
+        return ierr + smallest.ierr + occ.gmshModelMeshFieldSetNumbers(5, "FieldsList", [2.0, 4.0]) + occ.gmshModelMeshFieldSetAsBackgroundMesh(5);
+    }
+
     /// motor PATH SIZE ANGLE POLE_PAIRS SLOTS OUTER BORE SLOT_DEPTH SLOT_WIDTH AIRGAP MAGNET ARC SLOTLESS OUTER_ROTOR
     /// BACK_IRON: the section of a surface permanent-magnet motor meshed in triangles as magnetics.py's _mesh meshes it
     /// (lengths in m, the rotor turned ANGLE rad), written to PATH as the node count, each node's x and y, the triangle
@@ -1816,129 +2132,54 @@ module cadwork {
         const path = unescaped(if len(t) > 1 { t[1] } else { "" });
         const size = num(t, 2);
         const angle = num(t, 3);
-        const pp = floor(num(t, 4));
-        const slots = if num(t, 13) != 0.0 { 0 } else { floor(num(t, 5)) };
-        const r_so = num(t, 6);
-        const r_b = num(t, 7);
-        const depth = num(t, 8);
-        const width = num(t, 9);
-        const airgap = num(t, 10);
-        const out = num(t, 14) != 0.0;
-        // the magnets run from r_y to r_mo: inside the gap for an inner rotor, outside it for an outer one
-        const r_mo = if out { r_so + airgap + num(t, 11) } else { r_b - airgap };
-        const r_y = if out { r_so + airgap } else { r_mo - num(t, 11) };
-        const r_out = if out { r_mo + num(t, 15) } else { r_so };
-        const arc = num(t, 12);
-        const g0 = if out { r_so } else { r_mo };
-        const r_gap1 = g0 + airgap * 0.25;
-        const r_gap2 = g0 + airgap * 0.75;
-        const s0 = if out { r_so - depth } else { r_b };
-        // tooth tips: the slot narrows to opening over tip at the gap; the coil fills the body from c0 to c1
-        const opening = num(t, 16);
-        const tip = num(t, 17);
-        const c0 = if out { s0 } else { s0 + tip };
-        const c1 = if out { r_so - tip } else { s0 + depth };
-        const half = (c1 - c0) / 2.0;
-        // parallel-sided teeth this wide (0: parallel-sided slots)
-        const tooth = num(t, 18);
+        const m = section_of(t);
+        const g = gap_radii(m);
         const stopped = occ.gmshFinalize();
         const started = occ.gmshInitialize(0, 0, 0);
-        var ierr = started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0);
-        const stator = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_so, r_so, -1, [], []);
-        const bore_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_b, r_b, -1, [], []);
-        const ring = occ.gmshModelOccCut([2, stator.tag], [2, bore_hole.tag], -1, 1, 1);
-        ierr = ierr + stator.ierr + bore_hole.ierr + ring.ierr;
-        var tools: Array<Int> = [];
-        for k in 0..slots {
-            if tooth > 0.0 {
-                // a trapezoid between parallel-sided teeth
-                const lo = if tip > 0.0 { c0 } else if out { s0 } else { s0 - 1.0e-4 };
-                const hi = if tip > 0.0 { c1 } else if out { r_so + 1.0e-4 } else { s0 + depth };
-                const body = quad(tooth, slots, lo, hi);
-                ierr = ierr + body.ierr + occ.gmshModelOccRotate([2, body.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
-                tools = tools + [2, body.tag];
-                if tip > 0.0 {
-                    const t0 = if out { r_so - tip } else { r_b };
-                    const t1 = if out { r_so } else { r_b + tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
-                    const mouth = occ.gmshModelOccAddRectangle(if out { t0 } else { t0 - 1.0e-4 }, -opening / 2.0, 0.0, t1 - t0 + 1.0e-4, opening, -1, 0.0);
-                    ierr = ierr + mouth.ierr + occ.gmshModelOccRotate([2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
-                    tools = tools + [2, mouth.tag];
-                }
-            } else if tip > 0.0 {
-                const body = occ.gmshModelOccAddRectangle(c0, -width / 2.0, 0.0, c1 - c0, width, -1, 0.0);
-                const t0 = if out { r_so - tip } else { r_b };
-                const t1 = if out { r_so } else { r_b + tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
-                const mouth = occ.gmshModelOccAddRectangle(if out { t0 } else { t0 - 1.0e-4 }, -opening / 2.0, 0.0, t1 - t0 + 1.0e-4, opening, -1, 0.0);
-                ierr = ierr + body.ierr + mouth.ierr + occ.gmshModelOccRotate([2, body.tag, 2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
-                tools = tools + [2, body.tag, 2, mouth.tag];
-            } else {
-                const rect = occ.gmshModelOccAddRectangle(if out { s0 } else { s0 - 1.0e-4 }, -width / 2.0, 0.0, depth + 1.0e-4, width, -1, 0.0);
-                ierr = ierr + rect.ierr + occ.gmshModelOccRotate([2, rect.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
-                tools = tools + [2, rect.tag];
+        const ierr0 = started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0);
+        const st = stator_pieces(m);
+        const ro = rotor_pieces(m, angle);
+        const gap_inner = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, g[0], g[0], -1, [], []);
+        const gap_outer = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, g[1], g[1], -1, [], []);
+        const band = occ.gmshModelOccCut([2, gap_outer.tag], [2, gap_inner.tag], -1, 1, 1);
+        const domain = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_out, m.r_out, -1, [], []);
+        var ierr = ierr0 + st.ierr + ro.ierr + gap_inner.ierr + gap_outer.ierr + band.ierr + domain.ierr + occ.gmshModelOccSynchronize();
+        const pieces = occ.gmshModelOccFragment([2, domain.tag], st.tools + ro.tools + band.dim_tags + st.ring, -1, 1, 1);
+        ierr = ierr + pieces.ierr + occ.gmshModelOccSynchronize();
+        ierr = ierr + size_fields(m, size);
+        const meshed = if ierr == 0 { occ.gmshModelMeshGenerate(2) } else { 1 };
+        const error = if ierr != 0 || meshed != 0 { occ.gmshLoggerGetLastError().name } else { "" };
+        return if ierr != 0 || meshed != 0 { "fail MOTOR_INVALID Gmsh could not mesh the motor's section: " + error } else { motor_written(path) };
+    }
+
+    /// motor_part PATH SIZE SIDE NODES POLE_PAIRS ... (as motor, SIDE in ANGLE's place, 1 the inside and 0 the
+    /// outside, and NODES before the section): one side of the moving band, meshed once with the rotor at angle 0
+    /// (magnetics.py's _part_mesh), its circle at the band cut into NODES equal pieces; written as motor writes.
+    fn motor_part(t: Array<Text>) -> Text {
+        const path = unescaped(if len(t) > 1 { t[1] } else { "" });
+        const size = num(t, 2);
+        const inner = num(t, 3) != 0.0;
+        const nodes = floor(num(t, 4));
+        const m = section_of([t[k] for k in 0..4] + [t[k] for k in 5..len(t)]);
+        const g = gap_radii(m);
+        const ring = if inner { g[0] } else { g[1] };
+        const stopped = occ.gmshFinalize();
+        const started = occ.gmshInitialize(0, 0, 0);
+        const ierr0 = started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0);
+        const side = if inner == m.out { stator_pieces(m) } else { rotor_pieces(m, 0.0) };
+        const whole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, if inner { g[0] } else { m.r_out }, if inner { g[0] } else { m.r_out }, -1, [], []);
+        const hole = if inner { occ.Tagged(tag: 0, ierr: 0) } else { occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, g[1], g[1], -1, [], []) };
+        const cut = if inner { occ.Booled(dim_tags: [2, whole.tag], map: [], ierr: 0) } else { occ.gmshModelOccCut([2, whole.tag], [2, hole.tag], -1, 1, 1) };
+        var ierr = ierr0 + side.ierr + whole.ierr + hole.ierr + cut.ierr + occ.gmshModelOccSynchronize();
+        const pieces = occ.gmshModelOccFragment(cut.dim_tags, side.tools + side.ring, -1, 1, 1);
+        ierr = ierr + pieces.ierr + occ.gmshModelOccSynchronize();
+        ierr = ierr + size_fields(m, size);
+        const curves = occ.gmshModelGetEntities(1).dim_tags;
+        for k in 0..floor(len(curves) / 2) {
+            if abs(curve_radius(curves[2 * k + 1]) - ring) <= 1.0e-9 * ring {
+                ierr = ierr + occ.gmshModelMeshSetTransfiniteCurve(curves[2 * k + 1], nodes + 1, "Progression", 1.0);
             }
         }
-        for k in 0..slots {
-            const inner = if tooth > 0.0 { quad(tooth, slots, c0, c0 + half) } else { slot_rect(c0, -width / 2.0, half, width) };
-            const outer = if tooth > 0.0 { quad(tooth, slots, c0 + half, c1) } else { slot_rect(c0 + half, -width / 2.0, half, width) };
-            ierr = ierr + inner.ierr + outer.ierr + occ.gmshModelOccRotate([2, inner.tag, 2, outer.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / slots);
-            tools = tools + [2, inner.tag, 2, outer.tag];
-        }
-        if out {
-            const rim = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_out, r_out, -1, [], []);
-            const rim_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_mo, r_mo, -1, [], []);
-            const rotor_ring = occ.gmshModelOccCut([2, rim.tag], [2, rim_hole.tag], -1, 1, 1);
-            ierr = ierr + rim.ierr + rim_hole.ierr + rotor_ring.ierr;
-            tools = tools + rotor_ring.dim_tags;
-        } else {
-            const rotor = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_y, r_y, -1, [], []);
-            ierr = ierr + rotor.ierr;
-            tools = tools + [2, rotor.tag];
-        }
-        const pole = pi / pp;
-        const span = pole * arc;
-        for j in 0..2 * pp {
-            const c = angle + j * pole;
-            const s = sector(r_y, r_mo, c - span / 2.0, c + span / 2.0);
-            ierr = ierr + s.ierr;
-            tools = tools + [2, s.tag];
-        }
-        const gap_inner = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_gap1, r_gap1, -1, [], []);
-        const gap_outer = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_gap2, r_gap2, -1, [], []);
-        const band = occ.gmshModelOccCut([2, gap_outer.tag], [2, gap_inner.tag], -1, 1, 1);
-        const domain = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, r_out, r_out, -1, [], []);
-        ierr = ierr + gap_inner.ierr + gap_outer.ierr + band.ierr + domain.ierr + occ.gmshModelOccSynchronize();
-        const pieces = occ.gmshModelOccFragment([2, domain.tag], tools + band.dim_tags + ring.dim_tags, -1, 1, 1);
-        ierr = ierr + pieces.ierr + occ.gmshModelOccSynchronize();
-        // the gap's own size, a third of it, is never held back by the mesh's smallest (magnetics.py's solve)
-        ierr = ierr + occ.gmshOptionSetNumber("Mesh.MeshSizeMax", size) + occ.gmshOptionSetNumber("Mesh.MeshSizeMin", min(size / 6.0, airgap / 3.0));
-        const distance = occ.gmshModelMeshFieldAdd("Distance", 1);
-        // the curves in the gap (the bore's arcs, the magnets' faces, the gap band), by their middle point's radius
-        const curves = occ.gmshModelGetEntities(1).dim_tags;
-        const mid_gap = (r_gap1 + r_gap2) / 2.0;
-        // and, at half the gap, the magnets' own curves (sides and backs): left coarse, the magnets' sampled field
-        // was noisy and a slotless machine showed eddy loss it does not have (magnetics.py's solve)
-        var gap_curves: Array<Scalar> = [];
-        var magnet_curves: Array<Scalar> = [];
-        for k in 0..floor(len(curves) / 2) {
-            const c_span = occ.gmshModelGetParametrizationBounds(1, curves[2 * k + 1]);
-            const c_at = occ.gmshModelGetValue(1, curves[2 * k + 1], [(c_span.low[0] + c_span.high[0]) / 2.0]);
-            const c_r = sqrt(c_at.coord[0] * c_at.coord[0] + c_at.coord[1] * c_at.coord[1]);
-            if abs(c_r - mid_gap) <= 0.6 * airgap { gap_curves = gap_curves + [0.0 + curves[2 * k + 1]]; }
-            else if c_r >= r_y - 1.0e-9 && c_r <= r_mo + 1.0e-9 { magnet_curves = magnet_curves + [0.0 + curves[2 * k + 1]]; }
-        }
-        ierr = ierr + distance.ierr + occ.gmshModelMeshFieldSetNumbers(1, "CurvesList", gap_curves);
-        const threshold = occ.gmshModelMeshFieldAdd("Threshold", 2);
-        ierr = ierr + threshold.ierr + occ.gmshModelMeshFieldSetNumber(2, "InField", 1.0) + occ.gmshModelMeshFieldSetNumber(2, "SizeMin", airgap / 3.0)
-            + occ.gmshModelMeshFieldSetNumber(2, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(2, "DistMin", airgap)
-            + occ.gmshModelMeshFieldSetNumber(2, "DistMax", 6.0 * airgap);
-        const magnet_distance = occ.gmshModelMeshFieldAdd("Distance", 3);
-        ierr = ierr + magnet_distance.ierr + occ.gmshModelMeshFieldSetNumbers(3, "CurvesList", magnet_curves);
-        const magnet_threshold = occ.gmshModelMeshFieldAdd("Threshold", 4);
-        ierr = ierr + magnet_threshold.ierr + occ.gmshModelMeshFieldSetNumber(4, "InField", 3.0) + occ.gmshModelMeshFieldSetNumber(4, "SizeMin", airgap / 2.0)
-            + occ.gmshModelMeshFieldSetNumber(4, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(4, "DistMin", airgap)
-            + occ.gmshModelMeshFieldSetNumber(4, "DistMax", 6.0 * airgap);
-        const smallest = occ.gmshModelMeshFieldAdd("Min", 5);
-        ierr = ierr + smallest.ierr + occ.gmshModelMeshFieldSetNumbers(5, "FieldsList", [2.0, 4.0]) + occ.gmshModelMeshFieldSetAsBackgroundMesh(5);
         const meshed = if ierr == 0 { occ.gmshModelMeshGenerate(2) } else { 1 };
         const error = if ierr != 0 || meshed != 0 { occ.gmshLoggerGetLastError().name } else { "" };
         return if ierr != 0 || meshed != 0 { "fail MOTOR_INVALID Gmsh could not mesh the motor's section: " + error } else { motor_written(path) };
@@ -2030,8 +2271,11 @@ module cadwork {
         const w = if len(t) > 0 { t[0] } else { "" };
         return if w == "measure" { measure(t) } else if w == "volume" { volume(t) } else if w == "inside" { inside(t) } else if w == "faces" { faces(t) }
             else if w == "edges" { edges(t) } else if w == "inertia" { inertia(t) } else if w == "overhang" { overhang(t) } else if w == "flat" { flat_faces(t) }
-            else if w == "facing" { facing(t) } else if w == "mold" { mold(t) } else if w == "fea" { fea(t) } else if w == "brep" { brep(t) } else if w == "bores" { bores(t) } else if w == "motor" { motor(t) }
-            else if w == "outline" { outline(t) } else { "fail CAD_INVALID unknown question " + w };
+            else if w == "facing" { facing(t) } else if w == "mold" { mold(t) } else if w == "fea" { fea(t) } else if w == "brep" { brep(t) } else if w == "bores" { bores(t) } else if w == "motor" { motor(t) } else if w == "motor_part" { motor_part(t) }
+            else if w == "outline" { outline(t) } else if w == "described" { described(t) } else if w == "loops" { loops(t) }
+            else if w == "differ" { differ(t) } else if w == "extents" { extents(t) } else if w == "defeature" { defeature(t) }
+            else if w == "edgepoints" { edgepoints(t) } else if w == "states" { states(t) } else if w == "facets" { facets(t) } else if w == "floors" { floors(t) }
+            else if w == "pieces" { cut_pieces(t) } else if w == "areas" { areas(t) } else if w == "assembly" { assembly(t) } else if w == "topo" { topo(t) } else { "fail CAD_INVALID unknown question " + w };
     }
 
     export fn main(args: Array<Text>) -> Int {

@@ -52,6 +52,8 @@ module veyra {
     import self.setup as setup_lib;
     import self.pack as pack;
     import self.asm as asm;
+    import self.cadimport as cadimport;
+    import self.cadsync as cadsync;
     import self.dap as dap;
     import self.front as front;
     import self.sim as sim;
@@ -375,6 +377,12 @@ module veyra {
         else if len(args) >= 4 && args[0] == "--prepare" { prepared(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--fmt" { formatted(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--pull-dims" { pull_dims(args[1], args[2], args[3]) }
+        else if len(args) >= 3 && args[0] == "--import" { cadimport.imported(args[1], worker_arg(args, "--out"), worker_arg(args, "--module"), worker_arg(args, "--part"), any([a == "--force" for a in args]), any([a == "--cnc" for a in args]),
+                                                                         worker_arg(args, "--cad"), worker_arg(args, "--mesh"), args[2], backends_here(), worker_arg(args, "--work"),
+                                                                         match parse_number(worker_arg(args, "--time")) { some(x) => x, none => 300.0 }) }
+        else if len(args) >= 4 && args[0] == "--merge" { merged_cmd(args[1], args[2], args[3]) }
+        else if len(args) >= 3 && args[0] == "--sync" { cadimport.synced(args[1], worker_arg(args, "--out"), worker_arg(args, "--cad"), worker_arg(args, "--mesh"), args[2], backends_here(),
+                                                                       worker_arg(args, "--work"), match parse_number(worker_arg(args, "--time")) { some(x) => x, none => 300.0 }) }
         else if len(args) >= 3 && args[0] == "--pull" { pulled_cmd(args[1], args[2], worker_arg(args, "--runtime"), worker_arg(args, "--work")) }
         else if len(args) >= 3 && args[0] == "--package" { package_command(args[1], args[2], any([a == "--pack" for a in args]),
                                                                             Workers(cad: worker_arg(args, "--cad"), num: worker_arg(args, "--num"), sim: worker_arg(args, "--sim"), mesh: worker_arg(args, "--mesh"), kicad: kicad_args(args))) }
@@ -588,6 +596,16 @@ module veyra {
     /// veyra --pull-dims SOURCE EQUATIONS LENGTH_UNIT (for the tests, which compare it with pull.py): the source's
     /// dimensions as global variables ("@@dim EQUATION"), then what pulling the equations (one a line) makes of
     /// it: "@@changed", "@@skipped" and the new source after "@@text".
+    /// `--merge BASE NEW MINE`: the three-way merge veyra import makes (cadsync.merge) of three files, printed as JSON
+    /// (text, conflicts, changed), so tests hold it to Python's cad_sync.merge.
+    fn merged_cmd(base: Text, new: Text, mine: Text) -> Int {
+        const read = [match io.read_text(p) { ok(x) => x, err(_) => "" } for p in [base, new, mine]];
+        const m = cadsync.merge(read[0], read[1], read[2]);
+        const shown = io.print(json.compact_ascii(json.object_of(["text", "conflicts", "changed"],
+            [json.Value.string(t: m.text), json.Value.array(items: [json.Value.string(t: c) for c in m.conflicts]), json.Value.number(n: 1.0 * m.changed, whole: true)])));
+        return 0;
+    }
+
     fn pull_dims(source: Text, equations: Text, unit: Text) -> Int {
         const text = lexer.universal_newlines(match io.read_text(source) { ok(t) => t, err(_) => "" });
         const eqs = [x for x in split(lexer.universal_newlines(match io.read_text(equations) { ok(t) => t, err(_) => "" }), "\n") if x != ""];

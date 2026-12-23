@@ -3,6 +3,8 @@ formula, torque against 1.5 p psi I from the FEA's own flux linkage, no saliency
 balanced phases, and an FEA-built motor through std.motor. Needs Gmsh."""
 
 import math
+
+import numpy as np
 import unittest
 
 from helpers import check_text, evaluate, values, wrap
@@ -417,6 +419,98 @@ class MagnetLossModel(unittest.TestCase):
         self.assertAlmostEqual(M.plate_factor(1.0, 1e6), 1, delta=1e-6)  # a long strip
         self.assertAlmostEqual(M.plate_factor(2.0, 1.0), M.plate_factor(1.0, 2.0) / 4, delta=1e-12)  # turned
 
+    # ---- the plate's loss (plate_loss) against an independent finite-difference solution of the same problem
+
+    @staticmethod
+    def field(shape, w, j=96, k=16):
+        """br[k, j] for a field B(x) e^(i t) across a w-wide plate: "uniform", or a wave travelling across it."""
+        import numpy as np
+        x = (np.arange(j) + 0.5) * w / j
+        t = np.arange(k) / k * 2 * math.pi
+        b = {"uniform": 0.1 + 0 * x, "wave": 0.1 * np.exp(-2j * math.pi * x / (0.6 * w)),
+             "ramp": 0.1 * (x / w) ** 2}[shape]
+        return np.real(b[None, :] * np.exp(1j * t)[:, None]), x, b
+
+    @staticmethod
+    def finite_difference(x, b, w, length, sigma, omega, nx=120):
+        """The resistance-limited loss per metre of thickness of a w by length plate by finite differences: the
+        stream function solves lap psi = i omega sigma B on a cell-centred grid, zero on the edges, and the loss is
+        -Re(sum psi* source) / 2 sigma. B(x) is taken at the grid's own points (linear between the samples)."""
+        import numpy as np
+        import scipy.sparse as sp
+        import scipy.sparse.linalg as spl
+        ny = max(24, int(nx * length / w))
+        dx, dy = w / nx, length / ny
+
+        def lap(n, d):
+            main = -2 * np.ones(n)
+            main[0] = main[-1] = -3
+            return sp.diags([np.ones(n - 1), main, np.ones(n - 1)], [-1, 0, 1]) / d ** 2
+
+        a = sp.kron(sp.identity(ny), lap(nx, dx)) + sp.kron(lap(ny, dy), sp.identity(nx))
+        xs = (np.arange(nx) + 0.5) * dx
+        bx = np.interp(xs, x, b.real) + 1j * np.interp(xs, x, b.imag)
+        rhs = np.tile(1j * omega * sigma * bx, ny)
+        psi = spl.spsolve(a.tocsc(), rhs)
+        return -0.5 / sigma * float(np.real(np.vdot(psi, rhs))) * dx * dy
+
+    def test_plate_loss_against_finite_differences(self):
+        """A uniform field, a wave 0.6 w long crossing the plate (a slot harmonic) and a field growing to one edge,
+        plates from a quarter to four times as long as wide: within 1% of the finite differences (whose own grid
+        error is a few tenths of a percent here)."""
+        w, sigma, om = 0.01, 1 / 1.5e-6, 2 * math.pi * 1000
+        for shape in ("uniform", "wave", "ramp"):
+            br, x, b = self.field(shape, w)
+            for ratio in (0.25, 1.0, 4.0):
+                with self.subTest(shape=shape, ratio=ratio):
+                    fd = self.finite_difference(x, b, w, ratio * w, sigma, om)
+                    self.assertAlmostEqual(M.plate_loss(br, w, ratio * w, om, sigma) / fd, 1, delta=0.01)
+
+    def test_planted_fault(self):
+        """The model this replaced: a long strip's loss times the uniform field's plate factor. Right for a uniform
+        field, it leaves a slot harmonic's loss in a short piece at under half of the finite differences' (the
+        harmonic's eddies close across it, not at the ends), so the same comparison fails."""
+        w, sigma, om = 0.01, 1 / 1.5e-6, 2 * math.pi * 1000
+        br, x, b = self.field("wave", w)
+        for ratio in (0.25, 1.0):
+            fd = self.finite_difference(x, b, w, ratio * w, sigma, om)
+            old = M.strip_loss(br, w, om, sigma) * ratio * w * M.plate_factor(w, ratio * w)
+            self.assertLess(old / fd, 0.6, ratio)
+        br, x, b = self.field("uniform", w)
+        fd = self.finite_difference(x, b, w, w, sigma, om)
+        self.assertAlmostEqual(M.strip_loss(br, w, om, sigma) * w * M.plate_factor(w, w) / fd, 1, delta=0.01)
+
+    def test_thin_block_closed_form(self):
+        """A long thin block in a uniform field B sin(2 pi f t): P = pi^2 B^2 f^2 w^2 / (6 rho) times its volume."""
+        w, rho, f, b = 0.01, 1.5e-6, 1000.0, 0.1
+        br, _, _ = self.field("uniform", w)
+        length = 1000 * w
+        thick = 0.004
+        want = math.pi ** 2 * b ** 2 * f ** 2 * w ** 2 / (6 * rho) * w * length * thick
+        self.assertAlmostEqual(M.plate_loss(br, w, length, 2 * math.pi * f, 1 / rho) * thick / want, 1, delta=1e-3)
+
+    def test_segments_scale_as_one_over_n_squared(self):
+        """Resistance-limited, a uniform field: n pieces across a magnet's width give 1/n^2 of the loss (times the
+        pieces' own plate factors), and n pieces along it tend to 1/n^2 once they are shorter than it is wide. A
+        slot harmonic shorter than the pieces gains less."""
+        import numpy as np
+        k = 32
+        t = np.arange(k) / k * 2 * math.pi
+        uniform = {"br": np.repeat((0.1 * np.cos(t))[:, None], M.MAGNET_ACROSS, axis=1), "t": 1}
+        om = 2 * math.pi * 1000
+        one = M.magnet_loss(SLOTTED, uniform, om)
+        w = one["width"]
+        for n in (2, 3, 4, 6, 8):
+            got = M.magnet_loss(SLOTTED, uniform, om, across=n)["loss"] / one["loss"]
+            want = M.plate_factor(w / n, SLOTTED.length) / M.plate_factor(w, SLOTTED.length) / n ** 2
+            self.assertAlmostEqual(got / want, 1, delta=1e-4, msg=n)
+        a, b = (M.magnet_loss(SLOTTED, uniform, om, segments=n)["loss"] for n in (40, 80))
+        self.assertAlmostEqual(a / b, 4, delta=0.1)
+        x = (np.arange(M.MAGNET_ACROSS) + 0.5) / M.MAGNET_ACROSS
+        wave = {"br": 0.1 * np.cos(2 * math.pi * x[None, :] / 0.25 - t[:, None]), "t": 1}
+        gain = M.magnet_loss(SLOTTED, wave, om)["loss"] / M.magnet_loss(SLOTTED, wave, om, across=2)["loss"]
+        self.assertLess(gain, 1.5)  # against about 3.4 for the uniform field
+
 
 @unittest.skipUnless(OK, "Gmsh is not installed")
 class MagnetLoss(unittest.TestCase):
@@ -464,17 +558,23 @@ class MagnetLoss(unittest.TestCase):
     export const a = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 6);
     export const b = mot.magnet_loss(fea, speed: 6000 rpm, steps_per_slot: 6);
     export const c = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 6, segments: 5);
-    export const d = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 6, resistivity: 3.0e-6 [ohm*m]);"""
+    export const d = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 6, resistivity: 3.0e-6 [ohm*m]);
+    export const e = mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 6, across: 2);"""
         v = values(wrap(src))
-        a, b, c, d = (v[k].n for k in "abcd")
+        a, b, c, d, e = (v[k].n for k in "abcde")
         self.assertGreater(a, 0)
         self.assertAlmostEqual(b / a, 4, delta=1e-9)
         self.assertAlmostEqual(d / a, 0.5, delta=1e-9)
+        # cut into pieces: less, but less than a uniform field's plate factors would say (the slot harmonics'
+        # eddies close within each piece)
         w = 0.85 * math.pi / 4 * (0.035 - 0.001 - 0.002)  # the magnet's width at its middle radius
-        self.assertAlmostEqual(c / a, M.plate_factor(w, 0.01) / M.plate_factor(w, 0.05), delta=1e-9)
+        self.assertLess(c, a)
+        self.assertGreater(c / a, M.plate_factor(w, 0.01) / M.plate_factor(w, 0.05))
+        self.assertLess(e, a)
         for body, code, why in (("mot.magnet_loss(mot.analyze(sec, current: 0 A, positions: 12, mesh: 5 mm), speed: 3000 rpm)",
                                  "MOTOR_INVALID", "needs the analysis's current"),
                                 ("mot.magnet_loss(fea, speed: 3000 rpm, steps_per_slot: 2)", "MOTOR_INVALID", "at least 4 steps"),
+                                ("mot.magnet_loss(fea, speed: 3000 rpm, across: 5)", "MOTOR_INVALID", "pieces across"),
                                 ("mot.magnet_loss(fea, speed: 3000 rpm, resistivity: 2 ohm)", "TYPE_MISMATCH", "resistivity is like")):
             with self.subTest(why):
                 bad = check_text(wrap(src.split("    export const a")[0] + f"    export const x = {body};"))
@@ -591,3 +691,86 @@ class Waveforms(unittest.TestCase):
                     evaluate(bad)
                 self.assertIn(code, bad.diags.codes())
                 self.assertIn(why, " ".join(d.message for d in bad.diags.items))
+
+
+@unittest.skipUnless(OK, "Gmsh is not installed")
+class MovingBand(unittest.TestCase):
+    """Only the air gap made again as the rotor turns (roadmap 196f): the rotor's side and the stator's side of the
+    section each meshed once, the rotor's nodes turned with it, and a band of triangles in the middle of the gap
+    joining the two (magnetics._banded). The old way, the whole section meshed again at each angle, stays as
+    band=False (std.motor's remesh: true)."""
+
+    OUTER = M.Machine(21, 36, 3, 0.040, 0.026, 0.008, 0.0035, 0.0006, 0.003, 0.85, 1.25, 1.05, 9, 0.010,
+                      outer_rotor=True, back_iron=0.004)
+
+    def test_band_fills_the_gap(self):
+        """The band is n quadrilaterals cut in two, filling the ring between its two circles exactly once (its
+        triangles' areas add to the area between the two n-sided polygons, so none overlaps and none is missing),
+        every node of the turning side where the meshed-once side put it, turned by the angle."""
+        for m in (SLOTTED, self.OUTER):
+            steps = M.turn_steps(m, 4)
+            n = M.band_nodes(m, steps)
+            self.assertEqual(n % steps, 0)  # every angle of a 4-position analysis is a whole number of node steps
+            r1, r2 = M._gap_radii(m)
+            (xa, _, ra), (xb, _, rb) = M._parts(m, 0.006, n)
+            for k in (0, 1, 7):
+                angle = 2 * math.pi * k / steps
+                self.assertTrue(M.band_fits(m, angle, steps))
+                xy, tris, kind, _, _, gap = M._mesh(m, angle, 0.006, steps)
+                self.assertEqual(gap, (r1, r2))
+                band = tris[-2 * n:]
+                p = xy[band]
+                area = 0.5 * np.abs((p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1])
+                                    - (p[:, 2, 0] - p[:, 0, 0]) * (p[:, 1, 1] - p[:, 0, 1]))
+                want = n / 2 * math.sin(2 * math.pi / n) * (r2 ** 2 - r1 ** 2)
+                self.assertAlmostEqual(area.sum(), want, delta=1e-9 * want)
+                self.assertGreater(area.min(), 0.2 * want / (2 * n))  # no sliver: every triangle near its share
+                self.assertTrue((kind[-2 * n:] == 6).all())
+                c, s = math.cos(angle), math.sin(angle)
+                turned, still = (xa, xb) if not m.outer_rotor else (xb, xa)
+                at = xy[:len(xa)] if not m.outer_rotor else xy[len(xa):]
+                np.testing.assert_allclose(at[:, 0], turned[:, 0] * c - turned[:, 1] * s, atol=1e-15)
+                np.testing.assert_allclose(at[:, 1], turned[:, 0] * s + turned[:, 1] * c, atol=1e-15)
+                np.testing.assert_array_equal(xy[len(xa):] if not m.outer_rotor else xy[:len(xa)], still)
+            # an angle between the band's steps is meshed again whole (a band joined there would lean)
+            self.assertFalse(M.band_fits(m, 0.3 * 2 * math.pi / n, steps))
+
+    def test_agrees_with_the_whole_mesh_made_again(self):
+        """Torque, ripple, cogging, flux linkage and Ld, Lq from the moving band against the whole section meshed
+        again at each angle. The tolerances (torque, flux linkage, Ld and Lq 0.2 %, ripple 0.005 of the mean, cogging
+        2 % plus 0.01 % of the torque) are a third or less of test_convergence's for refining the mesh from 3 to 2 mm,
+        which is the old method's own error: the band changes the answers less than the mesh does. The cogging's
+        allowance in torque is for cogging at the solver's noise: the outer-rotor motor's (36 slots, 42 poles, lcm
+        252) is 0.03 % of its torque, and the whole mesh made again moves it by a quarter between 5 and 3 mm. Found:
+        24 slots 8 poles at 6 mm, torque 0.08 %, cogging 0.5 %, ripple 0.0026, psi 0.003 %, Ld 0.02 %; the outer
+        rotor at 5 mm, torque 0.1 %, cogging 0.05 mN*m of 1.78 N*m, Ld 0.02 %; a 24-slot 28-pole joint motor at 3 mm
+        (8 positions), torque 0.02 %, cogging 0.6 %, psi 0.015 %, Ld 0.01 %."""
+        for m, current, positions, size in ((SLOTTED, 10.0, 4, 0.006), (self.OUTER, 15.0, 4, 0.005)):
+            old = M.analyze(m, current, positions, size, band=False)
+            new = M.analyze(m, current, positions, size)
+            for k in ("torque", "psi", "ld", "lq"):
+                self.assertAlmostEqual(new[k], old[k], delta=0.002 * abs(old[k]), msg=k)
+            self.assertAlmostEqual(new["ripple"], old["ripple"], delta=0.005)
+            self.assertAlmostEqual(new["cogging"], old["cogging"], delta=0.02 * old["cogging"] + 1e-4 * old["torque"])
+            self.assertEqual(len(new["torques"]), len(old["torques"]))
+
+    def test_a_band_joined_a_step_off_is_caught(self):
+        """Planted fault: the band joined as if the rotor had turned one of its steps further (0.54 deg on 24 slots,
+        8 poles), the rotor's nodes where they are, so the band leans. The torque moves by a quarter, far past the
+        0.2 % the band is held to against the whole mesh; joined right, it is the whole mesh's within that."""
+        m, size = SLOTTED, 0.006
+        steps = M.turn_steps(m, 4)
+        n = M.band_nodes(m, steps)
+        angle = 3 * 2 * math.pi / steps
+        ia, ib, ic = M.currents(0.0, 10.0, m.pole_pairs * angle)
+        whole = M.torque(m, M.solve(m, angle, ia, ib, ic, size, band=0))
+        right = M.torque(m, M.solve(m, angle, ia, ib, ic, size, band=steps))
+        self.assertAlmostEqual(right, whole, delta=0.01 * abs(whole))
+        key = (m, float(angle), float(size), steps)
+        try:
+            for slip in (2 * math.pi / n, -2 * math.pi / n):
+                M._MESHES[key] = M._banded(m, angle, size, steps, slip=slip)
+                wrong = M.torque(m, M.solve(m, angle, ia, ib, ic, size, band=steps))
+                self.assertGreater(abs(wrong - right), 0.1 * abs(right))
+        finally:
+            M._MESHES.pop(key, None)

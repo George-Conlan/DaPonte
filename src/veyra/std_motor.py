@@ -25,9 +25,11 @@ no-load sweep) with a 0.35 mm NO35-22 steel's datasheet losses, times the build 
 Magnet loss follows pole 0's magnet in the rotor's frame over one period of the machine (2 pi / gcd(slots, pole
 pairs)), the analysis's current on the q axis, so the slots passing and the winding's space harmonics (large in
 fractional-slot windings) both count; steps_per_slot positions a slot pitch (8 by default). The magnet is a long
-strip, its eddy currents resistance-limited (sintered NdFeB, 1.5e-6 ohm m unless resistivity says otherwise), and
-cutting it into segments along its length is priced by the rectangle's exact factor. It is too high where the skin
-depth at the main harmonics is below the magnet's width (tens of kHz), and it leaves out the rotor's own iron.
+plate, its eddy currents resistance-limited (sintered NdFeB, 1.5e-6 ohm m unless resistivity says otherwise).
+Cutting it into `segments` along its length or `across` pieces across its width (1, 2, 3, 4, 6 or 8) makes each piece
+a plate of its own, solved exactly for the field's own shape across it: a slot harmonic shorter than the piece gains
+less from cutting than a uniform field would. It is too high where the skin depth at the main harmonics is below
+the magnet's width (tens of kHz), and it leaves out the rotor's own iron.
 
 The model and its limits are in motor.py.
 """
@@ -132,14 +134,15 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                 ("tooth_width", "length", False)),
     "analyze": (("section", "any", True), ("current", "current", True), ("positions", "count", False),
                 ("mesh", "length", False), ("skew", "angle", False), ("skew_steps", "count", False),
-                ("jobs", "count", False)),  # solves side by side, at most this many (1 if left out)
+                ("jobs", "count", False),  # solves side by side, at most this many (1 if left out)
+                ("remesh", "bool", False)),  # the whole section meshed again at each angle, not the moving band
     "demag": (("analysis", "any", True), ("hcj", "any", True), ("temperature", "any", True),
               ("coefficient", "scalar", False)),
     "from_fea": (("analysis", "any", True), ("name", "text", True), ("resistance", "any", True),
                  ("max_current", "current", True), ("iron_at", "angvel", False), ("build_factor", "scalar", False)),
     "iron_loss": (("analysis", "any", True), ("speed", "angvel", True), ("build_factor", "scalar", False)),
     "magnet_loss": (("analysis", "any", True), ("speed", "angvel", True), ("segments", "count", False),
-                    ("resistivity", "any", False), ("steps_per_slot", "count", False)),
+                    ("resistivity", "any", False), ("steps_per_slot", "count", False), ("across", "count", False)),
     "inverter_check": (("motor", "any", True), ("dc_voltage", "voltage", True), ("max_speed", "angvel", True),
                        ("inverter_current", "current", True), ("device_voltage", "voltage", True)),
 }
@@ -281,6 +284,7 @@ class AnalysisVal:
                 f"{r['ld'] * 1000:.4g} mH, Lq {r['lq'] * 1000:.4g} mH, air gap {r['gap']:.3g} T, iron peak "
                 f"{r['iron_peak']:.3g} T{' (saturating)' if r['iron_peak'] > 1.6 else ''}; 2D magnetostatic FEA "
                 f"(vector potential, nonlinear iron with an approximate steel curve), {self.mesh * 1000:g} mm mesh"
+                + (", meshed again at each rotor angle" if r.get("remesh") else "")
                 + (f", {r['steps']}-step skew over {math.degrees(r['skew']):.4g} deg" if r["steps"] > 1 else "")
                 + ", no end effects or eddy currents (iron loss: mot.iron_loss, magnet loss: mot.magnet_loss)"
                 + (f"; the ripple sweep samples a cogging period only {r['per_cogging']:.2g} times: give more "
@@ -368,9 +372,11 @@ def _fea_call(fn, a, fail, e):
         jobs = int(a["jobs"].n) if "jobs" in a else 1
         if jobs < 1:
             raise fail("jobs is how many solves run side by side: at least 1")
-        key = (m, a["current"].n, n, size, skew, steps)  # the answer is the same whatever jobs is
+        remesh = bool(a.get("remesh", False))
+        key = (m, a["current"].n, n, size, skew, steps, remesh)  # the answer is the same whatever jobs is
         if key not in _FEA:
-            _FEA[key] = AnalysisVal(m, MG.analyze(m, a["current"].n, n, size, skew, steps, jobs), size)
+            r = MG.analyze(m, a["current"].n, n, size, skew, steps, jobs, band=not remesh)
+            _FEA[key] = AnalysisVal(m, {**r, "remesh": remesh}, size)
         return _FEA[key]
     r = a["analysis"].r
     m = a["analysis"].m
@@ -386,16 +392,19 @@ def _fea_call(fn, a, fail, e):
         steps = int(a["steps_per_slot"].n) if "steps_per_slot" in a else 8
         segments = int(a["segments"].n) if "segments" in a else 1
         rho = a["resistivity"].n if "resistivity" in a else MG.NDFEB_RESISTIVITY
+        across = int(a["across"].n) if "across" in a else 1
         if steps < 4 or segments < 1 or rho <= 0:
             raise fail("at least 4 steps a slot pitch and 1 segment, and a positive resistivity")
+        if not (1 <= across <= 8 and MG.MAGNET_ACROSS % across == 0):
+            raise fail("a magnet is cut into 1, 2, 3, 4, 6 or 8 pieces across (its field is sampled at 24 points across)")
         if not r["current"] > 0:
             raise fail("magnet loss needs the analysis's current (the winding's harmonics heat the magnets): "
                        "analyse it with a current above zero")
         size = a["analysis"].mesh
-        key = ("magnets", m, r["current"], size, steps, tuple(r["psi_wave"]))
+        key = ("magnets", m, r["current"], size, steps, tuple(r["psi_wave"]), r.get("remesh", False))
         if key not in _FEA:
-            _FEA[key] = MG.magnet_sweep(m, r, size, steps)
-        got = MG.magnet_loss(m, _FEA[key], a["speed"].n, segments, rho)
+            _FEA[key] = MG.magnet_sweep(m, r, size, steps, band=not r.get("remesh", False))
+        got = MG.magnet_loss(m, _FEA[key], a["speed"].n, segments, rho, across)
         return _q(got["loss"], POWER, "W")
     build = a["build_factor"].n if "build_factor" in a else 1.0
     if build < 1:

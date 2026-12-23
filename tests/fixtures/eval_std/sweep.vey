@@ -1,0 +1,22 @@
+module sweep_cases {
+    import std.sweep as sw;
+
+    const cases = sw.grid([sw.over("magnet_mm", [2.0, 2.5, 3.0]), sw.over("slot_mm", sw.steps(10.0, 14.0, count: 3))]);
+    export const count = len(cases);
+    export const fifth = sw.describe(cases[4]);
+    export const last_slot = sw.value(cases[8], "slot_mm");
+    export const args = join(sw.arguments(cases[1]), " ");
+    export const back = sw.describe(sw.case_of(sw.arguments(sw.listed(["x"], [[0.1 + 0.2]])[0])));
+    export const exact_back = sw.value(sw.case_of(sw.arguments(sw.listed(["x"], [[0.1 + 0.2]])[0])), "x") == 0.1 + 0.2;
+    export const thirds = sw.steps(0.0, 1.0, count: 4);
+    export const said = sw.report([sw.answer("torque_Nm", 1.0 / 3.0), sw.answer("mass_kg", 2.5)]);
+
+    fn one(c: sw.Case) -> Array<sw.Answer> =
+        [sw.answer("product", sw.value(c, "magnet_mm") * sw.value(c, "slot_mm")),
+         sw.answer("gap", sw.value(c, "slot_mm") - 4.0 * sw.value(c, "magnet_mm"))];
+    const rows = [sw.row(c, one(c)) for c in cases];
+    export const table = sw.table(rows);
+    export const most = match sw.best(rows, by: "product", most: true) { some(r) => sw.describe(r.case), none => "none" };
+    export const least_gap = match sw.best(rows, by: "gap") { some(r) => sw.got(r, "gap"), none => 0.0 };
+    export const nothing = match sw.best(rows, by: "speed") { some(r) => "found", none => "none" };
+}

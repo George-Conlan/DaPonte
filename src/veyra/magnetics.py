@@ -102,14 +102,19 @@ class Machine:
         return (s1 - self.tip_depth, s1) if self.outer_rotor else (s0, s0 + self.tip_depth)
 
 
-_MESHES: dict = {}  # the last few meshes made, by (machine, angle, size): an analysis meets angle 0 several times
+_MESHES: dict = {}  # the last few meshes made, by (machine, angle, size, band): an analysis meets angle 0 several times
+_PARTS: dict = {}  # the moving band's two fixed meshes, by (machine, size)
 
 
-def _mesh(m: Machine, angle: float, size: float):
-    """The section's mesh at a rotor angle: made once for each (machine, angle, size), the arrays read-only."""
-    key = (m, float(angle), float(size))
+def _mesh(m: Machine, angle: float, size: float, band: int = 1):
+    """The section's mesh at a rotor angle: made once for each (machine, angle, size, band), the arrays read-only.
+    With band 1 or more (the moving band) the rotor's side and the stator's side are each meshed once, and only the
+    band in the middle of the air gap is made again at each angle (_banded), its nodes band_nodes(m, band); with
+    band 0, or at an angle that is not a whole number of the band's steps (band_fits), the whole section is meshed
+    again (_made_mesh)."""
+    key = (m, float(angle), float(size), int(band))
     if key not in _MESHES:
-        made = _made_mesh(m, angle, size)
+        made = _banded(m, angle, size, int(band)) if band_fits(m, angle, int(band)) else _made_mesh(m, angle, size)
         for arr in made:
             if isinstance(arr, np.ndarray):
                 arr.setflags(write=False)
@@ -117,6 +122,193 @@ def _mesh(m: Machine, angle: float, size: float):
             _MESHES.pop(next(iter(_MESHES)))
         _MESHES[key] = made
     return _MESHES[key]
+
+
+def _gap_radii(m: Machine) -> tuple[float, float]:
+    """The band in the middle of the air gap, from a quarter of the gap to three quarters: where the torque is
+    taken, and where the moving band is rebuilt as the rotor turns."""
+    g0 = m.stator_outer if m.outer_rotor else m.rotor_outer
+    return g0 + m.airgap * 0.25, g0 + m.airgap * 0.75
+
+
+BAND_MOST = 4  # the moving band's nodes at most this many times the fewest, for the rotor's angles to fall on them
+
+
+def band_nodes(m: Machine, steps: int = 1) -> int:
+    """How many nodes each circle of the moving band has: at least the band's outer circle cut into pieces a third
+    of the gap long (the size the gap is meshed at), the same count on both circles, an even number; and a multiple
+    of `steps` (a turn's count of the equal steps every rotor angle of an analysis falls on), so that at each of
+    those angles the rotor's nodes lie exactly across from the stator's, unless that takes more than BAND_MOST
+    times the fewest nodes."""
+    least = math.ceil(2 * math.pi * _gap_radii(m)[1] / (m.airgap / 3))
+    unit = math.lcm(max(1, steps), 2)
+    aligned = unit * math.ceil(least / unit)
+    return aligned if aligned <= BAND_MOST * least else 2 * math.ceil(least / 2)
+
+
+def band_fits(m: Machine, angle: float, steps: int) -> bool:
+    """Whether the moving band (band_nodes(m, steps) nodes) can be joined at this rotor angle: the angle a whole
+    number of the band's steps, so the rotor's nodes lie across from the stator's. A band joined between nodes
+    that do not face each other leans, and its torque is wrong (a tenth of a step's lean is seen: see the tests),
+    so any other angle (a skew's slices, an angle asked for alone) is meshed again whole."""
+    if steps < 1:
+        return False
+    at = angle * band_nodes(m, steps) / (2 * math.pi)
+    return abs(at - math.floor(at + 0.5)) <= 1e-6
+
+
+def turn_steps(m: Machine, positions: int) -> int:
+    """The equal steps in a turn that every rotor angle of analyze falls on: the electrical period's, the cogging
+    period's and the ripple sweep's positions (a skew's slices fall between them)."""
+    return positions * math.lcm(math.lcm(m.slots, 2 * m.pole_pairs), 6 * m.pole_pairs)
+
+
+def _stator_geometry(occ, m: Machine):
+    """The stator's ring, its slots and their coil layers (each layer (slot, layer, surface)), in Gmsh's OCC."""
+    R_so, R_b = m.stator_outer, m.bore
+    is_outer = m.outer_rotor
+    s0, s1 = m.slot_span
+    stator = occ.addDisk(0, 0, 0, R_so, R_so)
+    bore_hole = occ.addDisk(0, 0, 0, R_b, R_b)
+    stator_ring, _ = occ.cut([(2, stator)], [(2, bore_hole)])
+    slots = []
+    if not m.slotless:
+        for k in range(m.slots):
+            th = 2 * math.pi * k / m.slots
+            if m.tooth_width > 0:  # a trapezoid between parallel-sided teeth
+                (c0, c1), (t0, t1) = m.coil_span, m.tip_span
+                lo, hi = (c0, c1) if m.tip_depth > 0 else (s0 - (0 if is_outer else 1e-4), s1 + (1e-4 if is_outer else 0))
+                rect = _quad(occ, m, lo, hi)
+                pieces = [rect]
+                if m.tip_depth > 0:
+                    pieces.append(occ.addRectangle(t0 - (0 if is_outer else 1e-4), -m.slot_opening / 2, 0,
+                                                   t1 - t0 + 1e-4, m.slot_opening))
+                occ.rotate([(2, s) for s in pieces], 0, 0, 0, 0, 0, 1, th)
+                slots += pieces
+            elif m.tip_depth > 0:
+                (c0, c1), (t0, t1) = m.coil_span, m.tip_span
+                rect = occ.addRectangle(c0, -m.slot_width / 2, 0, c1 - c0, m.slot_width)
+                mouth = occ.addRectangle(t0 - (0 if is_outer else 1e-4), -m.slot_opening / 2, 0,
+                                         t1 - t0 + 1e-4, m.slot_opening)
+                occ.rotate([(2, rect), (2, mouth)], 0, 0, 0, 0, 0, 1, th)
+                slots += [rect, mouth]
+            else:
+                rect = occ.addRectangle(s0 - (0 if is_outer else 1e-4), -m.slot_width / 2, 0, m.slot_depth + 1e-4, m.slot_width)
+                occ.rotate([(2, rect)], 0, 0, 0, 0, 0, 1, th)
+                slots.append(rect)
+    # coil sides: each slot split into two layers (inner / outer half of its depth)
+    layers = []
+    c0, c1 = m.coil_span
+    half = (c1 - c0) / 2
+    for k in range(0 if m.slotless else m.slots):
+        th = 2 * math.pi * k / m.slots
+        if m.tooth_width > 0:
+            inner, outer = _quad(occ, m, c0, c0 + half), _quad(occ, m, c0 + half, c1)
+        else:
+            inner = occ.addRectangle(c0, -m.slot_width / 2, 0, half, m.slot_width)
+            outer = occ.addRectangle(c0 + half, -m.slot_width / 2, 0, half, m.slot_width)
+        occ.rotate([(2, inner), (2, outer)], 0, 0, 0, 0, 0, 1, th)
+        layers += [(k, 0, inner), (k, 1, outer)]
+    return stator_ring, slots, layers
+
+
+def _rotor_geometry(occ, m: Machine, angle: float):
+    """The rotor's steel and its magnets (each (pole, surface)), turned to angle, in Gmsh's OCC."""
+    is_outer = m.outer_rotor
+    r_mo, r_y = m.rotor_outer, m.rotor_yoke
+    r_mi = m.stator_outer + m.airgap  # outer rotor: the magnets' inner surface
+    r_mx = r_mi + m.magnet_thickness  # and outer
+    if is_outer:
+        rotor_disk = occ.addDisk(0, 0, 0, m.boundary, m.boundary)
+        rotor_hole = occ.addDisk(0, 0, 0, r_mx, r_mx)
+        (rotor_ring,), _ = occ.cut([(2, rotor_disk)], [(2, rotor_hole)])
+        rotor = rotor_ring[1]
+    else:
+        rotor = occ.addDisk(0, 0, 0, r_y, r_y)
+    magnets = []
+    pole = math.pi / m.pole_pairs
+    span = pole * m.magnet_arc
+    for j in range(2 * m.pole_pairs):
+        c = angle + j * pole
+        sector = _sector(occ, r_mi, r_mx, c - span / 2, c + span / 2) if is_outer else _sector(occ, r_y, r_mo, c - span / 2, c + span / 2)
+        magnets.append((j, sector))
+    return rotor, magnets
+
+
+def _size_fields(m: Machine, size: float) -> None:
+    """The mesh's sizes: at most `size`, a third of the gap at the gap's curves and half of it at the magnets'."""
+    import gmsh
+
+    is_outer = m.outer_rotor
+    r_gap1, r_gap2 = _gap_radii(m)
+    r_mi = m.stator_outer + m.airgap
+    r_mx = r_mi + m.magnet_thickness
+    gmsh.option.setNumber("Mesh.MeshSizeMax", size)
+    # the gap's own size, a third of it, is never held back by the mesh's smallest (with size / 6 alone a coarse
+    # mesh left a thin gap's elements several gaps long, and cogging grew as the mesh was refined)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", min(size / 6, m.airgap / 3))
+    # refine the gap: the curves in it (the bore's arcs, the magnets' faces and the gap band's circles, found by
+    # the radius of their middle point), not every curve of the section
+    gmsh.model.mesh.field.add("Distance", 1)
+    mid_gap = (r_gap1 + r_gap2) / 2
+
+    # and, at half the gap as before, the magnets' own curves (their sides and backs): left coarse, the magnets'
+    # sampled field was noisy and a slotless machine showed eddy loss it does not have; at a third, as the gap,
+    # a run took three times as long
+    mag_lo, mag_hi = (r_mi, r_mx) if is_outer else (m.rotor_yoke, m.rotor_outer)
+
+    gap_curves, magnet_curves = [], []
+    for _, c in gmsh.model.getEntities(1):
+        r = _curve_radius(c)
+        if abs(r - mid_gap) <= 0.6 * m.airgap:
+            gap_curves.append(c)
+        elif mag_lo - 1e-9 <= r <= mag_hi + 1e-9:
+            magnet_curves.append(c)
+    gmsh.model.mesh.field.setNumbers(1, "CurvesList", gap_curves)
+    gmsh.model.mesh.field.add("Threshold", 2)
+    gmsh.model.mesh.field.setNumber(2, "InField", 1)
+    gmsh.model.mesh.field.setNumber(2, "SizeMin", m.airgap / 3)
+    gmsh.model.mesh.field.setNumber(2, "SizeMax", size)
+    gmsh.model.mesh.field.setNumber(2, "DistMin", m.airgap)
+    gmsh.model.mesh.field.setNumber(2, "DistMax", 6 * m.airgap)
+    gmsh.model.mesh.field.add("Distance", 3)
+    gmsh.model.mesh.field.setNumbers(3, "CurvesList", magnet_curves)
+    gmsh.model.mesh.field.add("Threshold", 4)
+    gmsh.model.mesh.field.setNumber(4, "InField", 3)
+    gmsh.model.mesh.field.setNumber(4, "SizeMin", m.airgap / 2)
+    gmsh.model.mesh.field.setNumber(4, "SizeMax", size)
+    gmsh.model.mesh.field.setNumber(4, "DistMin", m.airgap)
+    gmsh.model.mesh.field.setNumber(4, "DistMax", 6 * m.airgap)
+    gmsh.model.mesh.field.add("Min", 5)
+    gmsh.model.mesh.field.setNumbers(5, "FieldsList", [2, 4])
+    gmsh.model.mesh.field.setAsBackgroundMesh(5)
+
+
+def _curve_radius(c: int) -> float:
+    """The distance from the centre of a curve's middle point."""
+    import gmsh
+
+    lo, hi = gmsh.model.getParametrizationBounds(1, c)
+    x, y, _ = gmsh.model.getValue(1, c, [(lo[0] + hi[0]) / 2])
+    return math.hypot(x, y)
+
+
+def _read_mesh():
+    """The mesh Gmsh made: every node's x and y (Gmsh's order) and the 3-node triangles of each surface in turn."""
+    import gmsh
+
+    tags, coords, _ = gmsh.model.mesh.getNodes()
+    index = {int(t): i for i, t in enumerate(tags)}
+    xy = np.array(coords).reshape(-1, 3)[:, :2]
+    tris = []
+    for dim, surf in gmsh.model.getEntities(2):
+        for etype, _, enodes in zip(*gmsh.model.mesh.getElements(2, surf)):
+            if etype != 2:
+                continue
+            conn = np.array(enodes, dtype=int).reshape(-1, 3)
+            for t in conn:
+                tris.append([index[int(n)] for n in t])
+    return xy, np.array(tris)
 
 
 def _made_mesh(m: Machine, angle: float, size: float):
@@ -128,69 +320,9 @@ def _made_mesh(m: Machine, angle: float, size: float):
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         occ = gmsh.model.occ
-        R_so, R_b = m.stator_outer, m.bore
-        r_mo, r_y = m.rotor_outer, m.rotor_yoke
-        is_outer = m.outer_rotor
-        r_mi = R_so + m.airgap  # outer rotor: the magnets' inner surface
-        r_mx = r_mi + m.magnet_thickness  # and outer
-        g0 = R_so if is_outer else r_mo  # the gap's inner surface
-        r_gap1, r_gap2 = g0 + m.airgap * 0.25, g0 + m.airgap * 0.75
-        s0, s1 = m.slot_span
-        stator = occ.addDisk(0, 0, 0, R_so, R_so)
-        bore_hole = occ.addDisk(0, 0, 0, R_b, R_b)
-        stator_ring, _ = occ.cut([(2, stator)], [(2, bore_hole)])
-        slots = []
-        if not m.slotless:
-            for k in range(m.slots):
-                th = 2 * math.pi * k / m.slots
-                if m.tooth_width > 0:  # a trapezoid between parallel-sided teeth
-                    (c0, c1), (t0, t1) = m.coil_span, m.tip_span
-                    lo, hi = (c0, c1) if m.tip_depth > 0 else (s0 - (0 if is_outer else 1e-4), s1 + (1e-4 if is_outer else 0))
-                    rect = _quad(occ, m, lo, hi)
-                    pieces = [rect]
-                    if m.tip_depth > 0:
-                        pieces.append(occ.addRectangle(t0 - (0 if is_outer else 1e-4), -m.slot_opening / 2, 0,
-                                                       t1 - t0 + 1e-4, m.slot_opening))
-                    occ.rotate([(2, s) for s in pieces], 0, 0, 0, 0, 0, 1, th)
-                    slots += pieces
-                elif m.tip_depth > 0:
-                    (c0, c1), (t0, t1) = m.coil_span, m.tip_span
-                    rect = occ.addRectangle(c0, -m.slot_width / 2, 0, c1 - c0, m.slot_width)
-                    mouth = occ.addRectangle(t0 - (0 if is_outer else 1e-4), -m.slot_opening / 2, 0,
-                                             t1 - t0 + 1e-4, m.slot_opening)
-                    occ.rotate([(2, rect), (2, mouth)], 0, 0, 0, 0, 0, 1, th)
-                    slots += [rect, mouth]
-                else:
-                    rect = occ.addRectangle(s0 - (0 if is_outer else 1e-4), -m.slot_width / 2, 0, m.slot_depth + 1e-4, m.slot_width)
-                    occ.rotate([(2, rect)], 0, 0, 0, 0, 0, 1, th)
-                    slots.append(rect)
-        # coil sides: each slot split into two layers (inner / outer half of its depth)
-        layers = []
-        c0, c1 = m.coil_span
-        half = (c1 - c0) / 2
-        for k in range(0 if m.slotless else m.slots):
-            th = 2 * math.pi * k / m.slots
-            if m.tooth_width > 0:
-                inner, outer = _quad(occ, m, c0, c0 + half), _quad(occ, m, c0 + half, c1)
-            else:
-                inner = occ.addRectangle(c0, -m.slot_width / 2, 0, half, m.slot_width)
-                outer = occ.addRectangle(c0 + half, -m.slot_width / 2, 0, half, m.slot_width)
-            occ.rotate([(2, inner), (2, outer)], 0, 0, 0, 0, 0, 1, th)
-            layers += [(k, 0, inner), (k, 1, outer)]
-        if is_outer:
-            rotor_disk = occ.addDisk(0, 0, 0, m.boundary, m.boundary)
-            rotor_hole = occ.addDisk(0, 0, 0, r_mx, r_mx)
-            (rotor_ring,), _ = occ.cut([(2, rotor_disk)], [(2, rotor_hole)])
-            rotor = rotor_ring[1]
-        else:
-            rotor = occ.addDisk(0, 0, 0, r_y, r_y)
-        magnets = []
-        pole = math.pi / m.pole_pairs
-        span = pole * m.magnet_arc
-        for j in range(2 * m.pole_pairs):
-            c = angle + j * pole
-            sector = _sector(occ, r_mi, r_mx, c - span / 2, c + span / 2) if is_outer else _sector(occ, r_y, r_mo, c - span / 2, c + span / 2)
-            magnets.append((j, sector))
+        r_gap1, r_gap2 = _gap_radii(m)
+        stator_ring, slots, layers = _stator_geometry(occ, m)
+        rotor, magnets = _rotor_geometry(occ, m, angle)
         gap_inner = occ.addDisk(0, 0, 0, r_gap1, r_gap1)
         gap_outer = occ.addDisk(0, 0, 0, r_gap2, r_gap2)
         gap_band, _ = occ.cut([(2, gap_outer)], [(2, gap_inner)])
@@ -198,108 +330,155 @@ def _made_mesh(m: Machine, angle: float, size: float):
         occ.synchronize()
         tools = ([(2, s) for s in slots] + [(2, t) for _, _, t in layers] + [(2, rotor)] +
                  [(2, s) for _, s in magnets] + gap_band + stator_ring)
-        out, outmap = occ.fragment([(2, domain)], tools)
+        occ.fragment([(2, domain)], tools)
         occ.synchronize()
-        gmsh.option.setNumber("Mesh.MeshSizeMax", size)
-        # the gap's own size, a third of it, is never held back by the mesh's smallest (with size / 6 alone a coarse
-        # mesh left a thin gap's elements several gaps long, and cogging grew as the mesh was refined)
-        gmsh.option.setNumber("Mesh.MeshSizeMin", min(size / 6, m.airgap / 3))
-        # refine the gap: the curves in it (the bore's arcs, the magnets' faces and the gap band's circles, found by
-        # the radius of their middle point), not every curve of the section
-        gmsh.model.mesh.field.add("Distance", 1)
-        mid_gap = (r_gap1 + r_gap2) / 2
-
-        # and, at half the gap as before, the magnets' own curves (their sides and backs): left coarse, the magnets'
-        # sampled field was noisy and a slotless machine showed eddy loss it does not have; at a third, as the gap,
-        # a run took three times as long
-        mag_lo, mag_hi = (r_mi, r_mx) if is_outer else (r_y, r_mo)
-
-        def radius(c):
-            lo, hi = gmsh.model.getParametrizationBounds(1, c)
-            x, y, _ = gmsh.model.getValue(1, c, [(lo[0] + hi[0]) / 2])
-            return math.hypot(x, y)
-        gap_curves, magnet_curves = [], []
-        for _, c in gmsh.model.getEntities(1):
-            r = radius(c)
-            if abs(r - mid_gap) <= 0.6 * m.airgap:
-                gap_curves.append(c)
-            elif mag_lo - 1e-9 <= r <= mag_hi + 1e-9:
-                magnet_curves.append(c)
-        gmsh.model.mesh.field.setNumbers(1, "CurvesList", gap_curves)
-        gmsh.model.mesh.field.add("Threshold", 2)
-        gmsh.model.mesh.field.setNumber(2, "InField", 1)
-        gmsh.model.mesh.field.setNumber(2, "SizeMin", m.airgap / 3)
-        gmsh.model.mesh.field.setNumber(2, "SizeMax", size)
-        gmsh.model.mesh.field.setNumber(2, "DistMin", m.airgap)
-        gmsh.model.mesh.field.setNumber(2, "DistMax", 6 * m.airgap)
-        gmsh.model.mesh.field.add("Distance", 3)
-        gmsh.model.mesh.field.setNumbers(3, "CurvesList", magnet_curves)
-        gmsh.model.mesh.field.add("Threshold", 4)
-        gmsh.model.mesh.field.setNumber(4, "InField", 3)
-        gmsh.model.mesh.field.setNumber(4, "SizeMin", m.airgap / 2)
-        gmsh.model.mesh.field.setNumber(4, "SizeMax", size)
-        gmsh.model.mesh.field.setNumber(4, "DistMin", m.airgap)
-        gmsh.model.mesh.field.setNumber(4, "DistMax", 6 * m.airgap)
-        gmsh.model.mesh.field.add("Min", 5)
-        gmsh.model.mesh.field.setNumbers(5, "FieldsList", [2, 4])
-        gmsh.model.mesh.field.setAsBackgroundMesh(5)
+        _size_fields(m, size)
         gmsh.model.mesh.generate(2)
-        tags, coords, _ = gmsh.model.mesh.getNodes()
-        index = {int(t): i for i, t in enumerate(tags)}
-        xy = np.array(coords).reshape(-1, 3)[:, :2]
-        tris, region = [], []
-        for dim, surf in gmsh.model.getEntities(2):
-            cx, cy, _ = gmsh.model.occ.getCenterOfMass(dim, surf)
-            for etype, _, enodes in zip(*gmsh.model.mesh.getElements(2, surf)):
-                if etype != 2:
-                    continue
-                conn = np.array(enodes, dtype=int).reshape(-1, 3)
-                for t in conn:
-                    tris.append([index[int(n)] for n in t])
-                    region.append(surf)
-        tris = np.array(tris)
-        # classify every element by its centroid (robust against fragment renumbering)
-        cen = xy[tris].mean(axis=1)
-        r = np.hypot(cen[:, 0], cen[:, 1])
-        th = np.arctan2(cen[:, 1], cen[:, 0])
-        kind = np.full(len(tris), 7)
-        coil = np.full(len(tris), -1)
-        layer = np.full(len(tris), -1)
-        if is_outer:
-            kind[r >= r_mx] = 2
-            mag = (r > r_mi) & (r < r_mx)
-        else:
-            kind[r <= r_y] = 2
-            mag = (r > r_y) & (r < r_mo)
-        rel = np.mod(th - angle + pole / 2, pole) - pole / 2  # angle from the nearest pole centre
-        polei = np.floor(np.mod(th - angle + pole / 2, 2 * math.pi) / pole).astype(int)
-        in_arc = mag & (np.abs(rel) <= span / 2 * (1 + 1e-6))
-        kind[in_arc & (polei % 2 == 0)] = 3
-        kind[in_arc & (polei % 2 == 1)] = 4
-        kind[(r >= r_gap1) & (r <= r_gap2)] = 6
-        st = (r >= R_b) & (r <= R_so) if is_outer else r >= R_b
-        if m.slotless:
-            kind[st] = 1
-        else:
-            sp = 2 * math.pi / m.slots
-            k_near = np.mod(np.round(th / sp), m.slots).astype(int)
-            local = th - k_near * sp
-            # position in the slot's own frame
-            xl = r * np.cos(local)
-            yl = r * np.sin(local)
-            c0, c1 = m.coil_span
-            in_slot = st & (np.abs(yl) <= m.half_width(xl)) & ((xl >= s0) & (xl <= c1) if is_outer else (xl >= c0 if m.tip_depth > 0 else True) & (xl <= s1))
-            t0, t1 = m.tip_span
-            mouth = st & (np.abs(yl) <= m.slot_opening / 2) & (xl > t0 if is_outer else xl < t1) & ~in_slot
-            kind[st & ~in_slot & ~mouth] = 1
-            kind[in_slot] = 5  # the opening stays air
-            coil[in_slot] = k_near[in_slot]
-            # layer 0 is the half next to the gap
-            mid = (c0 + c1) / 2
-            layer[in_slot] = ((xl[in_slot] < mid) if is_outer else (xl[in_slot] > mid)).astype(int)
-        return xy, tris, kind, coil, layer, (r_gap1, r_gap2)
+        xy, tris = _read_mesh()
+        return (xy, tris, *_classify(m, angle, xy, tris), (r_gap1, r_gap2))
     finally:
         gmsh.finalize()
+
+
+def _part_mesh(m: Machine, size: float, inner: bool, nodes: int):
+    """One side of the moving band, meshed once with the rotor at angle 0: inside the band's inner circle
+    (inner) or outside its outer one. Each is the stator's side or the rotor's, as the machine is built. The
+    band's circle is cut into `nodes` equal pieces. (xy, triangles, the circle's nodes in angle order.)"""
+    import gmsh
+
+    gmsh.initialize(["-noenv"], readConfigFiles=False, interruptible=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        occ = gmsh.model.occ
+        r_gap1, r_gap2 = _gap_radii(m)
+        if inner == m.outer_rotor:  # the stator's side
+            stator_ring, slots, layers = _stator_geometry(occ, m)
+            tools = [(2, s) for s in slots] + [(2, t) for _, _, t in layers] + stator_ring
+        else:
+            rotor, magnets = _rotor_geometry(occ, m, 0.0)
+            tools = [(2, rotor)] + [(2, s) for _, s in magnets]
+        ring = r_gap1 if inner else r_gap2
+        if inner:
+            domain = [(2, occ.addDisk(0, 0, 0, r_gap1, r_gap1))]
+        else:
+            whole = occ.addDisk(0, 0, 0, m.boundary, m.boundary)
+            hole = occ.addDisk(0, 0, 0, r_gap2, r_gap2)
+            domain, _ = occ.cut([(2, whole)], [(2, hole)])
+        occ.synchronize()
+        occ.fragment(domain, tools)
+        occ.synchronize()
+        _size_fields(m, size)
+        for _, c in gmsh.model.getEntities(1):
+            if abs(_curve_radius(c) - ring) <= 1e-9 * ring:
+                gmsh.model.mesh.setTransfiniteCurve(c, nodes + 1)
+        gmsh.model.mesh.generate(2)
+        xy, tris = _read_mesh()
+        r = np.hypot(xy[:, 0], xy[:, 1])
+        return xy, tris, _ring_order(xy, ring, nodes)
+    finally:
+        gmsh.finalize()
+
+
+def _ring_order(xy: np.ndarray, ring: float, n: int) -> np.ndarray:
+    """The n nodes on the band's circle in order round it from angle 0: node i at angle 2 pi i / n (each found by
+    rounding its angle to the nearest step, so both compilers order them alike)."""
+    r = np.hypot(xy[:, 0], xy[:, 1])
+    on = np.nonzero(np.abs(r - ring) <= 1e-9 * ring)[0]
+    at = np.full(n, -1)
+    for v in on:
+        k = int(math.floor(math.atan2(xy[v, 1], xy[v, 0]) / (2 * math.pi / n) + 0.5)) % n
+        at[k] = v
+    if len(on) != n or (at < 0).any():
+        raise ValueError(f"the moving band's circle has {len(on)} nodes, not {n} evenly spaced")
+    return at
+
+
+def _parts(m: Machine, size: float, nodes: int):
+    key = (m, float(size), nodes)
+    if key not in _PARTS:
+        while len(_PARTS) >= 4:
+            _PARTS.pop(next(iter(_PARTS)))
+        _PARTS[key] = (_part_mesh(m, size, True, nodes), _part_mesh(m, size, False, nodes))
+    return _PARTS[key]
+
+
+def _banded(m: Machine, angle: float, size: float, steps: int = 1, slip: float = 0.0):
+    """The section at a rotor angle from the two fixed meshes: the rotor's side turned by the angle, the stator's
+    as it is, and between them a band of triangles joining the two circles' nodes, all that changes with the angle.
+    At an angle that is a whole number of the band's steps (band_fits; band_nodes(m, steps) makes every angle of an
+    analysis one) the rotor's nodes lie across from the stator's, and each quadrilateral between them is cut along
+    alternate diagonals (no lean either way). `slip` joins the band as if the rotor had turned that much further
+    (its nodes as they were), so the band leans: a planted fault, for a test that a wrong band shows."""
+    n = band_nodes(m, steps)
+    (xa, ta, ra), (xb, tb, rb) = _parts(m, size, n)
+    c, s = math.cos(angle), math.sin(angle)
+
+    def turned(xy):
+        return np.stack([xy[:, 0] * c - xy[:, 1] * s, xy[:, 0] * s + xy[:, 1] * c], axis=1)
+    inner_turns = not m.outer_rotor
+    xy = np.concatenate([turned(xa) if inner_turns else xa, xb if inner_turns else turned(xb)])
+    off = len(xa)
+    turn = (angle + slip) * n / (2 * math.pi)  # the turn in the band's steps
+    near = math.floor(turn + 0.5) if inner_turns else -math.floor(turn + 0.5)  # inner node i faces outer i + near
+    band = []
+    for i in range(n):
+        a1, a2 = ra[i], ra[(i + 1) % n]
+        b1, b2 = off + rb[(i + near) % n], off + rb[(i + near + 1) % n]
+        band += [[a1, b1, b2], [a1, b2, a2]] if i % 2 == 0 else [[a1, b1, a2], [a2, b1, b2]]
+    tris = np.concatenate([ta, tb + off, np.array(band, dtype=ta.dtype)])
+    return (xy, tris, *_classify(m, angle, xy, tris), _gap_radii(m))
+
+
+def _classify(m: Machine, angle: float, xy: np.ndarray, tris: np.ndarray):
+    """Each element's region by its centroid (robust against fragment renumbering), its coil and layer."""
+    R_so, R_b = m.stator_outer, m.bore
+    r_mo, r_y = m.rotor_outer, m.rotor_yoke
+    is_outer = m.outer_rotor
+    r_mi = R_so + m.airgap
+    r_mx = r_mi + m.magnet_thickness
+    r_gap1, r_gap2 = _gap_radii(m)
+    s0, s1 = m.slot_span
+    pole = math.pi / m.pole_pairs
+    span = pole * m.magnet_arc
+    cen = xy[tris].mean(axis=1)
+    r = np.hypot(cen[:, 0], cen[:, 1])
+    th = np.arctan2(cen[:, 1], cen[:, 0])
+    kind = np.full(len(tris), 7)
+    coil = np.full(len(tris), -1)
+    layer = np.full(len(tris), -1)
+    if is_outer:
+        kind[r >= r_mx] = 2
+        mag = (r > r_mi) & (r < r_mx)
+    else:
+        kind[r <= r_y] = 2
+        mag = (r > r_y) & (r < r_mo)
+    rel = np.mod(th - angle + pole / 2, pole) - pole / 2  # angle from the nearest pole centre
+    polei = np.floor(np.mod(th - angle + pole / 2, 2 * math.pi) / pole).astype(int)
+    in_arc = mag & (np.abs(rel) <= span / 2 * (1 + 1e-6))
+    kind[in_arc & (polei % 2 == 0)] = 3
+    kind[in_arc & (polei % 2 == 1)] = 4
+    kind[(r >= r_gap1) & (r <= r_gap2)] = 6
+    st = (r >= R_b) & (r <= R_so) if is_outer else r >= R_b
+    if m.slotless:
+        kind[st] = 1
+    else:
+        sp = 2 * math.pi / m.slots
+        k_near = np.mod(np.round(th / sp), m.slots).astype(int)
+        local = th - k_near * sp
+        # position in the slot's own frame
+        xl = r * np.cos(local)
+        yl = r * np.sin(local)
+        c0, c1 = m.coil_span
+        in_slot = st & (np.abs(yl) <= m.half_width(xl)) & ((xl >= s0) & (xl <= c1) if is_outer else (xl >= c0 if m.tip_depth > 0 else True) & (xl <= s1))
+        t0, t1 = m.tip_span
+        mouth = st & (np.abs(yl) <= m.slot_opening / 2) & (xl > t0 if is_outer else xl < t1) & ~in_slot
+        kind[st & ~in_slot & ~mouth] = 1
+        kind[in_slot] = 5  # the opening stays air
+        coil[in_slot] = k_near[in_slot]
+        # layer 0 is the half next to the gap
+        mid = (c0 + c1) / 2
+        layer[in_slot] = ((xl[in_slot] < mid) if is_outer else (xl[in_slot] > mid)).astype(int)
+    return kind, coil, layer
 
 
 def _quad(occ, m: Machine, x0: float, x1: float) -> int:
@@ -369,12 +548,13 @@ class Field:
 
 
 def solve(m: Machine, angle: float, current_a: float, current_b: float, current_c: float, size: float,
-          max_iter: int = 40) -> Field:
-    """The field at a rotor angle (mechanical, rad) with instantaneous phase currents (A, per turn)."""
+          max_iter: int = 40, band: int = 1) -> Field:
+    """The field at a rotor angle (mechanical, rad) with instantaneous phase currents (A, per turn); band: the
+    moving band's steps in a turn (1 or more), or 0 for the whole section meshed again (see _mesh)."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import spsolve
 
-    xy, tris, kind, coil, layer, gap = _mesh(m, angle, size)
+    xy, tris, kind, coil, layer, gap = _mesh(m, angle, size, band)
     n = len(xy)
     p = xy[tris]
     x1, y1 = p[:, 0, 0], p[:, 0, 1]
@@ -651,12 +831,14 @@ def worst_h(h: np.ndarray, w: np.ndarray) -> float:
 
 
 def _solve_task(task):
-    """One solve for a worker process of analyze's pool: (machine, angle, ia, ib, ic, size)."""
-    return solve(*task)
+    """One solve for a worker process of analyze's pool: (machine, angle, ia, ib, ic, size, band)."""
+    m, th, ia, ib, ic, size, band = task
+    return solve(m, th, ia, ib, ic, size, band=band)
 
 
 def analyze(m: Machine, current: float, positions: int, size: float, skew: float = 0.0, steps: int = 1,
-            jobs: int = 1) -> dict:
+            jobs: int = 1, band: bool = True) -> dict:
+    band_steps = turn_steps(m, positions) if band else 0
     """Flux linkage over an electrical period with no current (its fundamental gives the magnet flux and the
     back-EMF constant); cogging over one cogging period (2 pi / lcm(slots, poles)), also with no current; then
     average torque and ripple with q-axis current over a sixth of a period (the ripple period of a 3-phase machine),
@@ -676,7 +858,7 @@ def analyze(m: Machine, current: float, positions: int, size: float, skew: float
     def sliced(th, ia, ib, ic):  # each rotor angle and set of currents solved once (angle 0 recurs in every sweep)
         key = (th, ia, ib, ic)
         if key not in solved:
-            solved[key] = [solve(m, th + o, ia, ib, ic, size) for o in offs]
+            solved[key] = [solve(m, th + o, ia, ib, ic, size, band=band_steps) for o in offs]
         return solved[key]
 
     def ahead(keys):
@@ -685,7 +867,7 @@ def analyze(m: Machine, current: float, positions: int, size: float, skew: float
         if jobs <= 1:
             return
         todo = [k for k in dict.fromkeys(keys) if k not in solved]
-        tasks = [(m, th + o, ia, ib, ic, size) for th, ia, ib, ic in todo for o in offs]
+        tasks = [(m, th + o, ia, ib, ic, size, band_steps) for th, ia, ib, ic in todo for o in offs]
         if len(tasks) < 2:
             return
         import multiprocessing as mp
@@ -824,7 +1006,33 @@ def plate_factor(w: float, length: float) -> float:
     return j / (w ** 3 * length / 3)
 
 
-def magnet_sweep(m: Machine, r: dict, size: float, per_slot: int, whole: bool = False) -> dict:
+def plate_loss(br: np.ndarray, width: float, length: float, omega1: float, sigma: float, terms: int = 8) -> float:
+    """Eddy loss (W per metre of thickness) of a `width` by `length` plate, resistance-limited, its normal flux
+    density br[k, j] at K evenly spaced instants of one period (fundamental omega1) and J evenly spaced points across
+    the width, each holding across its own cell, the same all along the length (a 2D machine's field). The currents'
+    stream function solves lap psi = sigma dB/dt, zero on the edges; with each time harmonic's sine series across
+    the width, B_m, k_m = m pi / width, the loss is exactly
+        sigma (h omega1)^2 width / 4  sum |B_m|^2 / k_m^2 (length - 2 tanh(k_m length / 2) / k_m),
+    a long strip's loss less what the ends save. A uniform field gives the rectangle's torsion constant
+    (plate_factor); a field that varies across the width (a slot harmonic) saves less at the ends. Sums terms * J
+    terms of the series."""
+    k, j = br.shape
+    dx = width / j
+    lo = np.arange(j) * dx
+    f = np.fft.rfft(br, axis=0) / k
+    km = np.arange(1, terms * j + 1) * math.pi / width
+    # each cell's share of each sine coefficient: (2 / width) (cos k x0 - cos k x1) / k
+    cells = (np.cos(np.outer(km, lo)) - np.cos(np.outer(km, lo + dx))) / km[:, None] * (2 / width)
+    e = np.exp(-km * length)
+    shape = (length - 2 * (1 - e) / (1 + e) / km) / km ** 2
+    loss = 0.0
+    for h in range(1, (k - 1) // 2 + 1):
+        bm = cells @ (2 * f[h])
+        loss += sigma * (h * omega1) ** 2 * width / 4 * float(np.sum(np.abs(bm) ** 2 * shape))
+    return loss
+
+
+def magnet_sweep(m: Machine, r: dict, size: float, per_slot: int, whole: bool = False, band: bool = True) -> dict:
     """Pole 0's magnet's radial flux density ("br", rows: the instants, columns: across it) over one period of
     the machine (or, whole, one turn: to check that the period is enough), per_slot positions a slot pitch, with
     the analysis's current on the q axis; "t", the periods in a turn."""
@@ -839,23 +1047,26 @@ def magnet_sweep(m: Machine, r: dict, size: float, per_slot: int, whole: bool = 
     rows = []
     for i in range(k):
         th = i * (2 * math.pi / t) / k
-        f = solve(m, th, *currents(0.0, r["current"], p * th - ph), size)
+        f = solve(m, th, *currents(0.0, r["current"], p * th - ph), size, band=per_slot * s if band else 0)
         rows.append(magnet_br(f, m, th))
     return {"br": np.array(rows), "t": t}
 
 
 def magnet_loss(m: Machine, sweep: dict, speed: float, segments: int = 1,
-                resistivity: float = NDFEB_RESISTIVITY) -> dict:
+                resistivity: float = NDFEB_RESISTIVITY, across: int = 1) -> dict:
     """The magnets' eddy loss (W) at a mechanical speed (rad/s) from a magnet sweep, each magnet cut into
-    `segments` along its length; and the skin depth at the highest harmonic carrying a hundredth of the loss
+    `segments` along its length and `across` pieces across its width (a divisor of MAGNET_ACROSS), each piece a
+    plate of its own (plate_loss); and the skin depth at the highest harmonic carrying a hundredth of the loss
     against the magnet's width (the loss is resistance-limited, so it is too high when that depth is smaller)."""
     br, t = sweep["br"], sweep["t"]
     omega1 = abs(speed) * t
     sigma = 1 / resistivity
     r0, r1 = magnet_radii(m)
     w = m.magnet_arc * math.pi / m.pole_pairs * (r0 + r1) / 2
-    per_m = strip_loss(br, w, omega1, sigma)
-    total = per_m * m.magnet_thickness * m.length * plate_factor(w, m.length / segments) * 2 * m.pole_pairs
+    cols = br.shape[1] // across
+    per_m = sum(plate_loss(br[:, q * cols:(q + 1) * cols], w / across, m.length / segments, omega1, sigma)
+                for q in range(across))
+    total = per_m * segments * m.magnet_thickness * 2 * m.pole_pairs
     # the harmonics' shares, for the skin depth
     k = br.shape[0]
     shares = [strip_loss(_only(br, h), w, omega1, sigma) for h in range(1, (k - 1) // 2 + 1)]

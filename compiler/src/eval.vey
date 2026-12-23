@@ -48,6 +48,7 @@ module eval {
     import self.frc as frc;
     import self.aerial as aerial;
     import self.cad as cad;
+    import self.millk as millk;
     import self.material as material;
     import self.electrical as electrical;
     import self.asm as asm;
@@ -1197,6 +1198,12 @@ module eval {
 
     /// A function's body run with its parameters bound (a call, or a record's computed member).
     fn invoke(cx: Cx, ev: Ev, q: Text, call_env: Map<Text, val.Value>, span: ast.Span) -> R {
+        // std.mill3d's per-station kernel, compiled (millk.vey): the same functions, the same numbers, run in place
+        const compiled = if millk.is_kernel(q) && !debugging(ev) { millk.call(q, call_env) } else { [] };
+        return if len(compiled) > 0 { done(ev, val.kinded(compiled[0], match get(cx.ck.sigs, q) { some(s) => s.ret, none => types.Type.error })) } else { interpreted(cx, ev, q, call_env, span) };
+    }
+
+    fn interpreted(cx: Cx, ev: Ev, q: Text, call_env: Map<Text, val.Value>, span: ast.Span) -> R {
         const body = match sym(cx, q).decl { ast.Decl.function(body) => body, _ => ast.Body.nobody };
         const ret = match get(cx.ck.sigs, q) { some(s) => s.ret, none => types.Type.error };
         const inside = Ev(ev, depth: ev.depth + 1, calls: ev.calls + [span]);

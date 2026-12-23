@@ -587,7 +587,7 @@ module checker {
 
     /// The standard modules written in Veyra (src/veyra/stdlib): importing one loads it.
     const veyra_stdlib = ["std.chip", "std.combustor", "std.elastic", "std.gantry", "std.gear", "std.grip", "std.ground", "std.hardware", "std.heat", "std.lathe", "std.lattice", "std.linkage",
-                          "std.lpbf", "std.mill3d", "std.naval", "std.safety", "std.solid", "std.space", "std.thermal", "std.wiring"];
+                          "std.lpbf", "std.mill3d", "std.naval", "std.safety", "std.solid", "std.space", "std.sweep", "std.thermal", "std.wiring"];
 
     /// Each folder and the file named exactly as written (item 179d-4): Windows and macOS find `e.vey` for
     /// `import self.E`, and the same package then fails on Linux.

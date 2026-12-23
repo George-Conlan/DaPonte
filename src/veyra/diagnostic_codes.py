@@ -85,6 +85,7 @@ CODES: dict[str, str] = {
     "INT_OVERFLOW": "An Int literal or Int arithmetic result does not fit in a signed 64-bit integer.",
     "INDEX_OUT_OF_RANGE": "A list or a text was indexed or sliced outside its length.",
     "RESULT_UNUSED": "A call made as a statement gives a Result, and dropping it would hide a failure.",
+    "IO_FAILED": "An input or output step was given something it cannot do, such as io.sleep with a negative time.",
     "IO_OUTSIDE_PROGRAM": "File or console input and output was used outside a program run by `veyra run`: in a constant, a build, a check or a test.",
     "PROGRAM_NO_MAIN": "`veyra run` without a target runs a program, and the file has no `export fn main(args: Array<Text>) -> Int`.",
     "TEXT_INVALID": "A text tool was given text it cannot use: code() of other than one character, char() of a number that is no character, or split() with an empty separator.",

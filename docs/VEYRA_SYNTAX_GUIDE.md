@@ -567,7 +567,10 @@ Gears are drawn exactly: `cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 
 through the involute, within about 1e-5 of a module), and round tips and roots; `pressure_angle:` (14 to 30 deg,
 20 by default) and `shift:` (a profile shift in modules, as std.gear rates it) change the tooth, `helix:` (under
 45 deg; negative for a left hand) makes it a helical gear in ISO 21771's normal system, the transverse outline
-lofted along the pitch helix within a micrometre of the involute helicoid, and `bore:` cuts a hole. `cad.ring_gear(gear_module:, teeth:, width:, outer:)` is the internal gear a planetary set's planets run in.
+lofted along the pitch helix within a micrometre of the involute helicoid, and `bore:` cuts a hole. `cad.ring_gear(gear_module:, teeth:, width:, outer:)` is the internal gear a planetary set's planets run in; give it
+`helix:` too for helical planets, with the same sign as theirs (a ring and the planets inside it have the same
+hand, unlike two outside gears in mesh). Twisting a gear along its helix does not change its volume: a helical
+gear weighs what a straight gear of the same transverse section weighs.
 Teeth that come to a point or meet at the root are refused (`CAD_INVALID`). `cad.cycloid_disc(pins: 21, pin_circle:
 80 mm, pin: 6 mm, eccentricity: 1.5 mm, width: 8 mm)` is a cycloidal drive's disc, one lobe fewer than pins, drawn
 through the same curve `gear.cycloidal` rates (within a micrometre); lobes that come to cusps, a profile that loops
@@ -1090,6 +1093,100 @@ export const engine = heat.microturbine(flow: 0.31 [kg/s], pressure_ratio: 3.6,
   to heat air from one temperature to another, and `heat.stoichiometric(fuel:)` the ratio that burns all the
   oxygen.
 
+### Heat networks and motor temperatures (`std.thermal`)
+
+std.thermal solves steady heat networks: named nodes joined by conductances, heat put in at nodes, and some nodes
+held at a temperature. It is written in Veyra (`src/veyra/stdlib/thermal.vey`) and imported in any module. A
+motor section, from the rotor out to the air:
+
+```veyra
+import std.thermal as th;
+const len = 60 mm;
+const links = th.layer("rotor", inside: "shaft", outside: "rotor face", k: 30 [W/m/K],
+                       inner: 10 mm, outer: 24 mm, length: len)
+    + [th.link("rotor face", "bore", th.shell(0.07 [W/m/K], 24 mm, 25 mm, len))]       // the air gap
+    + th.layer("winding", inside: "bore", outside: "slot", k: 1.2 [W/m/K], inner: 25 mm, outer: 32 mm, length: len)
+    + th.layer("stator", inside: "slot", outside: "yoke", k: 28 [W/m/K], inner: 32 mm, outer: 45 mm, length: len)
+    + [th.link("yoke", "seat", th.contact(3000 [W/m^2/K], 2 * pi * 45 mm * len))]     // the press fit
+    + th.layer("housing", inside: "seat", outside: "skin", k: 160 [W/m/K], inner: 45.5 mm, outer: 50 mm, length: len)
+    + [th.link("skin", "air", th.contact(25 [W/m^2/K], 2 * pi * 50 mm * len))];
+const heats = [th.heat("winding", 30 W, coefficient: 0.00393 [1/K]), th.heat("stator", 10 W), th.heat("rotor", 3 W)];
+export const net = th.solve(links, heats, [th.fixed("air", 25 degC)]);
+export const winding = th.temperature(net, "winding");        // the winding's mean temperature
+export const rated = th.rating(links, heats, [th.fixed("air", 25 degC)], node: "winding",
+                               limit: 120 degC, scaled: "winding");
+```
+
+- **Links.** `th.link(a, b, conductance)` joins two nodes. The conductances come from `th.slab(k, area,
+  thickness)`, `th.shell(k, inner, outer, length)` (2 pi k L / ln(outer / inner)) and `th.contact(h, area)`.
+  `th.free_cylinder`, `th.free_plate` and `th.radiation` work their conductance out from the temperatures at
+  their ends.
+- **Parts that make heat.** `th.layer(node, inside:, outside:, k:, inner:, outer:, length:)` is a cylindrical part
+  with its heat spread through it, such as a winding, a yoke or a rotor. `th.flat_layer(node, inside:, outside:, k:,
+  area:, thickness:)` is the same for a flat one. Each gives three links. The part's node is its mean temperature,
+  and `inside` and `outside` are its two faces. A face with nothing else linked to it lets no heat through.
+  Don't put a part's heat at a node behind the part's whole `th.shell`. All the heat then starts at the far face,
+  and the winding above, making 30 W, comes out 16.4 K above the slot instead of 4.8 K.
+- **Pressed joints.** `th.joint(a, b, pressure:, gas:)` gives a joint's conductance per area from its two faces,
+  so a press fit needs no guessed h:
+
+  ```veyra
+  const yoke = th.surface(th.metal("steel"), roughness: 1.6 um);
+  const shell = th.surface(th.metal("aluminium"), roughness: 0.8 um);
+  const fit = th.joint(yoke, shell, pressure: 5 MPa);      // gas: "air" by default
+  const seat = th.link("yoke", "seat", th.contact(fit.h, 2 * pi * 45 mm * 60 mm));
+  ```
+
+  It adds the touching spots (Cooper, Mikic and Yovanovich's plastic model, with the softer side's
+  microhardness from Song and Yovanovich) and the gas between them (Yovanovich's gap model). `fit.solid`,
+  `fit.gap` and `fit.relative` (P/Hc) show the parts. `th.metal` knows `"stainless"`, `"nickel"`, `"steel"`,
+  `"titanium"`, `"aluminium"` and `"copper"`. `th.brinell(name, k:, hardness:)` makes a metal from its Brinell
+  hardness, and `th.Metal(name:, k:, c1:, c2:)` from a measured Vickers fit. A face's `slope:` is estimated
+  from its roughness when not given, and that estimate can be well off (80% high on lapped and bead-blasted
+  steel), so give it when it was measured. The gas is `"air"`, `"nitrogen"`, `"helium"`, `"argon"` or
+  `"vacuum"`, with `gas_pressure:` and `temperature:`. The model takes the faces as flat, so don't trust an h
+  above about 1e5 W/m^2/K: a soft joint pressed that hard is limited by its flatness.
+- **Heats.** `th.heat(node, power, coefficient:, reference:)` can grow with its node's temperature (copper:
+  0.00393 per K from 20 °C). If it grows faster than the network can carry it away, `net.ok` is false and
+  `net.problems` says there is no steady state.
+- **Results.** `net.temperatures` (in the order of `net.nodes`), `net.flows` (the heat through each link),
+  `net.hottest` and `net.peak`. `th.rating(...)` finds the factor on one node's heats that brings a node to its
+  limit, as a motor's continuous rating.
+
+### Motors from a cross-section (`std.motor`)
+
+std.motor analyses a motor's cross-section by 2D magnetic FEA (it needs Gmsh). From the analysis it gives the
+torque constant, the inductances, the stator's iron loss and the magnets' eddy loss:
+
+```veyra
+import std.motor as mot;
+export const sec = mot.section(pole_pairs: 14, slots: 24, outer: 46 mm, bore: 36 mm, slot_depth: 7.5 mm,
+                               slot_width: 6 mm, airgap: 0.5 mm, magnet: 2.5 mm, remanence: 1.25 T, turns: 11,
+                               length: 15 mm);
+export const fea = mot.analyze(sec, current: 15 A, positions: 12);
+export const p_fe = mot.iron_loss(fea, speed: 3000 rpm, build_factor: 1.5);
+export const p_mag = mot.magnet_loss(fea, speed: 3000 rpm, segments: 4, across: 2);
+```
+
+- **Magnet loss.** `mot.magnet_loss` follows one magnet's field over one period of the machine, with the
+  analysis's current on, so the slots passing and the winding's harmonics both count. It prices the eddy
+  currents as resistance-limited: sintered NdFeB at 1.5e-6 ohm m, or set `resistivity:`.
+  - **Pieces.** `segments:` cuts each magnet along its length and `across:` cuts it across its width (1, 2, 3,
+    4, 6 or 8 pieces). Each piece is solved as a plate of its own for the field's real shape across it.
+  - **What cutting buys.** A uniform field's loss falls as 1/n^2 for n pieces once they are narrower than they
+    are long. A slot harmonic shorter than the pieces gains much less, because its eddies already close inside
+    each piece.
+  - **Too high.** The model reads too high where the skin depth is below the magnet's width (tens of kHz).
+  - **Too low.** The field is sampled at 24 points across a magnet, so a harmonic only a quarter of the width long
+    is caught at about 91%.
+- **Speed.** `jobs:` solves that many rotor angles at a time (the answers are the same to the bit as one at a time).
+  The rotor's side and the stator's side are meshed once, and only a thin band in the middle of the air gap is
+  made again as the rotor turns. The band has as many nodes on its inner circle as on its outer, spaced so that
+  every angle of the sweep puts the rotor's nodes straight across from the stator's. A skew's slices that fall
+  between them are meshed whole. `remesh: true` meshes the whole section again at every angle, as before;
+  the two agree to well within what refining the mesh changes (torque and Ld, Lq within 0.2%, cogging within
+  2%). The band saves the meshing: a 24-position run took 93 s instead of 162 s in Python.
+
 ### Combustors (`std.combustor`)
 
 std.combustor sizes a gas turbine's combustor and lays out its liner, by the design method of Lefebvre and Ballal
@@ -1217,6 +1314,7 @@ annotation names:
 | `std.fleet` | Fleets of mobile robots: charging and scheduling | `@navigate` |
 | `std.ftc`, `std.frc` | FIRST Tech Challenge and FIRST Robotics Competition robots | any |
 | `std.board`, `std.drawing` | Circuit boards; drawings with GD&T | `@electrical`, `@cad` |
+| `std.sweep` | A design's parameters swept over a grid, each case run as a program, several at a time; a table and the best case | programs |
 | `std.wiring` | Wires and servo cables routed through the CAD: channels, ties, splices and plugs, WAGO connectors, joints crossed, cut lists, wiring maps | `@cad` |
 
 The `examples/` folder has a checked file for each.
@@ -1302,6 +1400,7 @@ module count_lines {
   `io.read_line()` is the next line of the input without its line end, and `io.read_input(count)` that many bytes
   of it as UTF-8 text, each a `Result` that is an `err` at the end of the input; `io.write(text)` writes text as it
   is, with no line end added; `io.watch_process(id)` ends the program (exit 0) when process `id` ends.
+- `io.sleep(0.5 s)` waits that long before going on: a loop that checks a file or a sensor now and then.
 - `io.run(program, args: ["-v"], input: "...", limit: 30 s)` runs another program and gives a
   `Result<ProgramRun, Text>`: its `.status`, `.output` and `.errors`, or an `err` when it cannot be started
   or runs past its limit (60 s if none is given), when it is stopped with everything it started. `folder:` runs it in
@@ -1309,6 +1408,48 @@ module count_lines {
 - `io.run_each(program, runs: [["a"], ["b"]], limit: 30 s, jobs: 4)` runs one program once for each list of
   arguments, at most `jobs` at a time (1 if none is given), and gives one `Result<ProgramRun, Text>` per run, in
   the order of `runs` whichever finishes first. Each run is as `io.run` would make it, with the same limit.
+- `std.sweep` runs a design over a grid of its parameters, each case a run of a program, several at a time,
+  and gives back a table. One file usually does both jobs: run on its own it is the sweep, and each case is the
+  same file run again with that case's values (`sw.is_case(args)` says which):
+
+  ```veyra
+  module magnets {
+      import std.io as io;
+      import std.sweep as sw;
+
+      fn one(c: sw.Case) -> Array<sw.Answer> {
+          const magnet = sw.value(c, "magnet_mm") * 1 mm;
+          const slot = sw.value(c, "slot_mm") * 1 mm;
+          const torque = 0.8 [N*m/mm] * magnet * (1.0 - exp(-slot / 6 mm));   // your model here
+          return [sw.answer("torque_Nm", torque / 1 [N*m])];
+      }
+
+      export fn main(args: Array<Text>) -> Int {
+          if sw.is_case(args) {
+              io.print(sw.report(one(sw.case_of(args))));
+          } else {
+              const cases = sw.grid([sw.over("magnet_mm", [2.0, 2.5, 3.0]),
+                                     sw.over("slot_mm", sw.steps(10.0, 14.0, count: 3))]);
+              const rows = sw.run(cases, command: ["veyra", "run", "magnets.vey"], jobs: 3, limit: 15 min);
+              io.print(sw.table(rows));
+              io.print(match sw.best(rows, by: "torque_Nm", most: true) {
+                  some(r) => "most torque: " + sw.describe(r.case),
+                  none => "no case finished",
+              });
+          }
+          return 0;
+      }
+  }
+  ```
+
+  `sw.grid` makes every combination (the first axis changing slowest) and `sw.listed(names, rows)` takes cases
+  written out by hand. The values are plain numbers with the unit in the name, and they pass to each case and
+  back written exactly, so the sweep's numbers are the very ones the cases give run one at a time:
+  `[sw.row(c, one(c)) for c in cases]` is the same table worked out in the one program. `command` is any
+  program and its first arguments; the case's own (`sweep-case magnet_mm=2.5 slot_mm=12`) follow. A case that
+  stops with an error, exits with another status or runs past `limit` is a row with `ok` false and `why`
+  saying what happened; the other rows are kept and `sw.best` passes over it. `sw.got(row, "torque_Nm")` reads
+  one answer.
 - `io.run_attached(program, args: [...])` runs another program on this one's own input, output and errors (what it
   prints appears as it prints it) and gives a `Result<Int, Text>`: its exit status when it ends, or an `err` when it
   cannot be started. It has no time limit; `folder:` works as for `io.run`. A command-line tool uses it to start
@@ -1581,6 +1722,14 @@ veyra import bracket.step
 veyra import robot.step --cnc
 veyra sync bracket.step
 ```
+
+In the Veyra you download (no Python needed), `veyra import` does all of the above, writing the same source the
+Python compiler in the source repository writes, byte for byte: plates, brackets, stepped and pocketed parts with
+straight holes, counterbores and countersinks, the same parts with their edges filleted or chamfered, turned parts
+drawn along X, Y or Z, holes drilled from the side along X or Y, holes, countersinks and bosses at any angle, flat
+cuts on tilted planes, rounds along tilted edges, sloped walls of grooves and pockets, turned parts with flats,
+keyways, bolt holes and cross holes, and whole assemblies; `--cnc` writes the same milling jobs; and `veyra import`
+run again and `veyra sync` carry changes both ways with your edits kept, as described above.
 
 
 ## 17. Common mistakes

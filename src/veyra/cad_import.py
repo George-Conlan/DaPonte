@@ -928,7 +928,8 @@ def _blend_groups(solid):
         else:
             raise NotConverted("a face is freeform (not a fillet or chamfer of a straight part)")
         groups.setdefault(key, []).append(f)
-    return [(op, size, faces) for (op, size), faces in groups.items()], sinks
+    # sorted by kind and size, so both compilers write them in one order whatever order the file gives the faces
+    return sorted(((op, size, faces) for (op, size), faces in groups.items()), key=lambda g: (g[0], g[1])), sinks
 
 
 def _blended(solid, name: str):
@@ -1008,7 +1009,8 @@ def _blended(solid, name: str):
             op_, size, _ = groups[g]
             arg = "radius" if op_ == "fillet" else "size"
             nxt = name if k == len(order) else f"{op_}ed_{k}"
-            pts = ", ".join("[" + ", ".join(_mm(c) for c in q) + "]" for q in edges_of[g])
+            pts = ", ".join("[" + ", ".join(_mm(c) for c in q) + "]"
+                            for q in sorted(edges_of[g], key=lambda q: tuple(math.floor(c / TOL + 0.5) for c in q)))
             lines.append(f"{'export ' if k == len(order) else ''}const {nxt} = "
                          f"cad.{op_}({cur}, edges: cad.edges_at(points: [{pts}]), {arg}: {_mm(size)});")
             cur = nxt
@@ -1100,16 +1102,22 @@ def _side_holes(solid, name: str):
         return inside.State() == TopAbs_OUT
 
     holes = []
-    for (i, _, _), faces in groups.items():
+    # in order of axis, place and size, so both compilers number them alike whatever order the file gives the faces
+    for (i, _, _), faces in sorted(groups.items(), key=lambda kv: kv[0]):
         ends = [f.BoundingBox() for f, _, _ in faces]
         a0 = min((b.xmin, b.ymin, b.zmin)[i] for b in ends)
         a1 = max((b.xmax, b.ymax, b.zmax)[i] for b in ends)
         pt = faces[0][1]
+        # a hole's axis runs through air; a rounded edge's or a boss's through the part: not a hole
+        if not open_at(i, pt, (a0 + a1) / 2):
+            continue
         # a cut reaches 0.5 mm past an end that opens to the air, so the tool's end is not on the part's face
         a0 -= 0.5 if open_at(i, pt, a0 - 0.25) else 0.0
         a1 += 0.5 if open_at(i, pt, a1 + 0.25) else 0.0
         through = a0 <= lo[i] + 1e-6 and a1 >= hi[i] - 1e-6
         holes.append((i, pt, faces[0][2], [f for f, _, _ in faces], a0, a1, through))
+    if not holes:
+        raise NotConverted("no round holes from the side")
     op = BRepAlgoAPI_Defeaturing()
     op.SetShape(solid.wrapped)
     for hole in holes:
@@ -1136,7 +1144,7 @@ def _side_holes(solid, name: str):
         v = sum(pt[k] * yd[k] for k in range(3))
         by_face.setdefault((face, round(r / TOL)), []).append((u, v, r))
     tail = []
-    cur = "plain"
+    cur = "undrilled"
     for n, ((face, _), pts) in enumerate(sorted(by_face.items()), 1):
         label = "side_hole" if len(by_face) == 1 else f"side_hole_{n}"
         d = _mm(2 * pts[0][2])
@@ -1153,7 +1161,7 @@ def _side_holes(solid, name: str):
     # or each hole cut with a cylinder through the part: std.cad will not drill a hole that breaks into another,
     # which holes made in other programs may
     cuts = []
-    cur = "plain"
+    cur = "undrilled"
     for k, (i, pt, r, _, a0, a1, _) in enumerate(holes, 1):
         at = [pt[0], pt[1], pt[2]]
         at[i] = (a0 + a1) / 2
@@ -1165,8 +1173,9 @@ def _side_holes(solid, name: str):
         cur = f"with_side_hole_{k}"
     cuts[-1] = cuts[-1].replace(f"const {cur} = ", f"export const {name} = ", 1)
     try:
-        for body, how in _forms(base, "plain"):
-            body = [ln.replace("export const plain = ", "const plain = ", 1) for ln in body]
+        # the part without its side holes named apart from the "plain" a form of its own may use
+        for body, how in _forms(base, "undrilled"):
+            body = [ln.replace("export const undrilled = ", "const undrilled = ", 1) for ln in body]
             if tail:
                 yield body + tail, how + ", with holes from the side"
             yield body + cuts, how + ", with holes cut from the side"

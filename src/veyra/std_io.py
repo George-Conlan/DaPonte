@@ -80,6 +80,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "read_input": (("count", "count", True),),  # that many bytes of the standard input, as UTF-8 text
     "write": (("text", "text", True),),  # text on the standard output as it is: no line end added, none changed
     "watch_process": (("id", "count", True),),  # the program ends (exit 0) when that process does
+    "sleep": (("time", "time", True),),  # the program waits that long (a loop that checks something now and then)
     "print": (("line", "text", True),),
     "print_error": (("line", "text", True),),
     # another program (item 178i): its arguments, what it reads on its input, and how long it may take
@@ -149,6 +150,7 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         "read_input": T.ResultType(T.TEXT, T.TEXT),
         "write": T.INT,
         "watch_process": T.INT,
+        "sleep": T.INT,
         "print": T.INT,
         "print_error": T.INT,
     }[fn]
@@ -437,6 +439,14 @@ def call(ev, fn: str, e, env, owner):
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
         return Q(len(a["text"]), units.DIMLESS)
+    if fn == "sleep":
+        import time
+
+        s = float(a["time"].n)
+        if not s >= 0:
+            raise _fail("IO_FAILED", f"io.sleep needs a time of zero or more, not {s:g} s")
+        time.sleep(s)
+        return Q(0, units.DIMLESS)
     if fn == "watch_process":
         _watch(int(a["id"].n))
         return Q(0, units.DIMLESS)

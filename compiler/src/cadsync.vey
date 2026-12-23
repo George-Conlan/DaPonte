@@ -1,0 +1,421 @@
+/// veyra import run again, and veyra sync, in the native compiler (roadmap items 180 and 191): CAD edits carried
+/// into the code as src/veyra/cad_sync.py carries them, so the Veyra people download keeps a STEP file and the
+/// source made from it one design with no Python.
+///
+/// The first import keeps a copy of the source it wrote (.veyra/import/<file>.json beside it). On a later import the
+/// STEP file is converted again, and the change from the kept copy to the new conversion is carried into the
+/// person's file as a three-way merge, so what they changed is kept: a line they did not touch takes the new line; a
+/// line they changed keeps their text and takes only the new numbers, when its numbers are still the import's; a
+/// feature added or removed becomes lines added or removed where the lines around are still the import's; anything
+/// else is a conflict, and the file is left as it is. The lines are lined up as Python's difflib.SequenceMatcher
+/// (no junk) lines them up, written out here, so both compilers merge alike.
+module cadsync {
+    import std.io as io;
+    import self.cad as cad;
+    import self.checker as checker;
+    import self.json as json;
+    import self.parser as parser;
+
+    // ---------------------------------------------------------------- difflib.SequenceMatcher, without junk
+
+    /// Matching blocks [i, j, size], as get_matching_blocks gives them (the last [len(a), len(b), 0]).
+    record Block { i: Int; j: Int; k: Int; }
+
+    /// One opcode: tag ("equal", "replace", "delete", "insert") and the ranges a[i1:i2], b[j1:j2].
+    export record Op { tag: Text; i1: Int; i2: Int; j1: Int; j2: Int; }
+
+    /// Each text given a number, equal texts the same number (first met first).
+    fn numbered(a: Array<Text>, b: Array<Text>) -> Array<Array<Int>> {
+        const all_texts = checker.sorted_texts(a + b);
+        var distinct: Array<Text> = [];
+        for x in all_texts { if len(distinct) == 0 || distinct[len(distinct) - 1] != x { distinct = distinct + [x]; } }
+        return [[index_sorted(distinct, x) for x in a], [index_sorted(distinct, x) for x in b]];
+    }
+
+    /// Where x is in the sorted texts (binary search; it is there).
+    fn index_sorted(xs: Array<Text>, x: Text) -> Int {
+        var lo = 0;
+        var hi = len(xs) - 1;
+        for step in 0..64 {
+            if lo < hi {
+                const mid = floor((lo + hi) / 2);
+                if before_text(xs[mid], x) { lo = mid + 1; } else { hi = mid; }
+            }
+        }
+        return lo;
+    }
+
+    /// Whether text a sorts before b (by their characters' codes, as checker.sorted_texts sorts).
+    fn before_text(a: Text, b: Text) -> Bool {
+        const n = min(len(a), len(b));
+        var first = -1;
+        for k in 0..n { if first < 0 && a[k] != b[k] { first = k; } }
+        return if first >= 0 { code(a[first]) < code(b[first]) } else { len(a) < len(b) };
+    }
+
+    /// For each number, the places in b that hold it, in order (b2j).
+    fn places(b: Array<Int>, n: Int) -> Array<Array<Int>> = [[j for j in 0..len(b) if b[j] == v] for v in 0..n];
+
+    /// The length found for place j in the last row (pj ascending), 0 when it is not there.
+    fn found(pj: Array<Int>, pk: Array<Int>, j: Int) -> Int {
+        var lo = 0;
+        var hi = len(pj);
+        for step in 0..64 {
+            if lo < hi {
+                const mid = floor((lo + hi) / 2);
+                if pj[mid] < j { lo = mid + 1; } else { hi = mid; }
+            }
+        }
+        return if lo < len(pj) && pj[lo] == j { pk[lo] } else { 0 };
+    }
+
+    /// find_longest_match(alo, ahi, blo, bhi): the longest run a[i:i+k] == b[j:j+k] in those ranges, the earliest in
+    /// a, then in b.
+    fn longest(a: Array<Int>, b: Array<Int>, b2j: Array<Array<Int>>, alo: Int, ahi: Int, blo: Int, bhi: Int) -> Block {
+        var besti = alo;
+        var bestj = blo;
+        var best = 0;
+        var pj: Array<Int> = [];
+        var pk: Array<Int> = [];
+        for i in alo..ahi {
+            const nj = [j for j in b2j[a[i]] if j >= blo && j < bhi];
+            const nk = [found(pj, pk, j - 1) + 1 for j in nj];
+            for q in 0..len(nj) {
+                if nk[q] > best { besti = i - nk[q] + 1; bestj = nj[q] - nk[q] + 1; best = nk[q]; }
+            }
+            pj = nj;
+            pk = nk;
+        }
+        // with no junk the run found is already as long as it goes; difflib's widening loops then do nothing
+        return Block(i: besti, j: bestj, k: best);
+    }
+
+    fn block_before(x: Block, y: Block) -> Bool = x.i < y.i || (x.i == y.i && (x.j < y.j || (x.j == y.j && x.k < y.k)));
+
+    /// get_matching_blocks: the longest match, then the ranges either side of it, last pushed first done; sorted, and
+    /// runs that join made one.
+    fn matching(a: Array<Int>, b: Array<Int>, n: Int) -> Array<Block> {
+        const b2j = places(b, n);
+        var queue: Array<Array<Int>> = [[0, len(a), 0, len(b)]];
+        var blocks: Array<Block> = [];
+        for step in 0..(2 * (len(a) + len(b)) + 2) {
+            if len(queue) > 0 {
+                const q = queue[len(queue) - 1];
+                queue = [queue[k] for k in 0..len(queue) - 1];
+                const m = longest(a, b, b2j, q[0], q[1], q[2], q[3]);
+                if m.k > 0 {
+                    blocks = blocks + [m];
+                    if q[0] < m.i && q[2] < m.j { queue = queue + [[q[0], m.i, q[2], m.j]]; }
+                    if m.i + m.k < q[1] && m.j + m.k < q[3] { queue = queue + [[m.i + m.k, q[1], m.j + m.k, q[3]]]; }
+                }
+            }
+        }
+        var sorted: Array<Block> = [];
+        for x in blocks { sorted = [y for y in sorted if block_before(y, x)] + [x] + [y for y in sorted if !block_before(y, x)]; }
+        var joined: Array<Block> = [];
+        var i1 = 0;
+        var j1 = 0;
+        var k1 = 0;
+        for x in sorted {
+            if i1 + k1 == x.i && j1 + k1 == x.j { k1 = k1 + x.k; }
+            else {
+                if k1 > 0 { joined = joined + [Block(i: i1, j: j1, k: k1)]; }
+                i1 = x.i;
+                j1 = x.j;
+                k1 = x.k;
+            }
+        }
+        if k1 > 0 { joined = joined + [Block(i: i1, j: j1, k: k1)]; }
+        return joined + [Block(i: len(a), j: len(b), k: 0)];
+    }
+
+    /// get_opcodes for two lists of texts.
+    export fn opcodes(a: Array<Text>, b: Array<Text>) -> Array<Op> {
+        const ids = numbered(a, b);
+        var n = 0;
+        for x in ids[0] + ids[1] { n = max(n, x + 1); }
+        var out: Array<Op> = [];
+        var i = 0;
+        var j = 0;
+        for m in matching(ids[0], ids[1], n) {
+            const tag = if i < m.i && j < m.j { "replace" } else if i < m.i { "delete" } else if j < m.j { "insert" } else { "" };
+            if tag != "" { out = out + [Op(tag: tag, i1: i, i2: m.i, j1: j, j2: m.j)]; }
+            i = m.i + m.k;
+            j = m.j + m.k;
+            if m.k > 0 { out = out + [Op(tag: "equal", i1: m.i, i2: i, j1: m.j, j2: j)]; }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- numbers, words and comments in a line
+
+    fn digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn word_char(c: Text) -> Bool = digit(c) || (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122) || c == "_";
+
+    fn space(c: Text) -> Bool = c == " " || c == "\t" || c == "\n" || c == "\r" || code(c) == 11 || code(c) == 12;
+
+    /// A line's code and its comment (numbers in a comment are the person's, never the import's).
+    fn code_of(line: Text) -> Text = match find(line, "//") { some(k) => slice(line, 0, k), none => line };
+
+    fn comment_of(line: Text) -> Text = match find(line, "//") { some(k) => slice(line, k, len(line)), none => "" };
+
+    /// The end of the digits from k.
+    fn digits_end(s: Text, k: Int) -> Int {
+        var e = k;
+        for q in k..len(s) { if e == q && digit(s[q]) { e = q + 1; } }
+        return e;
+    }
+
+    /// The number written at k (cad_sync.NUMBER: an optional minus, digits, a fraction, an exponent, with no word
+    /// character or point either side), as its end, or -1 when none starts there.
+    fn number_at(s: Text, k: Int) -> Int {
+        const minus = s[k] == "-" && k + 1 < len(s) && digit(s[k + 1]);
+        const start = if minus { k + 1 } else { k };
+        const ok_before = k == 0 || !(word_char(s[k - 1]) || s[k - 1] == ".");
+        var e = if (minus || digit(s[k])) && ok_before { digits_end(s, start) } else { -1 };
+        if e > 0 && e + 1 < len(s) && s[e] == "." && digit(s[e + 1]) { e = digits_end(s, e + 1); }
+        if e > 0 && e < len(s) && (s[e] == "e" || s[e] == "E") {
+            const sign = e + 1 < len(s) && (s[e + 1] == "+" || s[e + 1] == "-");
+            const d0 = if sign { e + 2 } else { e + 1 };
+            if d0 < len(s) && digit(s[d0]) { e = digits_end(s, d0); }
+        }
+        return if e > 0 && (e >= len(s) || !(word_char(s[e]) || s[e] == ".")) { e } else { -1 };
+    }
+
+    /// The code's numbers and the text between them: [text, number, text, number, ..., text].
+    fn pieces(s: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var last = 0;
+        var skip = 0;
+        for k in 0..len(s) {
+            if k >= skip {
+                const e = number_at(s, k);
+                if e > 0 { out = out + [slice(s, last, k), slice(s, k, e)]; last = e; skip = e; }
+            }
+        }
+        return out + [slice(s, last, len(s))];
+    }
+
+    export fn numbers(line: Text) -> Array<Text> {
+        const p = pieces(code_of(line));
+        return [p[k] for k in 0..len(p) if k % 2 == 1];
+    }
+
+    fn skeleton(line: Text) -> Text {
+        const p = pieces(code_of(line));
+        return join([if k % 2 == 1 { "#" } else { p[k] } for k in 0..len(p)], "");
+    }
+
+    fn renumbered(line: Text, new: Array<Text>) -> Text {
+        const p = pieces(code_of(line));
+        return join([if k % 2 == 1 { new[floor(k / 2)] } else { p[k] } for k in 0..len(p)], "") + comment_of(line);
+    }
+
+    /// The words and marks of a text (cad_sync.TOKEN: a name, or any one character that is not a space).
+    fn tokens(s: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var skip = 0;
+        for k in 0..len(s) {
+            if k >= skip && !space(s[k]) {
+                const name = word_char(s[k]) && !digit(s[k]);
+                var e = k + 1;
+                if name { for q in k + 1..len(s) { if e == q && word_char(s[q]) { e = q + 1; } } }
+                out = out + [slice(s, k, e)];
+                skip = e;
+            }
+        }
+        return out;
+    }
+
+    fn is_name(t: Text) -> Bool = len(t) > 0 && word_char(t[0]) && !digit(t[0]);
+
+    /// The constants a text declares (`const NAME =`).
+    fn declared(s: Text) -> Array<Text> {
+        const t = tokens(s);
+        return [t[k + 1] for k in 0..len(t) if k + 2 < len(t) && t[k] == "const" && is_name(t[k + 1]) && t[k + 2] == "="];
+    }
+
+    fn has(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    /// Constants of the import the person renamed (old name -> new, as two lists), found by lining up the two files'
+    /// words; a name renamed two ways, or to a name the import also uses, is left alone.
+    fn renames(base: Text, mine: Text) -> Array<Array<Text>> {
+        const decl = declared(base);
+        const a = tokens(base);
+        const b = tokens(mine);
+        var olds: Array<Text> = [];
+        var news: Array<Array<Text>> = [];
+        for op in opcodes(a, b) {
+            if op.tag == "replace" && op.i2 - op.i1 == op.j2 - op.j1 {
+                for k in 0..op.i2 - op.i1 {
+                    const x = a[op.i1 + k];
+                    const y = b[op.j1 + k];
+                    if has(decl, x) && is_name(y) && x != y {
+                        if has(olds, x) { news = [if olds[q] == x && !has(news[q], y) { news[q] + [y] } else { news[q] } for q in 0..len(olds)]; }
+                        else { olds = olds + [x]; news = news + [[y]]; }
+                    }
+                }
+            }
+        }
+        const words = a;
+        const keep = [q for q in 0..len(olds) if len(news[q]) == 1 && !has(words, news[q][0])];
+        return [[olds[q] for q in keep], [news[q][0] for q in keep]];
+    }
+
+    /// The text with each renamed constant (a whole word) given its new name, comment lines left as they are.
+    fn renamed(s: Text, names: Array<Array<Text>>) -> Text {
+        return if len(names[0]) == 0 { s } else { join([renamed_line(line, names) for line in split(s, "\n")], "\n") };
+    }
+
+    fn renamed_line(line: Text, names: Array<Array<Text>>) -> Text {
+        const lead = trim(line);
+        return if starts_with(lead, "//") { line } else { renamed_words(line, names) };
+    }
+
+    /// Each whole word that is an old name replaced (\b on both sides).
+    fn renamed_words(line: Text, names: Array<Array<Text>>) -> Text {
+        var out: Array<Text> = [];
+        var last = 0;
+        var skip = 0;
+        for k in 0..len(line) {
+            if k >= skip && word_char(line[k]) && (k == 0 || !word_char(line[k - 1])) {
+                var e = k + 1;
+                for q in k + 1..len(line) { if e == q && word_char(line[q]) { e = q + 1; } }
+                const w = slice(line, k, e);
+                const at = [q for q in 0..len(names[0]) if names[0][q] == w];
+                if len(at) > 0 { out = out + [slice(line, last, k), names[1][at[0]]]; last = e; }
+                skip = e;
+            }
+        }
+        return join(out, "") + slice(line, last, len(line));
+    }
+
+    // ---------------------------------------------------------------- the three-way merge
+
+    export record Merged { text: Text; conflicts: Array<Text>; changed: Int; }
+
+    fn stripped(s: Text) -> Text = trim(s);
+
+    fn rstripped(s: Text) -> Text {
+        var e = len(s);
+        for q in 0..len(s) { const k = len(s) - 1 - q; if e == k + 1 && space(s[k]) { e = k; } }
+        return slice(s, 0, e);
+    }
+
+    fn same_numbers(x: Array<Text>, y: Array<Text>) -> Bool = len(x) == len(y) && all([x[k] == y[k] for k in 0..len(x)]);
+
+    /// The change base -> new carried into mine; constants the person renamed are renamed in the new import too.
+    export fn merge(base0: Text, new0: Text, mine: Text) -> Merged {
+        const names = renames(base0, mine);
+        const base = renamed(base0, names);
+        const new = renamed(new0, names);
+        const B = split(base, "\n");
+        const N = split(new, "\n");
+        const M = split(mine, "\n");
+        var at: Array<Int> = [-1 for x in B];
+        for op in opcodes(B, M) {
+            if op.tag == "equal" { at = [if i >= op.i1 && i < op.i2 { op.j1 + i - op.i1 } else { at[i] } for i in 0..len(B)]; }
+        }
+        var put: Array<Int> = [0 for x in M];       // 0 untouched, 1 replaced, 2 removed
+        var puts: Array<Text> = ["" for x in M];
+        var before: Array<Array<Text>> = [no_texts for k in 0..len(M) + 1];
+        var conflicts: Array<Text> = [];
+        for op in opcodes(B, N) {
+            if op.tag == "replace" && op.i2 - op.i1 == op.j2 - op.j1 {
+                for k in 0..op.i2 - op.i1 {
+                    const i = op.i1 + k;
+                    const b = B[i];
+                    const n = N[op.j1 + k];
+                    if at[i] >= 0 { put = set_int(put, at[i], 1); puts = set_text(puts, at[i], n); }
+                    else {
+                        const rg = region(at, i, len(M));
+                        const same = [m for m in rg if rstripped(code_of(M[m])) == rstripped(code_of(b)) && put[m] == 0];
+                        if len(same) == 1 {
+                            const theirs = comment_of(M[same[0]]);
+                            put = set_int(put, same[0], 1);
+                            puts = set_text(puts, same[0], if theirs != "" { rstripped(code_of(n)) + "  " + theirs } else { n });
+                        } else if skeleton(b) != skeleton(n) {
+                            conflicts = conflicts + ["line " + text(i + 1) + " of the import changed shape and was edited: " + parser.py_repr(stripped(b))];
+                        } else {
+                            const cands = [m for m in rg if same_numbers(numbers(M[m]), numbers(b)) && put[m] == 0];
+                            if len(cands) == 1 { put = set_int(put, cands[0], 1); puts = set_text(puts, cands[0], renumbered(M[cands[0]], numbers(n))); }
+                            else { conflicts = conflicts + ["the numbers of " + parser.py_repr(stripped(b)) + " changed in the CAD file and in the code"]; }
+                        }
+                    }
+                }
+            } else if op.tag == "replace" || op.tag == "delete" {
+                if !all([at[i] >= 0 for i in op.i1..op.i2]) {
+                    conflicts = conflicts + ["lines " + text(op.i1 + 1) + "-" + text(op.i2) + " of the import were removed or rewritten in the CAD file and edited in the code"];
+                } else {
+                    for i in op.i1..op.i2 { put = set_int(put, at[i], 2); }
+                    if op.tag == "replace" {
+                        const w = at[op.i1];
+                        before = [if k == w { before[k] + [N[j] for j in op.j1..op.j2] } else { before[k] } for k in 0..len(before)];
+                    }
+                }
+            } else if op.tag == "insert" {
+                const w = place(at, op.i1, len(B), len(M));
+                if w < 0 { conflicts = conflicts + ["a feature added in the CAD file goes where the code was edited: " + parser.py_repr(stripped(N[op.j1]))]; }
+                else { before = [if k == w { before[k] + [N[j] for j in op.j1..op.j2] } else { before[k] } for k in 0..len(before)]; }
+            }
+        }
+        var lines: Array<Text> = [];
+        for m in 0..len(M) + 1 {
+            lines = lines + before[m];
+            if m < len(M) {
+                if put[m] == 1 { lines = lines + [puts[m]]; }
+                else if put[m] == 0 { lines = lines + [M[m]]; }
+            }
+        }
+        const changed = len([m for m in 0..len(M) if (put[m] == 1 && puts[m] != M[m]) || put[m] == 2]) + sum_lens(before);
+        return if len(conflicts) > 0 { Merged(text: mine, conflicts: conflicts, changed: 0) } else { Merged(text: join(lines, "\n"), conflicts: [], changed: changed) };
+    }
+
+    const no_texts: Array<Text> = [];
+
+    fn sum_lens(xs: Array<Array<Text>>) -> Int {
+        var n = 0;
+        for x in xs { n = n + len(x); }
+        return n;
+    }
+
+    fn set_int(xs: Array<Int>, k: Int, v: Int) -> Array<Int> = [if q == k { v } else { xs[q] } for q in 0..len(xs)];
+
+    fn set_text(xs: Array<Text>, k: Int, v: Text) -> Array<Text> = [if q == k { v } else { xs[q] } for q in 0..len(xs)];
+
+    /// The lines of mine between the nearest lines of base, either side of i, that mine still has.
+    fn region(at: Array<Int>, i: Int, nm: Int) -> Array<Int> {
+        var lo = -1;
+        var hi = nm;
+        for k in 0..len(at) {
+            if at[k] >= 0 && k < i { lo = max(lo, at[k]); }
+            if at[k] >= 0 && k > i { hi = min(hi, at[k]); }
+        }
+        return [m for m in lo + 1..hi];
+    }
+
+    /// Where lines added before line i of base go in mine, -1 when nowhere is sure.
+    fn place(at: Array<Int>, i: Int, nb: Int, nm: Int) -> Int =
+        if i < nb && at[i] >= 0 { at[i] } else if i == nb { nm } else if i > 0 && at[i - 1] >= 0 { at[i - 1] + 1 } else { -1 };
+
+    // ---------------------------------------------------------------- the snapshot an import keeps
+
+    export record Kept { found: Bool; modname: Text; part: Text; source: Text; step_hash: Text; vey_hash: Text; }
+
+    /// What the snapshot at that path holds (cad_sync.load_snapshot); found is false when there is none.
+    export fn kept(snapshot: Text) -> Kept {
+        const none_kept = Kept(found: false, modname: "", part: "", source: "", step_hash: "", vey_hash: "");
+        const raw = match io.read_text(snapshot) { ok(t) => t, err(_) => "" };
+        return match json.parse(raw) {
+            none => none_kept,
+            some(v) => match json.field(v, "source") {
+                some(s) => if json.is_text(s) { Kept(found: true, modname: field_text(v, "module"), part: field_text(v, "part"), source: json.text_of(s),
+                                                     step_hash: field_text(v, "step_hash"), vey_hash: field_text(v, "vey_hash")) } else { none_kept },
+                none => none_kept,
+            },
+        };
+    }
+
+    fn field_text(v: json.Value, name: Text) -> Text = match json.field(v, name) { some(x) => json.text_of(x), none => "" };
+}

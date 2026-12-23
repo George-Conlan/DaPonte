@@ -1,0 +1,6 @@
+module sweep_twice {
+    import std.sweep as sw;
+
+    // a parameter named twice in one grid is refused
+    export const cases = sw.grid([sw.over("magnet_mm", [2.0, 3.0]), sw.over("magnet_mm", [4.0])]);
+}

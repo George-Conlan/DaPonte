@@ -19,7 +19,7 @@ module front {
     import self.setup as setup_lib;
 
     /// Veyra's version, as `veyra --version` says it (src/veyra/__init__.py has the same).
-    export const version = "0.6.0";
+    export const version = "0.7.0";
     export const spec_revision = "0.5";
 
     // ---------------------------------------------------------------- where things are
@@ -283,6 +283,14 @@ module front {
                    f("--clean", "ignore the build cache and rebuild everything"), f("--release", "refuse anything that depends on synthetic data")]),
         Cmd(name: "test", help: "run @test modules: each check is pass, fail or unknown", usage: "[PATH]",
             opts: [f("--verbose", "also list the tests that passed (-v)")]),
+        Cmd(name: "import", help: "write a part from another CAD program (a STEP file) as Veyra source", usage: "STEP",
+            opts: [o("--out", "the .vey file to write (default: beside the STEP file)"), o("--module", "the module's name (default: from the file's name)"),
+                   o("--part", "the part constant's name (default: from the file's name)"), f("--force", "replace the .vey file if it exists"),
+                   o("--time", "how long to look for an exact way of writing the part before keeping it as the STEP file, in seconds (default 300)"),
+                   f("--cnc", "also write PART_cnc.vey beside each part: a 3-axis milling job for it")]),
+        Cmd(name: "sync", help: "keep a STEP file and the Veyra source made from it one design, both ways", usage: "STEP",
+            opts: [o("--out", "the .vey file (default: beside the STEP file)"), f("--once", "sync once and stop, instead of watching both files"),
+                   o("--time", "how long an import may look for an exact way of writing the part (default 300)")]),
         Cmd(name: "pull", help: "write dimensions changed in SolidWorks back into the .vey file it was built from", usage: "DOC",
             opts: [o("--source", "the .vey file to write into (default: the document's Veyra source property)")]),
         Cmd(name: "fmt", help: "rewrite .vey files in the canonical layout (comments and meaning kept)", usage: "[PATHS...]",
@@ -463,6 +471,8 @@ module front {
             else if n == "build" { built(g) }
             else if n == "test" { tested(g) }
             else if n == "fmt" { formatted(g) }
+            else if n == "import" { if len(g.pos) < 1 { usage_error(c, "the following arguments are required: step") } else { imported_cmd(g) } }
+            else if n == "sync" { if len(g.pos) < 1 { usage_error(c, "the following arguments are required: step") } else { synced_cmd(g) } }
             else if n == "pull" { if len(g.pos) < 1 { usage_error(c, "the following arguments are required: doc") } else { attached(["--pull", whole(g.pos[0]), if given(g, "--source") { whole(value(g, "--source", "")) } else { "-" }, "--runtime", runtime(), "--work", scratch("pull")]) } }
             else if n == "view" { viewed(g) }
             else if n == "docs" { documented(g) }
@@ -549,6 +559,68 @@ module front {
 
     /// The rest of the standard input, line by line.
     fn all_input(so_far: Text) -> Text = match io.read_line() { ok(line) => all_input(so_far + line + "\n"), err(_) => so_far };
+
+    /// veyra import: the converter run with the CAD worker, in a scratch folder removed afterwards.
+    fn imported_cmd(g: Given) -> Int {
+        const work = scratch("import");
+        const named = (if given(g, "--out") { ["--out", whole(value(g, "--out", ""))] } else { [] })
+            + (if given(g, "--module") { ["--module", value(g, "--module", "")] } else { [] })
+            + (if given(g, "--part") { ["--part", value(g, "--part", "")] } else { [] })
+            + (if given(g, "--time") { ["--time", value(g, "--time", "")] } else { [] })
+            + (if given(g, "--force") { ["--force"] } else { [] })
+            + (if given(g, "--cnc") { ["--cnc"] } else { [] });
+        const code = attached(["--import", whole(g.pos[0]), stdlib()] + named + tools(work));
+        const gone = io.remove_tree(work);
+        return refused(code);
+    }
+
+    /// `veyra sync STEP`: whichever of the STEP file and its .vey file changed carried into the other, once (--once)
+    /// or every second until stopped (cad_sync, cmd_sync).
+    fn synced_cmd(g: Given) -> Int {
+        const step = g.pos[0];
+        const out = if given(g, "--out") { value(g, "--out", "") } else { with_vey(step) };
+        const once = given(g, "--once");
+        const work = scratch("sync");
+        const args = ["--sync", whole(step), stdlib(), "--out", whole(out), "--time", value(g, "--time", "300")] + tools(work);
+        return if !io.exists(step) && !io.exists(out) { said_problem("error: neither " + step + " nor " + out + " exists") }
+            else if once { synced_once(args, work) }
+            else { watched(step, out, args) };
+    }
+
+    fn synced_once(args: Array<Text>, work: Text) -> Int {
+        const code = attached(args);
+        const gone = io.remove_tree(work);
+        return refused(code);
+    }
+
+    /// Every second, for as long as the program runs (Ctrl+C stops it).
+    fn watched(step: Text, out: Text, args: Array<Text>) -> Int {
+        const said = io.print("keeping " + last_name(step) + " and " + last_name(out) + " one design (Ctrl+C to stop)");
+        for pass in 0..4000000000000000000 {
+            const code = attached(args);
+            const waited = io.sleep(1 s);
+        }
+        return 0;
+    }
+
+    fn said_problem(line: Text) -> Int {
+        const s = io.print_error(line);
+        return 1;
+    }
+
+    /// The name of a path's last part.
+    fn last_name(p: Text) -> Text {
+        const parts = split(join(split(p, "\\"), "/"), "/");
+        return parts[len(parts) - 1];
+    }
+
+    /// The path with its last suffix made .vey (Path.with_suffix).
+    fn with_vey(p: Text) -> Text {
+        const b = last_name(p);
+        var dot = -1;
+        for k in 0..len(b) { if b[k] == "." { dot = k; } }
+        return if dot > 0 { slice(p, 0, len(p) - (len(b) - dot)) + ".vey" } else { p + ".vey" };
+    }
 
     fn evaluated_cmd(g: Given) -> Int {
         const file = file_for(pos(g, 0, "."));

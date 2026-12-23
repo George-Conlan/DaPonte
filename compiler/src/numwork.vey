@@ -21,7 +21,11 @@
 ///            SLOTLESS ANGLE IA IB IC
 ///         -> magnet PSI_A PSI_B PSI_C TORQUE GAP IRON ITERATIONS
 ///
-/// magnetics.py's field of a motor's cross-section (the mesh the CAD worker wrote): the vector potential with
+///     banded INNER OUTER NODES POLE_PAIRS ...  (as magnet, the moving band's two side meshes, and their circles' node
+///            count, in MESH's place)
+///
+/// magnetics.py's field of a motor's cross-section (the mesh the CAD worker wrote, or the section put together
+/// from the moving band's two fixed side meshes at the rotor's angle): the vector potential with
 /// nonlinear iron, solved by LAPACK's banded Cholesky (dpbsv) on the free nodes in reverse Cuthill-McKee order; each
 /// phase's flux linkage, the torque by Arkkio's method, the gap's radial flux density (95th percentile) and the iron's
 /// (99th).
@@ -479,10 +483,7 @@ module numwork {
 
     /// The section's field at a rotor angle with the phase currents given, and what analyze reads from it.
     fn magnet(t: Array<Text>) -> Text {
-        const m = Machine(pp: int_at(t, 2), slots: int_at(t, 3), phases: 3, r_so: num_at(t, 4), r_b: num_at(t, 5), depth: num_at(t, 6), width: num_at(t, 7),
-                          gap: num_at(t, 8), magnet: num_at(t, 9), arc: num_at(t, 10), rem: num_at(t, 11), mu_m: num_at(t, 12), turns: int_at(t, 13),
-                          length: num_at(t, 14), slotless: num_at(t, 15) != 0.0, outer: num_at(t, 16) != 0.0, back: num_at(t, 17),
-                          opening: num_at(t, 18), tip: num_at(t, 19), tooth: num_at(t, 20));
+        const m = machine_of(t);
         const angle = num_at(t, 21);
         const currents = [num_at(t, 22), num_at(t, 23), num_at(t, 24)];
         return match io.read_text(unescaped(if len(t) > 1 { t[1] } else { "" })) {
@@ -490,6 +491,88 @@ module numwork {
             err(why) => "fail MOTOR_INVALID could not read the motor's mesh: " + why,
         };
     }
+
+    /// banded INNER OUTER NODES POLE_PAIRS ... (as magnet, the two sides' meshes and their circles' node count in
+    /// MESH's place): the field with the section put together from the moving band's two fixed meshes at the rotor's
+    /// angle (magnetics.py's _banded).
+    fn banded(t: Array<Text>) -> Text {
+        const u = [t[0], t[1]] + [t[k] for k in 4..len(t)];
+        const nodes = int_at(t, 3);
+        const m = machine_of(u);
+        const angle = num_at(u, 21);
+        const currents = [num_at(u, 22), num_at(u, 23), num_at(u, 24)];
+        const inner = io.read_text(unescaped(t[1]));
+        const outer = io.read_text(unescaped(if len(t) > 2 { t[2] } else { "" }));
+        return match inner {
+            ok(si) => match outer {
+                ok(so) => joined(m, mesh_read(si), mesh_read(so), nodes, angle, currents),
+                err(why) => "fail MOTOR_INVALID could not read the motor's mesh: " + why,
+            },
+            err(why) => "fail MOTOR_INVALID could not read the motor's mesh: " + why,
+        };
+    }
+
+    /// The band in the middle of the gap, from a quarter of it to three quarters (magnetics.py's _gap_radii).
+    fn gap_radii(m: Machine) -> Array<Scalar> {
+        const g0 = if m.outer { m.r_so } else { m.r_b - m.gap };
+        return [g0 + m.gap * 0.25, g0 + m.gap * 0.75];
+    }
+
+    /// The n nodes on the band's circle in order round it from angle 0, [-1] if they are not (magnetics.py's
+    /// _ring_order).
+    fn ring_order(mesh: Mesh, ring: Scalar, n: Int) -> Array<Int> {
+        var at = [-1 for k in 0..n];
+        var count = 0;
+        for v in 0..len(mesh.x) {
+            if abs(sqrt(mesh.x[v] * mesh.x[v] + mesh.y[v] * mesh.y[v]) - ring) <= 1.0e-9 * ring {
+                const k = floor(ang(mesh.y[v], mesh.x[v]) / (2.0 * pi / n) + 0.5) % n;
+                at = [if j == k { v } else { at[j] } for j in 0..n];
+                count = count + 1;
+            }
+        }
+        return if count == n { at } else { [-1] };
+    }
+
+    /// The two sides put together at the rotor's angle, and the field (magnetics.py's _banded): the rotor's side
+    /// turned, the stator's as it is, and a band of triangles between the circles: where the rotor's nodes lie
+    /// across from the stator's, each quadrilateral cut along alternate diagonals; elsewhere each node of one circle
+    /// joined to the two of the other it lies between.
+    fn joined(m: Machine, a: Mesh, b: Mesh, nodes: Int, angle: Scalar, currents: Array<Scalar>) -> Text {
+        const g = gap_radii(m);
+        const ra = ring_order(a, g[0], nodes);
+        const rb = ring_order(b, g[1], nodes);
+        const c = rc(angle);
+        const s = rs(angle);
+        const turns = !m.outer;
+        const off = len(a.x);
+        const n = len(ra);
+        const ok = n == nodes && len(rb) == n && all([v >= 0 for v in ra]) && all([v >= 0 for v in rb]);
+        // the turn in the band's steps; inner node i faces outer node i + near (the angle is a whole number of
+        // steps: motor.vey meshes any other angle again whole)
+        const turn = angle * n / (2.0 * pi);
+        const near = if turns { floor(turn + 0.5) } else { -floor(turn + 0.5) };
+        var band: Array<Int> = [];
+        if ok {
+            for i in 0..n {
+                const a1 = ra[i];
+                const a2 = ra[(i + 1) % n];
+                const b1 = off + rb[((i + near) % n + n) % n];
+                const b2 = off + rb[((i + near + 1) % n + n) % n];
+                band = band + (if i % 2 == 0 { [a1, b1, b2, a1, b2, a2] } else { [a1, b1, a2, a2, b1, b2] });
+            }
+        }
+        const xs = (if turns { [a.x[v] * c - a.y[v] * s for v in 0..len(a.x)] } else { a.x }) + (if turns { b.x } else { [b.x[v] * c - b.y[v] * s for v in 0..len(b.x)] });
+        const ys = (if turns { [a.x[v] * s + a.y[v] * c for v in 0..len(a.x)] } else { a.y }) + (if turns { b.y } else { [b.x[v] * s + b.y[v] * c for v in 0..len(b.x)] });
+        return if !ok { "fail MOTOR_INVALID the moving band's circles do not have " + text(nodes) + " evenly spaced nodes each" }
+            else { field(m, Mesh(x: xs, y: ys, t: a.t + [v + off for v in b.t] + band), angle, currents) };
+    }
+
+    /// The machine from a magnet request's words (t[2] on).
+    fn machine_of(t: Array<Text>) -> Machine =
+        Machine(pp: int_at(t, 2), slots: int_at(t, 3), phases: 3, r_so: num_at(t, 4), r_b: num_at(t, 5), depth: num_at(t, 6), width: num_at(t, 7),
+                          gap: num_at(t, 8), magnet: num_at(t, 9), arc: num_at(t, 10), rem: num_at(t, 11), mu_m: num_at(t, 12), turns: int_at(t, 13),
+                          length: num_at(t, 14), slotless: num_at(t, 15) != 0.0, outer: num_at(t, 16) != 0.0, back: num_at(t, 17),
+                          opening: num_at(t, 18), tip: num_at(t, 19), tooth: num_at(t, 20));
 
     fn field(m: Machine, mesh: Mesh, angle: Scalar, currents: Array<Scalar>) -> Text {
         const n = len(mesh.x);
@@ -796,7 +879,7 @@ module numwork {
     fn answer(statement: Text) -> Text {
         const t = [w for w in split(trim(statement), " ") if w != ""];
         const w = if len(t) > 0 { t[0] } else { "" };
-        return if w == "campbell" { campbell(t) } else if w == "lstsq" { lstsq(t) } else if w == "svd" { svd(t) } else if w == "magnet" { magnet(t) } else { "fail NOT_EVALUATED unknown question " + w };
+        return if w == "campbell" { campbell(t) } else if w == "lstsq" { lstsq(t) } else if w == "svd" { svd(t) } else if w == "magnet" { magnet(t) } else if w == "banded" { banded(t) } else { "fail NOT_EVALUATED unknown question " + w };
     }
 
     export fn main(args: Array<Text>) -> Int {

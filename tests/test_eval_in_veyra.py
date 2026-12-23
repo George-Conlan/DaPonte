@@ -94,6 +94,8 @@ def assembly_tree(path) -> list:
     return out
 
 
+# sources whose answers follow a part's mesh (std.mill3d's point milling leans the tool as the triangles lie)
+FOLLOWS_THE_MESH = {"mill3d.vey"}
 STD_SOURCES = ROOT / "tests" / "fixtures" / "eval_std"  # one source per standard module the evaluator in Veyra works out
 SEP = "\n␞␞␞ source ␞␞␞\n"
 # tests/run_all.py runs this class as several jobs at once: VEYRA_TEST_PART "k/n" is the k-th of n shares. The
@@ -293,6 +295,8 @@ class EvaluatorInVeyra(unittest.TestCase):
                 continue
             with self.subTest(source=f.name):
                 self.skip_lacking(f)
+                if f.name in FOLLOWS_THE_MESH and helpers.meshes_alike():
+                    self.skipTest(helpers.meshes_alike())
                 code, out, err = python_eval(f)
                 got = native.evaluate(f)
                 self.skip_unset(got)

@@ -115,10 +115,71 @@ class Thermal(unittest.TestCase):
         self.assertAlmostEqual(at(v, "r.network.total").n, at(v, "r.network.flows")[2].n + at(v, "r.network.flows")[3].n, delta=1e-6)
         self.assertAlmostEqual(at(v, "r.power").n, 12 * at(v, "r.scale").n * (1 + 0.00393 * 100), places=9)
 
+    def test_layers(self):
+        """The syntax guide's motor section: each heated part a th.layer, the rating with copper's growth; the
+        star points are never the hottest node."""
+        v = values(wrap("""    import std.thermal as th;
+    const len = 60 mm;
+    const links = th.layer("rotor", inside: "shaft", outside: "rotor face", k: 30 [W/m/K],
+                           inner: 10 mm, outer: 24 mm, length: len)
+        + [th.link("rotor face", "bore", th.shell(0.07 [W/m/K], 24 mm, 25 mm, len))]
+        + th.layer("winding", inside: "bore", outside: "slot", k: 1.2 [W/m/K], inner: 25 mm, outer: 32 mm, length: len)
+        + th.layer("stator", inside: "slot", outside: "yoke", k: 28 [W/m/K], inner: 32 mm, outer: 45 mm, length: len)
+        + [th.link("yoke", "seat", th.contact(3000 [W/m^2/K], 2 * pi * 45 mm * len))]
+        + th.layer("housing", inside: "seat", outside: "skin", k: 160 [W/m/K], inner: 45.5 mm, outer: 50 mm, length: len)
+        + [th.link("skin", "air", th.contact(25 [W/m^2/K], 2 * pi * 50 mm * len))];
+    const heats = [th.heat("winding", 30 W, coefficient: 0.00393 [1/K]), th.heat("stator", 10 W), th.heat("rotor", 3 W)];
+    export const net = th.solve(links, heats, [th.fixed("air", 25 degC)]);
+    export const winding = th.temperature(net, "winding");
+    export const rated = th.rating(links, heats, [th.fixed("air", 25 degC)], node: "winding",
+                                   limit: 120 degC, scaled: "winding");"""))
+        nodes = at(v, "net.nodes")
+        temps = dict(zip(nodes, [t.n for t in at(v, "net.temperatures")]))
+        self.assertTrue(at(v, "net.ok"))
+        self.assertEqual(at(v, "net.hottest"), "shaft")  # the rotor's shut face: the hottest place
+        self.assertNotIn(".star", at(v, "net.hottest"))
+        self.assertGreater(temps["winding.star"], temps["winding"])  # the star point is not a place in the part
+        # every watt made reaches the air, with the winding's grown by copper's coefficient at its mean temperature
+        made = 30 * (1 + 0.00393 * (temps["winding"] - 293.15)) + 13
+        self.assertAlmostEqual(at(v, "net.total").n, made, places=6)
+        self.assertAlmostEqual(at(v, "net.flows")[-1].n, made, places=6)
+        r = at(v, "rated.network")
+        self.assertAlmostEqual(r.fields["temperatures"][r.fields["nodes"].index("winding")].n, 393.15, delta=1e-6)
+
+    def test_flat_layer(self):
+        """A slab making Q with one face shut: its mean is Q t / 3 k A above the other face, its shut face Q t / 2 k A."""
+        v = run("""    const links = th.flat_layer("cap", inside: "back", outside: "front", k: 2 [W/m/K], area: 0.01 [m^2], thickness: 10 mm)
+        + [th.link("front", "air", 4 [W/K])];
+    export const net = th.solve(links, [th.heat("cap", 8 W)], air);
+    export const mean = th.temperature(net, "cap") - th.temperature(net, "front");
+    export const back = th.temperature(net, "back") - th.temperature(net, "front");""")
+        self.assertAlmostEqual(v["mean"].n, 8 * 0.01 / (3 * 2 * 0.01), places=9)
+        self.assertAlmostEqual(v["back"].n, 8 * 0.01 / (2 * 2 * 0.01), places=9)
+
+    def test_layer_runaway(self):
+        """Copper's heat in a layer growing faster than the layer and its film carry it away: no steady state. The
+        star point's negative link does not hide it, and a heat just short of it still solves."""
+        body = """    const links = th.layer("coil", inside: "bore", outside: "skin", k: 1 [W/m/K], inner: 20 mm, outer: 30 mm, length: 50 mm)
+        + [th.link("skin", "air", 0.5 [W/K])];
+    export const net = th.solve(links, [th.heat("coil", POWER, coefficient: 0.05 [1/K])], air);"""
+        # the coil's own rise per watt: 1 / 0.5 plus the layer's mean resistance; runaway at p c R = 1
+        a, b, kl = 0.02, 0.03, 0.05
+        r = 2 + ((b * b - a * a) - 2 * a * a * math.log(b / a)) / (4 * math.pi * kl * (b * b - a * a)) \
+            + (a ** 4 - b ** 4 + 4 * a * a * b * b * math.log(b / a)) / (8 * math.pi * kl * (b * b - a * a) ** 2)
+        edge = 1 / (0.05 * r)
+        self.assertFalse(at(run(body.replace("POWER", f"{edge * 1.01!r} W")), "net.ok"))
+        fine = run(body.replace("POWER", f"{edge * 0.9!r} W"))
+        self.assertTrue(at(fine, "net.ok"))
+        p = edge * 0.9
+        rise = p * (1 + 0.05 * 5) * r / (1 - p * 0.05 * r)
+        temps = dict(zip(at(fine, "net.nodes"), at(fine, "net.temperatures")))
+        self.assertAlmostEqual(temps["coil"].n - 298.15, rise, places=5)
+
     def test_refused(self):
         self.assertIn("held at a temperature", refused("""    export const n = th.solve([th.link("a", "b", 1 [W/K])], [th.heat("a", 1 W)], []);"""))
         self.assertIn("c and d are not", refused("""    export const n = th.solve([th.link("a", "air", 1 [W/K]), th.link("c", "d", 1 [W/K])], [th.heat("a", 1 W)], air);"""))
         self.assertIn("two different nodes", refused("""    export const l = th.link("a", "a", 1 [W/K]);"""))
+        self.assertIn("three different nodes", refused("""    export const l = th.layer("w", inside: "w", outside: "s", k: 1 [W/m/K], inner: 1 mm, outer: 2 mm, length: 1 mm);"""))
         self.assertIn("no node", refused("""    export const t = th.temperature(th.solve([th.link("a", "air", 1 [W/K])], [], air), "b");"""))
 
 

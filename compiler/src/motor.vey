@@ -253,12 +253,58 @@ module motor {
     fn solve_request(path: Text, m: Array<Scalar>, angle: Scalar, i: Array<Scalar>) -> Text =
         "magnet " + path + " " + join([ex(x) for x in m], " ") + " " + ex(angle) + " " + join([ex(x) for x in i], " ");
 
-    /// The field at a rotor angle (mechanical, rad) with the phase currents given (magnetics.py's solve).
-    fn solved(w: Workers, m: Array<Scalar>, size: Scalar, angle: Scalar, i: Array<Scalar>) -> Solve {
+    /// The field at a rotor angle (mechanical, rad) with the phase currents given (magnetics.py's solve): with
+    /// parts (the moving band's two side meshes, "INNER OUTER"), the section put together from them at the angle;
+    /// with none, the whole section meshed again.
+    fn solved(w: Workers, m: Array<Scalar>, size: Scalar, angle: Scalar, i: Array<Scalar>, parts: Text) -> Solve {
         const path = escaped(w.work + "/motor-section.txt");
-        const meshed = ask(w.cad, mesh_request(path, m, size, angle));
-        return read_solve(if len(meshed) > 0 && meshed[0] == "motor" { ask(w.num, solve_request(path, m, angle, i)) } else { meshed });
+        const banded = if parts != "" && band_fits(angle, [x for x in split(parts, " ") if x != ""]) { parts } else { "" };
+        const meshed = if banded != "" { ["motor"] } else { ask(w.cad, mesh_request(path, m, size, angle)) };
+        return read_solve(if len(meshed) > 0 && meshed[0] == "motor" { ask(w.num, field_request(path, banded, m, angle, i)) } else { meshed });
     }
+
+    /// Whether the moving band ("INNER OUTER NODES") can be joined at this rotor angle (magnetics.py's band_fits):
+    /// the angle a whole number of the band's steps. Any other angle (a skew's slice) is meshed again whole.
+    fn band_fits(angle: Scalar, parts: Array<Text>) -> Bool {
+        const at = angle * word_num(parts, 2) / (2.0 * pi);
+        return abs(at - floor(at + 0.5)) <= 1.0e-6;
+    }
+
+    /// The numeric worker's question for a field: from a whole section's mesh, or from the moving band's two sides.
+    fn field_request(path: Text, parts: Text, m: Array<Scalar>, angle: Scalar, i: Array<Scalar>) -> Text =
+        if parts != "" { "banded " + parts + " " + join([ex(x) for x in m], " ") + " " + ex(angle) + " " + join([ex(x) for x in i], " ") }
+        else { solve_request(path, m, angle, i) };
+
+    /// The moving band's two sides (magnetics.py's _parts), each meshed once by the CAD worker with the rotor at
+    /// angle 0, side by side, their circles in `nodes` pieces: "INNER OUTER NODES" for field_request, or a failure.
+    fn band_parts(w: Workers, m: Array<Scalar>, size: Scalar, nodes: Int) -> Solve {
+        const inner = escaped(w.work + "/motor-inner.txt");
+        const outer = escaped(w.work + "/motor-outer.txt");
+        const made = io.run_each(w.cad, runs: [[part_request(inner, m, size, 1.0, nodes)], [part_request(outer, m, size, 0.0, nodes)]], limit: 900 s, jobs: 2);
+        const a = words_of(made[0]);
+        const b = words_of(made[1]);
+        return if len(a) == 0 || a[0] != "motor" { read_solve(a) } else if len(b) == 0 || b[0] != "motor" { read_solve(b) }
+            else { broken([], "", inner + " " + outer + " " + text(nodes)) };
+    }
+
+    /// How many nodes each circle of the moving band has (magnetics.py's band_nodes): at least the band's outer
+    /// circle in pieces a third of the gap long, even, and a multiple of `steps` unless that is over 4 times as many.
+    fn band_nodes(m: Array<Scalar>, steps: Int) -> Int {
+        const g0 = if m[14] != 0.0 { m[2] } else { m[3] - m[6] };
+        const least = ceil(2.0 * pi * (g0 + m[6] * 0.75) / (m[6] / 3.0));
+        const unit = lcm_of(max(1, steps), 2);
+        const aligned = unit * ceil((0.0 + least) / unit);
+        return if aligned <= 4 * least { aligned } else { 2 * ceil((0.0 + least) / 2.0) };
+    }
+
+    /// The equal steps in a turn every rotor angle of analyze falls on (magnetics.py's turn_steps).
+    fn turn_steps(m: Array<Scalar>, positions: Int) -> Int =
+        positions * lcm_of(lcm_of(floor(m[1]), 2 * floor(m[0])), 6 * floor(m[0]));
+
+    fn lcm_of(a: Int, b: Int) -> Int = floor((0.0 + a) / gcd_of(a, b)) * b;
+
+    fn part_request(path: Text, m: Array<Scalar>, size: Scalar, side: Scalar, nodes: Int) -> Text =
+        "motor_part " + path + " " + ex(size) + " " + ex(side) + " " + text(nodes) + " " + join([ex(m[k]) for k in 0..9], " ") + " " + ex(m[13]) + " " + ex(m[14]) + " " + ex(m[15]) + " " + ex(m[16]) + " " + ex(m[17]) + " " + ex(m[18]);
 
     fn words_of(r: Result<ProgramRun, Text>) -> Array<Text> = match r {
         ok(x) => [s for s in split(trim(x.output), " ") if s != ""],
@@ -270,17 +316,18 @@ module motor {
 
     /// Solves side by side (io.run_each), at most `jobs` at a time, each in a work file of its own: every mesh,
     /// then every field; by solve_key. Each is what `solved` gives, so the analysis is the same at any jobs.
-    fn ahead(w: Workers, m: Array<Scalar>, size: Scalar, angles: Array<Scalar>, cs: Array<Array<Scalar>>, jobs: Int, known: Map<Text, Solve>) -> Map<Text, Solve> {
+    fn ahead(w: Workers, m: Array<Scalar>, size: Scalar, angles: Array<Scalar>, cs: Array<Array<Scalar>>, jobs: Int, known: Map<Text, Solve>, parts: Text) -> Map<Text, Solve> {
         const todo = [k for k in 0..len(angles) if match get(known, solve_key(angles[k], cs[k])) { some(_) => false, none => true }];
         const raw = [w.work + "/motor-section-" + text(k) + ".txt" for k in todo];
-        const meshes = io.run_each(w.cad, runs: [[mesh_request(escaped(raw[j]), m, size, angles[todo[j]])] for j in 0..len(todo)], limit: 900 s, jobs: jobs);
-        const fields = io.run_each(w.num, runs: [[solve_request(escaped(raw[j]), m, angles[todo[j]], cs[todo[j]])] for j in 0..len(todo)], limit: 900 s, jobs: jobs);
+        const none_run: Array<Array<Text>> = [];
+        const meshes = io.run_each(w.cad, runs: if parts != "" { none_run } else { [[mesh_request(escaped(raw[j]), m, size, angles[todo[j]])] for j in 0..len(todo)] }, limit: 900 s, jobs: jobs);
+        const fields = io.run_each(w.num, runs: [[field_request(escaped(raw[j]), parts, m, angles[todo[j]], cs[todo[j]])] for j in 0..len(todo)], limit: 900 s, jobs: jobs);
         var out = known;
         for j in 0..len(todo) {
-            const meshed = words_of(meshes[j]);
+            const meshed = if parts != "" { ["motor"] } else { words_of(meshes[j]) };
             out = put(out, solve_key(angles[todo[j]], cs[todo[j]]), read_solve(if len(meshed) > 0 && meshed[0] == "motor" { words_of(fields[j]) } else { meshed }));
         }
-        for p in raw { const gone = io.remove(p); }
+        if parts == "" { for p in raw { const gone = io.remove(p); } }
         return out;
     }
 
@@ -324,13 +371,14 @@ module motor {
         const skew = n_arg(a, "skew", 0.0);
         const steps = floor(n_arg(a, "skew_steps", if has_skew { 3.0 } else { 1.0 }));
         const jobs = floor(n_arg(a, "jobs", 1.0));
+        const remesh = match mech.arg(a, "remesh") { val.Value.flag(b) => b, _ => false };
         return if w.cad == "" || w.num == "" || w.work == "" { mech.fail("NOT_EVALUATED", "std.motor.analyze needs the CAD and numeric workers and a work folder in the evaluator in Veyra") }
             else if n < 4 || size <= 0.0 { fail("at least 4 rotor positions and a positive mesh size") }
             else if has_skew_steps && !has_skew { fail("skew_steps needs the skew: the angle the rotor's slices are spread over, e.g. one cogging period, "
                                                        + val.g_sig(cogging_period(m) * 180.0 / pi, 4) + " deg here") }
             else if skew < 0.0 || steps < 1 || (has_skew && steps < 2) { fail("a skew is a positive angle over at least 2 steps") }
             else if jobs < 1 { fail("jobs is how many solves run side by side: at least 1") }
-            else { analyzed(m, current, n, size, skew, steps, w, jobs) };
+            else { analyzed(m, current, n, size, skew, steps, w, jobs, remesh) };
     }
 
     /// The cogging torque's period, mechanical rad: 2 pi over the least common multiple of slots and poles.
@@ -340,8 +388,8 @@ module motor {
     fn skew_offsets(skew: Scalar, steps: Int) -> Array<Scalar> = if steps <= 1 { [0.0] } else { [skew * ((0.0 + j + 0.5) / steps - 0.5) for j in 0..steps] };
 
     /// Every slice solved at the rotor angle plus its offset, the stator's currents the same.
-    fn sliced(w: Workers, m: Array<Scalar>, size: Scalar, th: Scalar, i: Array<Scalar>, offs: Array<Scalar>, pre: Map<Text, Solve>) -> Array<Solve> =
-        [match get(pre, solve_key(th + o, i)) { some(f) => f, none => solved(w, m, size, th + o, i) } for o in offs];
+    fn sliced(w: Workers, m: Array<Scalar>, size: Scalar, th: Scalar, i: Array<Scalar>, offs: Array<Scalar>, pre: Map<Text, Solve>, parts: Text) -> Array<Solve> =
+        [match get(pre, solve_key(th + o, i)) { some(f) => f, none => solved(w, m, size, th + o, i, parts) } for o in offs];
 
     fn first_failed(fs: Array<Solve>) -> Solve {
         var out = broken([], "", "");
@@ -370,14 +418,19 @@ module motor {
         return out;
     }
 
-    fn analyzed(m: Array<Scalar>, current: Scalar, n: Int, size: Scalar, skew: Scalar, steps: Int, w: Workers, jobs: Int) -> mech.Out {
+    fn analyzed(m: Array<Scalar>, current: Scalar, n: Int, size: Scalar, skew: Scalar, steps: Int, w: Workers, jobs: Int, remesh: Bool) -> mech.Out {
+        const made = if remesh { broken([], "", "") } else { band_parts(w, m, size, band_nodes(m, turn_steps(m, n))) };
+        return if made.code != "" { mech.fail(made.code, made.message) } else { analyzed_with(m, current, n, size, skew, steps, w, jobs, made.message, remesh) };
+    }
+
+    fn analyzed_with(m: Array<Scalar>, current: Scalar, n: Int, size: Scalar, skew: Scalar, steps: Int, w: Workers, jobs: Int, parts: Text, remesh: Bool) -> mech.Out {
         const p = m[0];
         const period = 2.0 * pi / p;
         const offs = skew_offsets(skew, steps);
         const cp = cogging_period(m);
         const none_solved: Map<Text, Solve> = [:];
         const unloaded = [k * period / n for k in 0..n] + [k * cp / n for k in 0..n];
-        const pre_a = if jobs > 1 { ahead(w, m, size, slice_angles(unloaded, offs), slice_currents([[0.0, 0.0, 0.0] for x in unloaded], offs), jobs, none_solved) } else { none_solved };
+        const pre_a = if jobs > 1 { ahead(w, m, size, slice_angles(unloaded, offs), slice_currents([[0.0, 0.0, 0.0] for x in unloaded], offs), jobs, none_solved, parts) } else { none_solved };
         var psis: Array<Scalar> = [];
         var bpeak = 0.0;
         var gap = 0.0;
@@ -386,7 +439,7 @@ module motor {
         var samples: Array<Array<Array<Scalar>>> = [none_yet for o in offs];
         for k in 0..n {
             if bad.code == "" {
-                const fs = sliced(w, m, size, k * period / n, [0.0, 0.0, 0.0], offs, pre_a);
+                const fs = sliced(w, m, size, k * period / n, [0.0, 0.0, 0.0], offs, pre_a, parts);
                 const f0 = first_failed(fs);
                 if f0.code != "" { bad = f0; } else {
                     samples = [samples[j] + [fs[j].b] for j in 0..len(offs)];
@@ -406,20 +459,20 @@ module motor {
         var cog: Array<Scalar> = [];
         for k in 0..n {
             if bad.code == "" {
-                const fs = sliced(w, m, size, k * cp / n, [0.0, 0.0, 0.0], offs, pre_a);
+                const fs = sliced(w, m, size, k * cp / n, [0.0, 0.0, 0.0], offs, pre_a, parts);
                 const f0 = first_failed(fs);
                 if f0.code != "" { bad = f0; } else { cog = cog + [mean_of([f.torque for f in fs])]; }
             }
         }
         const loaded = [k * (pi / (3.0 * p)) / n for k in 0..n];
         const loaded_i = [currents(0.0, current, p * th - ph) for th in loaded] + (if current > 0.0 { [currents(current, 0.0, -ph), currents(0.0, current, -ph)] } else { [] });
-        const pre = if jobs > 1 && bad.code == "" { ahead(w, m, size, slice_angles(loaded + (if current > 0.0 { [0.0, 0.0] } else { [] }), offs), slice_currents(loaded_i, offs), jobs, pre_a) } else { pre_a };
+        const pre = if jobs > 1 && bad.code == "" { ahead(w, m, size, slice_angles(loaded + (if current > 0.0 { [0.0, 0.0] } else { [] }), offs), slice_currents(loaded_i, offs), jobs, pre_a, parts) } else { pre_a };
         var torques: Array<Scalar> = [];
         var min_h = 1.0e300;
         for k in 0..n {
             if bad.code == "" {
                 const th = k * (pi / (3.0 * p)) / n;
-                const fs = sliced(w, m, size, th, currents(0.0, current, p * th - ph), offs, pre);
+                const fs = sliced(w, m, size, th, currents(0.0, current, p * th - ph), offs, pre, parts);
                 const f0 = first_failed(fs);
                 if f0.code != "" { bad = f0; } else {
                     torques = torques + [mean_of([f.torque for f in fs])];
@@ -427,9 +480,9 @@ module motor {
                 }
             }
         }
-        const z0 = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, [0.0, 0.0, 0.0], offs, pre) } else { [] };
-        const dd = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, currents(current, 0.0, -ph), offs, pre) } else { [] };
-        const qq = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, currents(0.0, current, -ph), offs, pre) } else { [] };
+        const z0 = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, [0.0, 0.0, 0.0], offs, pre, parts) } else { [] };
+        const dd = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, currents(current, 0.0, -ph), offs, pre, parts) } else { [] };
+        const qq = if bad.code == "" && current > 0.0 { sliced(w, m, size, 0.0, currents(0.0, current, -ph), offs, pre, parts) } else { [] };
         const failed = if bad.code != "" { bad } else if first_failed(z0).code != "" { first_failed(z0) } else if first_failed(dd).code != "" { first_failed(dd) } else { first_failed(qq) };
         var loss: Array<Scalar> = [];
         if failed.code == "" { for j in 0..len(offs) { loss = loss + loss_terms(m, samples[j], 1.0 / len(offs)); } }
@@ -437,11 +490,11 @@ module motor {
             else { mech.gave(analysis(m, current, size, amp, ph, cog, torques, gap, bpeak, loss,
                                       if current > 0.0 { (park(psi_mean(dd), -ph)[0] - park(psi_mean(z0), -ph)[0]) / current } else { sqrt(-1.0) },
                                       if current > 0.0 { (park(psi_mean(qq), -ph)[1] - park(psi_mean(z0), -ph)[1]) / current } else { sqrt(-1.0) },
-                                      min_h, skew, len(offs), n * cp / (pi / (3.0 * p)))) };
+                                      min_h, skew, len(offs), n * cp / (pi / (3.0 * p)), remesh)) };
     }
 
     fn analysis(m: Array<Scalar>, current: Scalar, size: Scalar, amp: Scalar, ph: Scalar, cog: Array<Scalar>, torques: Array<Scalar>, gap: Scalar, bpeak: Scalar, loss: Array<Scalar>, ld: Scalar, lq: Scalar,
-                min_h: Scalar, skew: Scalar, steps: Int, per_cogging: Scalar) -> val.Value {
+                min_h: Scalar, skew: Scalar, steps: Int, per_cogging: Scalar, remesh: Bool) -> val.Value {
         var total = 0.0;
         for x in torques { total = total + x; }
         const mean_t = total / len(torques);
@@ -454,6 +507,7 @@ module motor {
             + g_or_nan(ld * 1000.0, 4) + " mH, Lq " + g_or_nan(lq * 1000.0, 4) + " mH, air gap " + g_or_nan(gap, 3) + " T, iron peak "
             + g_or_nan(bpeak, 3) + " T" + (if bpeak > 1.6 { " (saturating)" } else { "" }) + "; 2D magnetostatic FEA "
             + "(vector potential, nonlinear iron with an approximate steel curve), " + val.g_text(size * 1000.0) + " mm mesh"
+            + (if remesh { ", meshed again at each rotor angle" } else { "" })
             + (if steps > 1 { ", " + text(steps) + "-step skew over " + g_or_nan(skew * 180.0 / pi, 4) + " deg" } else { "" })
             + ", no end effects or eddy currents (iron loss: mot.iron_loss, magnet loss: mot.magnet_loss)"
             + (if per_cogging < 4.0 { "; the ripple sweep samples a cogging period only " + g_or_nan(per_cogging, 2) + " times: give more positions for the ripple" } else { "" });
@@ -462,7 +516,7 @@ module motor {
         members = put(put(put(members, "lq", q(lq, "mH", "")), "gap_flux", qd(gap, "T")), "iron_peak", qd(bpeak, "T"));
         members = put(put(members, "report", words(rep)), "@fea", val.Value.seq(items: [num(x) for x in [m[0], amp, ld, lq]]));
         members = put(members, "@loss", val.Value.seq(items: [num(x) for x in [0.0 + len(cog), m[0], m[12]] + loss]));
-        members = put(members, "@magnet", val.Value.seq(items: [num(x) for x in [ph, current, size] + m]));
+        members = put(members, "@magnet", val.Value.seq(items: [num(x) for x in [ph, current, size, if remesh { 1.0 } else { 0.0 }] + m]));
         members = put(put(members, "torque_wave", val.Value.seq(items: [q(x, "N*m", "") for x in torques])), "cogging_wave", val.Value.seq(items: [q(x, "N*m", "") for x in cog]));
         members = put(put(members, "min_h", qd(if current > 0.0 { min_h } else { sqrt(-1.0) }, "A/m")), "@demag", val.Value.seq(items: [num(x) for x in [min_h, current]]));
         return val.thing("MagneticAnalysis", "MagneticAnalysis(" + rep + ")", members);
@@ -573,27 +627,33 @@ module motor {
 
     /// The magnets' eddy loss (W) at a speed: pole 0's magnet's radial flux density followed over one period of the
     /// machine, 2 pi / gcd(slots, pole pairs), the analysis's current on the q axis (magnetics.py's magnet_sweep), a
-    /// long strip's resistance-limited loss from it (strip_loss), corrected for the segments' length (plate_factor).
+    /// resistance-limited loss of each piece of it as a plate of its own (plate_loss), the segments' length and the
+    /// pieces across their width.
     fn magnet_loss(a: Map<Text, val.Value>, w: Workers) -> mech.Out {
         const got = [val.q_of(x).n for x in val.items_of(val.member_of(mech.arg(a, "analysis"), "@magnet"))];
         const ph = got[0];
         const current = got[1];
         const size = got[2];
-        const m = [got[3 + k] for k in 0..len(got) - 3];
+        const remesh = got[3] != 0.0;
+        const m = [got[4 + k] for k in 0..len(got) - 4];
         const steps = floor(n_arg(a, "steps_per_slot", 8.0));
         const segments = floor(n_arg(a, "segments", 1.0));
+        const across = floor(n_arg(a, "across", 1.0));
         const rho = n_arg(a, "resistivity", 1.5e-6);
         const p = floor(m[0]);
         const s = floor(m[1]);
         const t = gcd_of(s, p);
-        const runs = !(w.cad == "" || w.num == "" || w.work == "" || steps < 4 || segments < 1 || rho <= 0.0 || !(current > 0.0));
+        const across_ok = across >= 1 && across <= 8 && 24 % across == 0;
+        const runs = !(w.cad == "" || w.num == "" || w.work == "" || steps < 4 || segments < 1 || !across_ok || rho <= 0.0 || !(current > 0.0));
         const k = if runs { floor(steps * s / t) } else { 0 };
+        const made = if runs && !remesh { band_parts(w, m, size, band_nodes(m, steps * s)) } else { broken([], "", "") };
+        const parts = if made.code == "" { made.message } else { "" };
         var rows: Array<Array<Scalar>> = [];
-        var bad = broken([], "", "");
+        var bad = made;
         for i in 0..k {
             if bad.code == "" {
                 const th = i * (2.0 * pi / t) / k;
-                const f = solved(w, m, size, th, currents(0.0, current, p * th - ph));
+                const f = solved(w, m, size, th, currents(0.0, current, p * th - ph), parts);
                 if f.code != "" { bad = f; } else { rows = rows + [f.mb]; }
             }
         }
@@ -603,10 +663,11 @@ module motor {
         const width = m[8] * pi / m[0] * (r0 + r1) / 2.0;
         return if w.cad == "" || w.num == "" || w.work == "" { mech.fail("NOT_EVALUATED", "std.motor.magnet_loss needs the CAD and numeric workers and a work folder in the evaluator in Veyra") }
             else if steps < 4 || segments < 1 || rho <= 0.0 { fail("at least 4 steps a slot pitch and 1 segment, and a positive resistivity") }
+            else if !across_ok { fail("a magnet is cut into 1, 2, 3, 4, 6 or 8 pieces across (its field is sampled at 24 points across)") }
             else if !(current > 0.0) { fail("magnet loss needs the analysis's current (the winding's harmonics heat the magnets): analyse it with a current above zero") }
             else if bad.code != "" { mech.fail(bad.code, bad.message) }
-            else { mech.gave(q(strip_loss(rows, width, abs(n_arg(a, "speed", 0.0)) * t, 1.0 / rho) * m[7] * m[12]
-                                * plate_factor(width, m[12] / segments) * 2.0 * m[0], "W", "")) };
+            else { mech.gave(q(pieces_loss(rows, width, m[12] / segments, abs(n_arg(a, "speed", 0.0)) * t, 1.0 / rho, across)
+                                * segments * m[7] * 2.0 * m[0], "W", "")) };
     }
 
     /// The worst field in the magnets over the coercivity at a temperature (std_motor's demag): above 1 the worst
@@ -622,15 +683,30 @@ module motor {
 
     fn gcd_of(a: Int, b: Int) -> Int = if b == 0 { a } else { gcd_of(b, a % b) };
 
-    /// A long strip's eddy loss, W per metre of length and of thickness (magnetics.py's strip_loss): br[k][j] its
-    /// normal flux density at k instants of one period (fundamental omega1) and j points across it.
-    fn strip_loss(br: Array<Array<Scalar>>, width: Scalar, omega1: Scalar, sigma: Scalar) -> Scalar {
+    /// The loss of a magnet cut into `across` pieces across its width, each a plate of its own (magnetics.py's
+    /// magnet_loss): W per metre of thickness.
+    fn pieces_loss(br: Array<Array<Scalar>>, width: Scalar, length: Scalar, omega1: Scalar, sigma: Scalar, across: Int) -> Scalar {
+        const cols = floor(len(br[0]) / across);
+        var total = 0.0;
+        for q in 0..across {
+            total = total + plate_loss([[row[q * cols + c] for c in 0..cols] for row in br], width / across, length, omega1, sigma);
+        }
+        return total;
+    }
+
+    /// A width by length plate's eddy loss, W per metre of thickness (magnetics.py's plate_loss): each time
+    /// harmonic's sine series across the width, each sample holding across its own cell, gives
+    /// sigma (h omega1)^2 width / 4 sum |B_m|^2 / k_m^2 (length - 2 tanh(k_m length / 2) / k_m); 8 J terms.
+    fn plate_loss(br: Array<Array<Scalar>>, width: Scalar, length: Scalar, omega1: Scalar, sigma: Scalar) -> Scalar {
         const k = len(br);
         const j = len(br[0]);
         const dx = width / j;
+        const ms = 8 * j;
+        const kms = [(mm + 1) * pi / width for mm in 0..ms];
+        const shape = [(length - 2.0 * (1.0 - exp(-kms[mm] * length)) / (1.0 + exp(-kms[mm] * length)) / kms[mm]) / (kms[mm] * kms[mm]) for mm in 0..ms];
+        const cells = [[(cos(kms[mm] * (x * dx) * 1 rad) - cos(kms[mm] * (x * dx + dx) * 1 rad)) / kms[mm] * (2.0 / width) for x in 0..j] for mm in 0..ms];
         var loss = 0.0;
         for h in 1..floor((k - 1) / 2) + 1 {
-            // the h-th harmonic's complex amplitude at each point across, then its flux from the edge
             var re: Array<Scalar> = [];
             var im: Array<Scalar> = [];
             for x in 0..j {
@@ -643,41 +719,19 @@ module motor {
                 re = re + [2.0 * c / k];
                 im = im + [2.0 * s / k];
             }
-            var sr = 0.0;
-            var si = 0.0;
-            var pr: Array<Scalar> = [];
-            var pi_: Array<Scalar> = [];
-            for x in 0..j {
-                sr = sr + re[x];
-                si = si + im[x];
-                pr = pr + [sr * dx - re[x] * dx / 2.0];
-                pi_ = pi_ + [si * dx - im[x] * dx / 2.0];
+            var total = 0.0;
+            for mm in 0..ms {
+                var br_ = 0.0;
+                var bi = 0.0;
+                for x in 0..j {
+                    br_ = br_ + cells[mm][x] * re[x];
+                    bi = bi + cells[mm][x] * im[x];
+                }
+                total = total + (br_ * br_ + bi * bi) * shape[mm];
             }
-            var mr = 0.0;
-            var mi = 0.0;
-            for x in 0..j { mr = mr + pr[x]; mi = mi + pi_[x]; }
-            mr = mr / j;
-            mi = mi / j;
-            var sq = 0.0;
-            for x in 0..j { sq = sq + (pr[x] - mr) * (pr[x] - mr) + (pi_[x] - mi) * (pi_[x] - mi); }
-            loss = loss + sigma * (h * omega1) * (h * omega1) / 2.0 * sq * dx;
+            loss = loss + sigma * (h * omega1) * (h * omega1) * width / 4.0 * total;
         }
         return loss;
-    }
-
-    /// A w by length plate's eddy loss over a long strip's, by the rectangle's torsion constant (magnetics.py's
-    /// plate_factor, Saint-Venant's series).
-    fn plate_factor(w: Scalar, length: Scalar) -> Scalar {
-        const a = min(w, length);
-        const b = max(w, length);
-        var s = 0.0;
-        for i in 0..100 {
-            const n = 2 * i + 1;
-            const x = n * pi * b / (2.0 * a);
-            const e = exp(-2.0 * x);
-            s = s + (1.0 - e) / (1.0 + e) / (n * n * n * n * n);
-        }
-        return a * a * a * b / 3.0 * (1.0 - 192.0 * a / (pi * pi * pi * pi * pi * b) * s) / (w * w * w * length / 3.0);
     }
 
     /// Iron loss at a speed, or a machine from an analysis: its flux and inductances (it must have been analysed

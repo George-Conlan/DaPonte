@@ -622,11 +622,19 @@ def triangles(p: "PartVal", deflection: float):
         if poly is not None:
             trsf = loc.Transformation()
             nodes = [poly.Node(i).Transformed(trsf) for i in range(1, poly.NbNodes() + 1)]
-            xyz = np.array([[n.X(), n.Y(), n.Z()] for n in nodes])
-            idx = np.array([[t.Value(1), t.Value(2), t.Value(3)] for t in poly.Triangles()], dtype=np.int64) - 1
-            if face.Orientation() == TopAbs_REVERSED:
-                idx = idx[:, [0, 2, 1]]
-            out.append(xyz[idx])
+            xyz = [None] + [(n.X(), n.Y(), n.Z()) for n in nodes]
+            reverse = face.Orientation() == TopAbs_REVERSED
+            tris = []
+            for i in range(1, poly.NbTriangles() + 1):
+                n1, n2, n3 = poly.Triangle(i).Get()
+                tris.append([n1, n3, n2] if reverse else [n1, n2, n3])
+            if poly.HasUVNodes():
+                # every tied diagonal settled as the STL writer settles it, so a toolpath that follows the mesh
+                # (cad.drop, std.mill3d) is the same whichever Open CASCADE meshed it
+                uv = [None] + [(poly.UVNode(i).X(), poly.UVNode(i).Y()) for i in range(1, poly.NbNodes() + 1)]
+                tris = _ties_settled(xyz, uv, tris)
+            pts = np.array([(0.0, 0.0, 0.0)] + xyz[1:])
+            out.append(pts[np.array(tris, dtype=np.int64)])
         ex.Next()
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
@@ -666,7 +674,7 @@ def drop_lines(p: "PartVal", starts: list, ends: list, radius: float, ball: bool
         if spin not in indexes:
             here = spun(tris, spin) if spin != 0.0 else tris
             low = (part_bounds(p)[0][2] if spin == 0.0 else (round(float(here[:, :, 2].min()), 6) if len(here) else 0.0)) if floor is None else floor
-            indexes[spin] = (cad_drop.Index(here, radius, max(radius, 1.0)) if len(here) else None, low)
+            indexes[spin] = (cad_drop.Index(here, radius) if len(here) else None, low)
         return indexes[spin]
 
     out = []
@@ -1293,7 +1301,11 @@ def write_stl(shape, path, tolerance: float, angular: float) -> int:
     corners = _in_order([[tuple(round(x * 1e9) / 1e9 for x in p) for p in t] for t in corners])
     out = bytearray(b"STL Exported by Open CASCADE Technology [dev.opencascade.org]".ljust(80, b"\0"))
     out += struct.pack("<I", len(corners))
+    # each normal from the corners as written (32-bit), so a point the two Open CASCADEs put a few 1e-9 mm apart,
+    # the same once written, gives the same normal too
+    as32 = struct.Struct("<3f")
     for a, b, c in corners:
+        a, b, c = (as32.unpack(as32.pack(*q)) for q in (a, b, c))
         ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
         vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
         n = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)

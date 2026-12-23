@@ -75,7 +75,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                   ("bore", "length", False), ("pressure_angle", "angle", False), ("shift", "number", False),
                   ("helix", "angle", False)),
     "ring_gear": (("gear_module", "length", True), ("teeth", "count", True), ("width", "length", True),
-                  ("outer", "length", True), ("pressure_angle", "angle", False)),
+                  ("outer", "length", True), ("pressure_angle", "angle", False), ("helix", "angle", False)),
     "cycloid_disc": (("pins", "count", True), ("pin_circle", "length", True), ("pin", "length", True),
                      ("eccentricity", "length", True), ("width", "length", True), ("bore", "length", False)),
 }
@@ -565,32 +565,35 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
         if not 14.0 <= alpha <= 30.0:
             raise cad_error("CAD_INVALID", f"{what}'s pressure angle is from 14 to 30 deg, not {alpha:g} deg")
         beta = a["helix"].n if a.get("helix") is not None else 0.0
-        if op == "spur_gear" and not abs(beta) < math.radians(45):
+        if not abs(beta) < math.radians(45):
             raise cad_error("CAD_INVALID", f"a helical gear's helix angle is under 45 deg, not {math.degrees(beta):g} deg")
+        # ISO 21771's normal system: a helical gear's transverse section is a gear of module m / cos(beta), its
+        # pressure angle atan(tan(alpha) / cos(beta)), its shift and tip and root heights the same lengths as the
+        # normal module's (cos(beta) = 1 for a spur gear, and the section is the gear's own)
+        cb = math.cos(beta)
+        mt = m / cb
+        at = math.degrees(math.atan(math.tan(math.radians(alpha)) / cb)) if beta != 0 else alpha
         if op == "spur_gear" and beta != 0:
-            # ISO 21771's normal system: the transverse section is a gear of module m / cos(beta), its pressure
-            # angle atan(tan(alpha) / cos(beta)), its shift and tip and root heights the same lengths as the
-            # normal module's
-            cb = math.cos(beta)
-            mt, at = m / cb, math.degrees(math.atan(math.tan(math.radians(alpha)) / cb))
             start, segs, why = gear_outline(mt, z, at, x * cb, (1.0 + x) * cb, (1.25 - x) * cb)
         elif op == "spur_gear":
             start, segs, why = gear_outline(m, z, alpha, x, 1.0 + x, 1.25 - x)
+        elif beta != 0:  # a helical ring: its tooth spaces are the external teeth of a helical gear of the same hand
+            start, segs, why = gear_outline(mt, z, at, 0.0, 1.25 * cb, 1.0 * cb)
         else:  # the ring's tooth spaces are shaped as an external gear's teeth reaching 1.25 m out and 1 m in
             start, segs, why = gear_outline(m, z, alpha, 0.0, 1.25, 1.0)
         if why:
             raise cad_error("CAD_INVALID", f"{what} of {z} teeth, module {m:g} mm{f', shift {x:g}' if x else ''}: {why}")
-        shape = _gear_extrude(start, segs, w, cq) if beta == 0 else _gear_twisted(start, segs, w, m / math.cos(beta) * z / 2, beta, cq)
+        shape = _gear_extrude(start, segs, w, cq) if beta == 0 else _gear_twisted(start, segs, w, mt * z / 2, beta, cq)
         if op == "ring_gear":
             outer = _mm(a["outer"])
-            if outer / 2 <= m * z / 2 + 1.25 * m + 0.5 * m:
+            if outer / 2 <= mt * z / 2 + 1.25 * m + 0.5 * m:
                 raise cad_error("CAD_INVALID", f"a ring gear's outside ({outer:g} mm) must be beyond its tooth roots "
-                                f"({m * z + 2.5 * m:g} mm) by a wall of at least half a module")
+                                f"({mt * z + 2.5 * m:g} mm) by a wall of at least half a module")
             body = cq.Workplane("XY").circle(outer / 2).extrude(w).translate((0, 0, -w / 2))
             return part_val(body.cut(shape))
         if a.get("bore") is not None:
             b = _mm(a["bore"])
-            if b >= 2 * (m * z / 2 - 1.25 * m):
+            if b >= 2 * (mt * z / 2 - 1.25 * m):
                 raise cad_error("CAD_INVALID", f"a {b:g} mm bore is larger than the gear's root circle")
             shape = shape.cut(cq.Workplane("XY").circle(b / 2).extrude(w + 2).translate((0, 0, -w / 2 - 1)))
         return part_val(shape)

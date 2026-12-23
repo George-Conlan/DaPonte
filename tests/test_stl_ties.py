@@ -129,6 +129,10 @@ class TiedDiagonals(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("g++"), "the native compiler needs g++")
     def test_both_compilers_write_the_same_file(self):
+        import helpers
+
+        if helpers.meshes_alike():
+            self.skipTest(helpers.meshes_alike())
         files = []
         for native in (True, False):
             with tempfile.TemporaryDirectory() as d:

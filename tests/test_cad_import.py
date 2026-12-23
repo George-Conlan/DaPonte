@@ -120,7 +120,7 @@ class Import(unittest.TestCase):
                     .cut(cq.Workplane("YZ").center(20, 25).circle(4).extrude(8))  # through the upright only
                     .faces(">Z").workplane(origin=(0, 0, 8)).center(35, 20).hole(6))
         for name, part, want in (("apart", apart, 'face: "+y", name: "side_hole"'),
-                                 ("crossing", crossing, "cad.cut(plain, side_hole_1)"),
+                                 ("crossing", crossing, "cad.cut(undrilled, side_hole_1)"),
                                  ("wall", bracket_, "cad.cylinder(radius: 4 mm, height: 9 mm)")):
             with self.subTest(name):
                 src, c, done = self.ci.convert(step_of(part, self.tmp, name))

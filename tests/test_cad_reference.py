@@ -332,6 +332,145 @@ class HelicalGear(unittest.TestCase):
         self.assertIn("under 45 deg", str(c.exception))
 
 
+def _outline_area(m, z, alpha_deg, x, add, ded):
+    """The area inside a gear outline as cad_shapes draws it (root circle, radial line up to the base circle, involute,
+    tip arc), worked out here from ISO 21771's tooth thickness: at radius r a tooth spans 2 psi(r), so the area is
+    pi rf^2 + z (psi(r0) (r0^2 - rf^2) + integral from r0 to ra of 2 psi(r) r dr), the integral by Simpson's rule."""
+    a = math.radians(alpha_deg)
+    r = m * z / 2
+    rb, ra, rf = r * math.cos(a), r + add * m, r - ded * m
+    r0 = max(rb, rf)
+
+    def psi(rr):
+        return _half_angle(m, z, alpha_deg, x, rr)
+
+    n = 4000
+    h = (ra - r0) / n
+    s = sum((1 if i in (0, n) else 4 if i % 2 else 2) * 2 * psi(r0 + i * h) * (r0 + i * h) for i in range(n + 1)) * h / 3
+    return math.pi * rf * rf + z * (psi(r0) * (r0 * r0 - rf * rf) + s)
+
+
+def _transverse(mn, alpha_deg, beta_deg):
+    """ISO 21771's normal system: the transverse module and pressure angle of a helical gear."""
+    b = math.radians(beta_deg)
+    return mn / math.cos(b), math.degrees(math.atan(math.tan(math.radians(alpha_deg)) / math.cos(b)))
+
+
+def _helix_misses(part, mn, z, deg, w, ring=False, x=0.0, heights=12):
+    """Probes of a helical gear's (or ring's) flanks that land on the wrong side, against the involute helicoid of
+    a helix of `deg`: at each height the transverse tooth (for a ring, the tooth space) turned by z tan(beta) / r,
+    a point 4 um inside each flank in the tooth and 4 um outside it not (the other way round for a ring)."""
+    beta = math.radians(deg)
+    mt, at = _transverse(mn, 20.0, deg)
+    r = mt * z / 2
+    add, ded = (1.25, 1.0) if ring else (1 + x, 1.25 - x)
+    rb, ra, rf = r * math.cos(math.radians(at)), r + add * mn, r - ded * mn
+    r0 = max(rb, rf)
+    misses = 0
+    for k in range(heights):
+        zz = -w / 2 + w * (k + 0.5) / heights
+        turn = zz * math.tan(beta) / r
+        for i in range(1, 12):
+            rr = r0 + (ra - r0) * i / 12
+            psi = _half_angle(mt, z, at, x * math.cos(beta), rr)
+            for side in (-1, 1):
+                for d, inside in ((-0.004, True), (0.004, False)):
+                    tt = side * (psi + d / rr) + turn
+                    p = cq.Vector(rr * math.cos(tt), rr * math.sin(tt), zz)
+                    misses += part.isInside(p, 1e-6) != (inside != ring)
+    return misses
+
+
+@unittest.skipUnless(HAVE_CQ, "needs CadQuery")
+class HelicalVolumeAndRing(unittest.TestCase):
+    """Helical gears checked from outside std.cad: twisting a section along the helix does not change its area, so a
+    helical gear's volume is its transverse outline's area (worked out here from the involute) times its width, as a
+    straight gear's is; a helical ring's tooth spaces follow the involute helicoid; a helical planet runs in a ring of
+    the same hand without the two overlapping at any height, and a planet of the other hand, or the flank probes
+    with a helix 1 deg out, are caught."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.v = build("export const h = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 16 mm, helix: 20 deg, bore: 8 mm);\n"
+                      "export const l = cad.spur_gear(gear_module: 1.5 mm, teeth: 15, width: 12 mm, helix: -30 deg, shift: 0.3);\n"
+                      "export const s = cad.spur_gear(gear_module: 2 mm, teeth: 20, width: 10 mm);\n"
+                      "export const r = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 72 mm, helix: 20 deg);\n"
+                      "export const p = cad.spur_gear(gear_module: 1 mm, teeth: 20, width: 8 mm, helix: 20 deg);\n"
+                      "export const q = cad.spur_gear(gear_module: 1 mm, teeth: 20, width: 8 mm, helix: -20 deg);")
+
+    def test_twisting_keeps_the_volume(self):
+        from veyra.std_cad import volume_props
+
+        for name, mn, z, deg, x, w, bore in (("h", 2.0, 20, 20.0, 0.0, 16.0, 8.0), ("l", 1.5, 15, -30.0, 0.3, 12.0, 0.0),
+                                            ("s", 2.0, 20, 0.0, 0.0, 10.0, 0.0)):
+            cb = math.cos(math.radians(deg))
+            mt, at = _transverse(mn, 20.0, deg)
+            want = _outline_area(mt, z, at, x * cb, (1 + x) * cb, (1.25 - x) * cb) * w - math.pi * (bore / 2) ** 2 * w
+            got = volume_props(self.v[name]).Mass()
+            self.assertAlmostEqual(got / want, 1, delta=2e-5, msg=f"{name}: {got} against {want}")
+        # the ring: its cylinder less the tooth spaces' outline
+        mt, at = _transverse(1.0, 20.0, 20.0)
+        want = (math.pi * 36 ** 2 - _outline_area(mt, 60, at, 0.0, 1.25 * math.cos(math.radians(20)),
+                                                  math.cos(math.radians(20)))) * 8
+        self.assertAlmostEqual(volume_props(self.v["r"]).Mass() / want, 1, delta=2e-5)
+
+    def test_ring_spaces_follow_the_helicoid(self):
+        self.assertEqual(_helix_misses(self.v["r"], 1.0, 60, 20.0, 8.0, ring=True), 0)
+
+    def test_a_wrong_helix_is_caught(self):
+        """The probes are fine enough to see a helix angle 1 deg out (the planted fault: the right gear judged
+        against the wrong helicoid, the transverse section and the lead both changed with it)."""
+        self.assertEqual(_helix_misses(self.v["h"], 2.0, 20, 20.0, 16.0), 0)
+        self.assertGreater(_helix_misses(self.v["h"], 2.0, 20, 21.0, 16.0), 100)
+        self.assertGreater(_helix_misses(self.v["h"], 2.0, 20, 19.0, 16.0), 100)
+        self.assertGreater(_helix_misses(self.v["r"], 1.0, 60, 21.0, 8.0, ring=True), 100)
+
+    def test_ring_and_planet_of_the_same_hand_mesh(self):
+        zr, zp = 60, 20
+        mt, _ = _transverse(1.0, 20.0, 20.0)
+        c = mt * (zr - zp) / 2
+        axis = cq.Vector(0, 0, 1)
+
+        def overlap(planet, turn_r: float, ahead: float = 0.0) -> int:
+            """Points near the mesh in both parts, at 9 heights (the contact moves along the face with the helix)."""
+            from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+            from OCP.gp import gp_Pnt
+            from OCP.TopAbs import TopAbs_IN
+
+            ring = BRepClass3d_SolidClassifier(self.v["r"].rotate(cq.Vector(0, 0, 0), axis, turn_r).wrapped)
+            p0 = planet.translate(cq.Vector(c, 0, 0))
+            pl = BRepClass3d_SolidClassifier(p0.rotate(cq.Vector(c, 0, 0), cq.Vector(c, 0, 1), turn_r * zr / zp + ahead).wrapped)
+
+            def inside(k, q):
+                k.Perform(q, 1e-7)
+                return k.State() == TopAbs_IN
+
+            hits = 0
+            for kz in range(9):
+                zz = -3.6 + 0.9 * kz
+                for i in range(13):  # where the teeth meet: the ring's tip to its root, 18 deg either side
+                    rr = 30.6 + 2.6 * i / 12
+                    for j in range(37):
+                        th = math.radians(-18 + 36 * j / 36)
+                        q = gp_Pnt(rr * math.cos(th), rr * math.sin(th), zz)
+                        hits += inside(ring, q) and inside(pl, q)
+            return hits
+
+        for t in (0.0, 2.0, 4.0):  # across one ring tooth (6 deg)
+            self.assertEqual(overlap(self.v["p"], t), 0, f"ring and planet overlap at {t} deg")
+        self.assertGreater(overlap(self.v["p"], 2.0, ahead=3.0), 20)  # turned ahead, it drives into the ring's teeth
+        self.assertGreater(overlap(self.v["q"], 0.0), 20)  # a planet of the other hand cannot run in it
+
+    def test_a_too_thin_helical_ring_is_refused(self):
+        """The wall is measured from the transverse root circle (module m / cos(beta)), past a straight ring's."""
+        with self.assertRaises(Exception) as c:
+            build("export const x = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 67 mm, helix: 20 deg);")
+        self.assertIn("beyond its tooth roots (66.3", str(c.exception))
+        with self.assertRaises(Exception) as c:
+            build("export const x = cad.ring_gear(gear_module: 1 mm, teeth: 60, width: 8 mm, outer: 72 mm, helix: 45 deg);")
+        self.assertIn("under 45 deg", str(c.exception))
+
+
 @unittest.skipUnless(HAVE_CQ, "needs CadQuery")
 class CycloidDisc(unittest.TestCase):
     """cad.cycloid_disc against the profile itself: a point just inside the curve is in the disc and just outside
@@ -391,6 +530,7 @@ class CycloidDisc(unittest.TestCase):
             self.assertIn(why, str(c.exception))
 
 
+@unittest.skipUnless(HAVE_CQ, "needs CadQuery")
 class ExactGears(unittest.TestCase):
     """cad.spur_gear's flanks against the involute itself (a point just inside each flank is in the gear, just
     outside it is not), a profile shift's thicker tooth, and cad.ring_gear meshing with a planet as they turn."""
