@@ -150,6 +150,13 @@ class Sleep(unittest.TestCase):
         self.assertIn("slept 0", py[1])
         self.assertGreater(time.time() - t, 2.3)  # 1.2 s each way at the least
 
+    def test_a_negative_sleep_fails_both_ways(self):
+        """io.sleep of a negative time stops the program with IO_FAILED, by `daponte run` and natively alike."""
+        py, native = both(SLEEP.replace("io.sleep(1.2 s)", "io.sleep(-1 s)"))
+        for side in (py, native):
+            self.assertNotEqual(side[0], 0)
+            self.assertEqual(side[2], "IO_FAILED")
+
 
 class Checks(unittest.TestCase):
     def test_runs_are_lists_of_text(self):
