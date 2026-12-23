@@ -1,0 +1,335 @@
+/// std.continuum worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_continuum.py works it
+/// out: constant-curvature segments chained tip to base, the tendon length changes a bend takes, inverse kinematics
+/// by damped least squares, tendon tensions holding a shape, and a serpenoid gait checked against joint limits.
+module continuum {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const pi = 3.141592653589793;
+    const length_dim = val.dm(1, 0, 0, 0, 0);
+
+    record Seg { l: Scalar; r: Scalar; e: Scalar; strain: Scalar; d: Scalar; n: Int; }
+
+    fn max_bend(s: Seg) -> Scalar = s.strain * s.l / s.r;
+
+    fn inertia(s: Seg) -> Scalar = pi * s.r ^ 4.0 / 4.0;
+
+    fn degrees(x: Scalar) -> Scalar = mech.degrees_of(x);
+
+    // ---------------------------------------------------------------- 3 x 3 rotations as rows
+
+    fn cell(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>, i: Int, j: Int) -> Scalar = 0.0 + a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+
+    fn mm_row(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>, i: Int) -> Array<Scalar> = [cell(a, b, i, j) for j in 0..3];
+
+    fn mm(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [mm_row(a, b, i) for i in 0..3];
+
+    fn mv(a: Array<Array<Scalar>>, v: Array<Scalar>) -> Array<Scalar> = [0.0 + a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2] for i in 0..3];
+
+    fn rz(t: Scalar) -> Array<Array<Scalar>> {
+        const c = mech.r_cos(t);
+        const s = mech.r_sin(t);
+        return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+    }
+
+    fn ry(t: Scalar) -> Array<Array<Scalar>> {
+        const c = mech.r_cos(t);
+        const s = mech.r_sin(t);
+        return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]];
+    }
+
+    record Local { p: Array<Scalar>; r: Array<Array<Scalar>>; }
+
+    fn local(s: Seg, theta: Scalar, phi: Scalar) -> Local {
+        return if abs(theta) < 1e-9 { Local(p: [0.0, 0.0, s.l], r: rz(0.0)) } else { bent(s, theta, phi) };
+    }
+
+    fn bent(s: Seg, theta: Scalar, phi: Scalar) -> Local {
+        const rr = s.l / theta;
+        const k = 1.0 - mech.r_cos(theta);
+        return Local(p: [rr * k * mech.r_cos(phi), rr * k * mech.r_sin(phi), rr * mech.r_sin(theta)], r: mm(mm(rz(phi), ry(theta)), rz(-phi)));
+    }
+
+    fn tendon_angles(s: Seg) -> Array<Scalar> = [2.0 * pi * i / s.n for i in 0..s.n];
+
+    record Frame { p: Array<Scalar>; r: Array<Array<Scalar>>; }
+
+    record Chain { frames: Array<Frame>; tip: Array<Scalar>; }
+
+    fn chain(segs: Array<Seg>, bends: Array<Array<Scalar>>) -> Chain {
+        var p = [0.0, 0.0, 0.0];
+        var r = rz(0.0);
+        var out: Array<Frame> = [];
+        for k in 0..min(len(segs), len(bends)) {
+            out = out + [Frame(p: p, r: r)];
+            const lo = local(segs[k], bends[k][0], bends[k][1]);
+            const d = mv(r, lo.p);
+            p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+            r = mm(r, lo.r);
+        }
+        return Chain(frames: out, tip: p);
+    }
+
+    fn tip(segs: Array<Seg>, bends: Array<Array<Scalar>>) -> Array<Scalar> = chain(segs, bends).tip;
+
+    fn dist(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+
+    // ---------------------------------------------------------------- inverse kinematics
+
+    record Ik { bends: Array<Array<Scalar>>; err: Scalar; }
+
+    fn pairs(x: Array<Scalar>, n: Int) -> Array<Array<Scalar>> = [[x[2 * i], x[2 * i + 1]] for i in 0..n];
+
+    fn det3(m: Array<Array<Scalar>>) -> Scalar =
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+
+    fn gram_cell(jac: Array<Array<Scalar>>, r: Int, c: Int) -> Scalar {
+        var s = 0.0;
+        for row in jac { s = s + row[r] * row[c]; }
+        return if r == c { s + 1e-4 } else { s };
+    }
+
+    fn gram_row(jac: Array<Array<Scalar>>, r: Int) -> Array<Scalar> = [gram_cell(jac, r, c) for c in 0..3];
+
+    fn swapped_row(a: Array<Array<Scalar>>, e: Array<Scalar>, r: Int, c: Int) -> Array<Scalar> = [if s == c { e[r] } else { a[r][s] } for s in 0..3];
+
+    fn swapped(a: Array<Array<Scalar>>, e: Array<Scalar>, c: Int) -> Array<Array<Scalar>> = [swapped_row(a, e, r, c) for r in 0..3];
+
+    fn nudged(x: Array<Scalar>, j: Int) -> Array<Scalar> = [if k == j { x[k] + 1e-7 } else { x[k] } for k in 0..len(x)];
+
+    fn column(segs: Array<Seg>, x: Array<Scalar>, j: Int, p: Array<Scalar>) -> Array<Scalar> {
+        const pp = tip(segs, pairs(nudged(x, j), len(segs)));
+        return [(pp[k] - p[k]) / 1e-7 for k in 0..3];
+    }
+
+    fn wrapped(x: Scalar) -> Scalar = (x + pi) % (2.0 * pi) - pi;
+
+    fn solve_ik(segs: Array<Seg>, target: Array<Scalar>) -> Ik {
+        const n = len(segs);
+        var best = Ik(bends: [], err: 0.0);
+        var have = false;
+        var found = false;
+        for start in 0..6 {
+            if !found {
+                var x: Array<Scalar> = [];
+                for s in segs { x = x + [0.5 * max_bend(s), start * pi / 3.0]; }
+                var stop = false;
+                for it in 0..300 {
+                    if !stop {
+                        const p = tip(segs, pairs(x, n));
+                        const e = [target[k] - p[k] for k in 0..3];
+                        const err = sqrt(0.0 + e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+                        if err < 1e-7 { stop = true; }
+                        else {
+                            const jac = [column(segs, x, j, p) for j in 0..2 * n];
+                            const a = [gram_row(jac, r) for r in 0..3];
+                            const det = det3(a);
+                            if abs(det) < 1e-30 { stop = true; }
+                            else {
+                                const y = [det3(swapped(a, e, c)) / det for c in 0..3];
+                                const step = [0.0 + jac[j][0] * y[0] + jac[j][1] * y[1] + jac[j][2] * y[2] for j in 0..2 * n];
+                                var big = 0.0;
+                                for s in step { big = max(big, abs(s)); }
+                                if big == 0.0 { big = 1.0; }
+                                const f = min(1.0, 0.3 / big);
+                                x = [x[k] + step[k] * f for k in 0..2 * n];
+                                for i in 0..n {
+                                    if x[2 * i] < 0.0 {
+                                        x = [if k == 2 * i { -x[k] } else if k == 2 * i + 1 { x[k] + pi } else { x[k] } for k in 0..2 * n];
+                                    }
+                                    x = [if k == 2 * i { min(x[k], max_bend(segs[i])) } else { x[k] } for k in 0..2 * n];
+                                }
+                            }
+                        }
+                    }
+                }
+                const bends = [[x[2 * i], wrapped(x[2 * i + 1])] for i in 0..n];
+                const err = dist(tip(segs, bends), target);
+                if !have || err < best.err { best = Ik(bends: bends, err: err); have = true; }
+                if err < 1e-6 { found = true; }
+            }
+        }
+        return best;
+    }
+
+    // ---------------------------------------------------------------- tendon tensions
+
+    /// Tendon tensions (pull only) for a bending moment (x, y) about the segment's base: the two tendons either side
+    /// of the moment's direction share it.
+    fn tensions_for(s: Seg, mx: Scalar, my: Scalar) -> Array<Scalar> {
+        const mag = sqrt(mx * mx + my * my);
+        const psis = tendon_angles(s);
+        var t = [0.0 for i in 0..s.n];
+        if mag >= 1e-15 {
+            const want = val.r_atan2(my, mx) - pi / 2.0;
+            var done = false;
+            for i in 0..s.n {
+                if !done {
+                    const a = psis[i];
+                    const b = psis[(i + 1) % s.n];
+                    const span = (b - a) % (2.0 * pi);
+                    const off = (want - a) % (2.0 * pi);
+                    if off <= span + 1e-12 {
+                        const sn = mech.r_sin(span);
+                        const ta = mag / s.d * mech.r_sin(span - off) / sn;
+                        const tb = mag / s.d * mech.r_sin(off) / sn;
+                        const j = (i + 1) % s.n;
+                        t = [if k == i { t[k] + ta } else { t[k] } for k in 0..s.n];
+                        t = [if k == j { t[k] + tb } else { t[k] } for k in 0..s.n];
+                        done = true;
+                    }
+                }
+            }
+        }
+        return t;
+    }
+
+    // ---------------------------------------------------------------- values
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn angle(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), kind: "angle"));
+
+    fn length(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: length_dim));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn seg_of(v: val.Value) -> Seg = Seg(l: n_of(v, "l"), r: n_of(v, "r"), e: n_of(v, "e"), strain: n_of(v, "strain"), d: n_of(v, "d"),
+        n: val.q_of(val.member_of(v, "n")).i);
+
+    fn segs_of(v: val.Value) -> Array<Seg> = [seg_of(s) for s in val.items_of(val.member_of(v, "segments"))];
+
+    fn seg_value(s: Seg) -> val.Value {
+        const shown = "ContinuumSegment(" + val.g_text(s.l * 1000.0) + " mm, a " + val.g_text(s.r * 2000.0) + " mm backbone bending at most "
+            + val.g_sig(degrees(max_bend(s)), 3) + " deg (strain " + val.g_text(s.strain) + "), " + text(s.n) + " tendons at " + val.g_text(s.d * 1000.0) + " mm)";
+        return val.thing("ContinuumSegment", shown, ["l": num(s.l), "r": num(s.r), "e": num(s.e), "strain": num(s.strain), "d": num(s.d),
+            "n": val.number(val.int_q(s.n)), "max_bend": angle(max_bend(s)), "report": val.Value.words(t: shown)]);
+    }
+
+    fn total_length(segs: Array<Seg>) -> Scalar {
+        var t = 0.0;
+        for s in segs { t = t + s.l; }
+        return t;
+    }
+
+    fn robot_value(items: Array<val.Value>) -> val.Value {
+        const segs = [seg_of(s) for s in items];
+        const shown = "Continuum(" + text(len(segs)) + " segments, " + val.g_text(total_length(segs) * 1000.0) + " mm)";
+        return val.thing("Continuum", shown, ["segments": val.Value.seq(items: items), "length": length(total_length(segs)), "report": val.Value.words(t: shown)]);
+    }
+
+    fn ik_value(r: Ik) -> val.Value {
+        const bs = join([mech.g4(degrees(b[0])) + " deg toward " + mech.g4(degrees(b[1])) + " deg" for b in r.bends], "; ");
+        const state = if r.err < 1e-5 { "reached" } else { "not reached (" + val.g_sig(r.err * 1000.0, 3) + " mm away)" };
+        const shown = "ContinuumIk([" + bs + "], " + state + ")";
+        return val.thing("ContinuumIk", shown, ["bends": val.Value.seq(items: [val.Value.seq(items: [angle(b[0]), angle(b[1])]) for b in r.bends]),
+            "reached": val.Value.flag(b: r.err < 1e-5), "error": length(r.err), "report": val.Value.words(t: shown)]);
+    }
+
+    fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("CONTINUUM_INVALID", message);
+
+    fn coords(v: val.Value) -> Array<Scalar> = if val.is_vec(v) { [c.n for c in val.vec_of(v)] } else { [val.q_of(c).n for c in val.items_of(v)] };
+
+    fn mark(ok: Bool) -> Text = if ok { "✓" } else { "✗" };
+
+    fn segment(a: Map<Text, val.Value>) -> mech.Out {
+        const s = Seg(l: val.q_of(mech.arg(a, "length")).n, r: val.q_of(mech.arg(a, "backbone")).n, e: val.q_of(mech.arg(a, "modulus")).n,
+            strain: val.q_of(mech.arg(a, "strain")).n, d: val.q_of(mech.arg(a, "tendons")).n,
+            n: if mech.given(a, "count") { val.whole_part(val.q_of(mech.arg(a, "count")).n) } else { 3 });
+        return if min(min(min(s.l, s.r), min(s.e, s.strain)), s.d) <= 0.0 || s.n < 3 {
+                invalid("sizes, modulus and strain must be positive, and at least three tendons (two cannot bend it every way)") }
+            else { mech.gave(seg_value(s)) };
+    }
+
+    fn serpenoid(a: Map<Text, val.Value>) -> mech.Out {
+        const n = val.whole_part(val.q_of(mech.arg(a, "joints")).n);
+        const amp = val.q_of(mech.arg(a, "amplitude")).n;
+        const ph = val.q_of(mech.arg(a, "phase")).n;
+        const f = val.q_of(mech.arg(a, "frequency")).n;
+        const lim = val.q_of(mech.arg(a, "limit")).n;
+        const vmax = val.q_of(mech.arg(a, "max_speed")).n;
+        const off = mech.q_arg(a, "offset", val.scalar(0.0)).n;
+        const reach = amp + abs(off);
+        const speed = 2.0 * pi * f * amp;
+        const waves = n * ph / (2.0 * pi);
+        const st = if reach <= lim && speed <= vmax { "pass" } else { "fail" };
+        const note = if 1.0 <= waves && waves <= 2.0 { "" } else { " (snakes travel best with one to two waves along the body)" };
+        return if n < 3 || amp <= 0.0 || f <= 0.0 { invalid("a serpenoid needs at least 3 joints, an amplitude and a frequency") }
+            else { verdict(st, "serpenoid gait, " + text(n) + " joints, " + val.g_sig(waves, 2) + " waves along the body: " + st + note
+                + "\n  " + mark(reach <= lim) + " joints swing to " + val.g_sig(degrees(reach), 3) + " deg of " + val.g_sig(degrees(lim), 3) + " deg"
+                + "\n  " + mark(speed <= vmax) + " at up to " + mech.g4(degrees(speed)) + " deg/s of " + mech.g4(degrees(vmax)) + " deg/s") };
+    }
+
+    /// One operation of std.continuum, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "segment" { segment(a) }
+        else if op == "robot" { if len(val.items_of(mech.arg(a, "segments"))) == 0 { invalid("a continuum robot has at least one segment") } else { mech.gave(robot_value(val.items_of(mech.arg(a, "segments")))) } }
+        else if op == "serpenoid" { serpenoid(a) }
+        else if op == "ik" { mech.gave(ik_value(solve_ik(segs_of(mech.arg(a, "robot")), coords(mech.arg(a, "target"))))) }
+        else { with_bends(op, a, segs_of(mech.arg(a, "robot"))) };
+
+    fn with_bends(op: Text, a: Map<Text, val.Value>, segs: Array<Seg>) -> mech.Out {
+        const bends = [coords(b) for b in val.items_of(mech.arg(a, "bends"))];
+        var limit = "";
+        if len(bends) == len(segs) && all([len(b) == 2 for b in bends]) {
+            for k in 0..len(segs) {
+                if limit == "" && abs(bends[k][0]) > max_bend(segs[k]) + 1e-12 {
+                    limit = "a bend of " + val.g_sig(degrees(bends[k][0]), 3) + " deg strains the backbone past " + val.g_text(segs[k].strain)
+                        + ": at most " + val.g_sig(degrees(max_bend(segs[k])), 3) + " deg" + mech.help_mark + "a thinner backbone or a longer segment bends further";
+                }
+            }
+        }
+        return if len(bends) != len(segs) || !all([len(b) == 2 for b in bends]) { invalid("bends is one [bend, direction] per segment (" + text(len(segs)) + ")") }
+            else if limit != "" { mech.fail("CONTINUUM_LIMIT", limit) }
+            else if op == "tip" { mech.gave(val.Value.seq(items: [length(c) for c in tip(segs, bends)])) }
+            else if op == "tendons" { mech.gave(val.Value.seq(items: tendon_changes(segs, bends))) }
+            else { tension_check(a, segs, bends) };
+    }
+
+    fn tendon_changes(segs: Array<Seg>, bends: Array<Array<Scalar>>) -> Array<val.Value> {
+        var out: Array<val.Value> = [];
+        for k in 0..len(segs) {
+            const s = segs[k];
+            out = out + [length(-s.d * bends[k][0] * mech.r_cos(bends[k][1] - psi)) for psi in tendon_angles(s)];
+        }
+        return out;
+    }
+
+    fn transpose(r: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [[r[0][i], r[1][i], r[2][i]] for i in 0..3];
+
+    fn tension_check(a: Map<Text, val.Value>, segs: Array<Seg>, bends: Array<Array<Scalar>>) -> mech.Out {
+        const load = if mech.given(a, "load") { coords(mech.arg(a, "load")) } else { [0.0, 0.0, 0.0] };
+        const most = val.q_of(mech.arg(a, "max_tension")).n;
+        const ch = chain(segs, bends);
+        var worst = 0.0;
+        var lines: Array<Text> = [];
+        var ok = true;
+        for k in 0..len(segs) {
+            const s = segs[k];
+            const th = bends[k][0];
+            const ph = bends[k][1];
+            const fr = ch.frames[k];
+            const m_el = s.e * inertia(s) * th / s.l;
+            const ax0 = -mech.r_sin(ph);
+            const ax1 = mech.r_cos(ph);
+            const r = [ch.tip[0] - fr.p[0], ch.tip[1] - fr.p[1], ch.tip[2] - fr.p[2]];
+            const m_load = [r[1] * load[2] - r[2] * load[1], r[2] * load[0] - r[0] * load[2], r[0] * load[1] - r[1] * load[0]];
+            const ml = mv(transpose(fr.r), m_load);
+            const ts = tensions_for(s, m_el * ax0 - ml[0], m_el * ax1 - ml[1]);
+            var top = ts[0];
+            for x in ts { if x > top { top = x; } }
+            worst = max(worst, top);
+            const good = top <= most;
+            ok = ok && good;
+            lines = lines + [mark(good) + " segment " + text(k + 1) + ": tendons " + join([val.g_sig(x, 3) for x in ts], ", ") + " N (elastic "
+                + val.g_sig(m_el * 1000.0, 3) + " N·mm, load " + val.g_sig(sqrt(ml[0] * ml[0] + ml[1] * ml[1]) * 1000.0, 3) + " N·mm)"];
+        }
+        const st = if ok { "pass" } else { "fail" };
+        return verdict(st, "tendon tensions, at most " + mech.g4(worst) + " N of " + val.g_text(most) + " N: " + st
+            + " (the commanded shape, held rigidly; tendon friction left out)" + join(["\n  " + x for x in lines], ""));
+    }
+}

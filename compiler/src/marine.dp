@@ -1,0 +1,345 @@
+/// std.marine in the evaluator written in Da Ponte (roadmap item 178k), as src/daponte/std_marine.py works it out: an
+/// underwater vehicle's buoyancy from its hull (the CAD worker's volume and centre, fully submerged), its frontal
+/// area from the hull's triangles (the mesh worker's, as CadQuery's tessellate gives them) by rasterizing their
+/// silhouette along x, thrusters, their allocation to a wrench (numpy's least squares and SVD, by the numeric
+/// worker's LAPACK) and the top speed where the best surge force meets the drag (a small linear program, solved here
+/// by its vertices).
+module marine {
+    import std.io as io;
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.cad as cad;
+    import self.nav as nav;
+
+    const g0 = 9.80665;
+    const pi = 3.141592653589793;
+    const axes = ["surge (x)", "sway (y)", "heave (z)", "roll", "pitch", "yaw"];
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.Value.number(q: val.scalar(x));
+
+    fn q(x: Scalar, dim: units.Dim, unit: Text) -> val.Q = val.Q(val.scalar(x), dim: dim, unit: units.parse(unit));
+
+    fn n_of(v: val.Value) -> Scalar = val.q_of(v).n;
+
+    fn ns(v: val.Value) -> Array<Scalar> = [n_of(x) for x in val.items_of(v)];
+
+    fn hidden(v: val.Value, name: Text) -> Scalar = n_of(val.member_of(v, name));
+
+    fn g3(x: Scalar) -> Text = val.g_sig(x, 3);
+
+    fn g4(x: Scalar) -> Text = val.g_sig(x, 4);
+
+    // ---------------------------------------------------------------- the vehicle
+
+    record Vehicle { name: Text; volume: Scalar; cob: Array<Scalar>; mass: Scalar; cog: Array<Scalar>; rho: Scalar; cd: Scalar; area: Scalar; }
+
+    fn buoyancy(v: Vehicle) -> Scalar = v.rho * g0 * v.volume;
+
+    fn net(v: Vehicle) -> Scalar = buoyancy(v) - v.mass * g0;
+
+    fn bg(v: Vehicle) -> Scalar = v.cob[2] - v.cog[2];
+
+    fn report(v: Vehicle) -> Text {
+        const trim = (if net(v) > 0.0 { "floats" } else { "sinks" }) + " with " + g3(abs(net(v))) + " N net";
+        const b = bg(v);
+        const right = if b > 0.0 {
+                "self-righting: centre of buoyancy " + g3(b * 1000.0) + " mm above the centre of gravity, "
+                + g3(v.mass * g0 * b * sin(10.0 * (pi / 180.0) * 1 rad)) + " N m restoring at 10 deg of roll" }
+            else { "NOT self-righting: centre of buoyancy " + g3(abs(b) * 1000.0) + " mm below the centre of gravity" };
+        return v.name + ": displaces " + g4(v.volume * 1000000.0) + " cm^3 (" + g4(buoyancy(v)) + " N buoyancy in "
+            + (if v.rho > 1000.0 { "salt" } else { "fresh" }) + " water), weighs " + g4(v.mass * g0) + " N, " + trim + "; "
+            + right + "; fully submerged, rigid hull";
+    }
+
+    fn force_q(x: Scalar) -> val.Q = q(x, val.dm(1, 1, -2, 0, 0), "N");
+
+    fn vehicle_value(v: Vehicle) -> val.Value =
+        val.thing("MarineVehicle", "Vehicle(" + report(v) + ")",
+            ["net_buoyancy": val.Value.number(q: force_q(net(v))), "buoyancy": val.Value.number(q: force_q(buoyancy(v))),
+             "righting": val.Value.number(q: q(bg(v), val.dm(1, 0, 0, 0, 0), "mm")), "report": words(report(v)),
+             "@name": words(v.name), "@volume": num(v.volume), "@cob": val.Value.seq(items: [num(x) for x in v.cob]),
+             "@mass": num(v.mass), "@cog": val.Value.seq(items: [num(x) for x in v.cog]), "@rho": num(v.rho), "@cd": num(v.cd),
+             "@area": num(v.area)]);
+
+    fn vehicle_of(t: val.Value) -> Vehicle =
+        Vehicle(name: val.text_value(val.member_of(t, "@name")), volume: hidden(t, "@volume"), cob: ns(val.member_of(t, "@cob")),
+                mass: hidden(t, "@mass"), cog: ns(val.member_of(t, "@cog")), rho: hidden(t, "@rho"), cd: hidden(t, "@cd"), area: hidden(t, "@area"));
+
+    /// A projected triangle (y, z of its corners, m), the determinant of its corners and the pixels its box covers.
+    record Tri { ay: Scalar; az: Scalar; by: Scalar; bz: Scalar; cy: Scalar; cz: Scalar; det: Scalar; i0: Int; i1: Int; j0: Int; j1: Int; }
+
+    fn tri_of(nodes: Array<Array<Scalar>>, t: Array<Int>, y0: Scalar, z0: Scalar, dy: Scalar, dz: Scalar, n: Int) -> Tri {
+        const a = nodes[t[0]];
+        const b = nodes[t[1]];
+        const c = nodes[t[2]];
+        const ay = a[1] / 1000.0;
+        const az = a[2] / 1000.0;
+        const by = b[1] / 1000.0;
+        const bz = b[2] / 1000.0;
+        const cy = c[1] / 1000.0;
+        const cz = c[2] / 1000.0;
+        return Tri(ay: ay, az: az, by: by, bz: bz, cy: cy, cz: cz, det: (by - ay) * (cz - az) - (cy - ay) * (bz - az),
+                   i0: max(0, floor((min(min(ay, by), cy) - y0) / dy)), i1: min(n - 1, floor((max(max(ay, by), cy) - y0) / dy)),
+                   j0: max(0, floor((min(min(az, bz), cz) - z0) / dz)), j1: min(n - 1, floor((max(max(az, bz), cz) - z0) / dz)));
+    }
+
+    fn inside(t: Tri, y: Scalar, z: Scalar) -> Bool {
+        const l1 = ((t.by - y) * (t.cz - z) - (t.cy - y) * (t.bz - z)) / t.det;
+        const l2 = ((t.cy - y) * (t.az - z) - (t.ay - y) * (t.cz - z)) / t.det;
+        return l1 >= -0.000000000001 && l2 >= -0.000000000001 && l1 + l2 <= 1.0 + 0.000000000001;
+    }
+
+    fn row_hits(ts: Array<Tri>, i: Int, y0: Scalar, z0: Scalar, dy: Scalar, dz: Scalar, n: Int) -> Int {
+        const y = y0 + (0.0 + i + 0.5) * dy;
+        const here = [t for t in ts if t.i0 <= i && i <= t.i1];
+        return len([j for j in 0..n if any([inside(t, y, z0 + (0.0 + j + 0.5) * dz) for t in here if t.j0 <= j && j <= t.j1])]);
+    }
+
+    /// The area of the part's silhouette seen along x (m^2): the pixels of a 600 x 600 grid over its y-z box whose
+    /// centres fall inside a projected triangle (std_cfd.frontal_area).
+    fn frontal_area(nodes: Array<Array<Scalar>>, tris: Array<Array<Int>>) -> Scalar {
+        const n = 600;
+        const ys = [p[1] / 1000.0 for p in nodes];
+        const zs = [p[2] / 1000.0 for p in nodes];
+        const y0 = if len(ys) > 0 { min(ys) } else { 0.0 };
+        const y1 = if len(ys) > 0 { max(ys) } else { 0.0 };
+        const z0 = if len(zs) > 0 { min(zs) } else { 0.0 };
+        const z1 = if len(zs) > 0 { max(zs) } else { 0.0 };
+        const dy = (y1 - y0) / (0.0 + n);
+        const dz = (z1 - z0) / (0.0 + n);
+        const ts = if y1 <= y0 || z1 <= z0 { [] } else { [r for r in [tri_of(nodes, t, y0, z0, dy, dz, n) for t in tris] if abs(r.det) >= 1.0e-30] };
+        const count = sum_of([0.0 + row_hits(ts, i, y0, z0, dy, dz, n) for i in 0..n]);
+        return if y1 <= y0 || z1 <= z0 { 0.0 } else { count * dy * dz };
+    }
+
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn vehicle(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const p = cad.part_of(mech.arg(a, "hull"));
+        const r = if worker == "" { "fail NOT_EVALUATED sea.vehicle measures the hull with the CAD worker" } else { cad.integrals(p, worker) };
+        const w = [w for w in split(r, " ") if w != ""];
+        const x = [match parse_number(t) { some(v) => v, none => 0.0 } for t in w];
+        const failed = starts_with(r, "fail ");
+        const tess = if failed { cad.Tess(code: "", message: "", nodes: [], tris: []) } else { cad.tessellated(p, 0.5, 0.2, worker, mesher, folder) };
+        const water = if mech.given(a, "water") { val.text_value(mech.arg(a, "water")) } else { "fresh" };
+        const v = Vehicle(name: val.text_value(mech.arg(a, "name")), volume: (if len(x) > 1 { x[1] } else { 0.0 }) * 1.0e-9,
+                          cob: [(if len(x) > 4 { x[2 + k] } else { 0.0 }) / 1000.0 for k in 0..3], mass: n_of(mech.arg(a, "mass")),
+                          cog: ns(mech.arg(a, "com")), rho: if water == "salt" { 1025.0 } else { 998.2 },
+                          cd: if mech.given(a, "cd") { n_of(mech.arg(a, "cd")) } else { 1.0 }, area: frontal_area(tess.nodes, tess.tris));
+        return if failed { mech.fail(if len(w) > 1 { w[1] } else { "CAD_OPERATION_FAILED" }, join([w[k] for k in 2..len(w)], " ")) }
+            else if tess.code != "" { mech.fail(tess.code, tess.message) }
+            else { mech.gave(vehicle_value(v)) };
+    }
+
+    // ---------------------------------------------------------------- thrusters
+
+    record Thruster { at: Array<Scalar>; dir: Array<Scalar>; max: Scalar; }
+
+    /// Python's round(x, 3).
+    fn round3(x: Scalar) -> Scalar {
+        const y = x * 1000.0;
+        const f = floor(y);
+        const d = y - (0.0 + f);
+        const r = if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+        return (0.0 + r) / 1000.0;
+    }
+
+    fn tuple_text(xs: Array<Scalar>) -> Text = "(" + join([nav.py_float(x) for x in xs], ", ") + ")";
+
+    fn thruster(a: Map<Text, val.Value>) -> mech.Out {
+        const d = ns(mech.arg(a, "direction"));
+        const n = sqrt(sum_of([x * x for x in d]));
+        const top = n_of(mech.arg(a, "max"));
+        const at = ns(mech.arg(a, "at"));
+        const dir = if n == 0.0 { d } else { [x / n for x in d] };
+        return if n == 0.0 || top <= 0.0 { mech.fail("TYPE_MISMATCH", "a thruster needs a direction and a positive maximum thrust") }
+            else { mech.gave(val.thing("Thruster", "Thruster(at " + tuple_text([round3(c * 1000.0) for c in at]) + " mm, direction "
+                + tuple_text(dir) + ", max " + val.g_sig(top, 6) + " N)",
+                ["@at": val.Value.seq(items: [num(x) for x in at]), "@dir": val.Value.seq(items: [num(x) for x in dir]), "@max": num(top)])) };
+    }
+
+    fn thruster_of(t: val.Value) -> Thruster =
+        Thruster(at: ns(val.member_of(t, "@at")), dir: ns(val.member_of(t, "@dir")), max: hidden(t, "@max"));
+
+    /// The thruster's force and its moment about ref.
+    fn column(t: Thruster, r0: Array<Scalar>) -> Array<Scalar> {
+        const r = [t.at[k] - r0[k] for k in 0..3];
+        const d = t.dir;
+        return d + [r[1] * d[2] - r[2] * d[1], r[2] * d[0] - r[0] * d[2], r[0] * d[1] - r[1] * d[0]];
+    }
+
+    // ---------------------------------------------------------------- allocation (the numeric worker)
+
+    record Asked { lines: Array<Text>; code: Text; message: Text; }
+
+    fn ask(worker: Text, statement: Text) -> Asked =
+        if worker == "" { Asked(lines: [], code: "NOT_EVALUATED", message: "sea.allocate needs LAPACK set up for Da Ponte (daponte setup lapack)") }
+        else { match io.run(worker, args: [statement], limit: 600 s) {
+            ok(r) => answered([trim(x) for x in split(r.output, "\n") if trim(x) != ""], r.errors),
+            err(why) => Asked(lines: [], code: "NOT_EVALUATED", message: "the numeric worker could not run: " + why),
+        } };
+
+    fn answered(lines: Array<Text>, errors: Text) -> Asked =
+        if len(lines) < 2 { Asked(lines: [], code: "NOT_EVALUATED", message: "the numeric worker stopped: " + trim(errors)) }
+        else if starts_with(lines[0], "fail ") || starts_with(lines[1], "fail ") { Asked(lines: [], code: "NOT_EVALUATED", message: "the numeric worker refused: " + lines[0] + " " + lines[1]) }
+        else { Asked(lines: lines, code: "", message: "") };
+
+    fn exact(x: Scalar) -> Text = text(x, exact: true);
+
+    fn numbers(line: Text) -> Array<Scalar> = [match parse_number(w) { some(x) => x, none => 0.0 } for w in [w for w in split(line, " ") if w != ""]];
+
+    fn norm(xs: Array<Scalar>) -> Scalar = sqrt(sum_of([x * x for x in xs]));
+
+    fn signed(x: Scalar) -> Text {
+        const t = g3(x);
+        return if starts_with(t, "-") { t } else { "+" + t };
+    }
+
+    /// The 6 x n matrix of the thrusters' columns, row by row.
+    fn by_rows(cols: Array<Array<Scalar>>, n: Int) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for i in 0..6 { out = out + [cols[j][i] for j in 0..n]; }
+        return out;
+    }
+
+    fn allocate(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const v = vehicle_of(mech.arg(a, "vehicle"));
+        const th = [thruster_of(t) for t in val.items_of(mech.arg(a, "thrusters"))];
+        const n = len(th);
+        const cols = [column(t, v.cog) for t in th];
+        const flat = by_rows(cols, n);
+        const w = ns(mech.arg(a, "force")) + (if mech.given(a, "moment") { ns(mech.arg(a, "moment")) } else { [0.0, 0.0, 0.0] });
+        const asked = ask(worker, "lstsq 6 " + text(n) + join([" " + exact(x) for x in flat + w], "") + ";svd 6 " + text(n) + join([" " + exact(x) for x in flat], ""));
+        const sol0 = if asked.code == "" { numbers(asked.lines[0]) } else { [] };
+        const sol = [if k + 1 < len(sol0) { sol0[k + 1] } else { 0.0 } for k in 0..n];
+        const sv0 = if asked.code == "" { numbers(asked.lines[1]) } else { [0.0] };
+        const ks = if len(sv0) > 1 { floor(sv0[1]) } else { 0 };
+        const s = [sv0[2 + k] for k in 0..ks if 2 + k < len(sv0)];
+        const u = [sv0[2 + ks + k] for k in 0..36 if 2 + ks + k < len(sv0)];
+        const smax = if len(s) > 0 { max(s) } else { 0.0 };
+        const rank = len([x for x in s if x > 1.0e-9 * max(smax, 1.0e-30)]);
+        const got = [sum_of([cols[j][i] * sol[j] for j in 0..n]) for i in 0..6];
+        const blind = [axes[i] for i in 0..6 if len(u) == 36 && norm([u[i * 6 + c] for c in rank..6]) > 0.5];
+        const cannot = if rank < 6 { ["cannot produce: " + (if len(blind) > 0 { join(blind, ", ") } else { "a combination of motions" }) + " (" + text(rank) + " of 6 controllable)"] } else { [] };
+        const left = [got[i] - w[i] for i in 0..6];
+        const missed = norm(left) > 0.000001 * max(1.0, norm(w));
+        const short = if missed { ["not exactly achievable: the closest thrusts leave "
+            + join([axes[i] + " " + signed(left[i]) + " " + (if i < 3 { "N" } else { "N m" }) for i in 0..6 if abs(left[i]) > 0.000000001], ", ")] } else { [] };
+        const over = ["thruster " + text(i + 1) + " would need " + g3(abs(sol[i])) + " N of its " + val.g_sig(th[i].max, 6) + " N"
+                      for i in 0..n if abs(sol[i]) > th[i].max * (1.0 + 0.000000001)];
+        const lines = ["thrusts: " + join([g3(x) + " N" for x in sol], ", ")] + cannot + short + over;
+        return if asked.code != "" { mech.fail(asked.code, asked.message) }
+            else { mech.gave(val.Value.verdict(status: if missed || len(over) > 0 { "fail" } else { "pass" }, message: join(lines, "; "))) };
+    }
+
+    // ---------------------------------------------------------------- top speed (a linear program by its vertices)
+
+    /// Every way to pick k of the indices 0..n, in order.
+    fn subsets(n: Int, k: Int) -> Array<Array<Int>> {
+        const nothing: Array<Int> = [];
+        var out: Array<Array<Int>> = [nothing];
+        for step in 0..k {
+            var next: Array<Array<Int>> = [];
+            for c in out {
+                const from = if len(c) > 0 { c[len(c) - 1] + 1 } else { 0 };
+                for m in from..n { next = next + [c + [m]]; }
+            }
+            out = next;
+        }
+        return out;
+    }
+
+    /// x of the k x k system m x = r (row by row), by elimination with partial pivoting; [] when it is singular.
+    fn solve(m: Array<Array<Scalar>>, r: Array<Scalar>) -> Array<Scalar> {
+        const k = len(r);
+        const wide = k + 1;
+        var a = [m[i] + [r[i]] for i in 0..k];
+        var ok = true;
+        for c in 0..k {
+            const rows = [i for i in c..k];
+            const best = max([abs(a[i][c]) for i in rows]);
+            const p = [i for i in rows if abs(a[i][c]) == best][0];
+            const swapped = [if i == c { a[p] } else if i == p { a[c] } else { a[i] } for i in 0..k];
+            if best < 1.0e-12 { ok = false; }
+            a = [if i <= c || best < 1.0e-12 { swapped[i] } else { [swapped[i][j] - swapped[i][c] / swapped[c][c] * swapped[c][j] for j in 0..wide] } for i in 0..k];
+        }
+        var x = [0.0 for i in 0..k];
+        for step in 0..k {
+            const i = k - 1 - step;
+            const after = i + 1;
+            const rest = sum_of([a[i][j] * x[j] for j in after..k]);
+            x = [if j == i { if a[i][i] == 0.0 { 0.0 } else { (a[i][k] - rest) / a[i][i] } } else { x[j] } for j in 0..k];
+        }
+        return if ok { x } else { [] };
+    }
+
+    /// The thrusts at one vertex: the thrusters not in free at the signs given, those in free solved from the rows
+    /// chosen of the held forces and moments; [] when it is not a vertex inside the bounds that holds every row.
+    fn vertex(hold: Array<Array<Scalar>>, tops: Array<Scalar>, free: Array<Int>, rows: Array<Int>, signs: Int) -> Array<Scalar> {
+        const n = len(tops);
+        const fixed = [j for j in 0..n if !any([f == j for f in free])];
+        const at = [if floor((0.0 + signs) / (0.0 + pow2(m))) % 2 == 1 { tops[fixed[m]] } else { 0.0 - tops[fixed[m]] } for m in 0..len(fixed)];
+        const base = [if any([f == j for f in fixed]) { at[len([f for f in fixed if f < j])] } else { 0.0 } for j in 0..n];
+        const x = solve([[hold[r][f] for f in free] for r in rows], [0.0 - sum_of([hold[r][j] * base[j] for j in 0..n]) for r in rows]);
+        const full = if len(x) == len(free) { [if any([f == j for f in free]) { x[len([f for f in free if f < j])] } else { base[j] } for j in 0..n] } else { [] };
+        const inside = len(full) == n && all([abs(full[j]) <= tops[j] * (1.0 + 0.000000001) for j in 0..n])
+            && all([abs(sum_of([hold[r][j] * full[j] for j in 0..n])) <= 0.000000001 * (1.0 + sum_of([abs(hold[r][j]) * tops[j] for j in 0..n])) for r in 0..len(hold)]);
+        return if inside { full } else { [] };
+    }
+
+    fn pow2(m: Int) -> Int {
+        var p = 1;
+        for k in 0..m { p = p * 2; }
+        return p;
+    }
+
+    /// The largest surge force the thrusters give with sway, heave and yaw held at zero, each within its maximum.
+    fn best_surge(cols: Array<Array<Scalar>>, tops: Array<Scalar>) -> Scalar {
+        const n = len(tops);
+        const hold = [[cols[j][r] for j in 0..n] for r in [1, 2, 5]];
+        var best = 0.0;
+        const most = min(3, n) + 1;
+        for k in 0..most {
+            for free in subsets(n, k) {
+                for rows in subsets(3, k) {
+                    for signs in 0..pow2(n - k) {
+                        const x = vertex(hold, tops, free, rows, signs);
+                        if len(x) == n {
+                            const f = sum_of([cols[j][0] * x[j] for j in 0..n]);
+                            if f > best { best = f; }
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    fn top_speed(a: Map<Text, val.Value>) -> mech.Out {
+        const v = vehicle_of(mech.arg(a, "vehicle"));
+        const th = [thruster_of(t) for t in val.items_of(mech.arg(a, "thrusters"))];
+        const f = best_surge([column(t, v.cog) for t in th], [t.max for t in th]);
+        const speed = if v.area > 0.0 { sqrt(max(f, 0.0) / (0.5 * v.rho * v.cd * v.area)) } else { 0.0 };
+        return mech.gave(val.Value.number(q: q(speed, val.dm(1, 0, -1, 0, 0), "m/s")));
+    }
+
+    fn drag(a: Map<Text, val.Value>) -> mech.Out {
+        const v = vehicle_of(mech.arg(a, "vehicle"));
+        const s = n_of(mech.arg(a, "speed"));
+        return mech.gave(val.Value.number(q: force_q(0.5 * v.rho * v.cd * v.area * s * s)));
+    }
+
+    /// One operation of std.marine; worker: the CAD worker, mesher: the mesh worker, numeric: the numeric worker,
+    /// folder: a work folder.
+    export fn call(op: Text, a: Map<Text, val.Value>, worker: Text, mesher: Text, numeric: Text, folder: Text) -> mech.Out =
+        if op == "vehicle" { vehicle(a, worker, mesher, folder) } else if op == "thruster" { thruster(a) }
+        else if op == "allocate" { allocate(a, numeric) } else if op == "top_speed" { top_speed(a) } else if op == "drag" { drag(a) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.marine." + op + " is not worked out by the evaluator in Da Ponte yet") };
+}

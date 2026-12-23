@@ -1,4 +1,4 @@
-{"clocks": ["board"], "revisions": {"calibration": "cal-3", "controller": "pid-9", "device": "esp32", "model": "arm-4f2c"}, "run_id": "b1", "schema": "veyra.run-log/1", "streams": [{"clock": "board", "kind": "measured", "name": "q_shoulder", "unit": "rad"}, {"clock": "board", "kind": "measured", "name": "q_elbow", "unit": "rad"}, {"clock": "board", "kind": "estimated", "name": "current", "unit": "A"}]}
+{"clocks": ["board"], "revisions": {"calibration": "cal-3", "controller": "pid-9", "device": "esp32", "model": "arm-4f2c"}, "run_id": "b1", "schema": "daponte.run-log/1", "streams": [{"clock": "board", "kind": "measured", "name": "q_shoulder", "unit": "rad"}, {"clock": "board", "kind": "measured", "name": "q_elbow", "unit": "rad"}, {"clock": "board", "kind": "estimated", "name": "current", "unit": "A"}]}
 {"s": "q_shoulder", "seq": 0, "t": 0.0, "v": 0.0}
 {"s": "q_shoulder", "seq": 1, "t": 0.1, "v": 0.04}
 {"s": "q_shoulder", "seq": 2, "t": 0.2, "v": 0.08}

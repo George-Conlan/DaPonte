@@ -50,7 +50,7 @@ class CopiesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp())
-        src = cls.dir / "blisk.vey"
+        src = cls.dir / "blisk.dp"
         src.write_text(ROUND, encoding="utf-8")
         t0 = time.time()
         build(src, cls.dir / "out")

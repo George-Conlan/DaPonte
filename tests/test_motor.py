@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import motor as M
+from daponte import motor as M
 
 SPM = M.Pmsm("spm", 4, 0.05, 0.2e-3, 0.2e-3, 0.0, 400)
 V = 400 / math.sqrt(3)

@@ -1,7 +1,7 @@
 // The 2D sketcher (roadmap item 191b): reading a `cad.outline(start:, segments: [...])` call out of the source,
 // and writing a drawing back into it. No editor here, so Node can test it.
 //
-// Constraints are names, the way Veyra writes a sketch: a coordinate written as a number can be dragged; one written
+// Constraints are names, the way Da Ponte writes a sketch: a coordinate written as a number can be dragged; one written
 // as a constant's name (`[w, h]`) drags that constant, so every point that shares the name moves with it (equal,
 // horizontal and vertical all come from sharing a name); one worked out from others (`w / 2`) is locked. Naming
 // coordinates in the sketcher adds the constant and writes its name in their place.

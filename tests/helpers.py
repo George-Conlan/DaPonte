@@ -2,16 +2,16 @@ import os
 import sys
 from pathlib import Path
 
-# `veyra eval` works constants out with the evaluator written in Veyra by default, and `veyra run` builds the program
+# `daponte eval` works constants out with the evaluator written in Da Ponte by default, and `daponte run` builds the program
 # with the native compiler; the tests compare against the Python evaluator (and capture what it prints), and
-# tests/test_eval_in_veyra.py and tests/test_programs.py check the defaults.
-os.environ.setdefault("VEYRA_EVAL", "python")
-os.environ.setdefault("VEYRA_RUN", "python")
+# tests/test_eval_in_daponte.py and tests/test_programs.py check the defaults.
+os.environ.setdefault("DAPONTE_EVAL", "python")
+os.environ.setdefault("DAPONTE_RUN", "python")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from veyra.driver import check_text, evaluate  # noqa: E402
-from veyra.evaluator import Q  # noqa: E402
+from daponte.driver import check_text, evaluate  # noqa: E402
+from daponte.evaluator import Q  # noqa: E402
 
 
 import importlib.util  # noqa: E402
@@ -25,12 +25,12 @@ needs_yaml = unittest.skipUnless(importlib.util.find_spec("yaml") is not None, "
 
 
 def native_occt() -> tuple:
-    """The Open CASCADE version Veyra's CAD worker is built against ((7, 8, 1)), or () when it is not set up: the
-    headers `veyra setup occt` placed (on Linux the system's own, Ubuntu 24.04's 7.6; elsewhere the one inside
+    """The Open CASCADE version Da Ponte's CAD worker is built against ((7, 8, 1)), or () when it is not set up: the
+    headers `daponte setup occt` placed (on Linux the system's own, Ubuntu 24.04's 7.6; elsewhere the one inside
     Gmsh)."""
     import re
 
-    from veyra import clibs
+    from daponte import clibs
 
     f = clibs.include() / "occt" / "Standard_Version.hxx"
     if not f.is_file():

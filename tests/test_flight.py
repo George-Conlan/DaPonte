@@ -43,7 +43,7 @@ class Flight(unittest.TestCase):
 
     def test_trim(self):
         v = values(model("export const t = ac.trim(plane, speed: 55 [m/s]);"))["t"]
-        from veyra import flight
+        from daponte import flight
         r = flight.coeffs(v.ac, v.alpha, 0.0, flight._with_tail(v.ac, v.delta))
         rho = 1.225
         self.assertAlmostEqual(r["cl"] * 0.5 * rho * 55 ** 2 * v.ac.ref.area, 900 * 9.80665, delta=1.0)

@@ -4,8 +4,8 @@ import unittest
 
 from helpers import codes, values, wrap
 
-from veyra import tolerance as tol
-from veyra.evaluator import EnumVal, RecordVal
+from daponte import tolerance as tol
+from daponte.evaluator import EnumVal, RecordVal
 
 LINK = "record Link { length: Length; mass: Mass; }\n"
 

@@ -1,4 +1,4 @@
-"""Space and megastructures (roadmap item 126; std.space written in Veyra since item 168): orbits against textbook
+"""Space and megastructures (roadmap item 126; std.space written in Da Ponte since item 168): orbits against textbook
 figures (the ISS, geostationary orbit, the Earth-Mars Hohmann transfer), the solar constant and Earth's blackbody
 temperature, the statite limit, the rigid shell's impossibility, and the Dyson swarm reference."""
 
@@ -58,7 +58,7 @@ class Space(unittest.TestCase):
             self.assertEqual(r.diags.codes(), ["SPACE_INVALID"], bad)
 
     def test_dyson_swarm_reference(self):
-        v = values((ROOT / "examples" / "dyson_swarm.vey").read_text(encoding="utf-8"))
+        v = values((ROOT / "examples" / "dyson_swarm.dp").read_text(encoding="utf-8"))
         self.assertEqual(v["shell"].status, "fail")  # hundreds of GPa against a few
         self.assertGreater(v["close_in"].fields["temperature"].n, v["at_earth"].fields["temperature"].n)
         self.assertFalse(v["heavy_sail"].fields["hovers"])

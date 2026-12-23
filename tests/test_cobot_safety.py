@@ -15,7 +15,7 @@ REGIONS = {"hand": (140, 75e3, 0.6), "chest": (140, 25e3, 40), "skull": (130, 15
 def speed_limit(region, robot_mass, payload):
     f, k, m_h = REGIONS[region]
     return 2 * f / math.sqrt(k / (1 / m_h + 1 / (robot_mass / 2 + payload)))
-from veyra.body_firmware import body_project
+from daponte.body_firmware import body_project
 from test_body import model as body_model
 
 ARM = """frame base;
@@ -76,7 +76,7 @@ class PowerAndForce(unittest.TestCase):
         self.assertIn("would keep within it", v["m.m2"].message)
 
     def test_refusals(self):
-        # std.safety is Veyra source (item 168): its region names are checked when it runs
+        # std.safety is Da Ponte source (item 168): its region names are checked when it runs
         self.assertIn("SAFETY_INVALID", codes(src('export const v = safe.speed_limit(region: "elbow", robot_mass: 8 kg);')))
         self.assertIn("SAFETY_INVALID", codes(src('export const v = safe.speed_limit(region: "hand", robot_mass: 0 kg);')))
 

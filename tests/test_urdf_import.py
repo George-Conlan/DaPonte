@@ -11,9 +11,9 @@ from pathlib import Path
 
 from helpers import evaluate
 
-from veyra import urdf_import as U
-from veyra.driver import check_file
-from veyra.std_mechanics import fk_frame
+from daponte import urdf_import as U
+from daponte.driver import check_file
+from daponte.std_mechanics import fk_frame
 
 ARM = """<robot name="test_arm">
   <link name="base"/>
@@ -62,8 +62,8 @@ class Read(unittest.TestCase):
         rnd = random.Random(7)
         for _ in range(100):
             qs = [rnd.uniform(-1.5, 1.0) for _ in range(3)]
-            veyra_q = [-q if j.flipped else q for j, q in zip(imp.joints, qs)]
-            tip, _ = fk_frame(robot, veyra_q)
+            daponte_q = [-q if j.flipped else q for j, q in zip(imp.joints, qs)]
+            tip, _ = fk_frame(robot, daponte_q)
             for a, b in zip(tip, urdf_tip(qs)):
                 self.assertAlmostEqual(a, b, places=12)
 
@@ -97,7 +97,7 @@ class InTheLanguage(unittest.TestCase):
     def test_from_urdf(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "arm.urdf").write_text(ARM, encoding="utf-8")
-            src = Path(tmp, "arm.vey")
+            src = Path(tmp, "arm.dp")
             src.write_text("""module arm {
     frame world;
     export @mechanics module m {

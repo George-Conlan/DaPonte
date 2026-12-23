@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 RHO, G = 998.2, 9.80665
 T45 = "0.7071067811865476"

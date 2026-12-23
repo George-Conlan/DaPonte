@@ -1,14 +1,14 @@
 """Item 192b: an Angle multiplied by 180/pi or pi/180 written out is reported (ANGLE_CONVERTED_BY_HAND)."""
 import unittest
 
-from veyra.driver import check_text
+from daponte.driver import check_text
 
 CODE = "ANGLE_CONVERTED_BY_HAND"
 
 
 def codes(body: str) -> list[str]:
     src = "module t {\n    const x = 0.5;\n    const y = 0.2;\n    const a: Angle = 30 deg;\n" + body + "\n}\n"
-    return check_text(src, "t.vey").diags.codes()
+    return check_text(src, "t.dp").diags.codes()
 
 
 class AngleByHand(unittest.TestCase):
@@ -39,7 +39,7 @@ class AngleByHand(unittest.TestCase):
                 self.assertNotIn(CODE, codes(body))
 
     def test_it_is_a_warning(self):
-        r = check_text("module t {\n    export const b: Angle = 1 rad * 57.2958;\n}\n", "t.vey")
+        r = check_text("module t {\n    export const b: Angle = 1 rad * 57.2958;\n}\n", "t.dp")
         self.assertTrue(r.ok)
         self.assertIn(CODE, r.diags.codes())
 

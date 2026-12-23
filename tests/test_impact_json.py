@@ -1,4 +1,4 @@
-"""`veyra impact --format json` (spec 16.6): the machine-readable report, with affected parts, robots and jobs."""
+"""`daponte impact --format json` (spec 16.6): the machine-readable report, with affected parts, robots and jobs."""
 
 import io
 import json
@@ -8,12 +8,12 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import std_cad, std_sim
-from veyra.cli import main
+from daponte import std_cad, std_sim
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "examples" / "forearm" / "src"
-ARM = SRC / "arm.vey"
+ARM = SRC / "arm.dp"
 
 
 def run(*args, entry=ARM) -> tuple[int, str]:
@@ -29,12 +29,12 @@ class ImpactJson(unittest.TestCase):
         code, text = run("forearm.length", "--to", "220 mm ± 0.15 mm", "--format", "json")
         self.assertEqual(code, 0)
         r = json.loads(text)
-        self.assertEqual(r["schema"], "veyra.impact/1")
+        self.assertEqual(r["schema"], "daponte.impact/1")
         self.assertEqual((r["target"]["before"], r["target"]["after"]), ("180 mm ± 0.15 mm", "220 mm ± 0.15 mm"))
         self.assertEqual(r["target"]["location"]["line"], 10)
         self.assertTrue(r["artifacts"]["parts"])
         self.assertTrue(r["artifacts"]["robots"])
-        self.assertEqual(r["artifacts"]["jobs"], [])  # arm.vey does not import the machining plan
+        self.assertEqual(r["artifacts"]["jobs"], [])  # arm.dp does not import the machining plan
         statuses = {e["status"] for e in r["affected"]}
         self.assertIn("changed", statuses)
         for e in r["affected"]:
@@ -44,7 +44,7 @@ class ImpactJson(unittest.TestCase):
         self.assertNotEqual(reach["before"], reach["after"])
 
     def test_jobs_are_reported(self):
-        code, text = run("forearm.length", "--to", "220 mm ± 0.15 mm", "--format", "json", entry=SRC / "machining.vey")
+        code, text = run("forearm.length", "--to", "220 mm ± 0.15 mm", "--format", "json", entry=SRC / "machining.dp")
         self.assertEqual(code, 0)
         r = json.loads(text)
         self.assertIn("milling.forearm_job", r["artifacts"]["jobs"])

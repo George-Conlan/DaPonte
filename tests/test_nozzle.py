@@ -7,10 +7,10 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import nozzle, std_cfd
+from daponte import nozzle, std_cfd
 
 OK, WHY = std_cfd.available()
-SLOW = os.environ.get("VEYRA_SLOW_TESTS") == "1"
+SLOW = os.environ.get("DAPONTE_SLOW_TESTS") == "1"
 
 
 class Theory(unittest.TestCase):
@@ -65,7 +65,7 @@ class Cfd(unittest.TestCase):
         self.assertLess(r.mach_error(), 0.08, r.report())
         self.assertAlmostEqual(r.final.mach[-1], r.flow.exit_mach, delta=0.02)
 
-    @unittest.skipUnless(SLOW, "set VEYRA_SLOW_TESTS=1 for the supersonic-exit case (about a minute)")
+    @unittest.skipUnless(SLOW, "set DAPONTE_SLOW_TESTS=1 for the supersonic-exit case (about a minute)")
     def test_supersonic_exit(self):
         r = values(cfd_model("0.2 bar"))["run"]
         self.assertIsNone(r.shock_at, r.report())

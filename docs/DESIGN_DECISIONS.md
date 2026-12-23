@@ -6,7 +6,7 @@ Each entry records what was decided, why, what else was considered, and what it 
 
 ### D1. Units and quantity kinds are part of the type system
 **Decision.** Every quantity has a physical dimension (length, mass, time…) and, where needed, a *kind* (torque vs energy, angle vs plain number).
-**Why.** Unit and kind mix-ups are common, silent and physically dangerous; see benchmark fixtures 01–06, 10 and 11. Catching them before run time is Veyra's most basic promise.
+**Why.** Unit and kind mix-ups are common, silent and physically dangerous; see benchmark fixtures 01–06, 10 and 11. Catching them before run time is Da Ponte's most basic promise.
 **Alternatives.** A units library in an existing language, such as Python's `pint`. It checks at run time, only on the lines that execute, and cannot tell torque from energy because both are N·m.
 **Cost.** Users must write units, and some correct code needs explicit conversions such as `radians(angle)`.
 
@@ -18,7 +18,7 @@ Each entry records what was decided, why, what else was considered, and what it 
 
 ### D3. Tolerances are values, propagated by linearization
 **Decision.** `220 mm ± 0.15 mm` is a value. Arithmetic carries each source tolerance's contribution, computed with derivatives at the nominal point. Results are reported as worst-case linear and RSS, with each source's share.
-**Why.** Engineers do tolerance stack-ups by hand in spreadsheets, and it is error-prone. Tracking *which* source contributes lets Veyra answer "what should I tighten?" (in the example, shoulder play is about 99%).
+**Why.** Engineers do tolerance stack-ups by hand in spreadsheets, and it is error-prone. Tracking *which* source contributes lets Da Ponte answer "what should I tighten?" (in the example, shoulder play is about 99%).
 **Alternatives.** Interval arithmetic (guaranteed bounds, but often far too pessimistic) or Monte Carlo (accurate, but slow and random). Both are listed in spec 6.8 for later.
 **Cost.** Linearization is an approximation. Large tolerances on very nonlinear functions can be wrong, so `upper()` and `lower()` are labeled as linear estimates.
 
@@ -55,13 +55,13 @@ whose body-less functions are C functions says so on its first line, which is cl
 
 ### D10. Reference implementation in Python
 **Decision.** The compiler is written in Python, and a later real-time device runtime may use Rust.
-**Why.** The CAD (Open CASCADE via CadQuery) and physics (MuJoCo) libraries Veyra must connect to have mature Python bindings. Development speed matters most while the language is changing.
+**Why.** The CAD (Open CASCADE via CadQuery) and physics (MuJoCo) libraries Da Ponte must connect to have mature Python bindings. Development speed matters most while the language is changing.
 **Alternatives.** Rust (fast, but hard to connect to CAD) or C++ (direct library access, but slow to develop and memory-unsafe).
 **Cost.** The compiler is slower, and users need Python installed. Revisit when speed or distribution becomes the bottleneck.
 
 ### D11. Unit symbols are ordinary names, except right after a number
-**Decision (revised).** `m`, `s`, `g`, `A` and other unit symbols can be used as names. An identifier written directly after a number is always a unit: `2 m` is two metres. If a name with that spelling is in scope, Veyra warns (`UNIT_SHADOWS_NAME`) and suggests `2 * m`.
-**Why it changed.** The first version reserved unit symbols entirely. While building Veyra, the authors hit that rule seven times with natural names (`m` for mass, `s` for speed, `g` for an alias, `A` for a transform). A rule that experienced users keep tripping over is a usability bug.
+**Decision (revised).** `m`, `s`, `g`, `A` and other unit symbols can be used as names. An identifier written directly after a number is always a unit: `2 m` is two metres. If a name with that spelling is in scope, Da Ponte warns (`UNIT_SHADOWS_NAME`) and suggests `2 * m`.
+**Why it changed.** The first version reserved unit symbols entirely. While building Da Ponte, the authors hit that rule seven times with natural names (`m` for mass, `s` for speed, `g` for an alias, `A` for a transform). A rule that experienced users keep tripping over is a usability bug.
 **Why this version is safe.** The unit reading depends only on position (after a number), so the meaning of `180 m` can never change. The warning covers the one surprising case.
 
 ---
@@ -71,4 +71,4 @@ whose body-less functions are C functions says so on its first line, which is cl
 Be precise about this in any write-up; spec Section 22 has the references.
 
 - **Not new:** units in types (F#, Rust's `uom`, `pint`), robot compilers that generate CAD, electronics and code together (MIT Robot Compiler, UCLA RoCo), CAD to simulation export (onshape-to-robot).
-- **Veyra's proposed contribution:** one language in which design, manufacturing, simulation and motion share typed values, with **tolerances and provenance as first-class types** and **impact analysis across all of them**. Each technique has precedent; the combination, applied to real robot revisions and *measured*, is the claim to test.
+- **Da Ponte's proposed contribution:** one language in which design, manufacturing, simulation and motion share typed values, with **tolerances and provenance as first-class types** and **impact analysis across all of them**. Each technique has precedent; the combination, applied to real robot revisions and *measured*, is the claim to test.

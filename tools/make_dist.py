@@ -1,14 +1,14 @@
-"""Lay out Veyra on its own, for a release (roadmap item 180): the native compiler, its standard library and runtime,
+"""Lay out Da Ponte on its own, for a release (roadmap item 180): the native compiler, its standard library and runtime,
 and the workers with the libraries they load, in one folder that runs with no Python.
 
     python tools/make_dist.py OUT_FOLDER [--zip]
 
-This is stage 0: Python builds the compiler written in Veyra (which then builds itself and the workers), on the
-machine making the release. Set up Gmsh, LAPACK, MuJoCo and Open CASCADE's headers first (veyra setup gmsh|lapack|
-mujoco|occt) so the workers are built. Gmsh itself is not shipped (it is GPL): `veyra setup gmsh` fetches it from
+This is stage 0: Python builds the compiler written in Da Ponte (which then builds itself and the workers), on the
+machine making the release. Set up Gmsh, LAPACK, MuJoCo and Open CASCADE's headers first (daponte setup gmsh|lapack|
+mujoco|occt) so the workers are built. Gmsh itself is not shipped (it is GPL): `daponte setup gmsh` fetches it from
 gmsh.info and places the CAD and mesh workers beside it. LAPACK (OpenBLAS) and MuJoCo are shipped beside the workers.
 
-    veyra(.exe)   stdlib/   runtime/   workers/   LICENSE   README.txt
+    daponte(.exe)   stdlib/   runtime/   workers/   LICENSE   README.txt
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from veyra import __version__, clibs, native  # noqa: E402
+from daponte import __version__, clibs, native  # noqa: E402
 
 WORKERS = (("numwork", native.num_worker), ("simwork", native.sim_worker), ("cadwork", native.cad_worker),
            ("meshwork", native.mesh_worker))
@@ -35,7 +35,7 @@ def shared(p: Path) -> bool:
 
 def linked_occt(exe: Path) -> list[Path]:
     """On Linux, the system's Open CASCADE libraries a CAD worker loads (ldd), and the TBB they load, to ship beside
-    it: Gmsh's Linux builds hide their own Open CASCADE, so the worker links the system's (veyra setup occt)."""
+    it: Gmsh's Linux builds hide their own Open CASCADE, so the worker links the system's (daponte setup occt)."""
     if not sys.platform.startswith("linux"):
         return []
     import subprocess  # noqa: PLC0415
@@ -84,27 +84,27 @@ def main(argv: list[str]) -> int:
         for f in linked_occt(exe):
             if not (workers / f.name).exists():
                 shutil.copy2(f.resolve(), workers / f.name)
-    # the libraries the workers load (not Gmsh): beside the compiler on Windows, in the Veyra home's c/lib elsewhere
+    # the libraries the workers load (not Gmsh): beside the compiler on Windows, in the Da Ponte home's c/lib elsewhere
     for folder in (compiler.parent, clibs.lib()):
         for f in folder.iterdir() if folder.is_dir() else ():
             if shared(f) and not (workers / f.name).exists():
                 shutil.copy2(f.resolve(), workers / f.name)
     shutil.copy2(ROOT / "LICENSE", out / "LICENSE")
     (out / "README.txt").write_text(
-        f"Veyra {__version__}\n\n"
+        f"Da Ponte {__version__}\n\n"
         "Put this folder anywhere and add it to your PATH, then:\n\n"
-        "    veyra eval my_robot.vey\n"
-        "    veyra --help\n\n"
-        "CAD (@cad, std.cad) needs Gmsh, fetched once with:  veyra setup gmsh\n"
-        "Building programs (veyra run, veyra compile --program) needs a C++ compiler: g++ or clang.\n\n"
-        "Documentation and examples: https://github.com/George-Conlan/Veyra\n", encoding="utf-8", newline="\n")
+        "    daponte eval my_robot.dp\n"
+        "    daponte --help\n\n"
+        "CAD (@cad, std.cad) needs Gmsh, fetched once with:  daponte setup gmsh\n"
+        "Building programs (daponte run, daponte compile --program) needs a C++ compiler: g++ or clang.\n\n"
+        "Documentation and examples: https://github.com/George-Conlan/DaPonte\n", encoding="utf-8", newline="\n")
     print(out)
     if "--zip" in argv:
-        archive = out.parent / f"veyra-{__version__}-{system()}.zip"
+        archive = out.parent / f"daponte-{__version__}-{system()}.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted(out.rglob("*")):
                 if f.is_file():
-                    info = zipfile.ZipInfo.from_file(f, f"veyra/{f.relative_to(out).as_posix()}")
+                    info = zipfile.ZipInfo.from_file(f, f"daponte/{f.relative_to(out).as_posix()}")
                     info.compress_type = zipfile.ZIP_DEFLATED
                     z.writestr(info, f.read_bytes())  # from_file keeps the mode, so the programs stay executable
         print(archive)

@@ -14,9 +14,9 @@ from pathlib import Path
 from helpers import evaluate
 
 import pcb_fixture
-from veyra import std_cad
-from veyra.cli import main
-from veyra.driver import check_file
+from daponte import std_cad
+from daponte.cli import main
+from daponte.driver import check_file
 
 J1 = {"ref": "J1", "uuid": "bbbb-0001", "x": 70, "y": 25, "rotation": 90, "side": "top", "model": "models/j1.step",
       "envelope": {"size": [6, 10, 7]},
@@ -43,7 +43,7 @@ class Consumers(unittest.TestCase):
         self.manifest.write_text(json.dumps(m), encoding="utf-8")
 
     def run_src(self, elec: str, cad: str = ""):
-        f = self.root / "robot.vey"
+        f = self.root / "robot.dp"
         f.write_text("module robot {\n@electrical module board {\nimport std.pcb as pcb;\n"
                      "export const ctrl = pcb.load_snapshot(file: \"snapshot/snapshot.json\");\n" + elec + "\n}\n"
                      + cad + "\n}\n", encoding="utf-8")
@@ -164,7 +164,7 @@ class Mechanical(Consumers):
     export const pcb = cad.board(board.ctrl);
 }"""
         elec = ELEC + "\n    export const v2 = view;"
-        f = self.root / "robot.vey"
+        f = self.root / "robot.dp"
 
         def build(out, *extra):
             f.write_text("module robot {\n@electrical module board {\nimport std.pcb as pcb;\n"

@@ -1,4 +1,4 @@
-"""veyra init, veyra package check, veyra package pack (spec 12.10)."""
+"""daponte init, daponte package check, daponte package pack (spec 12.10)."""
 
 import contextlib
 import io
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
+from daponte.cli import main
 
 
 def run(*args: str) -> tuple[int, str]:
@@ -29,10 +29,10 @@ class Init(unittest.TestCase):
         rc, text = run("init", "arm-kit", "--library", "--dir", str(self.base / "arm-kit"))
         self.assertEqual(rc, 0, text)
         root = self.base / "arm-kit"
-        for f in ("veyra.toml", "src/lib.vey", "README.md", ".gitignore"):
+        for f in ("daponte.toml", "src/lib.dp", "README.md", ".gitignore"):
             self.assertTrue((root / f).is_file(), f)
-        self.assertIn('kind = "library"', (root / "veyra.toml").read_text(encoding="utf-8"))
-        self.assertIn("module arm_kit {", (root / "src/lib.vey").read_text(encoding="utf-8"))
+        self.assertIn('kind = "library"', (root / "daponte.toml").read_text(encoding="utf-8"))
+        self.assertIn("module arm_kit {", (root / "src/lib.dp").read_text(encoding="utf-8"))
         rc, text = run("package", "check", str(root))
         self.assertEqual(rc, 0, text)
         self.assertIn("package check passed (library arm-kit 0.1.0)", text)
@@ -40,16 +40,16 @@ class Init(unittest.TestCase):
     def test_application_template(self):
         rc, _ = run("init", "bench", "--dir", str(self.base / "bench"))
         self.assertEqual(rc, 0)
-        rc, text = run("eval", str(self.base / "bench/src/main.vey"))
+        rc, text = run("eval", str(self.base / "bench/src/main.dp"))
         self.assertIn("example_length = 100 mm", text)
 
     def test_never_replaces_a_project(self):
         run("init", "a", "--dir", str(self.base / "a"))
-        manifest = (self.base / "a/veyra.toml").read_text(encoding="utf-8")
+        manifest = (self.base / "a/daponte.toml").read_text(encoding="utf-8")
         rc, text = run("init", "a", "--library", "--dir", str(self.base / "a"))
         self.assertEqual(rc, 1)
         self.assertIn("never replaces an existing project", text)
-        self.assertEqual((self.base / "a/veyra.toml").read_text(encoding="utf-8"), manifest)
+        self.assertEqual((self.base / "a/daponte.toml").read_text(encoding="utf-8"), manifest)
         rc, text = run("init", "Bad Name", "--dir", str(self.base / "b"))
         self.assertEqual(rc, 1)
 
@@ -66,40 +66,40 @@ class Check(unittest.TestCase):
 
     def test_library_requirements(self):
         (self.root / "README.md").unlink()
-        manifest = (self.root / "veyra.toml").read_text(encoding="utf-8")
-        self.write("veyra.toml", "\n".join(l for l in manifest.splitlines() if not l.startswith("license")) + "\n")
-        self.write("src/lib.vey", "module kit {\n    const hidden = 1;\n}\n")
+        manifest = (self.root / "daponte.toml").read_text(encoding="utf-8")
+        self.write("daponte.toml", "\n".join(l for l in manifest.splitlines() if not l.startswith("license")) + "\n")
+        self.write("src/lib.dp", "module kit {\n    const hidden = 1;\n}\n")
         rc, text = run("package", "check", str(self.root))
         self.assertEqual(rc, 1)
         for need in ("needs a license", "needs a README", "exports nothing"):
             self.assertIn(need, text)
 
     def test_undocumented_exports_warn(self):
-        self.write("src/lib.vey", "module kit {\n    export const plain = 1;\n}\n")
+        self.write("src/lib.dp", "module kit {\n    export const plain = 1;\n}\n")
         rc, text = run("package", "check", str(self.root))
         self.assertEqual(rc, 0)
         self.assertIn("PACKAGE_UNDOCUMENTED", text)
         self.assertIn("1 warning(s)", text)
 
     def test_every_source_file_must_check(self):
-        self.write("src/extra.vey", "module extra {\n    const a: Length = 3 s;\n}\n")
+        self.write("src/extra.dp", "module extra {\n    const a: Length = 3 s;\n}\n")
         rc, text = run("package", "check", str(self.root))
         self.assertEqual(rc, 1)
         self.assertIn("TYPE_UNIT_MISMATCH", text)
 
     def test_targets_must_resolve(self):
-        with open(self.root / "veyra.toml", "a", encoding="utf-8") as f:
+        with open(self.root / "daponte.toml", "a", encoding="utf-8") as f:
             f.write('\n[targets.fw]\nkind = "firmware"\nexport = "nowhere"\n')
         rc, text = run("package", "check", str(self.root))
         self.assertEqual(rc, 1)
         self.assertIn("TARGET_EXPORT_INVALID", text)
 
     def test_manifest_names_and_versions(self):
-        manifest = (self.root / "veyra.toml").read_text(encoding="utf-8")
-        self.write("veyra.toml", manifest.replace('version = "0.1.0"', 'version = "one"'))
+        manifest = (self.root / "daponte.toml").read_text(encoding="utf-8")
+        self.write("daponte.toml", manifest.replace('version = "0.1.0"', 'version = "one"'))
         rc, text = run("package", "check", str(self.root))
         self.assertIn("MAJOR.MINOR.PATCH", text)
-        self.write("veyra.toml", manifest.replace('kind = "library"', 'kind = "plugin"'))
+        self.write("daponte.toml", manifest.replace('kind = "library"', 'kind = "plugin"'))
         rc, text = run("package", "check", str(self.root))
         self.assertIn('kind is "application" or "library"', text)
 
@@ -123,10 +123,10 @@ class Pack(unittest.TestCase):
         with zipfile.ZipFile(self.root / "dist/kit-0.1.0.zip") as z:
             names = z.namelist()
             self.assertTrue(all(i.date_time == (1980, 1, 1, 0, 0, 0) for i in z.infolist()))
-        self.assertEqual(names, ["kit-0.1.0/README.md", "kit-0.1.0/src/lib.vey", "kit-0.1.0/veyra.toml"])
+        self.assertEqual(names, ["kit-0.1.0/README.md", "kit-0.1.0/src/lib.dp", "kit-0.1.0/daponte.toml"])
 
     def test_a_failing_package_is_not_packed(self):
-        (self.root / "src/lib.vey").write_text("module kit {\n    export const a: Length = 1 s;\n}\n", encoding="utf-8")
+        (self.root / "src/lib.dp").write_text("module kit {\n    export const a: Length = 1 s;\n}\n", encoding="utf-8")
         rc, text = run("package", "pack", str(self.root))
         self.assertEqual(rc, 1)
         self.assertIn("nothing was packed", text)

@@ -5,7 +5,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_biped, std_sim
+from daponte import std_biped, std_sim
 
 LEG = """fn leg(name: Text, y: Length) -> Branch = kin.branch(name, mount: [0 mm, y, -40 mm], joints: [
             mech.revolute("hip_yaw", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -30 deg, upper: 30 deg, mass: 30 g),

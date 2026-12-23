@@ -6,8 +6,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra.std_material import eigen_sym3
+from daponte import std_cad
+from daponte.std_material import eigen_sym3
 
 A, B, C = 0.100, 0.020, 0.010  # box size, m
 
@@ -70,7 +70,7 @@ class Inertia(unittest.TestCase):
         self.assertAlmostEqual(steel["parts.shape"].volume_m3(), al["parts.shape"].volume_m3())
 
     def test_link_from_mass_properties_reaches_mjcf(self):
-        from veyra import std_sim
+        from daponte import std_sim
 
         if not std_sim.available():
             self.skipTest("MuJoCo is not installed")

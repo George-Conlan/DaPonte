@@ -11,12 +11,12 @@ from pathlib import Path
 
 from helpers import values
 
-from veyra import std_kinematics, std_sim
-from veyra.cli import main
+from daponte import std_kinematics, std_sim
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
-SPIDER = ROOT / "examples" / "spider.vey"
-FTC = ROOT / "examples" / "ftc_robot.vey"
+SPIDER = ROOT / "examples" / "spider.dp"
+FTC = ROOT / "examples" / "ftc_robot.dp"
 
 
 def build(path: Path, out: str) -> int:
@@ -59,7 +59,7 @@ class FtcRobot(unittest.TestCase):
             self.assertEqual(build(FTC, tmp), 0)
             src = Path(tmp) / "src"
             (src / "org/firstinspires/ftc/teamcode").mkdir(parents=True)
-            shutil.copy(Path(tmp) / "VeyraTeleOp.java", src / "org/firstinspires/ftc/teamcode/VeyraTeleOp.java")
+            shutil.copy(Path(tmp) / "DaPonteTeleOp.java", src / "org/firstinspires/ftc/teamcode/DaPonteTeleOp.java")
             for rel, text in test_ftc.STUBS.items():
                 if rel != "Run.java":
                     (src / rel).parent.mkdir(parents=True, exist_ok=True)

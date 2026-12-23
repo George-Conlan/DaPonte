@@ -1,0 +1,1613 @@
+/// std.wiring: a robot's wires routed through its assembly, written in Da Ponte (roadmap item 177i). The electrical
+/// side (std.electrical) says what connects to what; this module says where each wire runs, so that the harness is
+/// drawn as it will be built, every wire can be cut to length before assembly, and the wiring looks cared for.
+///
+/// A wire runs from a port to a port. A port is a point of the assembly and the direction a wire leaves it in: a
+/// servo's cable exit, a pin of a board's header (`wiring.port(robot, part: "servo_1", ...)`, given in the part's
+/// own coordinates, so it moves with the part). The wire leaves each port straight for a short lead, passes the
+/// points it is routed through, and every run is square to the assembly's axes: between two points it goes along x,
+/// then y, then z (or in the order asked). Corners are bends of one radius, three times the wire's thickness
+/// unless given: a wire bent tighter than that works its copper where it flexes.
+///
+/// `wiring.harness(wires)` is the wires as solids, coloured by their insulation, to merge into the robot's assembly
+/// (asm.merge): the assembly's own overlap check then finds a wire that runs through a part. `wiring.cut_list(wires)`
+/// is what to cut from each reel, and `wiring.bill(wires)` the wire and hardware to buy.
+///
+/// A device often comes with its own lead (a servo's cable, a sensor's pigtail). A wire given `lead:` is that lead
+/// for as far as it reaches, and the wire cut for it from there on: they are joined by a splice (a WAGO 221 inline
+/// connector, or soldered and covered with heat-shrink), placed on a straight run as far out as the lead reaches,
+/// so the joint lies flat where it can be got at. A lead longer than the route is coiled as a service loop. Power
+/// that branches to several devices meets in a WAGO 221 lever connector (`wiring.wago(...)`): a part of the
+/// harness, with a port at each of its slots.
+///
+/// A servo's lead is a cable: three conductors bonded side by side in a flat ribbon (`wiring.servo_cable()`). It is
+/// routed as one wire, lies flat in its channel, turns its corners with each conductor bent round the same centre,
+/// and is joined to the extension cut for it by its own plug, a crimp housing on the extension's end. A port says
+/// what the end of a wire is finished with: a crimp housing for a header's pins, or a bootlace ferrule for a screw
+/// terminal; both are drawn, and bought.
+///
+/// A wire that crosses a joint is routed again with the joint at the ends of its range (`wiring.across`): it is cut
+/// for its longest pose, and the extra lies in a loop at the joint at rest; `wiring.check` asks that it be supple.
+/// `wiring.ties` puts cable ties round the wires of each channel, and `wiring.drawn` is what a wiring map
+/// (`drw.wiring_map`) draws: each wire in its colour where it runs, labelled, with the cut list as a table.
+///
+/// Wire by the reel is hook-up wire by its gauge (AWG). The copper's area is the gauge's own definition (ASTM
+/// B258: a solid wire of diameter 0.127 mm x 92^((36 - gauge) / 39)); the thickness over the insulation is the
+/// usual figure for the kind (stranded copper is about 1.15 times as thick as solid; PVC hook-up wire of UL 1007
+/// style has a 0.41 mm wall, silicone wire about 0.55 mm), not a maker's: measure your own reel before you size a
+/// channel to it.
+@cad module wiring {
+    import std.cad as cad;
+    import std.material as mat;
+    import std.assembly as asm;
+    import std.bom as bom;
+
+    const pi = 3.141592653589793;
+
+    // ---------------------------------------------------------------- wire by the reel
+
+    /// Wire as bought: its gauge, the copper in it (each conductor's), its thickness over the insulation (each
+    /// conductor's), what the insulation is and its colour ("servo" for a servo cable); the colour of each of its
+    /// conductors, side by side (one for a wire); and whether it is supple enough to flex with a joint.
+    export record Stock {
+        gauge: Int; copper: Area; diameter: Length; insulation: Text; colour: Text; conductors: Array<Text>;
+        flexible: Bool;
+    }
+
+    /// The colours wire is sold in, as they look.
+    const colours: Map<Text, Text> = [
+        "black": "#1B1B1D", "red": "#C0261D", "orange": "#E0701A", "yellow": "#E8C81E", "green": "#1F8A3B",
+        "blue": "#1F4FB5", "purple": "#6B3FA0", "grey": "#8C8F94", "white": "#EDEDE8", "brown": "#6B4226",
+        "pink": "#E58FB1",
+    ];
+
+    fn colour_hex(colour: Text) -> Text {
+        require(has(colours, colour), "wire comes in " + join(keys(colours), ", ") + "; not '" + colour + "'",
+                code: "WIRING_INVALID");
+        return match get(colours, colour) { some(hex) => hex, none => "#000000" };
+    }
+
+    /// The copper of a gauge: the area of a solid wire of that gauge (ASTM B258).
+    export fn copper_area(gauge: Int) -> Area {
+        require(gauge >= 0 && gauge <= 40, "wire gauges run from 0 to 40 AWG, not " + text(gauge), code: "WIRING_INVALID");
+        const d = 0.127 mm * exp((36 - gauge) / 39 * ln(92));
+        return pi * d * d / 4;
+    }
+
+    fn stock(gauge: Int, wall: Length, insulation: Text, colour: Text, conductors: Array<Text>, flexible: Bool) -> Stock {
+        const hexes = [colour_hex(c) for c in conductors];
+        const solid = sqrt(4 * copper_area(gauge) / pi);
+        return Stock(gauge: gauge, copper: copper_area(gauge), diameter: 1.15 * solid + 2 * wall,
+                     insulation: insulation, colour: colour, conductors: conductors, flexible: flexible);
+    }
+
+    /// PVC hook-up wire (UL 1007 style): the ordinary wire of a robot's signal and small power wiring. Its strands
+    /// are coarse: it is laid where it stays, not across a joint.
+    export fn hookup(gauge: Int, colour: Text) -> Stock = stock(gauge, 0.41 mm, "PVC", colour, [colour], false);
+
+    /// Silicone wire: thicker over its insulation and much more supple (fine strands); for wires that flex with a
+    /// joint and for battery and motor leads.
+    export fn silicone(gauge: Int, colour: Text) -> Stock = stock(gauge, 0.55 mm, "silicone", colour, [colour], true);
+
+    const jr = ["brown", "red", "orange"];
+
+    /// A servo's lead and the extensions cut for it: conductors bonded side by side in a flat ribbon, ground, V+
+    /// and signal, brown, red and orange as on JR-style and most hobby servos (Futaba's are black, red and white:
+    /// give `colours:`). 26 AWG with a thin PVC wall (0.25 mm) unless given; fine-stranded, it flexes with a joint.
+    export fn servo_cable(gauge: Int = 26, colours: Array<Text> = jr) -> Stock {
+        require(len(colours) >= 2, "a servo cable has two conductors or more, not " + text(len(colours)), code: "WIRING_INVALID");
+        return stock(gauge, 0.25 mm, "PVC", "servo", colours, true);
+    }
+
+    /// How far apart a cable's conductors lie (a hair over their thickness: bonded, not pressed together).
+    fn pitch(s: Stock) -> Length = if len(s.conductors) > 1 { 1.02 * s.diameter } else { s.diameter };
+
+    /// How wide a wire or a cable lies: its conductors side by side.
+    export fn breadth(s: Stock) -> Length = len(s.conductors) * pitch(s);
+
+    /// A wire or cable as the cut list names it.
+    fn stock_name(s: Stock) -> Text =
+        if len(s.conductors) > 1 { text(s.gauge) + " AWG " + text(len(s.conductors)) + "-conductor servo cable (" + join(s.conductors, ", ") + ")" }
+        else { text(s.gauge) + " AWG " + s.colour + " " + s.insulation };
+
+    // ---------------------------------------------------------------- points and directions
+
+    fn gap(a: Array<Length>, b: Array<Length>) -> Length =
+        sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
+
+    /// The point `by` further along a direction.
+    fn along(p: Array<Length>, d: Array<Scalar>, by: Length) -> Array<Length> =
+        [p[0] + d[0] * by, p[1] + d[1] * by, p[2] + d[2] * by];
+
+    /// A direction of length one.
+    fn unit(d: Array<Scalar>) -> Array<Scalar> {
+        const n = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        require(n > 0.0, "a direction needs a length: [0, 0, 0] points nowhere", code: "WIRING_INVALID");
+        return [d[0] / n, d[1] / n, d[2] / n];
+    }
+
+    /// How far the path turns at its point k (0 deg: straight on).
+    fn turn_at(points: Array<Array<Length>>, k: Int) -> Angle {
+        const before = gap(points[k - 1], points[k]);
+        const after = gap(points[k], points[k + 1]);
+        const dot = ((points[k][0] - points[k - 1][0]) * (points[k + 1][0] - points[k][0])
+                     + (points[k][1] - points[k - 1][1]) * (points[k + 1][1] - points[k][1])
+                     + (points[k][2] - points[k - 1][2]) * (points[k + 1][2] - points[k][2])) / (before * after);
+        return acos(min(1.0, max(-1.0, dot)));
+    }
+
+    /// How long a wire's centre line is: straight runs through the points, every corner rounded to `bend` (the
+    /// arc is shorter than the two lengths of straight wire it replaces).
+    export fn path_length(points: Array<Array<Length>>, bend: Length) -> Length {
+        var total = 0 mm;
+        for k in 1..len(points) { total = total + gap(points[k - 1], points[k]); }
+        for k in 1..len(points) - 1 {
+            const turn = turn_at(points, k);
+            total = total - 2 * bend * tan(turn / 2) + bend * radians(turn);
+        }
+        return total;
+    }
+
+    /// How much of each run next to its point k a bend of radius `bend` takes: nothing at the path's ends or where it
+    /// runs straight on.
+    fn bend_takes(points: Array<Array<Length>>, k: Int, bend: Length) -> Length =
+        if k == 0 || k == len(points) - 1 { 0 mm } else { bend * tan(turn_at(points, k) / 2) };
+
+    /// A point as a message writes it.
+    fn shown(p: Array<Length>) -> Text =
+        "[" + text(p[0], unit: "mm", digits: 1) + ", " + text(p[1], unit: "mm", digits: 1) + ", " + text(p[2], unit: "mm", digits: 1) + "]";
+
+    /// A path a wire can follow: it never turns straight back, and every run is long enough for the bends at its
+    /// two ends. Said of the wire by name, with the run that is wrong.
+    /// A path without the points it runs straight through (and without a point given twice): a run that goes on
+    /// past a point is one run, and the bends at its two ends share its whole length.
+    fn straightened(points: Array<Array<Length>>) -> Array<Array<Length>> {
+        var out = [points[0]];
+        for k in 1..len(points) {
+            if gap(out[len(out) - 1], points[k]) > 0.001 mm {
+                if len(out) >= 2 && k < len(points) - 1 && turn_at([out[len(out) - 2], out[len(out) - 1], points[k]], 1) < 0.01 deg {
+                    out = [out[i] for i in 0..len(out) - 1] + [points[k]];
+                } else { out = out + [points[k]]; }
+            }
+        }
+        // the last point may also have made the one before it a point the path runs straight through
+        return if len(out) >= 3 && turn_at([out[len(out) - 3], out[len(out) - 2], out[len(out) - 1]], 1) < 0.01 deg {
+                [out[i] for i in 0..len(out) - 2] + [out[len(out) - 1]] }
+            else { out };
+    }
+
+    fn check_path(name: Text, points: Array<Array<Length>>, bend: Length) -> Bool {
+        for k in 1..len(points) - 1 {
+            require(turn_at(points, k) < 179 deg, name + " doubles back at " + shown(points[k])
+                    + ": route it through a point to the side, for it to go round", code: "WIRING_INVALID");
+        }
+        for k in 1..len(points) {
+            const run = gap(points[k - 1], points[k]);
+            const need = bend_takes(points, k - 1, bend) + bend_takes(points, k, bend);
+            require(run >= need - 0.001 mm, name + ": the run from " + shown(points[k - 1]) + " to " + shown(points[k]) + " is "
+                    + text(run, unit: "mm", digits: 1) + " long, too short for its bends of " + text(bend, unit: "mm", digits: 1)
+                    + " (they take " + text(need, unit: "mm", digits: 1) + "): route it through a point further off, or give a smaller bend",
+                    code: "WIRING_INVALID");
+        }
+        return true;
+    }
+
+    fn axis_of(letter: Text) -> Int {
+        require(letter == "x" || letter == "y" || letter == "z", "an order names the axes, e.g. \"xyz\" or \"zxy\"; not '"
+                + letter + "'", code: "WIRING_INVALID");
+        return if letter == "x" { 0 } else if letter == "y" { 1 } else { 2 };
+    }
+
+    /// The same route with every run along one axis: between two points the wire goes along the first axis of
+    /// `order`, then the second, then the third, as far along each as the next point is.
+    export fn square(points: Array<Array<Length>>, order: Text = "xyz") -> Array<Array<Length>> {
+        require(len(order) == 3, "an order names the three axes once each, e.g. \"xyz\"", code: "WIRING_INVALID");
+        var out = [points[0]];
+        for k in 1..len(points) {
+            for i in 0..3 {
+                const axis = axis_of(order[i]);
+                const here = out[len(out) - 1];
+                const next = [if axis == 0 { points[k][0] } else { here[0] },
+                              if axis == 1 { points[k][1] } else { here[1] },
+                              if axis == 2 { points[k][2] } else { here[2] }];
+                if gap(here, next) > 0.001 mm { out = out + [next]; }
+            }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- ports and wires
+
+    /// Where a wire starts or ends: a point of the assembly, the direction a wire leaves it in, how far a wire is
+    /// stripped to go into it (a lever connector's or a terminal's depth; 0 for a pin a wire is crimped to), and
+    /// what its end is finished with there: "housing" (a crimp housing on a header's pins, 14 mm long and 2.5 mm
+    /// thick, its contacts 2.54 mm apart across the cable: housings side by side fit a row of headers 2.54 mm apart), "ferrule" (a bootlace ferrule, for a screw terminal: its collar 6 mm out of it), or "" (into a
+    /// lever connector, or soldered). `at` is where the fitting meets the part: the wire leaves the fitting's far end.
+    /// `pins` is the way a housing's contacts run across it (a header's row of pins for one channel); none: the way
+    /// across the cable as it leaves, squared to the nearest axis.
+    export record Port { name: Text; at: Array<Length>; out: Array<Scalar>; strip: Length; fitting: Text; pins: Array<Scalar>; }
+    const no_pins: Array<Scalar> = [];
+
+    fn fitted(fitting: Text) -> Text {
+        require(fitting == "" || fitting == "housing" || fitting == "ferrule", "a port's fitting is \"housing\", \"ferrule\" "
+                + "or \"\" (none), not '" + fitting + "'", code: "WIRING_INVALID");
+        return fitting;
+    }
+
+    /// How far a fitting reaches out of its port.
+    fn fitting_length(fitting: Text) -> Length = if fitting == "housing" { 14 mm } else if fitting == "ferrule" { 6 mm } else { 0 mm };
+
+    /// A port at a point of the assembly itself.
+    export fn port_at(name: Text, at: Array<Length>, out: Array<Scalar>, strip: Length = 0 mm, fitting: Text = "",
+                      pins: Array<Scalar> = no_pins) -> Port =
+        Port(name: name, at: at, out: unit(out), strip: strip, fitting: fitted(fitting), pins: pins);
+
+    /// A port on a placed part: `at` and `out` are in the part's own coordinates, as it was designed, so the port
+    /// is wherever the part has been placed, turned or posed.
+    export fn port(assembly: Assembly, part: Text, name: Text, at: Array<Length>, out: Array<Scalar>, strip: Length = 0 mm,
+                   fitting: Text = "", pins: Array<Scalar> = no_pins) -> Port =
+        Port(name: name, at: asm.point(assembly, of: part, at: at), out: unit(asm.direction(assembly, of: part, along: out)),
+             strip: strip, fitting: fitted(fitting),
+             pins: if len(pins) == 3 { asm.direction(assembly, of: part, along: pins) } else { no_pins });
+
+    /// Where a device's lead is joined to the wire cut for it: the joint's middle, the way the wire runs through
+    /// it, and what joins them ("wago": a WAGO 221 inline connector; "solder": soldered, under heat-shrink).
+    /// `up` is the way out of the surface the wire lies on there (the splice's body sits on it), and `coil` the
+    /// length of the device's lead that is coiled at the device because the splice sits nearer to it than the lead
+    /// reaches (it is placed where the wire runs alone, not among the wires of a channel).
+    export record Splice { at: Array<Length>; run: Array<Scalar>; kind: Text; up: Array<Scalar>; coil: Length; }
+
+    /// A routed wire: what it is cut from, the ports it joins, the points its centre line runs through, its bend
+    /// radius and its length; how much of it is a device's own lead, at which end ("from" or "to"), where that
+    /// lead is joined to the wire cut for the rest (no splice: the lead reaches, or there is none), and how far
+    /// each end is stripped into its port.
+    export record Wire {
+        name: Text; stock: Stock; from: Text; to: Text; points: Array<Array<Length>>; bend: Length; length: Length;
+        lead: Length; lead_end: Text; splices: Array<Splice>; strip: Length;
+        current: Current;               // the most it carries (0 A: not said)
+        bundled: Int;                   // how many wires lie in its most crowded channel, itself among them (1: alone)
+        fittings: Array<Text>;          // what its two ends are finished with (as their ports say)
+        pins: Array<Array<Scalar>>;     // the way each end's housing lies across, if its port says ([]: the cable's)
+        faces: Array<Array<Scalar>>;    // for each run, the way out of the face of the channel it lies in ([]: alone)
+        flex: Length;                   // across a joint: how much longer it is at its longest pose than at rest
+        joint: Text;                    // the joint it crosses ("": none)
+    }
+
+    const direct: Array<Array<Length>> = [];
+    const no_paths: Array<Array<Array<Length>>> = [];
+
+    /// The least distance between the segments from a to b and from c to d.
+    fn segment_gap(a: Array<Length>, b: Array<Length>, c: Array<Length>, d: Array<Length>) -> Length {
+        const d1 = [(b[i] - a[i]) / 1 mm for i in 0..3];
+        const d2 = [(d[i] - c[i]) / 1 mm for i in 0..3];
+        const r = [(a[i] - c[i]) / 1 mm for i in 0..3];
+        const aa = dot(d1, d1);
+        const ee = dot(d2, d2);
+        const ff = dot(d2, r);
+        const cc = dot(d1, r);
+        const bb = dot(d1, d2);
+        const denom = aa * ee - bb * bb;
+        var s = if denom > 0.000000001 { min(1.0, max(0.0, (bb * ff - cc * ee) / denom)) } else { 0.0 };
+        var t = (bb * s + ff) / ee;
+        if t < 0.0 { t = 0.0; s = min(1.0, max(0.0, 0.0 - cc / aa)); }
+        if t > 1.0 { t = 1.0; s = min(1.0, max(0.0, (bb - cc) / aa)); }
+        const q = [r[i] + d1[i] * s - d2[i] * t for i in 0..3];
+        return sqrt(dot(q, q)) * 1 mm;
+    }
+
+    /// Whether another wire's path passes within `reach` of the segment from a to b.
+    fn near_any(a: Array<Length>, b: Array<Length>, paths: Array<Array<Array<Length>>>, reach: Length) -> Bool {
+        var near = false;
+        for p in paths { for k in 1..len(p) { if !near && segment_gap(a, b, p[k - 1], p[k]) < reach { near = true; } } }
+        return near;
+    }
+    const no_faces: Array<Array<Scalar>> = [];
+    const no_face: Array<Scalar> = [];
+
+    /// The way out of the face of the channel a run lies in, if it lies in one (none: the wire is alone there).
+    /// `zones` holds, for each stretch of a channel, its two ends, how far its wires reach to either side of its
+    /// line and the way out of its face: [x, y, z] of each end, then [reach, reach, reach], then the face.
+    fn face_of(a: Array<Length>, b: Array<Length>, zones: Array<Array<Scalar>>) -> Array<Scalar> {
+        var out = no_face;
+        for k in 0..floor(len(zones) / 4) {
+            const p = [zones[4 * k][0] * 1 m, zones[4 * k][1] * 1 m, zones[4 * k][2] * 1 m];
+            const q = [zones[4 * k + 1][0] * 1 m, zones[4 * k + 1][1] * 1 m, zones[4 * k + 1][2] * 1 m];
+            const reach = zones[4 * k + 2][0] * 1 m;
+            const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+            const d = toward(p, q);
+            const t = along_of(mid, p, d);
+            const foot = along(p, d, t);
+            // the run's middle lies along the stretch, within its wires' reach, and the run goes the way it goes
+            if t >= 0 mm && t <= gap(p, q) && gap(mid, foot) <= reach && abs(dot(toward(a, b), d)) > 0.999 { out = zones[4 * k + 3]; }
+        }
+        return out;
+    }
+    const no_splices: Array<Splice> = [];
+
+    /// A splice's body: how long it is along the wire.
+    fn splice_length(kind: Text) -> Length = if kind == "wago" { 37 mm } else if kind == "plug" { 30 mm } else { 25 mm };
+
+    /// What joins a lead: as asked, or for "auto" a WAGO inline connector for a wire and the lead's own plug for a
+    /// cable.
+    fn join_of(name: Text, stock: Stock, join: Text) -> Text {
+        const cable = len(stock.conductors) > 1;
+        const how = if join == "auto" { if cable { "plug" } else { "wago" } } else { join };
+        require(how == "wago" || how == "solder" || how == "plug", name + ": a lead is joined by \"wago\", \"plug\" or "
+                + "\"solder\", not '" + join + "'", code: "WIRING_INVALID");
+        require(how != "wago" || !cable, name + ": a WAGO joins one wire; a cable's lead is joined by its \"plug\" or by \"solder\"",
+                code: "WIRING_INVALID");
+        require(how != "plug" || cable, name + ": a plug joins a cable's lead; a wire's is joined by \"wago\" or \"solder\"",
+                code: "WIRING_INVALID");
+        return how;
+    }
+
+    /// The path as seen from one end: from `from` (as routed) or from `to` (reversed).
+    fn from_end(points: Array<Array<Length>>, end: Text) -> Array<Array<Length>> =
+        if end == "from" { points } else { [points[len(points) - 1 - i] for i in 0..len(points)] };
+
+    /// Where along a path (from its first point) a body `size` long can lie on a straight run, as far along as
+    /// `reach` allows: [the distance to its middle, the run it is on], or [-1 mm, ...] when it cannot.
+    fn straight_place(points: Array<Array<Length>>, bend: Length, reach: Length, size: Length, shared: Array<Bool>,
+                      others: Array<Array<Array<Length>>>, room: Length) -> Array<Length> {
+        var best = -1 mm;
+        var best_run = 0;
+        var alone = false;
+        var start = 0 mm;
+        for k in 1..len(points) {
+            const run = gap(points[k - 1], points[k]);
+            const low = start + bend_takes(points, k - 1, bend) + size / 2;
+            const high = start + run - bend_takes(points, k, bend) - size / 2;
+            // the body as far out on this run as it can lie clear of the channels and of every other wire by `room`
+            // (looked for in ten steps at most, from as far out as the lead reaches)
+            const d = toward(points[k - 1], points[k]);
+            const far = min(high, reach);
+            var clear_at = -1 mm;
+            if !shared[k - 1] && high >= low && low <= reach {
+                const steps = min(10, floor((far - low) / 4 mm) + 1);
+                const pace = if steps > 1 { (far - low) / (steps - 1) } else { 0 mm };
+                for step in 0..steps {
+                    const at = far - step * pace - start;
+                    if clear_at < 0 mm && !near_any(along(points[k - 1], d, at - size / 2), along(points[k - 1], d, at + size / 2), others, room) {
+                        clear_at = at + start;
+                    }
+                }
+            }
+            const free = clear_at >= 0 mm;
+            // a run where the wire is alone beats one among other wires; of two alike, the further out
+            if high >= low && low <= reach && (free || !alone) {
+                best = if free { clear_at } else { far };
+                best_run = k - 1;
+                alone = free;
+            }
+            start = start + run;
+        }
+        return [best, best_run * 1 mm];
+    }
+
+    /// The way out of the surface a wire lies on: up, or for a wire that runs up and down, the side.
+    fn default_up(run: Array<Scalar>) -> Array<Scalar> = if main_axis(run) == 2 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+
+    /// A wire with the lead it is joined to, if any: a lead that reaches is the whole wire; a shorter one is
+    /// joined to the wire cut for the rest by a splice on a straight run, as far out as the lead reaches.
+    fn spliced(name: Text, stock: Stock, from: Port, to: Port, points: Array<Array<Length>>, radius: Length,
+               lead: Length, lead_end: Text, join: Text, shared: Array<Array<Scalar>>, current: Current, bundled: Int,
+               others: Array<Array<Array<Length>>>) -> Wire {
+        require(lead_end == "from" || lead_end == "to", name + ": a lead comes from the device at \"from\" or \"to\", not '"
+                + lead_end + "'", code: "WIRING_INVALID");
+        const how = join_of(name, stock, join);
+        const length = path_length(points, radius);
+        // as seen from the device's end, the fittings at the ends taken off (a splice does not lie on them)
+        const seen = from_end(fitted_path(points, from.fitting, to.fitting), lead_end);
+        // which runs lie among the wires of a channel (as seen from the device's end), and the way out of its face
+        const faces = [face_of(seen[k - 1], seen[k], shared) for k in 1..len(seen)];
+        // a splice lies where the wire runs alone: not in a channel, and clear of every other wire
+        const place = straight_place(seen, radius, lead, splice_length(how), [len(f) > 0 for f in faces], others,
+                                     breadth(stock) / 2 + 5 mm);
+        const k = floor(place[1] / 1 mm);
+        const needs = lead > 0 mm && lead < length;
+        require(!needs || place[0] >= 0 mm, name + ": the lead of " + text(lead, unit: "mm", digits: 0) + " from "
+                + (if lead_end == "from" { from.name } else { to.name }) + " does not reach a straight run long enough for its "
+                + "splice: route the wire so that a straight run starts sooner, or use a longer lead", code: "WIRING_INVALID");
+        // how far along the k-th run the splice's middle is
+        var before = 0 mm;
+        for i in 1..k + 1 { before = before + gap(seen[i - 1], seen[i]); }
+        const run = if needs { toward(seen[k], seen[k + 1]) } else { [1.0, 0.0, 0.0] };
+        // the faces of the channels each run lies in, in the order routed; a cable lies flat on them (its frame)
+        const route_faces = [face_of(points[i - 1], points[i], shared) for i in 1..len(points)];
+        const frame = ribbon_of(points, route_faces).runs;
+        const kr = if lead_end == "from" { k } else { len(points) - 2 - k };
+        // the way out of the surface under the splice: a cable's own face, a wire's channel's face, or up
+        const up = if len(stock.conductors) > 1 { unit(cross(frame[kr], toward(points[kr], points[kr + 1]))) }
+                   else if len(faces[k]) > 0 { faces[k] } else { default_up(run) };
+        const splices = if needs {
+            [Splice(at: along(seen[k], run, place[0] - before), run: run, kind: how, up: up, coil: lead - place[0])] }
+            else { no_splices };
+        return Wire(name: name, stock: stock, from: from.name, to: to.name, points: points, bend: radius, length: length,
+                    lead: lead, lead_end: lead_end, splices: splices, strip: from.strip + to.strip, current: current,
+                    bundled: bundled, fittings: [from.fitting, to.fitting], pins: [from.pins, to.pins], faces: route_faces, flex: 0 mm, joint: "");
+    }
+
+    /// A wire from one port to another, through the points given (none: straight across). It leaves each port
+    /// straight for a lead long enough to bend from, and every run between is square to the axes, in `order`.
+    /// `bend` is the radius of every corner: three times the wire's thickness unless given.
+    /// `lead` is the device's own lead at the end `lead_end` ("to" unless given), joined by `join` where it ends:
+    /// "wago" or "solder" for a wire, "plug" (the lead's own) or "solder" for a cable; "auto", unless given, is a
+    /// WAGO for a wire and the plug for a cable.
+    export fn route(name: Text, stock: Stock, from: Port, to: Port, through: Array<Array<Length>> = direct,
+                    bend: Length = 0 mm, order: Text = "xyz", lead: Length = 0 mm, lead_end: Text = "to",
+                    join: Text = "auto", current: Current = 0 A) -> Wire {
+        const radius = if bend > 0 mm { bend } else { 3 * stock.diameter };
+        require(radius >= stock.diameter / 2, "a bend of " + text(radius, unit: "mm", digits: 1) + " is tighter than "
+                + name + " can fold: it is " + text(stock.diameter, unit: "mm", digits: 1) + " thick", code: "WIRING_INVALID");
+        const straight_out = radius + stock.diameter;  // how far a wire leaves a port straight before it may bend
+        // each run square to the axes, offsets too small for two bends taken up by the longest run
+        var middle = [along(from.at, from.out, straight_out + fitting_length(from.fitting))];
+        for p in through + [along(to.at, to.out, straight_out + fitting_length(to.fitting))] {
+            middle = carried(middle, p, false, order, 2 * radius, heading(from.at, middle));
+        }
+        const points = straightened([from.at] + middle + [to.at]);
+        require(check_path(name, points, radius), name + " cannot be routed", code: "WIRING_INVALID");
+        require(check_path(name, fitted_path(points, from.fitting, to.fitting), radius), name + " cannot be routed", code: "WIRING_INVALID");
+        return spliced(name, stock, from, to, points, radius, lead, lead_end, join, no_faces, current, 1, no_paths);
+    }
+
+    // ---------------------------------------------------------------- channels, and wires combed along them
+
+    /// A path that wires share, lying on a face of a part: the points it runs through (straight from each to the
+    /// next) and the direction out of the face. It is the trunk of a harness: a wire joins it at the point nearest
+    /// where the wire comes from and leaves it at the point nearest where the wire is going, and between the two
+    /// follows it in a lane of its own, flat on the face beside the others. Lanes turn the channel's corners
+    /// together, as a ribbon does, so wires that share a channel never cross in it. In a channel of a given
+    /// `width` the wires stack in layers when one layer is full.
+    export record Channel { name: Text; points: Array<Array<Length>>; face: Array<Scalar>; width: Length; }
+
+    fn dot(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+    fn cross(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> =
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+    /// The direction from one point to another.
+    fn toward(a: Array<Length>, b: Array<Length>) -> Array<Scalar> =
+        [(b[0] - a[0]) / gap(a, b), (b[1] - a[1]) / gap(a, b), (b[2] - a[2]) / gap(a, b)];
+
+    /// How far p is from `origin` along a direction (negative: behind it).
+    fn along_of(p: Array<Length>, origin: Array<Length>, d: Array<Scalar>) -> Length =
+        (p[0] - origin[0]) * d[0] + (p[1] - origin[1]) * d[1] + (p[2] - origin[2]) * d[2];
+
+    export fn channel(name: Text, points: Array<Array<Length>>, face: Array<Scalar>, width: Length = 0 mm) -> Channel {
+        require(len(points) >= 2, "channel " + name + " needs at least two points to run between", code: "WIRING_INVALID");
+        for i in 0..len(points) - 1 {
+            require(gap(points[i], points[i + 1]) > 0.001 mm, "channel " + name + " has the same point twice in a row",
+                    code: "WIRING_INVALID");
+            require(abs(dot(unit(face), toward(points[i], points[i + 1]))) < 0.001, "channel " + name + ": its face is the "
+                    + "direction out of the surface the wires lie on, square to the way the channel runs",
+                    code: "WIRING_INVALID");
+        }
+        for i in 1..len(points) - 1 {
+            require(dot(toward(points[i - 1], points[i]), toward(points[i], points[i + 1])) > -0.999,
+                    "channel " + name + " doubles back at " + shown(points[i]), code: "WIRING_INVALID");
+        }
+        return Channel(name: name, points: points, face: unit(face), width: width);
+    }
+
+    /// A clip or a tie point: a short channel centred on a point, running along a direction. Wires held by one
+    /// clip lie side by side in it, as in a channel.
+    export fn clip(name: Text, at: Array<Length>, run: Array<Scalar>, face: Array<Scalar>, length: Length = 10 mm,
+                   width: Length = 0 mm) -> Channel =
+        channel(name, points: [along(at, unit(run), -length / 2), along(at, unit(run), length / 2)], face: face, width: width);
+
+    /// The way a channel runs in its i-th stretch (from its point i to the next), and the side of it (its run
+    /// turned a quarter about its face): a lane's place across the channel is counted toward that side.
+    fn stretch_dir(c: Channel, i: Int) -> Array<Scalar> = toward(c.points[i], c.points[i + 1]);
+
+    fn stretch_side(c: Channel, i: Int) -> Array<Scalar> = cross(stretch_dir(c, i), c.face);
+
+    /// How far along a channel its point i is, and how long the channel is.
+    fn reach_of(c: Channel, i: Int) -> Length {
+        var total = 0 mm;
+        for k in 0..i { total = total + gap(c.points[k], c.points[k + 1]); }
+        return total;
+    }
+
+    fn whole(c: Channel) -> Length = reach_of(c, len(c.points) - 1);
+
+    /// How far along a channel the point of it nearest to p is.
+    fn nearest(c: Channel, p: Array<Length>) -> Length {
+        var best = 0 mm;
+        var best_far = -1 mm;
+        for i in 0..len(c.points) - 1 {
+            const run = gap(c.points[i], c.points[i + 1]);
+            const s = min(run, max(0 mm, along_of(p, c.points[i], stretch_dir(c, i))));
+            const far = gap(p, along(c.points[i], stretch_dir(c, i), s));
+            if best_far < 0 mm || far < best_far - 0.0001 mm {
+                best_far = far;
+                best = reach_of(c, i) + s;
+            }
+        }
+        return best;
+    }
+
+    /// The stretch a place along the channel is in: at a corner, the stretch after it (`before`: the one before).
+    fn stretch_at(c: Channel, t: Length, before: Bool) -> Int {
+        var at = 0;
+        for i in 0..len(c.points) - 1 {
+            if (before && reach_of(c, i) < t - 0.0001 mm) || (!before && reach_of(c, i) <= t + 0.0001 mm) { at = i; }
+        }
+        return at;
+    }
+
+    /// Whether p lies past an end of the channel, in line with it (no further off its line than 2 mm and an eighth
+    /// of how far past the end it is): a wire from there runs straight into the channel's end, where one from the
+    /// side turns into it.
+    fn past_end(c: Channel, t: Length, p: Array<Length>) -> Bool {
+        const last = len(c.points) - 1;
+        const before = along_of(p, c.points[0], stretch_dir(c, 0));
+        const beyond = along_of(p, c.points[last], stretch_dir(c, last - 1));
+        return (t <= 0.0001 mm && before < -0.001 mm && gap(p, along(c.points[0], stretch_dir(c, 0), before)) <= 2 mm - before / 8)
+            || (t >= whole(c) - 0.0001 mm && beyond > 0.001 mm
+                && gap(p, along(c.points[last], stretch_dir(c, last - 1), beyond)) <= 2 mm + beyond / 8);
+    }
+
+    /// Which side of the channel p is on, seen from the place t along it: 1 toward its side, -1 away, 0 in line.
+    fn side_of(c: Channel, t: Length, p: Array<Length>, before: Bool) -> Scalar {
+        const i = stretch_at(c, t, before);
+        const foot = along(c.points[i], stretch_dir(c, i), t - reach_of(c, i));
+        const off = along_of(p, foot, stretch_side(c, i));
+        return if past_end(c, t, p) || abs(off) <= 0.001 mm { 0.0 } else if off > 0 mm { 1.0 } else { -1.0 };
+    }
+
+    /// The point of a lane at a place along the channel, in its i-th stretch. A lane is [how far across the
+    /// channel, toward its side; how far off its face].
+    fn lane_point(c: Channel, i: Int, t: Length, lane: Array<Length>) -> Array<Length> {
+        const foot = along(c.points[i], stretch_dir(c, i), t - reach_of(c, i));
+        return along(along(foot, stretch_side(c, i), lane[0]), c.face, lane[1]);
+    }
+
+    /// A lane's point at the channel's corner k: where the lane's two stretches meet, so the lanes turn the
+    /// corner together, the outer ones going further round.
+    fn lane_corner(c: Channel, k: Int, lane: Array<Length>) -> Array<Length> {
+        const a = stretch_side(c, k - 1);
+        const b = stretch_side(c, k);
+        const far = lane[0] / (1 + dot(a, b));
+        return along(along(along(c.points[k], a, far), b, far), c.face, lane[1]);
+    }
+
+    /// A lane's points from one place along the channel to another (either way): the two ends, and the corners
+    /// between them.
+    fn lane_points(c: Channel, enter: Length, leave: Length, lane: Array<Length>) -> Array<Array<Length>> {
+        const onward = enter <= leave;
+        const low = if onward { enter } else { leave };
+        const high = if onward { leave } else { enter };
+        const corners = [lane_corner(c, k, lane) for k in 1..len(c.points) - 1
+                         if reach_of(c, k) > low + 0.0001 mm && reach_of(c, k) < high - 0.0001 mm];
+        const first = lane_point(c, stretch_at(c, low, false), low, lane);
+        const last = lane_point(c, stretch_at(c, high, true), high, lane);
+        return if high - low <= 0.0001 mm { [first] }
+            else if onward { [first] + corners + [last] }
+            else { [last] + [corners[len(corners) - 1 - i] for i in 0..len(corners)] + [first] };
+    }
+
+    /// A wire to be routed with others: what it is cut from, the ports it joins, the channels it follows in the
+    /// order it meets them, and a device's own lead at one end (as for `route`). Between its channels it runs square
+    /// to the assembly's axes, or, `square: false`, straight from one to the next: on a robot's links, which are
+    /// seldom square to the axes, and across a joint, from the last channel before it to the first after.
+    export record Run {
+        name: Text; stock: Stock; from: Port; to: Port; follows: Array<Channel>; bend: Length; order: Text;
+        lead: Length; lead_end: Text; join: Text; current: Current; square: Bool;
+        rank: Int;   // its place across every channel it follows (wiring.in_order), or -1: placed as `lane_key` finds
+    }
+
+    export fn run(name: Text, stock: Stock, from: Port, to: Port, follows: Array<Channel>, bend: Length = 0 mm,
+                  order: Text = "xyz", lead: Length = 0 mm, lead_end: Text = "to", join: Text = "auto",
+                  current: Current = 0 A, square: Bool = true) -> Run =
+        Run(name: name, stock: stock, from: from, to: to, follows: follows, bend: bend, order: order, lead: lead,
+            lead_end: lead_end, join: join, current: current, square: square, rank: -1);
+
+    /// The runs with their lanes in the order given, in every channel they share: the first nearest the channel's side
+    /// (across it, then layer by layer). Where wires go from one channel to the next across a joint, lanes placed
+    /// channel by channel (each by where its wires join and leave it) can come out in a different order in each, and
+    /// the wires cross in the span between; given in the order they leave the last channel, they do not. Pass the
+    /// same runs to `comb` and to `ties`.
+    export fn in_order(runs: Array<Run>) -> Array<Run> =
+        [Run(name: runs[k].name, stock: runs[k].stock, from: runs[k].from, to: runs[k].to, follows: runs[k].follows, bend: runs[k].bend,
+             order: runs[k].order, lead: runs[k].lead, lead_end: runs[k].lead_end, join: runs[k].join, current: runs[k].current,
+             square: runs[k].square, rank: k) for k in 0..len(runs)];
+
+    /// What orders a run's lane in its i-th channel.
+    fn rank_key(r: Run, i: Int) -> Length = if r.rank >= 0 { r.rank * 1 mm } else { lane_key(r, i) };
+
+    fn bend_of(r: Run) -> Length = if r.bend > 0 mm { r.bend } else { 3 * r.stock.diameter };
+
+    /// Where a run's wire is once it has left a port straight: the end of its lead.
+    fn lead_end(r: Run, p: Port) -> Array<Length> = along(p.at, p.out, bend_of(r) + r.stock.diameter + fitting_length(p.fitting));
+
+    /// The end of channel a that is nearer to channel c: where a wire goes from one to the other.
+    fn near_end(a: Channel, c: Channel) -> Array<Length> {
+        const first = a.points[0];
+        const last = a.points[len(a.points) - 1];
+        const first_far = gap(first, lane_point(c, stretch_at(c, nearest(c, first), false), nearest(c, first), [0 mm, 0 mm]));
+        const last_far = gap(last, lane_point(c, stretch_at(c, nearest(c, last), false), nearest(c, last), [0 mm, 0 mm]));
+        return if first_far <= last_far { first } else { last };
+    }
+
+    /// What a run's wire comes from before the i-th channel it follows, and what it goes on to after it.
+    fn comes_from(r: Run, i: Int) -> Array<Length> =
+        if i == 0 { lead_end(r, r.from) } else { near_end(r.follows[i - 1], r.follows[i]) };
+
+    fn goes_to(r: Run, i: Int) -> Array<Length> =
+        if i == len(r.follows) - 1 { lead_end(r, r.to) } else { near_end(r.follows[i + 1], r.follows[i]) };
+
+    /// Where run r uses the channel named, in its list of channels (-1: it does not).
+    fn uses(r: Run, name: Text) -> Int {
+        var at = -1;
+        for i in 0..len(r.follows) { if r.follows[i].name == name && at < 0 { at = i; } }
+        return at;
+    }
+
+    /// What orders the lanes of a channel so that no wire crosses another where it joins or leaves. Of the wires
+    /// that leave the channel to one side, the first to leave lies outermost on that side (it does not cross
+    /// those that go on); of the wires that join from one side, the last to join lies outermost on that side.
+    /// So each end of a wire's stretch of the channel pulls its lane toward the side it comes from or goes to,
+    /// the more the nearer that end is to the channel's own end.
+    fn lane_key(r: Run, i: Int) -> Length {
+        const c = r.follows[i];
+        const enter = nearest(c, comes_from(r, i));
+        const leave = if abs(nearest(c, goes_to(r, i)) - enter) < 2 * bend_of(r) { enter } else { nearest(c, goes_to(r, i)) };
+        const onward = enter <= leave;
+        const low = if onward { enter } else { leave };
+        const high = if onward { leave } else { enter };
+        const low_side = side_of(c, low, if onward { comes_from(r, i) } else { goes_to(r, i) }, false);
+        const high_side = side_of(c, high, if onward { goes_to(r, i) } else { comes_from(r, i) }, true);
+        return low_side * low + high_side * (whole(c) - high);
+    }
+
+    /// The lane of run k in the i-th channel it follows: [how far across, toward the channel's side; how far
+    /// off its face; half the width of its layer of wires]. The wires of a channel are spaced by the thickest of
+    /// them plus `spacing`, centred on the channel's line.
+    fn lane_of(runs: Array<Run>, k: Int, i: Int, spacing: Length) -> Array<Length> {
+        const c = runs[k].follows[i];
+        const mine = rank_key(runs[k], i);
+        var count = 0;
+        var ahead = 0;
+        var thickest = breadth(runs[k].stock);
+        var deepest = runs[k].stock.diameter;  // the thickest across the face (a flat cable lies on its side)
+        for j in 0..len(runs) {
+            const at = uses(runs[j], c.name);
+            if at >= 0 {
+                count = count + 1;
+                if breadth(runs[j].stock) > thickest { thickest = breadth(runs[j].stock); }
+                if runs[j].stock.diameter > deepest { deepest = runs[j].stock.diameter; }
+                const other = rank_key(runs[j], at);
+                // a wire pulled less toward the channel's side, or as much and given earlier, takes a lane before this one
+                if other < mine - 0.001 mm || (abs(other - mine) <= 0.001 mm && j < k) { ahead = ahead + 1; }
+            }
+        }
+        const pitch = thickest + spacing;
+        const per_layer = if c.width > 0 mm { max(1, floor(c.width / pitch)) } else { count };
+        const layer = floor(ahead / per_layer);
+        const in_layer = min(per_layer, count - layer * per_layer);
+        return [(ahead % per_layer - (in_layer - 1) / 2) * pitch, runs[k].stock.diameter / 2 + layer * (deepest + spacing),
+                (in_layer - 1) / 2 * pitch];
+    }
+
+    /// The runs square to the axes from one point to the next, in `order`; but an offset too small to jog by
+    /// squarely (less than `small`: two bends need room) is not a run of its own: it is taken up by the first
+    /// run that is, which then slopes a little, as a wire laid by hand does.
+    fn square_step(here: Array<Length>, next: Array<Length>, order: Text, small: Length, going: Array<Scalar>) -> Array<Array<Length>> {
+        const delta = [next[0] - here[0], next[1] - here[1], next[2] - here[2]];
+        // an offset the way the wire already runs is not a jog: it goes on straight, first
+        const on = [going[i] * delta[i] > 0 mm && abs(going[i]) > 0.999 for i in 0..3];
+        // the axes in the order asked, but a run straight back against the way the wire goes is never next: it comes last
+        const back = [going[i] * delta[i] < 0 mm && abs(going[i]) > 0.999 for i in 0..3];
+        const order_used = join([order[i] for i in 0..3 if !back[axis_of(order[i])]], "")
+                           + join([order[i] for i in 0..3 if back[axis_of(order[i])]], "");
+        // (only when it comes first: later it would be a short run between two bends)
+        const big = [abs(delta[i]) >= small || (on[i] && axis_of(order_used[0]) == i) for i in 0..3];
+        // the longest run takes every small offset with it: the slope is then the gentlest
+        var longest = -1;
+        for i in 0..3 { if big[i] && (longest < 0 || abs(delta[i]) > abs(delta[longest])) { longest = i; } }
+        var out: Array<Array<Length>> = [];
+        var cur = here;
+        for i in 0..3 {
+            const axis = axis_of(order_used[i]);
+            if big[axis] {
+                const takes = axis == longest;
+                const step = [if axis == 0 || (takes && !big[0]) { next[0] } else { cur[0] },
+                              if axis == 1 || (takes && !big[1]) { next[1] } else { cur[1] },
+                              if axis == 2 || (takes && !big[2]) { next[2] } else { cur[2] }];
+                out = out + [step];
+                cur = step;
+            }
+        }
+        return if len(out) == 0 { [next] } else { out };
+    }
+
+    /// A path carried on to a point: straight there, or by runs square to the axes (offsets smaller than
+    /// `small` folded into them).
+    fn carried(points: Array<Array<Length>>, next: Array<Length>, straight: Bool, order: Text, small: Length,
+               going: Array<Scalar>) -> Array<Array<Length>> {
+        const here = points[len(points) - 1];
+        return if gap(here, next) <= 0.001 mm { points }
+            else if straight { points + [next] }
+            else { points + square_step(here, next, order, small, going) };
+    }
+
+    fn axis_name(i: Int) -> Text = if i == 0 { "x" } else if i == 1 { "y" } else { "z" };
+
+    /// The way a path's last run goes.
+    fn heading(from: Array<Length>, points: Array<Array<Length>>) -> Array<Scalar> =
+        toward(if len(points) >= 2 { points[len(points) - 2] } else { from }, points[len(points) - 1]);
+
+    /// A lane's ends moved along the channel so that wires joining it from one side turn in together, as a
+    /// ribbon turns a corner: each joins at a place of its own, offset by its lane, so the runs that bring them
+    /// in lie side by side, as far apart as their lanes; and none joins before the place where the group meets
+    /// the channel (it would have to turn back). The same where they leave to a side, none after the group's
+    /// place. A wire that only crosses the channel crosses at the place its lane joins.
+    fn staggered(c: Channel, enter: Length, leave: Length, joins: Length, leaves: Length, lane: Array<Array<Length>>) -> Array<Array<Length>> {
+        const onward = enter <= leave;
+        const d_in = stretch_dir(c, stretch_at(c, enter, !onward));
+        const d_out = stretch_dir(c, stretch_at(c, leave, onward));
+        const last = len(lane) - 1;
+        return if len(lane) < 2 { [along(lane[0], d_in, joins - enter)] }
+            else { [along(lane[0], d_in, joins - enter)] + [lane[j] for j in 1..last] + [along(lane[last], d_out, leaves - leave)] };
+    }
+
+    /// Where along its i-th channel run k's wire comes in and goes out, as `combed` finds them: [enter, leave] (a
+    /// wire that would follow the channel for less than its two turns take just crosses it: leave is enter).
+    fn ends_in(r: Run, i: Int) -> Array<Length> {
+        const c = r.follows[i];
+        const enter = nearest(c, comes_from(r, i));
+        return [enter, if abs(nearest(c, goes_to(r, i)) - enter) < 2 * bend_of(r) { enter } else { nearest(c, goes_to(r, i)) }];
+    }
+
+    /// Where along its i-th channel run k's wire turns in (`joining`) or out. Of the wires that turn in from one side
+    /// going one way, each turns in where it comes from, but no sooner than a lane's pitch after the wire whose lane
+    /// lies next further from that side: wires that come from one point turn in one after another, as a ribbon turns
+    /// a corner, so the runs that bring them in lie side by side; wires already spread out turn in where they are.
+    /// Turning out to one side the same, the other way: no later than a pitch before the next. A wire in line with
+    /// the channel's end runs straight in, where it comes.
+    fn turn_place(runs: Array<Run>, k: Int, i: Int, spacing: Length, joining: Bool) -> Length {
+        const c = runs[k].follows[i];
+        const mine = ends_in(runs[k], i);
+        const onward = mine[0] <= mine[1];
+        const side = if joining { side_of(c, mine[0], comes_from(runs[k], i), !onward) } else { side_of(c, mine[1], goes_to(runs[k], i), onward) };
+        // the wires that turn in (or out) on this side, going this way: how far each lies toward the side, and where it comes
+        var keys: Array<Length> = [];
+        var places: Array<Length> = [];
+        var me = 0;
+        var pitch = 0 mm;
+        for j in 0..len(runs) {
+            const ij = uses(runs[j], c.name);
+            if ij >= 0 {
+                pitch = max(pitch, breadth(runs[j].stock) + spacing);
+                const ends = ends_in(runs[j], ij);
+                const goes_on = ends[0] <= ends[1];
+                const s_j = if joining { side_of(c, ends[0], comes_from(runs[j], ij), !goes_on) } else { side_of(c, ends[1], goes_to(runs[j], ij), goes_on) };
+                if s_j == side && goes_on == onward {
+                    if j == k { me = len(keys); }
+                    keys = keys + [side * lane_of(runs, j, ij, spacing)[0] + j * 0.000001 mm];
+                    places = places + [(if onward { 1.0 } else { -1.0 }) * (if joining { ends[0] } else { ends[1] })];
+                }
+            }
+        }
+        // in order across the lanes, from the one furthest from the side: each a pitch on from the one before, at least
+        var at = 0 mm;
+        var at_me = 0 mm;
+        for q in 0..len(keys) {
+            var pick = 0;
+            for m in 0..len(keys) { if len([x for x in keys if x < keys[m]]) == q { pick = m; } }
+            at = if q == 0 { places[pick] } else if joining { max(places[pick], at + pitch) } else { min(places[pick], at - pitch) };
+            if pick == me { at_me = at; }
+        }
+        // a wire routed straight between its channels (not square) turns in and out where it comes and goes, no ribbon,
+        // but two bends further along (on a stretch of the channel long enough: not in a clip), for it to ramp in and out
+        // rather than turn on the spot where what it comes from or goes to lies close to the channel
+        const ramp = (if abs(mine[1] - mine[0]) > 8 * bend_of(runs[k]) { 2 * bend_of(runs[k]) } else { 0 mm }) * (if onward { 1.0 } else { -1.0 });
+        return if !runs[k].square { if joining { mine[0] + ramp } else { mine[1] - ramp } }
+            else if side == 0.0 { if joining { mine[0] } else { mine[1] } } else { (if onward { 1.0 } else { -1.0 }) * at_me };
+    }
+
+    /// The stretches of the channels a run follows, with how far their wires reach from the line (half the bundle
+    /// and a wire to spare, and the layers stacked on the face), for `face_of`.
+    fn channel_zones(runs: Array<Run>, r: Run) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for c in r.follows {
+            var count = 0;
+            var thickest = breadth(r.stock);
+            for other in runs {
+                if uses(other, c.name) >= 0 {
+                    count = count + 1;
+                    if breadth(other.stock) > thickest { thickest = breadth(other.stock); }
+                }
+            }
+            const reach = (count / 2 + 2) * thickest;
+            for i in 0..len(c.points) - 1 {
+                out = out + [[c.points[i][0] / 1 m, c.points[i][1] / 1 m, c.points[i][2] / 1 m],
+                             [c.points[i + 1][0] / 1 m, c.points[i + 1][1] / 1 m, c.points[i + 1][2] / 1 m],
+                             [reach / 1 m, reach / 1 m, reach / 1 m], c.face];
+            }
+        }
+        return out;
+    }
+
+    /// How many wires lie in the most crowded of the channels a run follows, itself among them.
+    fn most_crowded(runs: Array<Run>, r: Run) -> Int {
+        var most = 1;
+        for c in r.follows { most = max(most, len([o for o in runs if uses(o, c.name) >= 0])); }
+        return most;
+    }
+
+    /// Run k's path through its channels, as `comb` routes it.
+    fn combed_path(runs: Array<Run>, k: Int, spacing: Length) -> Array<Array<Length>> {
+        const r = runs[k];
+        var points = [lead_end(r, r.from)];
+        for i in 0..len(r.follows) {
+            const c = r.follows[i];
+            const enter = nearest(c, comes_from(r, i));
+            // a wire that would follow the channel for less than its two turns take just crosses it, in its lane
+            const leave = if abs(nearest(c, goes_to(r, i)) - enter) < 2 * bend_of(r) { enter } else { nearest(c, goes_to(r, i)) };
+            const across = lane_of(runs, k, i, spacing);
+            const lane = staggered(c, enter, leave, turn_place(runs, k, i, spacing, true), turn_place(runs, k, i, spacing, false),
+                                   lane_points(c, enter, leave, across));
+            // from in line with the channel's end the wire runs straight in; from the side it turns in squarely
+            points = carried(points, lane[0], !r.square || past_end(c, enter, points[len(points) - 1]), r.order, 2 * bend_of(r),
+                             heading(r.from.at, points))
+                     + [lane[j] for j in 1..len(lane)];
+        }
+        const n = len(r.follows);
+        const out_straight = !r.square || (n > 0 && past_end(r.follows[n - 1], nearest(r.follows[n - 1], lead_end(r, r.to)), lead_end(r, r.to)));
+        const all = straightened([r.from.at] + carried(points, lead_end(r, r.to), out_straight, r.order, 2 * bend_of(r),
+                                                       heading(r.from.at, points)) + [r.to.at]);
+        require(check_path(r.name, all, bend_of(r)), r.name + " cannot be routed", code: "WIRING_INVALID");
+        require(check_path(r.name, fitted_path(all, r.from.fitting, r.to.fitting), bend_of(r)), r.name + " cannot be routed",
+                code: "WIRING_INVALID");
+        return all;
+    }
+
+    /// Run k's wire, its splice placed clear of the channels and of the other wires' paths.
+    fn combed(runs: Array<Run>, k: Int, paths: Array<Array<Array<Length>>>) -> Wire {
+        const r = runs[k];
+        return spliced(r.name, r.stock, r.from, r.to, paths[k], bend_of(r), r.lead, r.lead_end, r.join, channel_zones(runs, r),
+                       r.current, most_crowded(runs, r), [paths[j] for j in 0..len(paths) if j != k]);
+    }
+
+    /// The runs routed together: each wire joins and leaves its channels where they pass nearest, follows them
+    /// in a lane of its own (the wires of one channel side by side, `spacing` apart, 0.3 mm unless given, in the
+    /// order that keeps them from crossing), and runs square to the axes between. The wires come back in the
+    /// order the runs were given.
+    export fn comb(runs: Array<Run>, spacing: Length = 0.3 mm) -> Array<Wire> {
+        const paths = [combed_path(runs, k, spacing) for k in 0..len(runs)];
+        return [combed(runs, k, paths) for k in 0..len(runs)];
+    }
+
+    // ---------------------------------------------------------------- WAGO 221 lever connectors
+
+    /// The axis a direction mostly runs along.
+    fn main_axis(d: Array<Scalar>) -> Int =
+        if abs(d[0]) >= abs(d[1]) && abs(d[0]) >= abs(d[2]) { 0 } else if abs(d[1]) >= abs(d[2]) { 1 } else { 2 };
+
+    /// A box `length` along `run`, `width` along `side` and `height` along the third way (run x side), its middle
+    /// at `at`: turned to lie along them whatever way they point (a link of an arm is seldom square to the axes).
+    fn slab(at: Array<Length>, run: Array<Scalar>, side: Array<Scalar>, length: Length, width: Length, height: Length) -> Part {
+        const x = unit(run);
+        const y = unit(cross(cross(x, side), x));
+        const z = cross(x, y);
+        const box = cad.box(size: [length, width, height]);
+        // the rotation whose columns are x, y and z, as turns about X, then Y, then Z (straight up or down: no Z turn)
+        const turned = if abs(x[2]) < 0.9999 {
+                cad.rotate(cad.rotate(cad.rotate(box, axis: "x", angle: atan2(y[2], z[2])), axis: "y", angle: 0 deg - asin(x[2])),
+                           axis: "z", angle: atan2(x[1], x[0])) }
+            else { cad.rotate(cad.rotate(box, axis: "x", angle: atan2(0.0 - y[0] * x[2], y[1])), axis: "y", angle: 0 deg - asin(x[2])) };
+        return cad.translate(turned, x: at[0], y: at[1], z: at[2]);
+    }
+
+    /// A bought part's material: its mass spread over its modelled volume, in its colour.
+    fn bought(part: Part, name: Text, mass: Mass, colour: Text, title: Text) -> Part =
+        cad.named(mat.assign(part, mat.material(name: name, density: mass / cad.volume(part), colour: colour, finish: "satin")), title);
+
+    /// A lever connector joining the wires of one net: its body, and a port at each of its slots, where a wire
+    /// goes in, stripped 11 mm.
+    export record Junction { name: Text; poles: Int; ports: Array<Port>; body: Part; }
+
+    /// A WAGO 221 lever connector (221-412, -413 or -415: 2, 3 or 5 poles) for wire of 0.2 to 4 mm² (24 to 12
+    /// AWG), its middle at `at`, its slots facing `facing` (the way a wire leaves a slot) and lying side by side
+    /// along `along`. 20.2 mm long, 8.1 mm high, 13.1, 18.6 or 29.6 mm wide (WAGO's catalogue figures: measure
+    /// yours). Its ports are named by its name and their number, from the end `along` points away from.
+    export fn wago(name: Text, at: Array<Length>, facing: Array<Scalar>, along: Array<Scalar>, poles: Int = 2) -> Junction {
+        require(poles == 2 || poles == 3 || poles == 5, "a WAGO 221 lever connector has 2, 3 or 5 poles, not " + text(poles),
+                code: "WIRING_INVALID");
+        const out = unit(facing);
+        const side = unit(along);
+        require(abs(dot(out, side)) < 0.001, "wago " + name + ": its slots lie side by side across the way they face",
+                code: "WIRING_INVALID");
+        const width = 2.1 mm + 5.5 mm * poles;
+        const ports = [Port(name: name + " " + text(k + 1),
+                            at: wiring_along(wiring_along(at, out, 10.1 mm), side, (k - (poles - 1) / 2) * 5.5 mm),
+                            out: out, strip: 11 mm, fitting: "", pins: no_pins) for k in 0..poles];
+        const body = slab(at, out, side, 20.2 mm, width, 8.1 mm);
+        return Junction(name: name, poles: poles, ports: ports,
+                        body: bought(body, "WAGO 221: clear case, orange levers", if poles == 2 { 2.4 g } else if poles == 3 { 3.4 g } else { 5.4 g },
+                                     "#E8782A", "WAGO 221-41" + text(poles)));
+    }
+
+    fn wiring_along(p: Array<Length>, d: Array<Scalar>, by: Length) -> Array<Length> = along(p, d, by);
+
+    /// A splice's body where it lies: a WAGO 221-2411 inline connector (about 37 x 10 x 9 mm: measure yours), a
+    /// servo lead's plug in the socket crimped on its extension (a mated pair of JR housings, about 30 mm long, 2.54
+    /// mm a conductor wide and 4.5 mm thick), or a heat-shrink sleeve 25 mm long over a soldered joint. Each sits on
+    /// the surface the wire lies on.
+    fn splice_body(sp: Splice, stock: Stock) -> Part {
+        const side = cross(sp.run, sp.up);
+        const wide = breadth(stock) + 1.2 mm;
+        return if sp.kind == "wago" {
+                bought(slab(along(sp.at, sp.up, 4.6 mm - stock.diameter / 2), sp.run, side, 37 mm, 10 mm, 9 mm),
+                       "WAGO 221: clear case, orange levers", 3.5 g, "#E8782A", "WAGO 221-2411") }
+            else if sp.kind == "plug" {
+                bought(slab(along(sp.at, sp.up, 2.35 mm - stock.diameter / 2), sp.run, side, 30 mm,
+                            2.54 mm * len(stock.conductors) + 0.2 mm, 4.5 mm),
+                       "servo plug and socket: black nylon", 1.2 g, "#1B1B1D", "servo extension plug and socket") }
+            else {
+                // a sleeve 0.6 mm thick round the joint, resting on the surface (the wire is cut away inside it)
+                bought(cad.tube(path: [along(along(sp.at, sp.up, wide / 2 - stock.diameter / 2 + 0.05 mm), sp.run, -12.5 mm),
+                                       along(along(sp.at, sp.up, wide / 2 - stock.diameter / 2 + 0.05 mm), sp.run, 12.5 mm)],
+                                diameter: wide),
+                       "heat-shrink: black polyolefin", 0.3 g, "#1B1B1D", "heat-shrink") };
+    }
+
+    // ---------------------------------------------------------------- the harness as solids, and what to cut
+
+    /// A conductor's solid with its material: its copper and its insulation spread over its thickness (so the
+    /// assembly's mass counts the harness), in the insulation's colour.
+    fn insulated(tube: Part, s: Stock, colour: Text) -> Part {
+        const whole = pi * s.diameter * s.diameter / 4;
+        const jacket = if s.insulation == "silicone" { 1200 [kg/m^3] } else { 1400 [kg/m^3] };
+        return mat.assign(tube, mat.material(name: "wire: " + colour + " " + s.insulation,
+                                             density: (s.copper * 8960 [kg/m^3] + (whole - s.copper) * jacket) / whole,
+                                             colour: colour_hex(colour), finish: "satin"));
+    }
+
+    /// v turned by the least rotation that takes direction a to direction b.
+    fn turned_with(v: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const k = cross(a, b);
+        const sn = sqrt(dot(k, k));
+        const c = dot(a, b);
+        return if sn < 0.000001 { v } else { turned_about(v, [k[0] / sn, k[1] / sn, k[2] / sn], c, sn) };
+    }
+
+    /// v turned about the direction u by the angle whose cosine is c and sine sn (Rodrigues' formula).
+    fn turned_about(v: Array<Scalar>, u: Array<Scalar>, c: Scalar, sn: Scalar) -> Array<Scalar> {
+        const uv = cross(u, v);
+        const along_u = dot(u, v) * (1 - c);
+        return [v[0] * c + uv[0] * sn + u[0] * along_u, v[1] * c + uv[1] * sn + u[1] * along_u, v[2] * c + uv[2] * sn + u[2] * along_u];
+    }
+
+    /// The way across a flat cable, for each run of its path: flat on the face of the channel of its longest run
+    /// in one (else of its longest run, lying up), and carried round every corner without a twist, as a ribbon
+    /// bends.
+    fn ribbon(points: Array<Array<Length>>, faces: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const m = len(points) - 1;
+        const dirs = [toward(points[k], points[k + 1]) for k in 0..m];
+        var k0 = 0;
+        var best = -1 mm;
+        var in_channel = false;
+        for k in 0..m {
+            const here = len(faces) > k && len(faces[k]) > 0;
+            const run = gap(points[k], points[k + 1]);
+            if (here && !in_channel) || (here == in_channel && run > best) { k0 = k; best = run; in_channel = here; }
+        }
+        const up = if in_channel { faces[k0] } else { default_up(dirs[k0]) };
+        const first = if sqrt(dot(cross(dirs[k0], up), cross(dirs[k0], up))) > 0.001 { unit(cross(dirs[k0], up)) }
+                      else { unit(cross(dirs[k0], [0.0, 1.0, 0.0])) };
+        var after = [first];
+        for k in k0 + 1..m { after = after + [turned_with(after[len(after) - 1], dirs[k - 1], dirs[k])]; }
+        var before: Array<Array<Scalar>> = [];
+        var cur = first;
+        for j in 0..k0 {
+            const k = k0 - 1 - j;
+            cur = turned_with(cur, dirs[k + 1], dirs[k]);
+            before = [cur] + before;
+        }
+        return before + after;
+    }
+
+    /// A flat cable's path as its conductors follow it: its points, with the free spans where it twists split into
+    /// short steps, and the way across it along each step; and the way across it at the start of each of its own runs.
+    export record Ribbon { points: Array<Array<Length>>; frames: Array<Array<Scalar>>; runs: Array<Array<Scalar>>; }
+
+    /// a, or turned over, whichever lies nearer the way `toward` points.
+    fn signed(a: Array<Scalar>, toward: Array<Scalar>) -> Array<Scalar> =
+        if dot(a, toward) < 0.0 { [0.0 - a[0], 0.0 - a[1], 0.0 - a[2]] } else { a };
+
+    /// A flat cable lies flat in every channel it follows, and between two channels it twists, evenly along the
+    /// longest free span between them, from the way it lay in the one to the way it must lie in the next (as a
+    /// ribbon cable does in the open between two ties). Before its first channel and after its last it is carried
+    /// round the corners without a twist; on a path with no channel, everywhere (`ribbon`).
+    fn ribbon_of(points: Array<Array<Length>>, faces: Array<Array<Scalar>>) -> Ribbon {
+        const m = len(points) - 1;
+        return if len([k for k in 0..m if len(faces) > k && len(faces[k]) > 0]) == 0 {
+                Ribbon(points: points, frames: ribbon(points, faces), runs: ribbon(points, faces)) }
+            else { twisted(points, faces) };
+    }
+
+    fn twisted(points: Array<Array<Length>>, faces: Array<Array<Scalar>>) -> Ribbon {
+        const m = len(points) - 1;
+        const dirs = [toward(points[k], points[k + 1]) for k in 0..m];
+        const anchored = [len(faces) > k && len(faces[k]) > 0 for k in 0..m];
+        const anchors = [k for k in 0..m if anchored[k]];
+        const a0 = anchors[0];
+        // carried forward from each channel's run (each flat on its face, turned over if nearer), and back before the first
+        var fwd = [unit(cross(dirs[a0], faces[a0]))];
+        for j in 0..a0 { const k = a0 - 1 - j; fwd = [turned_with(fwd[0], dirs[k + 1], dirs[k])] + fwd; }
+        for k in a0 + 1..m {
+            const carried = turned_with(fwd[k - 1], dirs[k - 1], dirs[k]);
+            fwd = fwd + [if anchored[k] { signed(unit(cross(dirs[k], faces[k])), carried) } else { carried }];
+        }
+        // carried back from the next channel's run, for a run between two channels
+        const last_anchor = anchors[len(anchors) - 1];
+        var back = [fwd[m - 1]];
+        for j in 1..m {
+            const k = m - 1 - j;
+            back = [if anchored[k] || k >= last_anchor { fwd[k] } else { turned_with(back[0], dirs[k + 1], dirs[k]) }] + back;
+        }
+        // in each gap between two channels, the longest run is the one that twists
+        var twist = [false for k in 0..m];
+        var lone = [k >= last_anchor || k < a0 for k in 0..m];
+        for k in 0..m {
+            if !anchored[k] && k > a0 && k < last_anchor {
+                // this run's gap: from the channel run before it to the one after
+                var lo = k;
+                for j in 0..k { if !anchored[k - 1 - j] && lo == k - j { lo = k - 1 - j; } }
+                var hi = k;
+                for j in k + 1..m { if !anchored[j] && hi == j - 1 { hi = j; } }
+                var longest = lo;
+                for j in lo..hi + 1 { if gap(points[j], points[j + 1]) > gap(points[longest], points[longest + 1]) { longest = j; } }
+                twist = [if i == k { k == longest } else { twist[i] } for i in 0..m];
+                lone = [if i == k { k < longest } else { lone[i] } for i in 0..m];
+            }
+        }
+        var pts = [points[0]];
+        var frs: Array<Array<Scalar>> = [];
+        var runs: Array<Array<Scalar>> = [];
+        for k in 0..m {
+            const start = if anchored[k] || lone[k] || twist[k] { fwd[k] } else { back[k] };
+            runs = runs + [start];
+            const end = back[k];
+            const turn = atan2(dot(cross(start, end), dirs[k]), dot(start, end));
+            const steps = if twist[k] && abs(turn) > 1 deg { max(2, ceil(abs(turn) / 12 deg) + 1) } else { 1 };
+            if steps == 1 { frs = frs + [start]; pts = pts + [points[k + 1]]; }
+            else {
+                for i in 0..steps {
+                    const a = turn * i / (steps - 1);
+                    frs = frs + [turned_about(start, dirs[k], cos(a), sin(a))];
+                    const f = (i + 1) / steps;
+                    pts = pts + [[points[k][0] + (points[k + 1][0] - points[k][0]) * f, points[k][1] + (points[k + 1][1] - points[k][1]) * f,
+                                  points[k][2] + (points[k + 1][2] - points[k][2]) * f]];
+                }
+            }
+        }
+        return Ribbon(points: pts, frames: frs, runs: runs);
+    }
+
+    /// A conductor's path: the cable's centre line moved `s` across it (along its frame); at a corner, where the
+    /// two moved runs meet.
+    fn offset_path(points: Array<Array<Length>>, frame: Array<Array<Scalar>>, s: Length) -> Array<Array<Length>> {
+        const m = len(points) - 1;
+        var out = [along(points[0], frame[0], s)];
+        for k in 1..m {
+            const d_in = toward(points[k - 1], points[k]);
+            const d_out = toward(points[k], points[k + 1]);
+            const axis = cross(d_in, d_out);
+            const sn = sqrt(dot(axis, axis));
+            if sn < 0.000001 { out = out + [along(points[k], frame[k], s)]; }
+            else {
+                const ku = [axis[0] / sn, axis[1] / sn, axis[2] / sn];
+                const alpha = dot(frame[k - 1], ku);
+                const m_in = [frame[k - 1][i] - alpha * ku[i] for i in 0..3];
+                const m_out = [frame[k][i] - alpha * ku[i] for i in 0..3];
+                const mu2 = 1 - alpha * alpha;
+                const miter = if mu2 > 0.000001 { 1 + dot(m_in, m_out) / mu2 } else { 1.0 };
+                out = out + [along(points[k], [alpha * ku[i] + (if mu2 > 0.000001 { (m_in[i] + m_out[i]) / miter } else { 0.0 }) for i in 0..3], s)];
+            }
+        }
+        return out + [along(points[m], frame[m - 1], s)];
+    }
+
+    /// A conductor's bend at each corner: the cable's, less how far the conductor lies toward the corner's centre,
+    /// so that every conductor bends round the same centre.
+    fn offset_bends(points: Array<Array<Length>>, frame: Array<Array<Scalar>>, s: Length, bend: Length) -> Array<Length> =
+        [(if sqrt(dot(cross(toward(points[k - 1], points[k]), toward(points[k], points[k + 1])),
+                      cross(toward(points[k - 1], points[k]), toward(points[k], points[k + 1])))) < 0.000001 { bend }
+          else { bend - s * dot(frame[k - 1], toward(points[k], points[k + 1]))
+                     / sqrt(dot(cross(toward(points[k - 1], points[k]), toward(points[k], points[k + 1])),
+                                cross(toward(points[k - 1], points[k]), toward(points[k], points[k + 1])))) })
+         for k in 1..len(points) - 1];
+
+    /// A conductor's bends where its own runs are short (a conductor on the inside of a twist, or of a corner, runs a
+    /// little shorter than the cable's middle): none takes more than half of either run beside it, nor is tighter
+    /// than the conductor can fold.
+    fn fitted_bends(path: Array<Array<Length>>, bends: Array<Length>, d: Length) -> Array<Length> =
+        [max(d / 2 + 0.01 mm, min(bends[k - 1],
+              if tan(turn_at(path, k) / 2) < 0.000001 { bends[k - 1] }
+              else { 0.49 * min(gap(path[k - 1], path[k]), gap(path[k], path[k + 1])) / tan(turn_at(path, k) / 2) }))
+         for k in 1..len(path) - 1];
+
+    /// The path without the lengths its end fittings take: the wire leaves a crimp housing or a ferrule at its
+    /// far end.
+    fn trimmed(w: Wire) -> Array<Array<Length>> = fitted_path(w.points, w.fittings[0], w.fittings[1]);
+
+    fn fitted_path(points: Array<Array<Length>>, from: Text, to: Text) -> Array<Array<Length>> {
+        const n = len(points);
+        const first = along(points[0], toward(points[0], points[1]), fitting_length(from));
+        const last = along(points[n - 1], toward(points[n - 1], points[n - 2]), fitting_length(to));
+        return if n == 2 { [first, last] } else { [first] + [points[i] for i in 1..n - 1] + [last] };
+    }
+
+    /// The wire as solids where it runs, in its insulation's colour and named by its name (a cable's conductors
+    /// each in its own colour, side by side, by its name and their colour): cut where a splice's body lies, and
+    /// short of the fittings at its ends.
+    export fn solids(w: Wire) -> Array<Part> {
+        const path = trimmed(w);
+        const n = len(w.stock.conductors);
+        return if n == 1 {
+                [cad.named(insulated(cut_out(w, cad.tube(path: path, diameter: w.stock.diameter, bend: w.bend)), w.stock, w.stock.colour), w.name)] }
+            else { conductors(w, ribbon_of(path, w.faces)) };
+    }
+
+    /// A cable's conductors as solids, side by side across it.
+    fn conductors(w: Wire, rb: Ribbon) -> Array<Part> {
+        const n = len(w.stock.conductors);
+        const path = rb.points;
+        const frame = rb.frames;
+        return [cad.named(insulated(cut_out(w, if len(path) > 2 {
+                    cad.tube(path: offset_path(path, frame, (j - (n - 1) / 2) * pitch(w.stock)), diameter: w.stock.diameter,
+                             bends: fitted_bends(offset_path(path, frame, (j - (n - 1) / 2) * pitch(w.stock)),
+                                                 offset_bends(path, frame, (j - (n - 1) / 2) * pitch(w.stock), w.bend), w.stock.diameter)) }
+                else { cad.tube(path: offset_path(path, frame, (j - (n - 1) / 2) * pitch(w.stock)), diameter: w.stock.diameter) }),
+                w.stock, w.stock.conductors[j]), w.name + " " + w.stock.conductors[j]) for j in 0..n];
+    }
+
+    /// The wire as one solid (a cable's conductors together, in its first conductor's colour).
+    export fn solid(w: Wire) -> Part {
+        const parts = solids(w);
+        var whole = parts[0];
+        for k in 1..len(parts) { whole = cad.union(whole, parts[k]); }
+        return cad.named(whole, w.name);
+    }
+
+    /// The tube without the length a splice's body takes (none: the tube as it is).
+    fn cut_out(w: Wire, whole: Part) -> Part {
+        return if len(w.splices) == 0 { whole } else { cut_at(w, whole, w.splices[0]) };
+    }
+
+    fn cut_at(w: Wire, whole: Part, sp: Splice) -> Part {
+        // a millimetre longer than the body, so a wire that slopes a little does not graze its ends
+        return cad.cut(whole, slab(sp.at, sp.run, cross(sp.run, sp.up), splice_length(sp.kind) + 1 mm, breadth(w.stock) + 2 * w.stock.diameter,
+                                   breadth(w.stock) + 2 * w.stock.diameter));
+    }
+
+    /// A bootlace ferrule's size: the smallest of DIN 46228 that takes the conductor, in mm².
+    fn ferrule_size(copper: Area) -> Scalar {
+        var size = 16.0;
+        for nominal in [16.0, 10.0, 6.0, 4.0, 2.5, 1.5, 1.0, 0.75, 0.5, 0.34, 0.25, 0.14] {
+            if nominal * 1 [mm^2] >= copper * 0.98 { size = nominal; }
+        }
+        return size;
+    }
+
+    /// A ferrule's collar colour (DIN 46228-4).
+    fn ferrule_colour(size: Scalar) -> Text =
+        if size <= 0.14 { "#8C8F94" } else if size <= 0.25 { "#7EC8E3" } else if size <= 0.34 { "#2BB5B0" }
+        else if size <= 0.5 { "#EDEDE8" } else if size <= 0.75 { "#8C8F94" } else if size <= 1.0 { "#C0261D" }
+        else if size <= 1.5 { "#1B1B1D" } else if size <= 2.5 { "#1F4FB5" } else if size <= 4.0 { "#8C8F94" }
+        else if size <= 6.0 { "#E8C81E" } else if size <= 10.0 { "#C0261D" } else { "#1F4FB5" };
+
+    /// The fitting at one end of a wire: its body from the port out along the wire.
+    fn fitting_body(w: Wire, fitting: Text, at: Array<Length>, out: Array<Scalar>, across: Array<Scalar>) -> Part =
+        if fitting == "ferrule" {
+            bought(cad.tube(path: [at, along(at, out, 6 mm)], diameter: w.stock.diameter + 1.4 mm),
+                   "ferrule collar: polypropylene", 0.1 g, ferrule_colour(ferrule_size(w.stock.copper)),
+                   "bootlace ferrule " + text(ferrule_size(w.stock.copper), significant: 2) + " mm2") }
+        else {
+            bought(slab(along(at, out, 7 mm), out, squared_across(out, across), 14 mm, 2.54 mm * len(w.stock.conductors) - 0.1 mm, 2.4 mm),
+                   "crimp housing: black nylon", 0.4 g, "#1B1B1D", text(len(w.stock.conductors)) + "-pin crimp housing 2.54 mm") };
+
+    /// A way across a fitting: the cable's, turned to the nearest axis square to the way out of the port (a
+    /// header's rows run along a board's edges).
+    fn squared_across(out: Array<Scalar>, across: Array<Scalar>) -> Array<Scalar> {
+        var best = across;
+        var most = 0.0;
+        for e in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            const flat = cross(cross(out, e), out);
+            const n = sqrt(dot(flat, flat));
+            if n > 0.001 {
+                const u = [flat[0] / n, flat[1] / n, flat[2] / n];
+                if abs(dot(u, across)) > most { most = abs(dot(u, across)); best = if dot(u, across) > 0.0 { u } else { [0.0 - u[0], 0.0 - u[1], 0.0 - u[2]] }; }
+            }
+        }
+        return best;
+    }
+
+    /// The fittings at a wire's two ends, as bodies.
+    fn fitting_bodies(w: Wire) -> Array<Part> {
+        const n = len(w.points);
+        const rb = ribbon_of(w.points, w.faces);
+        const out_a = toward(w.points[0], w.points[1]);
+        const out_b = toward(w.points[n - 1], w.points[n - 2]);
+        var out: Array<Part> = [];
+        if w.fittings[0] != "" {
+            out = out + [fitting_body(w, w.fittings[0], w.points[0], out_a, if len(w.pins[0]) == 3 { w.pins[0] } else { rb.runs[0] })];
+        }
+        if w.fittings[1] != "" {
+            out = out + [fitting_body(w, w.fittings[1], w.points[n - 1], out_b,
+                                      if len(w.pins[1]) == 3 { w.pins[1] } else { rb.frames[len(rb.frames) - 1] })];
+        }
+        return out;
+    }
+
+    const no_junctions: Array<Junction> = [];
+    const no_parts: Array<Part> = [];
+
+    /// The wires as an assembly ("wire_1", "wire_2", ... in the order given, a cable's conductors one after
+    /// another), with their splices ("splice_1", ...), the fittings at their ends ("fitting_1", ...), the lever
+    /// connectors they meet in ("wago_1", ...) and the ties round them ("tie_1", ...), to merge into the robot's:
+    /// asm.merge([robot, wiring.harness(wires)]). The merged assembly's overlap is then also the wire that runs
+    /// through a part.
+    export fn harness(wires: Array<Wire>, junctions: Array<Junction> = no_junctions, ties: Array<Part> = no_parts) -> Assembly {
+        var conductors: Array<Part> = [];
+        var splices: Array<Part> = [];
+        var fittings: Array<Part> = [];
+        for w in wires {
+            conductors = conductors + solids(w);
+            for sp in w.splices { splices = splices + [splice_body(sp, w.stock)]; }
+            fittings = fittings + fitting_bodies(w);
+        }
+        return asm.merge([asm.group(parts: conductors, prefix: "wire_"), asm.group(parts: splices, prefix: "splice_"),
+                          asm.group(parts: fittings, prefix: "fitting_"), asm.group(parts: [j.body for j in junctions], prefix: "wago_"),
+                          asm.group(parts: ties, prefix: "tie_")]);
+    }
+
+    /// Whether the harness clears the robot: no wire, splice, fitting or tie runs through a part (nor through
+    /// another). Run it on the robot posed, with the wires routed in that pose, to see that they clear what moves.
+    export fn clear_of(robot: Assembly, wires: Array<Wire>, junctions: Array<Junction> = no_junctions,
+                       ties: Array<Part> = no_parts) -> Bool =
+        asm.clear(asm.merge([robot, harness(wires, junctions: junctions, ties: ties)]));
+
+    /// How much wire the harness takes in all.
+    export fn total_length(wires: Array<Wire>) -> Length {
+        var total = 0 mm;
+        for w in wires { total = total + w.length; }
+        return total;
+    }
+
+    /// How much wire is cut for a wire: the length past its lead (none when the lead reaches), and what is
+    /// stripped into its ports and its splice.
+    fn cut_of(w: Wire) -> Length =
+        if w.lead >= w.length + w.flex && w.lead > 0 mm { 0 mm }
+        // the lead runs as far as the splice (what is coiled at the device is not along the route); the cut wire the
+        // rest, and across a joint what its longest pose needs more
+        else if len(w.splices) > 0 {
+            w.length + w.flex - (w.lead - w.splices[0].coil) + w.strip
+            + (if w.splices[0].kind == "wago" { 11 mm } else if w.splices[0].kind == "plug" { 3 mm } else { 10 mm }) }
+        else { w.length + w.flex + w.strip };
+
+    fn join_text(kind: Text) -> Text =
+        if kind == "wago" { "a WAGO 221-2411 (strip 11 mm)" } else if kind == "plug" { "its plug (crimp a socket housing on this end)" }
+        else { "solder under heat-shrink" };
+
+    fn flex_text(w: Wire) -> Text =
+        if w.joint == "" { "" } else { "; it crosses the " + w.joint + ": leave " + mm_text(w.flex) + " in a loop there" };
+
+    fn mm_text(x: Length) -> Text = text(x, unit: "mm", digits: 0);
+
+    /// What to cut for a wire, as the cut list says it.
+    fn cut_text(w: Wire, slack: Scalar) -> Text {
+        const cut = ceil(cut_of(w) * (1 + slack) / 5 mm) * 5 mm;
+        const device = if w.lead_end == "from" { w.from } else { w.to };
+        const ends = [if w.fittings[0] == "" { "" } else { w.fittings[0] + " at " + w.from },
+                      if w.fittings[1] == "" { "" } else { w.fittings[1] + " at " + w.to }];
+        const fitted_ends = [e for e in ends if e != ""];
+        const finish = if len(fitted_ends) == 0 { "" } else { "; " + join(fitted_ends, ", ") };
+        return if w.lead > 0 mm && w.lead >= w.length + w.flex {
+                "the lead at " + device + " reaches (" + mm_text(w.lead) + ", " + mm_text(w.length + w.flex) + " needed): coil the "
+                + mm_text(w.lead - w.length - w.flex) + " over as a service loop" + flex_text(w) }
+            else if len(w.splices) > 0 {
+                mm_text(cut) + " of " + stock_name(w.stock) + ", " + w.from + " to " + w.to + ", joined to the lead at " + device
+                + " by " + join_text(w.splices[0].kind)
+                + (if w.splices[0].coil > 5 mm { "; coil " + mm_text(w.splices[0].coil) + " of the lead at the device" } else { "" })
+                + finish + flex_text(w) }
+            else { mm_text(cut) + " of " + stock_name(w.stock) + ", " + w.from + " to " + w.to + finish + flex_text(w) };
+    }
+
+    /// What to cut: one line per wire, its length with `slack` added (5 % unless given) and rounded up to 5 mm,
+    /// then where it runs, how it is joined to a device's lead, what its ends are finished with, and the loop it
+    /// leaves at a joint it crosses.
+    export fn cut_list(wires: Array<Wire>, slack: Scalar = 0.05) -> Text {
+        var lines: Array<Text> = [];
+        for w in wires {
+            lines = lines + [w.name + ": " + cut_text(w, slack)];
+        }
+        return join(lines, "\n");
+    }
+
+    // ---------------------------------------------------------------- is each wire big enough
+
+    /// What a wire of this gauge carries alone in free air: the "chassis wiring" figures of the usual ampacity
+    /// table for copper hook-up wire (12 to 30 AWG), which assume a single wire with air round it.
+    export fn ampacity(gauge: Int) -> Current {
+        const table: Map<Int, Current> = [12: 41 A, 14: 32 A, 16: 22 A, 18: 16 A, 20: 11 A, 22: 7 A, 24: 3.5 A, 26: 2.2 A,
+                                          28: 1.4 A, 30: 0.86 A];
+        require(has(table, gauge), "the ampacity table runs from 12 to 30 AWG in even gauges, not " + text(gauge),
+                code: "WIRING_INVALID");
+        return match get(table, gauge) { some(a) => a, none => 0 A };
+    }
+
+    /// The share of its ampacity a wire keeps among others that warm it: the National Electrical Code's
+    /// adjustment for more than three current-carrying conductors together (NEC 310.15(C)(1)).
+    export fn bundle_factor(wires: Int) -> Scalar =
+        if wires <= 3 { 1.0 } else if wires <= 6 { 0.8 } else if wires <= 9 { 0.7 } else if wires <= 20 { 0.5 }
+        else if wires <= 30 { 0.45 } else if wires <= 40 { 0.4 } else { 0.35 };
+
+    /// A wire's resistance end to end: copper's resistivity at 20 °C (1.724e-8 ohm m, the International Annealed
+    /// Copper Standard) over its length and its copper's area.
+    export fn resistance(w: Wire) -> Resistance = 1.724e-8 [ohm*m] * w.length / w.stock.copper;
+
+    /// The voltage a wire loses carrying its current, one way (the wire back is a wire of its own).
+    export fn drop(w: Wire) -> Voltage = w.current * resistance(w);
+
+    fn amps(i: Current) -> Text = text(i, unit: "A", significant: 3);
+
+    /// Whether every wire that says its current is big enough for it: no more than the gauge carries, derated
+    /// for the wires it is bundled with, and, if `supply` is given, losing no more than `max_drop` of it (3 %
+    /// unless given); and whether every wire that crosses a joint is supple enough to. Each wire is judged on its
+    /// own line.
+    export fn check(wires: Array<Wire>, supply: Voltage = 0 V, max_drop: Scalar = 0.03) -> TestResult {
+        var ok = true;
+        var lines: Array<Text> = [];
+        for w in wires {
+            if w.joint != "" {
+                if !w.stock.flexible { ok = false; }
+                lines = lines + [(if w.stock.flexible { "✓ " } else { "✗ " }) + w.name + " crosses the " + w.joint + ": "
+                    + mm_text(w.flex) + " longer at its longest pose, in a loop there at rest"
+                    + (if w.stock.flexible { "" } else { ": " + stock_name(w.stock) + " work-hardens where it flexes, use silicone wire" })];
+            }
+            if w.current > 0 A {
+                const allowed = ampacity(w.stock.gauge) * bundle_factor(w.bundled);
+                const v = drop(w);
+                const hot = w.current > allowed;
+                const lossy = supply > 0 V && v > max_drop * supply;
+                if hot || lossy { ok = false; }
+                lines = lines + [(if hot || lossy { "✗ " } else { "✓ " }) + w.name + ": " + amps(w.current) + " in " + text(w.stock.gauge)
+                    + " AWG, which carries " + amps(allowed) + (if w.bundled > 3 { " in a bundle of " + text(w.bundled) } else { "" })
+                    + "; it loses " + text(v, unit: "V", significant: 3)
+                    + (if supply > 0 V { " (" + text(100 * v / supply, digits: 2) + " % of " + text(supply, unit: "V", significant: 3) + ")" } else { "" })
+                    + (if hot { ": too thin, use a thicker gauge" } else if lossy { ": loses too much, use a thicker gauge or a shorter route" } else { "" })];
+            }
+        }
+        return verdict(ok, if len(lines) == 0 { "no wire says what current it carries or crosses a joint" } else { join(lines, "\n") });
+    }
+
+    // ---------------------------------------------------------------- wires across a joint
+
+    /// A wire across a joint: `rest` as routed in the robot's drawn pose, and `poses` the same wire routed again
+    /// with the joint at the ends of its range (the robot posed with asm.pose, its ports and channels taken from
+    /// the posed assembly). The wire is cut for the longest of them; at rest the extra lies in a loop at the joint.
+    export fn across(rest: Wire, poses: Array<Wire>, joint: Text) -> Wire {
+        var longest = rest.length;
+        for w in poses { longest = max(longest, w.length); }
+        return Wire(name: rest.name, stock: rest.stock, from: rest.from, to: rest.to, points: rest.points, bend: rest.bend,
+                    length: rest.length, lead: rest.lead, lead_end: rest.lead_end, splices: rest.splices, strip: rest.strip,
+                    current: rest.current, bundled: rest.bundled, fittings: rest.fittings, pins: rest.pins, faces: rest.faces,
+                    flex: rest.flex + longest - rest.length, joint: if rest.joint == "" { joint } else { rest.joint + " and the " + joint });
+    }
+
+    /// A wire across a joint whose loop hangs free between two anchors, one either side of it (the last clip
+    /// before the joint and the first after): `a` and `b` are the anchors' points with the robot at rest, then in
+    /// each pose that matters (the ends of the joint's range; asm.point of the posed assembly). The loop must reach
+    /// as far as the anchors ever lie apart, so the wire is cut for that much more than at rest, at least: a loop
+    /// also needs room to bend, so leave it slack.
+    export fn slack(rest: Wire, a: Array<Array<Length>>, b: Array<Array<Length>>, joint: Text) -> Wire {
+        require(len(a) == len(b) && len(a) >= 2, "wiring.slack: the anchors' points at rest and in each pose, as many of "
+                + "one as of the other", code: "WIRING_INVALID");
+        var most = gap(a[0], b[0]);
+        for k in 1..len(a) { most = max(most, gap(a[k], b[k])); }
+        return Wire(name: rest.name, stock: rest.stock, from: rest.from, to: rest.to, points: rest.points, bend: rest.bend,
+                    length: rest.length, lead: rest.lead, lead_end: rest.lead_end, splices: rest.splices, strip: rest.strip,
+                    current: rest.current, bundled: rest.bundled, fittings: rest.fittings, pins: rest.pins, faces: rest.faces,
+                    flex: rest.flex + most - gap(a[0], b[0]),
+                    joint: if rest.joint == "" { joint } else { rest.joint + " and the " + joint });
+    }
+
+    // ---------------------------------------------------------------- ties
+
+    /// The channels the runs follow, each once.
+    fn channels_of(runs: Array<Run>) -> Array<Channel> {
+        var out: Array<Channel> = [];
+        for r in runs { for c in r.follows { if len([o for o in out if o.name == c.name]) == 0 { out = out + [c]; } } }
+        return out;
+    }
+
+    /// Where each run that follows channel c lies in it: [from, to (along the channel), how far its turns in and
+    /// out reach along it, its lane's two edges across the channel, its top off the face].
+    fn spans_in(runs: Array<Run>, c: Channel, spacing: Length) -> Array<Array<Length>> {
+        var out: Array<Array<Length>> = [];
+        for j in 0..len(runs) {
+            const i = uses(runs[j], c.name);
+            if i >= 0 {
+                const r = runs[j];
+                const enter = nearest(c, comes_from(r, i));
+                const leave = if abs(nearest(c, goes_to(r, i)) - enter) < 2 * bend_of(r) { enter } else { nearest(c, goes_to(r, i)) };
+                const lane = lane_of(runs, j, i, spacing);
+                // how far its turns in and out reach along the channel: its bends, and the stagger of a ribbon's turn (a
+                // wire routed straight between channels does not stagger, but ramps in over two bends)
+                out = out + [[min(enter, leave), max(enter, leave), (if r.square { 2 * bend_of(r) + 2 * lane[2] } else { 4 * bend_of(r) }) + 4 mm,
+                              lane[0] - breadth(r.stock) / 2, lane[0] + breadth(r.stock) / 2, lane[1] + r.stock.diameter / 2]];
+            }
+        }
+        return out;
+    }
+
+    /// Which of the spans run straight on at the place t, as a key ("" when a wire turns in or out there, or the
+    /// channel turns a corner: no tie goes there).
+    fn straight_at(c: Channel, spans: Array<Array<Length>>, t: Length) -> Text {
+        var key = "";
+        var turning = false;
+        for k in 0..len(spans) {
+            const sp = spans[k];
+            if t > sp[0] - sp[2] && t < sp[1] + sp[2] {
+                if t < sp[0] + sp[2] || t > sp[1] - sp[2] { turning = true; } else { key = key + text(k) + ","; }
+            }
+        }
+        for k in 1..len(c.points) - 1 { if abs(reach_of(c, k) - t) < 12 mm { turning = true; } }
+        return if turning { "" } else { key };
+    }
+
+    /// A tie at the place t along channel c round the spans named in `key` (or all of them).
+    fn tie_round(c: Channel, spans: Array<Array<Length>>, key: Text, t: Length) -> Part {
+        var lo = 1 m;
+        var hi = -1 m;
+        var top = 0 mm;
+        for k in 0..len(spans) {
+            if key == "*" || len([x for x in split(key, ",") if x == text(k)]) > 0 {
+                lo = min(lo, spans[k][3]);
+                hi = max(hi, spans[k][4]);
+                top = max(top, spans[k][5]);
+            }
+        }
+        return tie_body(c, t, lo, hi, top);
+    }
+
+    /// A tie's body at the place t along channel c, round a bundle from lo to hi across the channel and `top` off
+    /// its face.
+    fn tie_body(c: Channel, t: Length, lo: Length, hi: Length, top: Length) -> Part {
+        const i = stretch_at(c, t, false);
+            const run = stretch_dir(c, i);
+            const side = stretch_side(c, i);
+            const foot = along(c.points[i], run, t - reach_of(c, i));
+            const inner = top + 0.3 mm;          // the band clears the bundle by 0.3 mm
+            const mid = (lo + hi) / 2;
+            const span = hi - lo + 0.6 mm + 2.2 mm;
+            const bar = slab(along(along(foot, side, mid), c.face, inner + 0.55 mm), run, side, 2.5 mm, span, 1.1 mm);
+            const leg_h = inner + 1.1 mm - 0.05 mm;
+            const leg_a = slab(along(along(foot, side, lo - 0.85 mm), c.face, 0.05 mm + leg_h / 2), run, side, 2.5 mm, 1.1 mm, leg_h);
+            const leg_b = slab(along(along(foot, side, hi + 0.85 mm), c.face, 0.05 mm + leg_h / 2), run, side, 2.5 mm, 1.1 mm, leg_h);
+            const head = slab(along(along(foot, side, hi - 0.6 mm), c.face, inner + 1.1 mm + 1.75 mm), run, side, 5 mm, 4 mm, 3.5 mm);
+            return bought(cad.union(cad.union(cad.union(bar, leg_a), leg_b), head), "cable tie: black nylon 6.6", 0.4 g, "#1B1B1D",
+                          "cable tie 2.5 mm");
+    }
+
+    /// Cable ties round the wires of each channel the runs follow: one at the middle of a clip (a channel no
+    /// longer than 20 mm), and along a longer channel about every `every` (60 mm unless given), where its wires run
+    /// straight on: not where a wire joins or leaves, nor round a corner. Each is a band 2.5 mm wide over the bundle
+    /// and down to the face on either side (through a tie mount or a slot in the part), its head on top. Channels
+    /// shorter than `shortest` get none (a run of tie points round a curved part, say, where a tie on the line between
+    /// them would stand off the surface).
+    export fn ties(runs: Array<Run>, every: Length = 60 mm, spacing: Length = 0.3 mm, shortest: Length = 0 mm) -> Array<Part> {
+        var out: Array<Part> = [];
+        for c in [c for c in channels_of(runs) if whole(c) >= shortest] {
+            const spans = spans_in(runs, c, spacing);
+            if whole(c) <= 20 mm { out = out + [tie_round(c, spans, "*", whole(c) / 2)]; }
+            else {
+                // the stretches where the same wires run straight on, found 2 mm at a time; ties spread along each
+                const steps = floor(whole(c) / 2 mm);
+                var key = "";
+                var from = 0 mm;
+                for k in 0..steps + 2 {
+                    const t = min(k * 2 mm, whole(c));
+                    const here = if k <= steps { straight_at(c, spans, t) } else { "" };
+                    if here != key {
+                        if key != "" {
+                            const span = t - 2 mm - from;
+                            const n = max(1, round(span / every));
+                            out = out + [tie_round(c, spans, key, from + (i + 0.5) * span / n) for i in 0..n];
+                        }
+                        key = here;
+                        from = t;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- what a wiring map draws
+
+    /// What a wiring map draws (drw.wiring_map): each conductor's centre line where it runs, how thick it is and its
+    /// colour, its label (a wire's name, on the middle conductor of a cable), and the cut list as the rows of a table:
+    /// wire, from, to, what it is cut from, length, and how it is finished.
+    export record Drawn {
+        paths: Array<Array<Array<Length>>>; widths: Array<Length>; colours: Array<Text>; labels: Array<Text>;
+        rows: Array<Array<Text>>;
+    }
+
+    export fn drawn(wires: Array<Wire>, slack: Scalar = 0.05) -> Drawn {
+        var paths: Array<Array<Array<Length>>> = [];
+        var widths: Array<Length> = [];
+        var colours: Array<Text> = [];
+        var labels: Array<Text> = [];
+        var rows: Array<Array<Text>> = [];
+        for w in wires {
+            const n = len(w.stock.conductors);
+            const rb = ribbon_of(w.points, w.faces);
+            for j in 0..n {
+                paths = paths + [if n == 1 { w.points } else { offset_path(rb.points, rb.frames, (j - (n - 1) / 2) * pitch(w.stock)) }];
+                widths = widths + [w.stock.diameter];
+                colours = colours + [colour_hex(w.stock.conductors[j])];
+                labels = labels + [if j == floor((n - 1) / 2) { w.name } else { "" }];
+            }
+            const cut = if cut_of(w) <= 0 mm { "lead" } else { mm_text(ceil(cut_of(w) * (1 + slack) / 5 mm) * 5 mm) };
+            const how = (if len(w.splices) > 0 { "lead joined by " + w.splices[0].kind } else { "" })
+                + (if w.joint != "" { (if len(w.splices) > 0 { "; " } else { "" }) + "loop " + mm_text(w.flex) + ": "
+                                      + join(split(w.joint, " and the "), ", ") } else { "" });
+            const short = if len(w.stock.conductors) > 1 { text(w.stock.gauge) + " AWG servo cable" } else { stock_name(w.stock) };
+            rows = rows + [[w.name, w.from, w.to, short, cut, if how == "" { "-" } else { how }]];
+        }
+        return Drawn(paths: paths, widths: widths, colours: colours, labels: labels, rows: rows);
+    }
+
+    /// What to buy: each kind of wire by the metre (what the cut list takes, rounded up to a whole metre), the
+    /// splices and the lever connectors. Prices are left at 0 to fill in.
+    export fn bill(wires: Array<Wire>, junctions: Array<Junction> = no_junctions, ties: Array<Part> = no_parts) -> Array<BomItem> {
+        var kinds: Array<Text> = [];
+        var totals: Map<Text, Length> = [:];
+        for w in wires {
+            const key = stock_name(w.stock) + (if len(w.stock.conductors) > 1 { "" } else { " wire" });
+            if !has(totals, key) { kinds = kinds + [key]; }
+            totals = put(totals, key, match get(totals, key) { some(t) => t, none => 0 mm } + cut_of(w));
+        }
+        var items = [bom.item(k + " (m)", count: max(1, ceil(match get(totals, k) { some(t) => t, none => 0 mm } / 1 m)), each: 0,
+                              note: "price per metre: fill in") for k in kinds];
+        var wagos = 0;
+        var sleeves = 0;
+        var sockets = 0;
+        for w in wires {
+            for sp in w.splices {
+                if sp.kind == "wago" { wagos = wagos + 1; } else if sp.kind == "plug" { sockets = sockets + 1; } else { sleeves = sleeves + 1; }
+            }
+        }
+        if wagos > 0 { items = items + [bom.item("WAGO 221-2411 inline splice connector", count: wagos, each: 0, note: "price: fill in")]; }
+        if sleeves > 0 { items = items + [bom.item("heat-shrink sleeve, 25 mm", count: sleeves, each: 0, note: "price: fill in")]; }
+        if sockets > 0 {
+            items = items + [bom.item("3-pin servo socket housing (JR), for a lead's plug", count: sockets, each: 0, note: "price: fill in")];
+        }
+        // the fittings at the wires' ends, by kind and size
+        var fits: Array<Text> = [];
+        var fit_counts: Map<Text, Int> = [:];
+        for w in wires {
+            for e in w.fittings {
+                if e != "" {
+                    const key = if e == "ferrule" { "bootlace ferrule " + text(ferrule_size(w.stock.copper), significant: 2) + " mm², insulated (DIN 46228-4)" }
+                                else { text(len(w.stock.conductors)) + "-pin crimp housing, 2.54 mm, with its contacts" };
+                    if !has(fit_counts, key) { fits = fits + [key]; }
+                    fit_counts = put(fit_counts, key, match get(fit_counts, key) { some(c) => c, none => 0 } + 1);
+                }
+            }
+        }
+        items = items + [bom.item(f, count: match get(fit_counts, f) { some(c) => c, none => 0 }, each: 0, note: "price: fill in") for f in fits];
+        if len(ties) > 0 { items = items + [bom.item("cable tie, 2.5 mm wide", count: len(ties), each: 0, note: "price: fill in")]; }
+        for poles in [2, 3, 5] {
+            const n = len([j for j in junctions if j.poles == poles]);
+            if n > 0 { items = items + [bom.item("WAGO 221-41" + text(poles) + " lever connector", count: n, each: 0, note: "price: fill in")]; }
+        }
+        return items;
+    }
+}

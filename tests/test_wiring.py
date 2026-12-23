@@ -1,6 +1,6 @@
 """A wire map for the CAD (roadmap item 177i): `cad.tube` (a round section along straight runs and bends), a point
 and a direction of a placed part (`asm.point`, `asm.direction`), parts made by a program added to an assembly
-(`asm.group`), `Assembly` as a type a function takes, and std.wiring, written in Veyra: wire by the reel, ports,
+(`asm.group`), `Assembly` as a type a function takes, and std.wiring, written in Da Ponte: wire by the reel, ports,
 squared routes, the harness as solids and the cut list. Skipped without CadQuery."""
 
 import math
@@ -8,7 +8,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 RIG = """import std.cad as cad;
 import std.assembly as asm;
@@ -480,7 +480,7 @@ class Cables(unittest.TestCase):
         self.assertEqual(list(d["labels"])[:3], ["", "servo 1", ""])
         self.assertEqual(list(d["colours"])[:3], ["#6B4226", "#C0261D", "#E0701A"])
         self.assertEqual([r[0] for r in d["rows"]], ["servo 1", "servo 2", "servo 3"])
-        report = self.v["rig.map"].veyra_member("report")
+        report = self.v["rig.map"].daponte_member("report")
         self.assertTrue(report.startswith("rig_wiring: 3 wires on the robot"), report)
         sheet = self.v["rig.map"].pages()[0]
         self.assertEqual(len([it for it in sheet.items if it[0] == "stroke" and it[3] == "#C0261D"]), 3)
@@ -516,7 +516,7 @@ class Fittings(unittest.TestCase):
         self.assertIn("bootlace ferrule 1 mm², insulated (DIN 46228-4)", [i.name for i in v["rig.bill"].items])
         self.assertIn("ferrule at terminal", v["rig.cut"])
 
-    def test_a_fitting_must_be_one_veyra_knows(self):
+    def test_a_fitting_must_be_one_daponte_knows(self):
         code, msg = failure(wrap("export @cad module rig {\nimport std.wiring as wiring;\n"
                                  "export const p = wiring.port_at(\"x\", at: [0 mm, 0 mm, 0 mm], out: [1, 0, 0], fitting: \"lug\");\n}"))
         self.assertEqual(code, "WIRING_INVALID")

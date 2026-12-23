@@ -103,13 +103,13 @@ class Fingers(unittest.TestCase):
         self.assertIn("GRIPPER_INVALID", codes(src('export const s = grip.suction_check(cups, mass: 1 kg, load: "upside");')))
 
 
-class WrittenInVeyra(unittest.TestCase):
+class WrittenInDaPonte(unittest.TestCase):
     def test_no_python_module(self):
-        from veyra import domains
-        from veyra.loader import STDLIB
+        from daponte import domains
+        from daponte.loader import STDLIB
 
         self.assertNotIn("std.grip", domains.REGISTRY)
-        self.assertTrue((STDLIB / "grip.vey").is_file())
+        self.assertTrue((STDLIB / "grip.dp").is_file())
 
 
 if __name__ == "__main__":

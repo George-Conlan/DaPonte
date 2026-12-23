@@ -12,8 +12,8 @@ from unittest import mock
 from helpers import evaluate
 
 import pcb_fixture
-from veyra import std_cad
-from veyra.driver import check_file
+from daponte import std_cad
+from daponte.driver import check_file
 
 
 class Snapshot(unittest.TestCase):
@@ -24,7 +24,7 @@ class Snapshot(unittest.TestCase):
         self.manifest = pcb_fixture.make(self.root)
 
     def run_src(self, body: str, pinned: str = ""):
-        f = self.root / "robot.vey"
+        f = self.root / "robot.dp"
         f.write_text("module robot {\n@electrical module board {\nimport std.pcb as pcb;\n"
                      f"export const ctrl = pcb.load_snapshot(file: \"snapshot/snapshot.json\"{pinned});\n"
                      "export const cur = ctrl.currency;\n}\n" + body + "\n}\n", encoding="utf-8")
@@ -40,14 +40,14 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(v["board.ctrl"].board_id, "ctrl-board")
 
     def test_PCB08_reference_arm_needs_no_pcb_tool(self):
-        from veyra.driver import check_file as cf
+        from daponte.driver import check_file as cf
 
         def no_kicad(name, *a, **k):
             if "kicad" in str(name).lower():
                 raise AssertionError("the arm build looked for KiCad")
             return None
         with mock.patch.object(shutil, "which", side_effect=no_kicad):
-            r = cf(str(Path(__file__).resolve().parents[1] / "examples" / "arm_reach.vey"))
+            r = cf(str(Path(__file__).resolve().parents[1] / "examples" / "arm_reach.dp"))
             self.assertTrue(r.ok, r.diags.codes())
             self.assertTrue(evaluate(r).ok)
 

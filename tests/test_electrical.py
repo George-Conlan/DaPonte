@@ -185,8 +185,8 @@ export const c = elec.circuit(parts: [a, b, dev], wires: [
         self.assertIn("ELEC_CONVERTER_LOOP", text)
 
     def test_wiring_example(self):
-        from veyra.driver import check_file
-        r = check_file(ROOT / "examples/wiring.vey")
+        from daponte.driver import check_file
+        r = check_file(ROOT / "examples/wiring.dp")
         v = {s.qualified: x for s, x in evaluate(r).values}
         self.assertEqual(r.diags.codes(), [])
         self.assertAlmostEqual(v["arm_power.bec_load"].n, 13.0)

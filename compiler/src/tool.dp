@@ -1,0 +1,139 @@
+/// std.tool worked out by the evaluator in Da Ponte (roadmap item 178i), as src/daponte/std_tool.py works it: an outside
+/// program run from a constant in a new folder holding the files it is given and the texts it is to write, the
+/// files it names read back when it ends; with linux, run on Linux (under WSL on Windows). A File is the text a source
+/// wrote for it, found next to the source.
+module tool {
+    import std.io as io;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const default_limit = 600.0;
+
+    fn word(t: Text) -> val.Value = val.Value.words(t: t);
+    fn texts(v: val.Value) -> Array<Text> = [file_path(x) for x in val.items_of(v)];
+
+    /// A File: a file the source names, by its path (read from the folder of the file that names it); shown, as
+    /// Python shows it, by its name.
+    export fn file_value(path: Text) -> val.Value =
+        val.thing("File", "File(" + file_name(path) + ")", ["name": word(file_name(path)), "@path": word(path)]);
+
+    /// The path of a File (or of a text naming a file).
+    export fn file_path(v: val.Value) -> Text = match v {
+        val.Value.thing(cls) => if cls == "File" { val.text_value(val.member_of(v, "@path")) } else { "" },
+        _ => val.text_value(v),
+    };
+
+    /// Whether a path is a Windows one (the evaluator's own folders say which system it runs on).
+    fn windows(path: Text) -> Bool = val.is_found(find(path, "\\")) || (len(path) > 1 && path[1] == ":");
+
+    fn joined(folder: Text, name: Text) -> Text = folder + (if windows(folder) { "\\" } else { "/" }) + name;
+
+    /// A file's name, without its folders.
+    export fn file_name(path: Text) -> Text {
+        const parts = split(join(split(path, "\\"), "/"), "/");
+        return parts[len(parts) - 1];
+    }
+
+    /// Whether the program is there to run (on Linux: under WSL on Windows), as shutil.which finds it.
+    fn found(program: Text, linux: Bool, here: Text) -> Bool {
+        const ran = if linux && windows(here) { io.run("wsl", args: ["--exec", "sh", "-c", "command -v \"$1\"", "sh", program], limit: 60 s) }
+            else if windows(here) { io.run("where", args: ["/q", program], limit: 60 s) }
+            else { io.run("sh", args: ["-c", "command -v \"$1\"", "sh", program], limit: 60 s) };
+        return match ran { ok(r) => r.status == 0 && (!linux || !windows(here) || trim(r.output) != ""), err(_) => false };
+    }
+
+    /// The operations: `read` a File's text, `found` a program, `run` one.
+    /// paths: each File's path (by the text that names it); work: a folder of the evaluator's own for the runs.
+    export fn call(op: Text, a: Map<Text, val.Value>, paths: Map<Text, Text>, work: Text) -> mech.Out {
+        const linux = mech.given(a, "linux") && val.bool_of(mech.arg(a, "linux"));
+        return if op == "read" { read(path_of(paths, file_path(mech.arg(a, "file")))) }
+            else if op == "found" { mech.gave(val.Value.flag(b: found(val.text_value(mech.arg(a, "program")), linux, work))) }
+            else if op == "run" { run(a, paths, work, linux) }
+            else { mech.fail("NOT_EVALUATED", "the standard operation std.tool." + op + " is not worked out by the evaluator in Da Ponte yet") };
+    }
+
+    fn path_of(paths: Map<Text, Text>, rel: Text) -> Text = match get(paths, rel) { some(p) => p, none => rel };
+
+    fn read(path: Text) -> mech.Out = match io.read_text(path) {
+        ok(t) => mech.gave(word(t)),
+        err(why) => mech.fail("ASSET_NOT_FOUND", why),
+    };
+
+    fn refused(why: Text) -> mech.Out = mech.gave(val.Value.res(ok: false, inner: word(why)));
+
+    fn run(a: Map<Text, val.Value>, paths: Map<Text, Text>, work: Text, linux: Bool) -> mech.Out {
+        const program = val.text_value(mech.arg(a, "program"));
+        const args = if mech.given(a, "args") { texts(mech.arg(a, "args")) } else { [] };
+        const files = if mech.given(a, "files") { texts(mech.arg(a, "files")) } else { [] };
+        const no_writes: Array<val.Pair> = [];
+        const writes = match mech.arg(a, "write") { val.Value.table(entries) => values(entries), _ => no_writes };
+        const reads = if mech.given(a, "read") { texts(mech.arg(a, "read")) } else { [] };
+        const limit = if mech.given(a, "limit") { val.q_of(mech.arg(a, "limit")).n } else { default_limit };
+        const names = [file_name(f) for f in files] + [val.text_value(p.key) for p in writes];
+        const twice = [n for n in names if len([m for m in names if m == n]) > 1];
+        const bad = [n for n in names + reads if n == "" || val.is_found(find(n, "/")) || val.is_found(find(n, "\\")) || n == "." || n == ".."];
+        const folder = joined(work, "tool-" + text(len(io_stamp(work))));
+        return if !(limit > 0.0) { refused(program + ": the time limit must be longer than nothing") }
+            else if len(twice) > 0 { refused(program + ": two of its files are named '" + least(twice) + "'") }
+            else if len(bad) > 0 { refused(program + ": '" + bad[0] + "' is not a file name (a name, without folders)") }
+            else if linux && windows(work) && !found("wsl", false, work) { refused(program + ": Linux programs need WSL on Windows, and it is not installed") }
+            else { ran(program, args, files, writes, reads, limit, linux, paths, folder, work) };
+    }
+
+    /// A new folder's number: the folders the work folder holds already.
+    fn io_stamp(work: Text) -> Array<Text> = match io.list(work) { ok(xs) => [x for x in xs if starts_with(x, "tool-")], err(_) => [] };
+
+    fn ran(program: Text, args: Array<Text>, files: Array<Text>, writes: Array<val.Pair>, reads: Array<Text>, limit: Scalar, linux: Bool,
+           paths: Map<Text, Text>, folder: Text, work: Text) -> mech.Out {
+        var why = match io.make_dir(folder) { ok(_) => "", err(e) => program + ": cannot be started (" + e + ")" };
+        for f in files {
+            if why == "" {
+                why = match io.read_text(path_of(paths, f)) {
+                    ok(t) => match io.write_text(joined(folder, file_name(f)), t) { ok(_) => "", err(e) => program + ": " + e },
+                    err(e) => program + ": " + e,
+                };
+            }
+        }
+        for p in writes {
+            if why == "" { why = match io.write_text(joined(folder, val.text_value(p.key)), val.text_value(p.value)) { ok(_) => "", err(e) => program + ": " + e }; }
+        }
+        return if why != "" { refused(why) } else { finished(program, args, reads, limit, linux, folder, work) };
+    }
+
+    /// The program run in its folder, and the files it was to write read back.
+    fn finished(program: Text, args: Array<Text>, reads: Array<Text>, limit: Scalar, linux: Bool, folder: Text, work: Text) -> mech.Out {
+        const r = if linux && windows(work) { io.run("wsl", args: ["--cd", folder, "--exec", program] + args, limit: limit * 1 s) }
+            else { io.run(program, args: args, limit: limit * 1 s, folder: folder) };
+        var got: Map<Text, val.Pair> = [:];
+        for name in reads {
+            got = match io.read_text(joined(folder, name)) { ok(x) => put(got, val.map_key(word(name)), val.Pair(key: word(name), value: word(x))), err(_) => got };
+        }
+        return match r {
+            ok(run) => if linux && windows(work) && run.status == 1 && run.output == ""
+                          && (val.is_found(find(run.errors, "No such file")) || val.is_found(find(lower(run.errors), "not found"))) && !found(program, true, work) {
+                    refused(program + ": cannot be started") }
+                else { mech.gave(val.Value.res(ok: true, inner: tool_run(run.status, run.output, run.errors, got))) },
+            err(e) => refused(e),
+        };
+    }
+
+    /// The first of some names in sorted order.
+    fn least(xs: Array<Text>) -> Text {
+        var best = xs[0];
+        for x in xs { if before(x, best) { best = x; } }
+        return best;
+    }
+
+    /// Whether a sorts before b, character by character (by code point, as Python sorts text).
+    fn before(a: Text, b: Text) -> Bool {
+        const n = min(len(a), len(b));
+        const diff = [k for k in 0..n if a[k] != b[k]];
+        return if len(diff) > 0 { code(a[diff[0]]) < code(b[diff[0]]) } else { len(a) < len(b) };
+    }
+
+    fn lower(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn tool_run(status: Int, output: Text, errors: Text, files: Map<Text, val.Pair>) -> val.Value =
+        val.Value.thing(cls: "ToolRun", shown: "ToolRun(status: " + text(status) + ")", names: ["status", "output", "errors", "files"],
+                        fields: [val.number(val.int_q(status)), word(output), word(errors), val.Value.table(entries: files)]);
+}

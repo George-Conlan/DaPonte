@@ -1,4 +1,4 @@
-"""`veyra explain` and `veyra inspect` (spec 16.1)."""
+"""`daponte explain` and `daponte inspect` (spec 16.1)."""
 
 import contextlib
 import io
@@ -8,11 +8,11 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
-MANIFEST = '[package]\nname = "bot"\nversion = "0.1.0"\nentry = "src/main.vey"\n'
+MANIFEST = '[package]\nname = "bot"\nversion = "0.1.0"\nentry = "src/main.dp"\n'
 MAIN = """module main {
     frame base;
     /// How far the cup is.
@@ -45,11 +45,11 @@ class Explain(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / "src").mkdir()
-        (self.root / "veyra.toml").write_text(MANIFEST, encoding="utf-8")
+        (self.root / "daponte.toml").write_text(MANIFEST, encoding="utf-8")
         self.write("250 mm")
 
     def write(self, cup: str) -> None:
-        (self.root / "src/main.vey").write_text(MAIN.replace("CUP", cup), encoding="utf-8")
+        (self.root / "src/main.dp").write_text(MAIN.replace("CUP", cup), encoding="utf-8")
 
     def test_codes(self):
         rc, text = run("explain", "CHOICE_STALE")
@@ -60,7 +60,7 @@ class Explain(unittest.TestCase):
     def test_a_value_and_what_it_rests_on(self):
         rc, text = run("explain", "reach_cup", str(self.root))
         self.assertEqual(rc, 0, text)
-        self.assertIn("robot.reach_cup: a const at main.vey:14", text)
+        self.assertIn("robot.reach_cup: a const at main.dp:14", text)
         self.assertIn("rests on these parameters:", text)
         self.assertIn("cup_x = 250 mm   [authored; line 4]", text)
         self.assertIn("shoulder_mass = 0.1 kg   [synthetic: shoulder_mass; line 6]", text)
@@ -81,7 +81,7 @@ class Explain(unittest.TestCase):
         rc, text = run("explain", str(xml))
         self.assertIn("last built because: no earlier build", text)
         self.assertIn("up to date with the current sources", text)
-        (self.root / "src/main.vey").write_text(MAIN.replace("CUP", "250 mm").replace("200 mm", "220 mm"),
+        (self.root / "src/main.dp").write_text(MAIN.replace("CUP", "250 mm").replace("200 mm", "220 mm"),
                                                 encoding="utf-8")
         rc, text = run("explain", str(xml))
         self.assertIn("would rebuild now because: link changed", text)

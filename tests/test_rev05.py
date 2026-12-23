@@ -5,15 +5,15 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import tolerance as tol
-from veyra.impact import impact
+from daponte import tolerance as tol
+from daponte.impact import impact
 
 
 def without_teleop():
     """A build in which @teleop is reserved but not implemented (spec 1.2)."""
     from unittest import mock
 
-    from veyra import annotations as ann
+    from daponte import annotations as ann
     return mock.patch.object(ann, "SUPPORTED_IN_THIS_BUILD", ann.SUPPORTED_IN_THIS_BUILD - {"teleop"})
 
 

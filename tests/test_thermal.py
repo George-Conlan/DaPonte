@@ -1,4 +1,4 @@
-"""std.thermal (roadmap item 196c), written in Veyra: steady heat networks against answers worked here by hand.
+"""std.thermal (roadmap item 196c), written in Da Ponte: steady heat networks against answers worked here by hand.
 Conduction in series and parallel; a heat that grows with temperature (copper) against its closed form, and the
 runaway past which there is none; free convection against Incropera's worked cases (Churchill and Chu with the
 book's air properties); radiation against the quartic solved by bisection; the rating that brings a node to its

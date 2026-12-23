@@ -9,8 +9,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra.cli import main
+from daponte import std_cad
+from daponte.cli import main
 
 BASE = """import std.cad as cad;
 const plate = cad.extrude(cad.rect(120 mm, 40 mm), 8 mm);
@@ -66,7 +66,7 @@ class Collision(unittest.TestCase):
 
     def test_build_writes_mesh_and_view_record(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "v.vey"
+            f = Path(tmp) / "v.dp"
             f.write_text(cad("export const c = cad.collision(p, tolerance: 0.5 mm);"), encoding="utf-8")
             out = Path(tmp) / "out"
             self.assertEqual(main(["build", str(f), "--out", str(out)]), 0)

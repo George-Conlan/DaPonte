@@ -10,7 +10,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 BASE = """const plate = cad.extrude(cad.rect({length}, 40 mm), 8 mm);
 const bored = cad.hole(plate, x: {bore_x}, y: 0 mm, diameter: 8 mm, name: "bore");

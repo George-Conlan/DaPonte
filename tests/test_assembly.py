@@ -7,8 +7,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra.cli import main
+from daponte import std_cad
+from daponte.cli import main
 
 PARTS = """import std.cad as cad;
 import std.assembly as asm;
@@ -80,7 +80,7 @@ class Assembly(unittest.TestCase):
         src = cad("const p1 = asm.place(pin, id: \"pin_left\", at: b.features.left);\n"
                   "export const rig = asm.assembly([b, p1]);")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "rig.vey"
+            f = Path(tmp) / "rig.dp"
             f.write_text(src, encoding="utf-8")
             out = Path(tmp) / "out"
             self.assertEqual(main(["build", str(f), "--out", str(out)]), 0)

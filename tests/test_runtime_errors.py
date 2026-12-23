@@ -10,7 +10,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.cli import main
+from daponte.cli import main
 
 FNS = """fn scaled(z: Scalar) -> Scalar = 0 * (1 / z);
 fn squared(n: Int) -> Int = 0 * (n * n);
@@ -40,13 +40,13 @@ class L10(unittest.TestCase):
 
     def test_L10_generated_code_keeps_the_checked_operations(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "p.vey"
+            f = Path(tmp) / "p.dp"
             f.write_text("module p {\nexport " + FNS.replace("\nfn", "\nexport fn") + "}", encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["compile", str(f), "--out", tmp]), 0)
             text = (Path(tmp) / "p.hpp").read_text(encoding="utf-8")
-        self.assertIn("veyra::div(", text)  # reports division by zero through veyra::fault
-        self.assertIn("veyra::imul(n, n)", text)  # overflow-checked, not simplified to 0
+        self.assertIn("daponte::div(", text)  # reports division by zero through daponte::fault
+        self.assertIn("daponte::imul(n, n)", text)  # overflow-checked, not simplified to 0
 
 
 if __name__ == "__main__":

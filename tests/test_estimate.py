@@ -8,7 +8,7 @@ from pathlib import Path
 
 from helpers import evaluate
 
-from veyra.driver import check_file
+from daponte.driver import check_file
 
 
 def write_log(path: Path, sigma: float, seed: int, rate: float = 100.0, column: str = "angle_rad"):
@@ -30,7 +30,7 @@ class Estimate(unittest.TestCase):
         write_log(self.dir / "imu.csv", 0.03, 2, rate=50)
 
     def run_src(self, body: str):
-        f = self.dir / "e.vey"
+        f = self.dir / "e.dp"
         f.write_text(f"""module robot {{
 clock board;
 clock other;

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from helpers import evaluate
 
-from veyra.driver import check_file
+from daponte.driver import check_file
 
 
 def log() -> str:
@@ -32,7 +32,7 @@ class Sensor(unittest.TestCase):
         (self.dir / "imu.csv").write_text(log(), encoding="utf-8")
 
     def run_src(self, body: str):
-        f = self.dir / "s.vey"
+        f = self.dir / "s.dp"
         f.write_text(f"""module robot {{
 clock board;
 clock camera;

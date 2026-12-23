@@ -1,0 +1,11 @@
+[package]
+name = "spider_film"
+version = "0.1.0"
+edition = "robotics-1"
+entry = "src/spider.dp"
+license = "Apache-2.0"
+
+# daponte build examples/spider_film     the walk, simulated in MuJoCo, as build/legs_run.walk.csv
+[targets.walk]
+kind = "simulation"
+export = "legs.run"

@@ -1,4 +1,4 @@
-# Writing CNC jobs in Veyra
+# Writing CNC jobs in Da Ponte
 
 This guide is for writing a machining job by hand. You need three things: a part made with `@cad`, your machine's limits, and your tools' speeds and feeds.
 
@@ -6,7 +6,7 @@ This guide is for writing a machining job by hand. You need three things: a part
 
 Copy this, then change the parts marked with `←`.
 
-```vey
+```dp
 module machining {
     import self.my_part as my_part;                        // ← the file with your @cad part
 
@@ -39,11 +39,11 @@ module machining {
 Then run:
 
 ```sh
-veyra check machining.vey     # finds mistakes before anything is generated
-veyra build machining.vey     # writes build/milling_job.nc and build/milling_job.setup.md
+daponte check machining.dp     # finds mistakes before anything is generated
+daponte build machining.dp     # writes build/milling_job.nc and build/milling_job.setup.md
 ```
 
-Read the setup sheet (`.setup.md`) before you touch the machine. It lists the origin, the tools to load, every step, and every default Veyra chose.
+Read the setup sheet (`.setup.md`) before you touch the machine. It lists the origin, the tools to load, every step, and every default Da Ponte chose.
 
 ## Everything you can write
 
@@ -78,7 +78,7 @@ A single hole is named through the part: `my_part.parts.bracket.features.mount_h
 - **Finishing:** `finish: 0.2 mm` cuts the outline 0.2 mm oversize first, then makes one last lap at the exact size, which gives a cleaner, more accurate wall.
 - **Two sides:** put `cnc.flip()` between the steps for the top and the steps for the bottom. The program stops and tells you how to turn the part over. Re-set X0 Y0 at the part centre and Z0 on the new top. After the flip, X is mirrored for you: keep using the design's feature names. Use `extra_bottom:` on `cnc.stock_for` if the blank is thicker underneath too, and put a `cnc.face` after the flip to remove it:
 
-```vey
+```dp
 steps: [
     cnc.face(tool: mill_6mm),          // side 1: face the top
     cnc.holes(tool: mill_6mm),
@@ -88,7 +88,7 @@ steps: [
 ]
 ```
 
-## When Veyra says no
+## When Da Ponte says no
 
 | Message starts with | What to do |
 |---|---|
@@ -103,4 +103,4 @@ steps: [
 
 ## Before running a real machine
 
-The G-code has been checked by Veyra, not by your machine. Air-cut it first: spindle off, Z raised, watching the moves. Open the `.nc` file in a G-code viewer. Measure the first part. The setup sheet's "Not checked" section lists what Veyra does not model.
+The G-code has been checked by Da Ponte, not by your machine. Air-cut it first: spindle off, Z raised, watching the moves. Open the `.nc` file in a G-code viewer. Measure the first part. The setup sheet's "Not checked" section lists what Da Ponte does not model.

@@ -1,0 +1,368 @@
+/// std.pcb: board snapshots from a PCB tool (spec 10.8), as std_pcb.py works them out. A snapshot is a JSON
+/// manifest with content-addressed assets beside it: loading checks every asset against its SHA-256 and, when the
+/// PCB source is there, whether the snapshot is still current. Ports map onto component pads, a device binding is
+/// checked against the pads' nets, rule-check reports are judged under a policy, and each component's clearance
+/// envelope is intersected with an enclosure by the CAD worker.
+module pcb {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+    import self.json as json;
+    import self.sha256 as sha;
+    import self.cad as cad;
+    import self.checker as checker;
+    import std.io as io;
+
+    // ---------------------------------------------------------------- reading the manifest
+
+    fn field(v: json.Value, k: Text) -> json.Value = match json.field(v, k) { some(x) => x, none => json.Value.null_value };
+
+    fn has_field(v: json.Value, k: Text) -> Bool = match json.field(v, k) { some(_) => true, none => false };
+
+    fn items(v: json.Value, k: Text) -> Array<json.Value> = json.items_of(field(v, k));
+
+    fn number(v: json.Value) -> Scalar = match v { json.Value.number(n) => n, json.Value.string(t) => match parse_number(t) { some(x) => x, none => 0.0 }, _ => 0.0 };
+
+    /// A JSON value as Python's str() writes what json.loads read.
+    fn py_str(v: json.Value) -> Text = match v {
+        json.Value.string(t) => t,
+        json.Value.number(n, whole) => if whole { text(floor(n)) } else { text(n, exact: true) },
+        json.Value.boolean(b) => if b { "True" } else { "False" },
+        json.Value.null_value => "None",
+        _ => json.canonical(v),
+    };
+
+    /// Whether Python would take a value as true (a non-empty text or list, a number not zero).
+    fn truthy(v: json.Value) -> Bool = match v {
+        json.Value.string(t) => t != "",
+        json.Value.number(n) => n != 0.0,
+        json.Value.boolean(b) => b,
+        json.Value.array(items) => len(items) > 0,
+        json.Value.object(keys) => len(keys) > 0,
+        _ => false,
+    };
+
+    fn unique(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !any([y == x for y in out]) { out = out + [x]; } }
+        return out;
+    }
+
+    fn manifest_of(snap: val.Value) -> json.Value = match json.parse(val.text_value(val.member_of(snap, "@manifest"))) { some(m) => m, none => json.Value.null_value };
+
+    /// The components of a manifest named `ref`.
+    fn named(m: json.Value, ref: Text) -> Array<json.Value> = [c for c in items(m, "components") if py_str(field(c, "ref")) == ref];
+
+    fn one_component(m: json.Value, ref: Text) -> Text {
+        const found = named(m, ref);
+        return if len(found) == 1 { "" }
+            else { "board " + py_str(field(m, "board_id")) + " has " + text(len(found)) + " components named " + ref
+                   + (if len(found) == 0 { "; it may have been renamed or removed" } else { "" }) };
+    }
+
+    fn mm_q(x: Scalar) -> val.Q = val.Q(val.scalar(x / 1000.0), dim: units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), unit: units.parse("mm"));
+
+    // ---------------------------------------------------------------- loading
+
+    fn file_text(p: Text) -> Option<Text> = match io.read_text(p) { ok(t) => some(t), err(_) => none };
+
+    fn is_file(p: Text) -> Bool = io.exists(p) && match io.list(p) { ok(_) => false, err(_) => true };
+
+    /// pcb.load_snapshot: the manifest at `path`, its assets checked against their SHA-256 (sorted by name) and its
+    /// currency against the PCB source's files when they are all there.
+    fn load(path: Text, pinned: Bool) -> mech.Out {
+        const sep = checker.path_sep(path);
+        const whole = checker.path_parts(path, sep);
+        const name = if len(whole) > 0 { whole[len(whole) - 1] } else { path };
+        const root = checker.path_text([whole[k] for k in 0..len(whole) - 1], sep);
+        const raw = match file_text(path) { some(t) => t, none => "" };
+        return match json.parse(raw) {
+            none => mech.fail("PCB_SNAPSHOT_INVALID", name + " is not a readable snapshot manifest"),
+            some(m) => loaded(m, raw, root, sep, pinned),
+        };
+    }
+
+    fn loaded(m: json.Value, raw: Text, root: Text, sep: Text, pinned: Bool) -> mech.Out {
+        const base = checker.path_parts(root, sep);
+        const assets = field(m, "assets");
+        var code = "";
+        var message = "";
+        for rel in json.sorted_texts(json.keys_of(assets)) {  // integrity before anything is consumed
+            const walked = checker.path_walk(root, rel);
+            const p = checker.path_text(walked, sep);
+            const inside = len(walked) > len(base) && all([walked[k] == base[k] for k in 0..len(base)]);
+            const there = code == "" && inside && is_file(p);
+            const body = if there { match io.read_bytes(p) { ok(b) => some(b), err(_) => none } } else { none };
+            const read = match body { some(_) => true, none => false };
+            const digest = match body { some(x) => sha.hex_bytes(x), none => "" };
+            if code == "" && !inside { code = "PCB_SNAPSHOT_INVALID"; message = "the snapshot refers to '" + rel + "', outside its own folder" + mech.help_mark + "snapshot assets must live inside the snapshot package (spec 10.8.8)"; }
+            else if code == "" && !there { code = "PCB_SNAPSHOT_INVALID"; message = "asset '" + rel + "' listed by the snapshot is missing"; }
+            else if code == "" && !read { code = "PCB_SNAPSHOT_INVALID"; message = "asset '" + rel + "' listed by the snapshot is missing"; }
+            else if code == "" && digest != py_str(field(assets, rel)) {
+                code = "PCB_SNAPSHOT_INVALID";
+                message = "asset '" + rel + "' does not match its recorded SHA-256: it was changed after the snapshot was made" + mech.help_mark + "refresh the snapshot, or restore the asset";
+            }
+        }
+        const src = field(m, "source");
+        const files = field(src, "files");
+        const rels = json.keys_of(files);
+        const src_root = checker.path_text(checker.path_walk(root, py_str(field(src, "root"))), sep);
+        const sources = [checker.path_text(checker.path_walk(src_root, rel), sep) for rel in rels];
+        const checked = len(rels) > 0 && truthy(field(src, "root")) && all([is_file(p) for p in sources]);
+        const changed = if checked { [rels[k] for k in 0..len(rels) if match file_text(sources[k]) { some(t) => sha.hex(join(split(t, "\r\n"), "\n")) != py_str(field(files, rels[k])), none => true }] } else { [] };
+        const found = if !checked { "unverified" } else if len(changed) > 0 { "stale" } else { "current" };
+        const currency = if pinned && found != "current" { "historical (pinned)" } else { found };
+        const board = py_str(field(m, "board_id"));
+        const revision = slice(sha.hex(json.canonical(m)), 0, 12);
+        return if code != "" { mech.fail(code, message) }
+            else if len(changed) > 0 && !pinned { mech.fail("PCB_SNAPSHOT_STALE", "snapshot " + board + " is stale: " + join(changed, ", ") + " changed since it was made" + mech.help_mark + "run the refresh job, or load it with pinned: true to use this historical revision deliberately") }
+            else {
+                mech.gave(val.thing("BoardSnapshot", "BoardSnapshot(" + board + ", rev " + revision + ", " + currency + "; " + text(len(items(m, "mounting")))
+                                    + " mounting holes, " + text(len(items(m, "components"))) + " components)",
+                                    ["thickness": val.number(mm_q(number(field(m, "thickness")))), "currency": val.Value.words(t: currency),
+                                     "revision": val.Value.words(t: revision), "board_id": val.Value.words(t: board), "@manifest": val.Value.words(t: raw)]))
+            };
+    }
+
+    // ---------------------------------------------------------------- ports, views and bindings
+
+    fn texts(v: val.Value) -> Array<Text> = [val.text_value(x) for x in val.items_of(v)];
+
+    fn port(a: Map<Text, val.Value>) -> mech.Out {
+        const name = val.text_value(mech.arg(a, "name"));
+        const comp = val.text_value(mech.arg(a, "component"));
+        const pads = texts(mech.arg(a, "pads"));
+        return mech.gave(val.thing("BoardPort", "BoardPort(" + name + ": " + comp + " " + join(pads, "/") + ")",
+                                   ["@name": val.Value.words(t: name), "@component": val.Value.words(t: comp), "@pads": mech.arg(a, "pads")]));
+    }
+
+    /// One port mapped: its net, or what is wrong.
+    record Mapped { net: json.Value; problem: Text; }
+
+    fn mapped(m: json.Value, name: Text, comp: Text, wanted: Array<Text>) -> Mapped {
+        const c = named(m, comp)[0];
+        const pads = items(c, "pads");
+        var nets: Array<json.Value> = [];
+        var problem = "";
+        for number in wanted {
+            const matching = [q for q in pads if py_str(field(q, "number")) == number];
+            if problem != "" { }
+            else if len(matching) == 0 {
+                problem = "port " + name + ": " + comp + " has no pad " + number + " (pads: " + join(json.sorted_texts(unique([py_str(field(q, "number")) for q in pads])), ", ")
+                    + "); it may have been renumbered" + mech.help_mark + "update the mapping explicitly; nothing is re-attached automatically";
+            } else {
+                for q in matching { if !any([json.canonical(x) == json.canonical(field(q, "net")) for x in nets]) { nets = nets + [field(q, "net")]; } }
+            }
+        }
+        const none_in = any([match x { json.Value.null_value => true, _ => false } for x in nets]);
+        return if problem != "" { Mapped(net: json.Value.null_value, problem: problem) }
+            else if len(nets) != 1 || none_in {
+                Mapped(net: json.Value.null_value, problem: "port " + name + " maps to pads on " + text(len(nets)) + " different nets ("
+                       + join(json.sorted_texts([py_str(x) for x in nets]), ", ") + "); one port spanning several nets is a mapping relationship this version does not support") }
+            else { Mapped(net: nets[0], problem: "") };
+    }
+
+    fn electrical_view(a: Map<Text, val.Value>) -> mech.Out {
+        const snap = mech.arg(a, "snapshot");
+        const m = manifest_of(snap);
+        const revision = val.text_value(mech.arg(a, "revision"));
+        var names: Array<Text> = [];
+        var lines: Array<Text> = [];
+        var nets: Array<Text> = [];
+        var problem = "";
+        for p in val.items_of(mech.arg(a, "ports")) {
+            const name = val.text_value(val.member_of(p, "@name"));
+            const comp = val.text_value(val.member_of(p, "@component"));
+            const pads = texts(val.member_of(p, "@pads"));
+            const missing = if problem == "" && !any([x == name for x in names]) { one_component(m, comp) } else { "" };
+            const has_pads = problem == "" && missing == "" && !any([x == name for x in names]) && truthy(field(named(m, comp)[0], "pads"));
+            const got = if has_pads { mapped(m, name, comp, pads) } else { Mapped(net: json.Value.null_value, problem: "") };
+            if problem != "" { }
+            else if any([x == name for x in names]) { problem = "port " + name + " is mapped twice"; }
+            else if missing != "" { problem = "@ref " + missing; }
+            else if !has_pads { problem = comp + " has geometry only (no pad or net data), so port " + name + " cannot be mapped; electrical mapping is never inferred from a 3D model" + mech.help_mark + "refresh the snapshot from the PCB source, or describe the part's pins explicitly"; }
+            else if got.problem != "" { problem = got.problem; }
+            else {
+                names = names + [name];
+                nets = nets + [json.canonical(got.net)];
+                lines = lines + [name + " -> " + comp + " " + join(pads, "/") + " (" + py_str(got.net) + ")"];
+            }
+        }
+        return if starts_with(problem, "@ref ") { mech.fail("PCB_FEATURE_REFERENCE_INVALID", slice(problem, 5, len(problem))) }
+            else if problem != "" { mech.fail("PCB_PIN_MAPPING_INVALID", problem) }
+            else {
+                mech.gave(val.thing("BoardView", "BoardView(" + py_str(field(m, "board_id")) + ", mapping " + revision + ": " + join(lines, ", ") + ")",
+                                    ["revision": val.Value.words(t: revision), "@names": val.Value.seq(items: [val.Value.words(t: x) for x in names]),
+                                     "@nets": val.Value.seq(items: [val.Value.words(t: x) for x in nets]), "@manifest": val.member_of(snap, "@manifest")]))
+            };
+    }
+
+    fn binding(a: Map<Text, val.Value>) -> mech.Out {
+        const view = mech.arg(a, "view");
+        const m = manifest_of(view);
+        const port_name = val.text_value(mech.arg(a, "port"));
+        const mcu = val.text_value(mech.arg(a, "mcu"));
+        const pad = val.text_value(mech.arg(a, "pad"));
+        const signal = val.text_value(mech.arg(a, "signal"));
+        const names = texts(val.member_of(view, "@names"));
+        const at = [k for k in 0..len(names) if names[k] == port_name];
+        const net_text = if len(at) > 0 { texts(val.member_of(view, "@nets"))[at[0]] } else { "null" };
+        const net = match json.parse(net_text) { some(x) => x, none => json.Value.null_value };
+        const missing = if len(at) > 0 { one_component(m, mcu) } else { "" };
+        const pads = if len(at) > 0 && missing == "" { items(named(m, mcu)[0], "pads") } else { [] };
+        const on_pad = unique([json.canonical(field(q, "net")) for q in pads if py_str(field(q, "number")) == pad]);
+        const shown_on = json.sorted_texts(unique([py_str(field(q, "net")) for q in pads if py_str(field(q, "number")) == pad]));
+        const moved = json.sorted_texts([py_str(field(q, "number")) for q in pads if json.canonical(field(q, "net")) == net_text]);
+        return if len(at) == 0 { mech.fail("PCB_PIN_MAPPING_INVALID", "the electrical view has no port " + port_name) }
+            else if missing != "" { mech.fail("PCB_FEATURE_REFERENCE_INVALID", missing) }
+            else if !any([x == net_text for x in on_pad]) {
+                mech.fail("PCB_PIN_MAPPING_INVALID", "binding " + signal + ": port " + port_name + " carries net " + py_str(net) + ", but " + mcu + " pad " + pad + " is on "
+                          + (if len(shown_on) > 0 { join(shown_on, ", ") } else { "no net" })
+                          + (if len(moved) > 0 { "; the net now reaches " + mcu + " pad(s) " + join(moved, ", ") } else { "" })
+                          + mech.help_mark + "the device binding is invalidated: update it explicitly; firmware pins are never reassigned automatically") }
+            else {
+                mech.gave(val.thing("DeviceBinding", "DeviceBinding(" + signal + " = " + mcu + " pad " + pad + ", port " + port_name + ", net " + py_str(net) + ")",
+                                    ["@signal": val.Value.words(t: signal), "@net": val.Value.words(t: py_str(net))]))
+            };
+    }
+
+    // ---------------------------------------------------------------- rule checks and clearance
+
+    fn require_checks(a: Map<Text, val.Value>) -> mech.Out {
+        const m = manifest_of(mech.arg(a, "snapshot"));
+        const policy = val.text_value(mech.arg(a, "policy"));
+        const reports = items(m, "checks");
+        var lines: Array<Text> = [];
+        var statuses: Array<Text> = [];
+        for kind in texts(mech.arg(a, "checks")) {
+            const mine = [c for c in reports if py_str(field(c, "kind")) == kind];
+            const there = len(mine) > 0;
+            const c = if there { mine[len(mine) - 1] } else { json.Value.null_value };  // the last report of a kind is the one kept
+            const outcome = if there { py_str(field(c, "outcome")) } else { "not_run" };
+            const why = if truthy(field(c, "reason")) { py_str(field(c, "reason")) } else if !there { "no report in the snapshot" } else { "" };
+            const tool = if truthy(field(c, "tool")) { py_str(field(c, "tool")) } else { "no tool" };
+            const vs = items(c, "violations");
+            const excl = items(c, "exclusions");
+            if outcome == "fail" {
+                lines = lines + ["✗ " + kind + " (" + tool + "): " + text(len(vs)) + " violation(s): "
+                                 + join([py_str(field(v, "severity")) + ": " + py_str(field(v, "description")) for v in [vs[k] for k in 0..min(5, len(vs))]], "; ")];
+                statuses = statuses + ["fail"];
+            } else if outcome == "pass" {
+                lines = lines + ["✓ " + kind + " (" + tool + ")" + (if len(excl) > 0 { ", " + text(len(excl)) + " exclusion(s) recorded" } else { "" })];
+                statuses = statuses + ["pass"];
+            } else {
+                lines = lines + ["? " + kind + ": " + outcome + (if why != "" { " (" + why + ")" } else { "" })];
+                statuses = statuses + [outcome];
+            }
+        }
+        const failed = any([s == "fail" for s in statuses]);
+        const passed = all([s == "pass" for s in statuses]);
+        const status = if failed { "fail" } else if passed { "pass" } else if policy == "required" { "fail" } else { "unknown" };
+        const tail = if failed || passed { [] }
+            else if policy == "required" { ["required checks are satisfied only by pass; unknown or not_run does not satisfy them"] }
+            else { ["exploratory policy: the missing results are allowed for now, and this stays labelled unverified"] };
+        return mech.gave(val.Value.verdict(status: status, message: "board " + py_str(field(m, "board_id")) + " rule checks (" + policy + "): " + join(lines + tail, "; ")));
+    }
+
+    const pi = 3.141592653589793;
+
+    fn n(x: Scalar) -> Text = text(x, exact: true);
+
+    /// Each component's clearance envelope (a box in the board frame, turned by its rotation) intersected with the
+    /// enclosure by the CAD worker: an overlap is a collision; a component with no envelope is missing data, never
+    /// a pass.
+    fn clearance(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const m = manifest_of(mech.arg(a, "snapshot"));
+        const enclosure = cad.part_of(mech.arg(a, "enclosure"));
+        const t = number(field(m, "thickness"));
+        var hits: Array<Text> = [];
+        var missing: Array<Text> = [];
+        var checked = 0;
+        var code = "";
+        var message = "";
+        for c in items(m, "components") {
+            const env = field(c, "envelope");
+            if !truthy(env) { missing = missing + [py_str(field(c, "ref"))]; }
+            else if code == "" {
+                const s = [number(x) for x in items(env, "size")];
+                const z0 = if py_str(field(c, "side")) == "top" { t } else { -s[2] };
+                const rad = (if has_field(c, "rotation") { number(field(c, "rotation")) } else { 0.0 }) * (pi / 180.0);
+                const box = "move " + n(number(field(c, "x"))) + " " + n(number(field(c, "y"))) + " " + n(z0) + " rotate 0 0 0 0 0 1 " + n(rad)
+                    + " move 0 0 " + n(s[2] / 2.0) + " box " + n(s[0]) + " " + n(s[1]) + " " + n(s[2]);
+                const vol = cad.common_volume(enclosure.shape, box, worker);
+                checked = checked + 1;
+                if vol.code != "" { code = vol.code; message = vol.message; }
+                else if vol.volume > 0.000001 { hits = hits + [py_str(field(c, "ref")) + " overlaps the enclosure by " + val.g_sig(vol.volume, 3) + " mm³"]; }
+            }
+        }
+        const parts = (if len(hits) > 0 { ["collision: " + join(hits, "; ")] } else { [] })
+            + (if len(missing) > 0 { ["incomplete coverage: no clearance data for " + join(missing, ", ")] } else { [] })
+            + [text(checked) + " component envelope(s) checked"];
+        const status = if len(hits) > 0 { "fail" } else if len(missing) > 0 { "unknown" } else { "pass" };
+        return if code != "" { mech.fail(code, message) }
+            else { mech.gave(val.Value.verdict(status: status, message: "board " + py_str(field(m, "board_id")) + " clearance: " + join(parts, "; "))) };
+    }
+
+    // ---------------------------------------------------------------- the board as a part (std.cad)
+
+    /// cad.board: the bare board, its outline and cutouts extruded to its thickness, each mounting hole cut through
+    /// and named by its ID as a bore.
+    export fn board(snap: val.Value, worker: Text) -> mech.Out {
+        const m = manifest_of(snap);
+        const t = number(field(m, "thickness"));
+        var shape = "extrude 0 " + n(t) + " " + poly(json.items_of(field(m, "outline")));
+        for loop in items(m, "cutouts") { shape = "cut " + shape + " extrude 0 " + n(t) + " " + poly(json.items_of(loop)); }
+        var feats: Array<cad.Feat> = [];
+        for h in items(m, "mounting") {
+            const x = number(field(h, "x"));
+            const y = number(field(h, "y"));
+            const d = number(field(h, "diameter"));
+            const tool = "move " + n(x) + " " + n(y) + " " + n(t / 2.0) + " cyl " + n(d / 2.0) + " " + n(t + 2.0);  // from 1 mm below to 1 mm above
+            shape = "cut " + shape + " " + tool;
+            feats = feats + [cad.Feat(name: py_str(field(h, "id")), kind: "bore", x: mm_q(x), y: mm_q(y), diameter: [mm_q(d)], width: [], length: [], depth: [],
+                                      tool: tool, outline: "", angle: 0.0, thread: "", axis: [0.0, 0.0, 1.0])];
+        }
+        return cad.made(shape, feats, worker);
+    }
+
+    fn poly(pts: Array<json.Value>) -> Text =
+        "poly " + text(len(pts)) + " " + join([n(number(json.items_of(p)[0])) + " " + n(number(json.items_of(p)[1])) for p in pts], " ");
+
+    fn mm_arg(a: Map<Text, val.Value>, k: Text) -> Scalar = val.q_of(mech.arg(a, k)).n * 1000.0;
+
+    /// cad.opening: a box in front of a component, facing out along one axis, at its side of the board.
+    export fn opening(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const m = manifest_of(mech.arg(a, "snapshot"));
+        const ref = val.text_value(mech.arg(a, "component"));
+        const missing = one_component(m, ref);
+        const c = if missing == "" { named(m, ref)[0] } else { json.Value.null_value };
+        const top = py_str(field(c, "side")) == "top";
+        const z = if top { number(field(m, "thickness")) } else { 0.0 };
+        const w = mm_arg(a, "width");
+        const h = mm_arg(a, "height");
+        const d = mm_arg(a, "depth");
+        const off = if mech.given(a, "offset") { mm_arg(a, "offset") } else { 0.0 };
+        const facing = val.text_value(mech.arg(a, "facing"));
+        const dx = if facing == "+x" { 1.0 } else if facing == "-x" { -1.0 } else { 0.0 };
+        const dy = if facing == "+y" { 1.0 } else if facing == "-y" { -1.0 } else { 0.0 };
+        const sx = if dx != 0.0 { d } else { w };
+        const sy = if dx != 0.0 { w } else { d };
+        const zc = if top { z + h / 2.0 } else { z - h / 2.0 };
+        const cx = number(field(c, "x")) + dx * (off + d / 2.0);
+        const cy = number(field(c, "y")) + dy * (off + d / 2.0);
+        return if missing != "" { mech.fail("PCB_FEATURE_REFERENCE_INVALID", missing) }
+            else { cad.made("move " + n(cx) + " " + n(cy) + " " + n(zc) + " box " + n(sx) + " " + n(sy) + " " + n(h), [], worker) };
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    /// std.pcb's operations; `path` is the manifest's path for load_snapshot.
+    export fn call(op: Text, a: Map<Text, val.Value>, path: Text, worker: Text) -> mech.Out =
+        if op == "load_snapshot" { load(path, mech.given(a, "pinned") && val.bool_of(mech.arg(a, "pinned"))) }
+        else if op == "port" { port(a) }
+        else if op == "electrical_view" { electrical_view(a) }
+        else if op == "binding" { binding(a) }
+        else if op == "require_checks" { require_checks(a) }
+        else if op == "clearance" { clearance(a, worker) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.pcb." + op + " is not worked out by the evaluator in Da Ponte yet") };
+}

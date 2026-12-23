@@ -51,7 +51,7 @@ class Navigate(unittest.TestCase):
         self.assertIn("cannot stand there", v["rover.r"].value)
 
     def test_driving_the_route(self):
-        from veyra.std_navigate import drive
+        from daponte.std_navigate import drive
         v = values(model(ROUTE + " export const t = match r { ok(route) => nav.drive(route, base).time, "
                                  "err(why) => 0 s };"))
         route, base = v["rover.r"].value, v["rover.base"]

@@ -1,4 +1,4 @@
-"""`veyra fmt` (roadmap item 29): canonical layout that is idempotent and never changes meaning."""
+"""`daponte fmt` (roadmap item 29): canonical layout that is idempotent and never changes meaning."""
 
 import contextlib
 import dataclasses
@@ -10,11 +10,11 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
-from veyra.fmt import format_source
-from veyra.parser import parse_source
-from veyra.source import SourceFile
-from veyra.units import Unit
+from daponte.cli import main
+from daponte.fmt import format_source
+from daponte.parser import parse_source
+from daponte.source import SourceFile
+from daponte.units import Unit
 
 ROOT = Path(__file__).resolve().parents[1]
 SPANS = {"span", "name_span", "attr_span", "var_span", "bind_span"}
@@ -43,7 +43,7 @@ def comments(text: str) -> list[str]:
 
 class Properties(unittest.TestCase):
     def test_every_example_is_stable_and_keeps_its_meaning_and_comments(self):
-        files = sorted((ROOT / "examples").rglob("*.vey"))
+        files = sorted((ROOT / "examples").rglob("*.dp"))
         self.assertGreater(len(files), 10)
         for f in files:
             src = f.read_text(encoding="utf-8")
@@ -73,8 +73,8 @@ class Style(unittest.TestCase):
         self.assertEqual(self.fmt(src), want)
 
     def test_unparsable_input_is_refused(self):
-        from veyra.diagnostics import VeyraError
-        with self.assertRaises(VeyraError):
+        from daponte.diagnostics import DaPonteError
+        with self.assertRaises(DaPonteError):
             self.fmt("module m { const a = ; }")
 
     def test_indentation_blank_lines_and_comments(self):
@@ -105,7 +105,7 @@ class Style(unittest.TestCase):
 class Command(unittest.TestCase):
     def test_check_and_rewrite(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "a.vey"
+            f = Path(tmp) / "a.dp"
             f.write_text("module m{const a=1;}", encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

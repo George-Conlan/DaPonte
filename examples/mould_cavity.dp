@@ -1,0 +1,35 @@
+/// A mould half milled on a 3-axis machining centre with std.mill3d: the cavity for a domed cover, sunk 7 mm into
+/// a 7075 aluminium plate bought squared to 70 x 50 mm, and its sprue. Only the top is machined: the plate's own
+/// sides are the mould's. `daponte build` writes the G-code and a setup sheet:
+///
+///   1. rough with a ⌀10 flat end mill, in levels down to 0.3 mm over the part, rest levels taking the steps the
+///      levels leave on the dome's gentle slope, and waterline passes round the sprue's wall;
+///   2. finish the cavity with a ⌀6 ball-nose end mill, passes spaced for a 0.02 mm scallop;
+///   3. finish the steep walls (the cavity's rim, the sprue) level by level with the same tool.
+///
+/// Every path comes from the part's own surface (cad.drop: the tool lowered onto its triangles, within 0.005 mm),
+/// so a change to the cover's radius or depth is a change to the program.
+module mould {
+    export @cad module parts {
+        import std.cad as cad;
+
+        const depth = 7 mm;     // how deep the cover's dome sinks into the top face
+        const radius = 28 mm;   // the dome's radius
+        const block = cad.box([70 mm, 50 mm, 16 mm]);
+        const dome = cad.translate(cad.sphere(radius: radius), z: 8 mm + radius - depth);
+        const sprue = cad.translate(cad.cylinder(radius: 6 mm, height: 10 mm), x: 26 mm, z: 8 mm);  // the sprue well, ⌀12 and 5 mm deep
+        export const half = cad.cut(cad.cut(block, dome), sprue);
+    }
+
+    export @fabricate(process: cnc) module make {
+        import std.mill3d as mill3d;
+
+        const vmc = mill3d.machine(name: "VMC", travel: [500 mm, 400 mm, 300 mm], max_spindle: 12000 rpm, max_feed: 8000 [mm/min], power: 7.5 kW);
+        const stock = mill3d.block(size: [70 mm, 50 mm, 21 mm], material: "7075-t6");
+        const ball = mill3d.ball_mill(number: 2, diameter: 6 mm);
+        export const job = mill3d.job(part: parts.half, stock: stock, machine: vmc, steps: [
+            mill3d.rough(tool: mill3d.flat_mill(number: 1, diameter: 10 mm)),
+            mill3d.finish(tool: ball, scallop: 0.02 mm),
+            mill3d.walls(tool: ball, scallop: 0.02 mm)]);
+    }
+}

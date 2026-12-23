@@ -15,8 +15,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import cpp, ir
-from veyra.std_balance import WheeledVal, design, discretize, expm, mat_mul, simulate
+from daponte import cpp, ir
+from daponte.std_balance import WheeledVal, design, discretize, expm, mat_mul, simulate
 
 BOT = WheeledVal(1.2, 0.08, 0.04, 0.1, None, None, 0.6)
 ALLOW = [0.2, 0.5, math.radians(5), math.radians(60)]
@@ -131,7 +131,7 @@ class InTheController(unittest.TestCase):
         r = check_text(src("", extra=CONTROL))
         self.assertTrue(r.ok, [d.render() for d in r.diags])
         syms = [s for s in r.checker.symbols if s.qualified.startswith("drive.")]
-        prog = ir.lower(r.checker, syms)  # not evaluated first: veyra compile's path
+        prog = ir.lower(r.checker, syms)  # not evaluated first: daponte compile's path
         self.assertNotIn("drive.kt", prog.skipped)
         self.assertEqual(len(prog.controllers), 1)
         g = design(BOT, 200, ALLOW, 0.6)
@@ -146,10 +146,10 @@ class InTheController(unittest.TestCase):
         state = (0.01, -0.02, math.radians(3), math.radians(-10))
         want = -sum(k * s for k, s in zip(g.K, state))
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
+            Path(d, "daponte_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
             Path(d, "bal.hpp").write_text(cpp.generate(prog, "bal.hpp"), encoding="utf-8")
             Path(d, "main.cpp").write_text(
-                '#include "bal.hpp"\n#include <stdio.h>\nusing namespace veyra_gen;\nint main() {\n'
+                '#include "bal.hpp"\n#include <stdio.h>\nusing namespace daponte_gen;\nint main() {\n'
                 "    drive_controller c;\n"
                 f"    drive__Step s = c.step(drive__Input{{{state[0]!r}, {state[1]!r}, {state[2]!r}, {state[3]!r}, 0.001}});\n"
                 '    printf("%.17g\\n", s.torque);\n}\n', encoding="utf-8")

@@ -5,7 +5,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 
 def model(motion_body: str, cad: str = "") -> str:

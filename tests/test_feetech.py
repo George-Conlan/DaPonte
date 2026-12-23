@@ -11,7 +11,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra import feetech, firmware
+from daponte import feetech, firmware
 from test_firmware import _platformio_ready, codes, model
 
 BUS = ('drv.bus_servo(name: "STS3032", protocol: "PROTO", resolution: 4096, range: [-180 deg, 180 deg], '
@@ -52,8 +52,8 @@ class Packets(unittest.TestCase):
 class SameBytesInCpp(unittest.TestCase):
     def test_generated_header_matches_the_reference(self):
         harness = r"""#include <stdio.h>
-#include "veyra_feetech.hpp"
-using namespace veyra_feetech;
+#include "daponte_feetech.hpp"
+using namespace daponte_feetech;
 static void show(const uint8_t* b, int n) { for (int i = 0; i < n; i++) printf("%02X", b[i]); printf("\n"); }
 int main() {
     uint8_t b[64]; uint8_t ids[3] = {1, 7, 12}; uint16_t pos[3] = {0, 2048, 4095};
@@ -76,7 +76,7 @@ int main() {
 }
 """
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_feetech.hpp").write_text(feetech.HEADER, encoding="utf-8")
+            Path(d, "daponte_feetech.hpp").write_text(feetech.HEADER, encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-o", str(Path(d, "h")), str(Path(d, "h.cpp"))], check=True, cwd=d)
@@ -102,8 +102,8 @@ class BusFirmware(unittest.TestCase):
         self.assertEqual([(s.field, s.driver, s.bus_id) for s in fw.servos],
                          [("yaw", "bus", 1), ("lift", "bus", 2), ("grip", "pwm", 0)])
         files = firmware.arm_project(fw, r.checker)
-        self.assertIn("include/veyra_feetech.hpp", files)
-        self.assertIn("veyra_feetech::sync_positions", files["src/main.cpp"])
+        self.assertIn("include/daponte_feetech.hpp", files)
+        self.assertIn("daponte_feetech::sync_positions", files["src/main.cpp"])
         self.assertIn("BUS_BIG_ENDIAN = false", files["src/main.cpp"])
 
     def test_needs_a_bus(self):

@@ -5,7 +5,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_sim
+from daponte import std_sim
 
 
 def leg(name: str, x: int, side: int) -> str:

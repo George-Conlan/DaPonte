@@ -1,4 +1,4 @@
-"""Gas turbine combustors (roadmap item 187; std.combustor and std.heat's flames, written in Veyra). Checked against
+"""Gas turbine combustors (roadmap item 187; std.combustor and std.heat's flames, written in Da Ponte). Checked against
 independent working:
 
 - the adiabatic flame at chemical equilibrium against Cantera (GRI-Mech 3.0, its full set of species) for methane
@@ -16,7 +16,7 @@ import unittest
 
 from helpers import check_text, evaluate, values
 
-from veyra.evaluator import OptVal
+from daponte.evaluator import OptVal
 
 try:
     import cantera
@@ -74,7 +74,7 @@ class Flames(unittest.TestCase):
             gas.set_equivalence_ratio(phi, species, air)
             yf = gas.Y[gas.species_index(species)]
             far = float(yf / (1 - yf))
-            # Cantera's fuel at 25 degC and air at the inlet, mixed: the enthalpy std.heat starts from. Veyra takes
+            # Cantera's fuel at 25 degC and air at the inlet, mixed: the enthalpy std.heat starts from. Da Ponte takes
             # the fuel's heat of formation from its lower heating value, so give Cantera's fuel the same.
             a = cantera.Solution("gri30.yaml")
             a.TPX = t3, p, air
@@ -88,7 +88,7 @@ class Flames(unittest.TestCase):
         got = v("\n".join(body))
         for i, (t, co, oh, no, lhv, species) in enumerate(want):
             b = got[f"b{i}"]
-            # the lower heating values Veyra uses (50.0 and 46.35 MJ/kg) differ from GRI-Mech's by under 0.2 %
+            # the lower heating values Da Ponte uses (50.0 and 46.35 MJ/kg) differ from GRI-Mech's by under 0.2 %
             self.assertAlmostEqual(f(b, "temperature"), t, delta=6, msg=self.CASES[i])
             moles = [num(x) for x in f(b, "moles")]
             names = [str(num(x)) for x in f(b, "species")]

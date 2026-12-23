@@ -1,0 +1,23 @@
+[package]
+name = "forearm"
+version = "0.1.0"
+edition = "robotics-1"
+entry = "src/forearm.dp"
+license = "UNLICENSED"
+
+# Build targets (spec 12.3): daponte targets examples/forearm, daponte build examples/forearm --target forearm
+[targets.forearm]
+kind = "cad"
+export = "parts.forearm"
+formats = ["stl"]
+provenance = "release"
+
+[targets.arm_model]
+kind = "simulation"
+entry = "src/arm.dp"
+export = "robot.arm"
+
+[targets.milling]
+kind = "manufacturing"
+entry = "src/machining.dp"
+export = "milling.forearm_job"

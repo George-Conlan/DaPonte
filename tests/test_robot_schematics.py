@@ -1,6 +1,6 @@
 """A robot's schematic from the robot (roadmap item 173d). The quadruped example's twelve servos on a Pico: every
 joint's signal on the GPIO its firmware drives, each servo on its header, the supply and ground shared; proven like
-any schematic (Veyra's rules, KiCad's ERC, KiCad's netlist exactly the declared nets). What it cannot draw yet is
+any schematic (Da Ponte's rules, KiCad's ERC, KiCad's netlist exactly the declared nets). What it cannot draw yet is
 refused by name."""
 
 import re
@@ -9,11 +9,11 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra import kicad_lib as K
-from veyra.pcb_refresh import kicad_cli
+from daponte import kicad_lib as K
+from daponte.pcb_refresh import kicad_cli
 
 HAVE_KICAD = kicad_cli() is not None and K.kicad_share() is not None
-_EXAMPLE = (Path(__file__).resolve().parents[1] / "examples" / "quadruped_pico.vey").read_text(encoding="utf-8")
+_EXAMPLE = (Path(__file__).resolve().parents[1] / "examples" / "quadruped_pico.dp").read_text(encoding="utf-8")
 # the example without its own wiring module: each test adds the one it means
 QUAD = re.sub(r"\n(    ///[^\n]*\n)*    export @electrical module wiring \{.*?\n    \}\n", "\n", _EXAMPLE, flags=re.S)
 assert "module wiring" not in QUAD
@@ -53,7 +53,7 @@ class Quadruped(unittest.TestCase):
         self.assertIn("exactly the 14 declared nets", self.v["wiring.kicad"].message)
 
     def test_each_joint_on_its_gpio(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         nets, unused = connectivity(self.c)
         pico = self.c.part("U1").symbol
@@ -70,13 +70,13 @@ class Quadruped(unittest.TestCase):
         self.assertTrue(all(not p.on_board for p in self.c.parts if p.ref.startswith("M")))
 
     def test_servos_are_wired_but_not_on_the_board(self):
-        from veyra.schematic import write
+        from daponte.schematic import write
 
         text = write(self.c)
         servo = text[text.index('(lib_id "Motor:Motor_Servo")'):]
         self.assertIn("(on_board no)", servo[:400])
         # a board drawn from this schematic places the board's parts only
-        from veyra.std_board import from_schematic
+        from daponte.std_board import from_schematic
 
         with self.assertRaises(Exception) as e:
             from_schematic(self.v["wiring.quad"], [], "quad_wiring")
@@ -86,7 +86,7 @@ class Quadruped(unittest.TestCase):
         src = QUAD.replace("ik: [legs.fl, legs.fr, legs.bl, legs.br]);",
                            "ik: [legs.fl, legs.fr, legs.bl, legs.br], estop: fw.estop(pin: 15));")
         v = values(robot(src))
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         nets, _ = connectivity(v["wiring.quad"].circuit)
         self.assertIn(("SW1", "1"), nets["ESTOP"])
@@ -103,7 +103,7 @@ class OtherBoards(unittest.TestCase):
             self.skipTest("this controller does not fit an Uno: " + ", ".join(got))
         v = values(robot(src))
         c = v["wiring.quad"].circuit
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         nets, _ = connectivity(c)
         uno = c.part("U1").symbol
@@ -161,7 +161,7 @@ class EspressifBoard(unittest.TestCase):
         v = values(robot(src))
         self.assertEqual(v["wiring.kicad"].status, "pass", v["wiring.kicad"].message)
         self.assertIn("0 warnings", v["wiring.kicad"].message)  # the vendor library is in the project's tables
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         c = v["wiring.quad"].circuit
         nets, _ = connectivity(c)
@@ -198,7 +198,7 @@ class SerialBuses(unittest.TestCase):
         self.assertEqual(self.v["wiring.kicad"].status, "pass", self.v["wiring.kicad"].message)
 
     def test_each_bus_through_its_adapter(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         nets, _ = connectivity(self.c)
         name = {p.number: p.name for p in self.c.part("U1").symbol.pins}
@@ -253,7 +253,7 @@ export @electrical module wiring {
         self.assertEqual(self.v["wiring.kicad"].status, "pass", self.v["wiring.kicad"].message)
 
     def test_the_stepper(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         nets, _ = connectivity(self.c)
         gpio = {p.number: p.name.split("/")[0] for p in self.c.part("U1").symbol.pins}
@@ -273,7 +273,7 @@ export @electrical module wiring {
             self.assertIn((motor.ref, k), nets[net_of(coil)])
 
     def test_the_dc_motor(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         nets, _ = connectivity(self.c)
         gpio = {p.number: p.name.split("/")[0] for p in self.c.part("U1").symbol.pins}
@@ -294,7 +294,7 @@ export @electrical module wiring {
         self.assertIn((dc.ref, "2"), nets[net_of("OUT2")])
 
     def test_one_sheet_per_subsystem(self):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         self.assertEqual(S.sheets_of(self.c), ["board", "motors", "servos", "power"])
         files = S.write_files(self.c)
@@ -348,7 +348,7 @@ export @electrical module wiring {
 """)
 
     def test_on_the_drivers_channels(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         v = self.wiring()
         self.assertEqual(v["wiring.rules"].status, "pass", v["wiring.rules"].message)
@@ -370,7 +370,7 @@ export @electrical module wiring {
         self.assertEqual(set(address.values()), {"GND"})  # 0x40: every address pin low
 
     def test_its_address(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         c = self.wiring(address=", address: 69")["wiring.w"].circuit  # 0x45
         nets, _ = connectivity(c)
@@ -441,7 +441,7 @@ class PowerTree(unittest.TestCase):
         self.assertEqual(self.v["wiring.kicad"].status, "pass", self.v["wiring.kicad"].message)
 
     def test_each_supply_from_its_rail(self):
-        from veyra.schematic import connectivity
+        from daponte.schematic import connectivity
 
         self.assertEqual(self.c.part("J0").value, "servo supply: 6 V BEC, 6 V")
         feed = next(p for p in self.c.parts if p.value.startswith("board supply"))

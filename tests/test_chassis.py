@@ -6,7 +6,7 @@ import unittest
 
 from helpers import values, wrap
 
-from veyra import std_fea
+from daponte import std_fea
 
 OK, WHY = std_fea.available()
 E, NU = 205e9, 0.29  # steel 1018

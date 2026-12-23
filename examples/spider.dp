@@ -1,0 +1,89 @@
+// A six-legged mechatronic spider, described end to end in Da Ponte (roadmap item 122).
+//
+//   python -m daponte eval  examples/spider.dp     every check below, with what it compared
+//   python -m daponte build examples/spider.dp     MuJoCo model of the body and legs + a ROS 2 package
+//
+// The legs are branches of one kinematic tree; the gait is checked at every sample for reach, joint limits and
+// balance; every joint is bound to a servo channel with an explicit fault policy; sys.check joins it all.
+// Masses and servo numbers are synthetic placeholders: replace them with measured(...) and catalog(...) values.
+
+module spider {
+    frame body;
+
+    export @mechanics module legs {
+        import std.mechanics as mech;
+        import std.kinematics as kin;
+
+        const servo = mech.motor(continuous: synthetic(0.6 [N*m]), peak: synthetic(1.1 [N*m]), max_speed: 400 [deg/s]);
+
+        fn coxa(side: Scalar) -> Joint = mech.revolute("coxa", axis: "z", offset: [0 mm, 0 mm, 0 mm],
+            lower: -70 deg, upper: 70 deg, mass: synthetic(15 g), motor: servo);
+        fn femur(side: Scalar) -> Joint = mech.revolute("femur", axis: "x", offset: [0 mm, side * 30 mm, 0 mm],
+            lower: -90 deg, upper: 90 deg, mass: synthetic(20 g), com: [0 mm, side * 25 mm, 0 mm], motor: servo);
+        fn tibia(side: Scalar) -> Joint = mech.revolute("tibia", axis: "x", offset: [0 mm, side * 50 mm, 0 mm],
+            lower: -120 deg, upper: 120 deg, mass: synthetic(25 g), com: [0 mm, 0 mm, -30 mm], motor: servo);
+
+        /// The body and six legs: left legs at y = +40 mm, right legs mirrored.
+        export const robot = kin.tree(base: body, body_mass: synthetic(400 g), branches: [
+            kin.branch("lf", mount: [70 mm, 40 mm, 0 mm], joints: [coxa(1), femur(1), tibia(1)], tool: [0 mm, 0 mm, -60 mm]),
+            kin.branch("lm", mount: [0 mm, 40 mm, 0 mm], joints: [coxa(1), femur(1), tibia(1)], tool: [0 mm, 0 mm, -60 mm]),
+            kin.branch("lb", mount: [-70 mm, 40 mm, 0 mm], joints: [coxa(1), femur(1), tibia(1)], tool: [0 mm, 0 mm, -60 mm]),
+            kin.branch("rf", mount: [70 mm, -40 mm, 0 mm], joints: [coxa(-1), femur(-1), tibia(-1)], tool: [0 mm, 0 mm, -60 mm]),
+            kin.branch("rm", mount: [0 mm, -40 mm, 0 mm], joints: [coxa(-1), femur(-1), tibia(-1)], tool: [0 mm, 0 mm, -60 mm]),
+            kin.branch("rb", mount: [-70 mm, -40 mm, 0 mm], joints: [coxa(-1), femur(-1), tibia(-1)], tool: [0 mm, 0 mm, -60 mm])
+        ]);
+
+        export const stand = [0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg,
+                              0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg];
+
+        /// Standing on all six feet: how far the centre of mass is from tipping.
+        export const balance = kin.stability(robot, stand, stance: ["lf", "lm", "lb", "rf", "rm", "rb"]);
+
+        /// A tripod gait: two groups of three legs swing in turn.
+        export const tripod = kin.gait(robot, stand: stand, phases: [["lf", "rm", "lb"], ["rf", "lm", "rb"]],
+                                       stride: 40 mm, lift: 20 mm, cycle: 1 s);
+        export const walks = tripod.feasible;
+
+        /// What each joint must hold standing still.
+        export const holding = kin.gravity_torques(robot, stand);
+    }
+
+    export @device module hardware {
+        import std.driver as drv;
+        import std.device as device;
+
+        const servo = drv.pwm_servo(name: "MG996R", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg], rate: 50 Hz);
+        const tibia_servo = drv.pwm_servo(name: "MG996R (tibia horn)", pulse: [500 us, 2500 us], range: [-135 deg, 135 deg],
+                                          rate: 50 Hz);
+
+        export const system = device.system(robot: legs.robot, bindings: [
+            device.bind(joint: "lf.coxa", actuator: servo, channel: 0, zero: 0 deg),
+            device.bind(joint: "lf.femur", actuator: servo, channel: 1, zero: 0 deg),
+            device.bind(joint: "lf.tibia", actuator: tibia_servo, channel: 2, zero: 0 deg),
+            device.bind(joint: "lm.coxa", actuator: servo, channel: 3, zero: 0 deg),
+            device.bind(joint: "lm.femur", actuator: servo, channel: 4, zero: 0 deg),
+            device.bind(joint: "lm.tibia", actuator: tibia_servo, channel: 5, zero: 0 deg),
+            device.bind(joint: "lb.coxa", actuator: servo, channel: 6, zero: 0 deg),
+            device.bind(joint: "lb.femur", actuator: servo, channel: 7, zero: 0 deg),
+            device.bind(joint: "lb.tibia", actuator: tibia_servo, channel: 8, zero: 0 deg),
+            device.bind(joint: "rf.coxa", actuator: servo, channel: 9, zero: 0 deg),
+            device.bind(joint: "rf.femur", actuator: servo, channel: 10, zero: 0 deg),
+            device.bind(joint: "rf.tibia", actuator: tibia_servo, channel: 11, zero: 0 deg),
+            device.bind(joint: "rm.coxa", actuator: servo, channel: 12, zero: 0 deg),
+            device.bind(joint: "rm.femur", actuator: servo, channel: 13, zero: 0 deg),
+            device.bind(joint: "rm.tibia", actuator: tibia_servo, channel: 14, zero: 0 deg),
+            device.bind(joint: "rb.coxa", actuator: servo, channel: 15, zero: 0 deg),
+            device.bind(joint: "rb.femur", actuator: servo, channel: 16, zero: 0 deg),
+            device.bind(joint: "rb.tibia", actuator: tibia_servo, channel: 17, zero: 0 deg)],
+            faults: device.fault_policy(disconnected: "stop", stale: "hold", rejected: "hold", driver_error: "stop"));
+    }
+
+    export module whole {
+        import std.system as sys;
+
+        export const spider = sys.robot(name: "spider v1", mechanics: legs.robot, devices: hardware.system,
+                                        mass_budget: 1 kg);
+        export const ready = sys.check(spider);   // unknown until controllers, sensors and power are described
+        export const ros = sys.ros2(mechanics: legs.robot, package: "spider_description", rate: 50 Hz);
+    }
+}

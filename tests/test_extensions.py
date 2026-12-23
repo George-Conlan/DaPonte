@@ -1,5 +1,5 @@
 """Extension packages and backends (roadmap item 72; spec 14): the sample tendon-routing package (its plugin written
-in Veyra, and the legacy Python form), explicit
+in Da Ponte, and the legacy Python form), explicit
 activation pinned to the plugin's content, reserved names, descriptor checks, and backend lowering that
 never leaves a partial artifact. Each test works on a fresh copy of examples/tendon_routing."""
 
@@ -12,30 +12,30 @@ import unittest
 from pathlib import Path
 
 import helpers  # noqa: F401  (puts src/ on the path)
-from veyra.cli import main
-from veyra.driver import check_file, evaluate
+from daponte.cli import main
+from daponte.driver import check_file, evaluate
 
-SIDES = (["--python"], []) if not os.environ.get("VEYRA_PYTHON_ONLY") else (["--python"],)
+SIDES = (["--python"], []) if not os.environ.get("DAPONTE_PYTHON_ONLY") else (["--python"],)
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "tendon_routing"
 
 
 class Extensions(unittest.TestCase):
-    """The sample package, whose plugin is written in Veyra (plugin/routing.vey)."""
+    """The sample package, whose plugin is written in Da Ponte (plugin/routing.dp)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.pkg = self.tmp / "tendon"
         shutil.copytree(SAMPLE, self.pkg)
-        self.hand = self.pkg / "tests" / "hand" / "src" / "hand.vey"
-        self.plugin = self.pkg / "plugin" / "routing.vey"
-        self.old_home = os.environ.get("VEYRA_HOME")
-        os.environ["VEYRA_HOME"] = str(self.tmp / "home")
+        self.hand = self.pkg / "tests" / "hand" / "src" / "hand.dp"
+        self.plugin = self.pkg / "plugin" / "routing.dp"
+        self.old_home = os.environ.get("DAPONTE_HOME")
+        os.environ["DAPONTE_HOME"] = str(self.tmp / "home")
 
     def tearDown(self):
         if self.old_home is None:
-            os.environ.pop("VEYRA_HOME", None)
+            os.environ.pop("DAPONTE_HOME", None)
         else:
-            os.environ["VEYRA_HOME"] = self.old_home
+            os.environ["DAPONTE_HOME"] = self.old_home
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def cli(self, *args) -> tuple[int, str]:
@@ -81,7 +81,7 @@ class Extensions(unittest.TestCase):
         self.assertEqual(getattr(g, "n", g), 1)
 
     def test_a_build_names_the_plugin_it_ran_even_once_the_file_is_gone(self):
-        from veyra import extensions
+        from daponte import extensions
 
         self.activate()
         self.assertTrue(check_file(self.hand).ok)  # loads the plugin
@@ -96,7 +96,7 @@ class Extensions(unittest.TestCase):
         r = check_file(self.hand)
         self.assertFalse(r.ok)
         d = [d for d in r.diags if d.severity.name == "ERROR"][0]
-        self.assertIn("routing.vey", d.render())
+        self.assertIn("routing.dp", d.render())
 
     def test_a_changed_plugin_needs_activating_again(self):
         self.activate()
@@ -130,7 +130,7 @@ class Extensions(unittest.TestCase):
     # ---------------------------------------------------------------- descriptor and names (14.1-14.2)
 
     def test_names_cannot_escape_the_package(self):
-        manifest = self.pkg / "veyra.toml"
+        manifest = self.pkg / "daponte.toml"
         self.edit(manifest, 'annotation = "mechanics"', 'annotation = "tendon"')
         self.assertIn("MANIFEST_INVALID", self.codes())
         self.edit(manifest, 'annotation = "tendon"', 'annotation = "mechanics"')
@@ -150,14 +150,14 @@ class Extensions(unittest.TestCase):
         self.assertIn("no exported module 'routing'", r.diags.items[0].message)
 
     def test_language_versions_are_checked(self):
-        self.edit(self.pkg / "veyra.toml", 'language = ">=0.5, <1.0"', 'language = ">=9.0"')
+        self.edit(self.pkg / "daponte.toml", 'language = ">=0.5, <1.0"', 'language = ">=9.0"')
         self.activate()
         self.assertEqual(self.codes(), ["EXTENSION_INCOMPATIBLE"])
 
     # ---------------------------------------------------------------- backend (14.3)
 
     def test_B11_backend_lowers_and_a_failure_keeps_the_last_good_artifact(self):
-        for side in SIDES:  # the compiler written in Veyra lowers it as Python does
+        for side in SIDES:  # the compiler written in Da Ponte lowers it as Python does
             self.activate()
             out = self.tmp / ("build" + "".join(side))
             rc, text = self.cli("build", str(self.hand), "--out", str(out), *side)
@@ -179,7 +179,7 @@ class Extensions(unittest.TestCase):
             self.edit(self.plugin, 'require(profile == "none", "disk full");\n            ', "")
 
     def test_L11_no_device_activation_during_import_or_check(self):
-        self.edit(self.pkg / "veyra.toml", 'effects = ["geometry", "file-output"]', 'effects = ["device-access"]')
+        self.edit(self.pkg / "daponte.toml", 'effects = ["geometry", "file-output"]', 'effects = ["device-access"]')
         rc, text = self.cli("check", str(self.hand))
         self.assertEqual(rc, 1)
         self.assertIn("talks to physical devices", text)  # the effect is shown before anything runs
@@ -195,15 +195,15 @@ class LegacyPythonPlugin(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.pkg = self.tmp / "tendon"
         shutil.copytree(SAMPLE, self.pkg)
-        (self.pkg / "plugin" / "routing.vey").unlink()
+        (self.pkg / "plugin" / "routing.dp").unlink()
         self.plugin = self.pkg / "plugin" / "tendon_routing.py"
         shutil.copy(Path(__file__).resolve().parent / "tendon_routing_legacy.py", self.plugin)
-        manifest = self.pkg / "veyra.toml"
-        manifest.write_text(manifest.read_text(encoding="utf-8").replace("plugin/routing.vey", "plugin/tendon_routing.py"),
+        manifest = self.pkg / "daponte.toml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace("plugin/routing.dp", "plugin/tendon_routing.py"),
                             encoding="utf-8")
-        self.hand = self.pkg / "tests" / "hand" / "src" / "hand.vey"
-        self.old_home = os.environ.get("VEYRA_HOME")
-        os.environ["VEYRA_HOME"] = str(self.tmp / "home")
+        self.hand = self.pkg / "tests" / "hand" / "src" / "hand.dp"
+        self.old_home = os.environ.get("DAPONTE_HOME")
+        os.environ["DAPONTE_HOME"] = str(self.tmp / "home")
 
     tearDown = Extensions.tearDown
     cli = Extensions.cli

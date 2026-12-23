@@ -1,5 +1,5 @@
 // tiny_rv: a small single-cycle RV32I core (no CSRs, no interrupts, no byte or halfword loads), written for
-// Veyra's chip-flow reference project (roadmap item 124). Instructions come in on a port from an external
+// Da Ponte's chip-flow reference project (roadmap item 124). Instructions come in on a port from an external
 // memory; data memory is 16 words inside the core.
 module tiny_rv (
     input  wire        clk,

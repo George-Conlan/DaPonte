@@ -1,13 +1,13 @@
-# Schematics in Veyra: research and plan (roadmap item 173)
+# Schematics in Da Ponte: research and plan (roadmap item 173)
 
 A schematic that is 99 % right is worse than none: one swapped pin builds a board that does not work. So the rule
-for everything below is that Veyra never trusts its own output. Every schematic it writes is read back by KiCad, and
+for everything below is that Da Ponte never trusts its own output. Every schematic it writes is read back by KiCad, and
 the connections KiCad finds must equal the connections the source declared, pin for pin.
 
 ## What the research settled
 
 **The pin transform, measured rather than assumed.** Published descriptions disagree on whether symbol coordinates
-are y-up or y-down. Veyra measured it against KiCad 10's own connectivity engine (`kicad-cli sch export netlist`):
+are y-up or y-down. Da Ponte measured it against KiCad 10's own connectivity engine (`kicad-cli sch export netlist`):
 twelve placements of a symbol (four rotations, no mirror, mirror x, mirror y), with a label written where each of
 eight candidate transforms puts every pin. Exactly one candidate put every label on exactly its own pin, for both a
 two-pin resistor (24/24) and an asymmetric three-pin connector (36/36):
@@ -32,7 +32,7 @@ its schematic.
 
 **How others do it.** atopile (a language with modules, typed interfaces such as power rails and I²C, units and
 tolerances, and `assert ... within` checks) and SKiDL (Python, ERC, netlists) both describe circuits as code and
-leave layout to KiCad. atopile's typed interfaces and tolerance assertions are the closest to Veyra, which already
+leave layout to KiCad. atopile's typed interfaces and tolerance assertions are the closest to Da Ponte, which already
 has units and tolerances.
 
 ## The design
@@ -45,9 +45,9 @@ has units and tolerances.
 3. **Symbol pins against footprint pads.** Every symbol pin number must be a pad of the part's footprint, and every
    pad a pin (or declared mechanical): the SOT-23 trap, caught before KiCad sees it.
 4. **Power that is driven.** A net is a power net when its source is declared (a regulator's output, a battery
-   connector); Veyra writes the `PWR_FLAG` where the power enters, only there.
-5. **Electrical sense, in Veyra's units.** Nets may carry a voltage with a tolerance (`5 V ± 5%`); a pin may state
-   its limits; Veyra checks every pin on a net against the net's range (a 5 V output into a 3.3 V input fails).
+   connector); Da Ponte writes the `PWR_FLAG` where the power enters, only there.
+5. **Electrical sense, in Da Ponte's units.** Nets may carry a voltage with a tolerance (`5 V ± 5%`); a pin may state
+   its limits; Da Ponte checks every pin on a net against the net's range (a 5 V output into a 3.3 V input fails).
 6. **A schematic people can read.** Parts on a grid with room for their labels; a short wire from each pin, outward
    along the pin's own direction, to a net label. Every connection is a label, so nothing depends on wire routing.
 7. **Proof, every build.** `kicad-cli sch erc` must report no errors, and `kicad-cli sch export netlist` must give
@@ -55,7 +55,7 @@ has units and tolerances.
 8. **One design, schematic to board.** `std.board` takes its nets and footprints from the schematic, and KiCad's DRC
    with `--schematic-parity` confirms the board matches it.
 9. **Whole robots.** A robot's `@device` bindings, `fw.body` pins and `@electrical` power tree already describe its
-   wiring; Veyra generates the robot's schematic from them, one sheet per subsystem, checked the same way.
+   wiring; Da Ponte generates the robot's schematic from them, one sheet per subsystem, checked the same way.
 
 ## Sources
 

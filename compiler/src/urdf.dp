@@ -1,0 +1,287 @@
+/// A URDF read as `mech.from_urdf` reads it (src/daponte/urdf_import.py), for the checker: the chain from the root
+/// link to the tip, each fixed rotation pushed down the chain so that every joint's axis is checked against x, y
+/// and z, and what the result's type needs (the moving joints' names and kinds) with the notes the import makes.
+///
+/// A file the Python importer refuses gives its message; one it would fail on in another way (a number it cannot
+/// read: Python stops with its own error) is `known: false`: left unjudged.
+module urdf {
+    import self.xml as xml;
+    import self.values as val;
+
+    /// One joint of the chain as the importer keeps it (urdf_import.ImportedJoint): its axis in Da Ponte's sense, its
+    /// offset and the link's centre of mass in the base's axes (m), its limits (rad or m, negated and swapped when
+    /// the URDF's axis was the negative), the link's mass (kg) and inertia about its centre (kg m^2, row by row in
+    /// the base's axes; empty when the link gives none).
+    export record Joint { name: Text; kind: Text; axis: Text; offset: Array<Scalar>; lower: Scalar; upper: Scalar; mass: Scalar;
+                          com: Array<Scalar>; inertia: Array<Scalar>; }
+
+    /// What reading gave: `error` when the import refuses the file (its message, and its help when it gives one),
+    /// else the moving joints and notes, every joint of the chain, and the turn from the tip link's axes to the base's.
+    export record Read { known: Bool; error: Text; help: Text; names: Array<Text>; kinds: Array<Text>; notes: Array<Text>;
+                         joints: Array<Joint>; turn: Array<Array<Scalar>>; }
+
+    fn refused(why: Text) -> Read = Read(known: true, error: why, help: "", names: [], kinds: [], notes: [], joints: [], turn: identity);
+
+    fn refused_help(why: Text, help: Text) -> Read = Read(refused(why), help: help);
+
+    export const unknown = Read(known: false, error: "", help: "", names: [], kinds: [], notes: [], joints: [], turn: identity);
+
+    // ---- numbers in attributes
+
+    fn words(t: Text) -> Array<Text> = [w for w in split(join(split(join(split(join(split(t, "\n"), " "), "\t"), " "), char(13)), " "), " ") if w != ""];
+
+    /// "x y z" as n numbers: none where one is not a number (the Python importer fails there); a wrong count is
+    /// the importer's message.
+    record Floats { values: Array<Scalar>; ok: Bool; error: Text; }
+
+    fn floats(t: Option<Text>, n: Int) -> Floats = match t {
+        none => Floats(values: [0.0 for _ in 0..n], ok: true, error: ""),
+        some(s) => floats_of(s, n),
+    };
+
+    fn floats_of(s: Text, n: Int) -> Floats {
+        const parts = words(s);
+        const read = [parse_number(p) for p in parts];
+        const all_read = all([match r { some(_) => true, none => false } for r in read]);
+        const values = [match r { some(x) => x, none => 0.0 } for r in read];
+        return if !all_read { Floats(values: [], ok: false, error: "") }
+            else if len(values) != n { Floats(values: [], ok: true, error: "'" + s + "' should be " + text(n) + " numbers") }
+            else { Floats(values: values, ok: true, error: "") };
+    }
+
+    // ---- rotations, as 3 x 3 lists of rows
+
+    fn rpy(r: Scalar, p: Scalar, y: Scalar) -> Array<Array<Scalar>> {
+        const cr = cos(r * 1 rad);
+        const sr = sin(r * 1 rad);
+        const cp = cos(p * 1 rad);
+        const sp = sin(p * 1 rad);
+        const cy = cos(y * 1 rad);
+        const sy = sin(y * 1 rad);
+        return [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                [0.0 - sp, cp * sr, cp * cr]];
+    }
+
+    // summed as Python's sum() sums them, as the importer does
+    export fn mm(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> =
+        [[val.py_sum([a[i][k] * b[k][j] for k in 0..3]) for j in 0..3] for i in 0..3];
+
+    export fn mv(a: Array<Array<Scalar>>, v: Array<Scalar>) -> Array<Scalar> = [val.py_sum([a[i][k] * v[k] for k in 0..3]) for i in 0..3];
+
+    fn transposed(a: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [[a[k][i] for k in 0..3] for i in 0..3];
+
+    const identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    const pi = 3.141592653589793;
+
+    fn magnitude(x: Scalar) -> Scalar = if x < 0.0 { 0.0 - x } else { x };
+
+    /// The axis a unit vector lies along: "x", "y" or "z", or "" when it lies along none of them.
+    /// v over its length (v itself when it has none), as urdf_import._cardinal scales it.
+    fn unit(v: Array<Scalar>) -> Array<Scalar> {
+        const n0 = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        const n = if n0 == 0.0 { 1.0 } else { n0 };
+        return [c / n for c in v];
+    }
+
+    fn cardinal(v: Array<Scalar>) -> Text {
+        const n0 = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        const n = if n0 == 0.0 { 1.0 } else { n0 };
+        const u = [c / n for c in v];
+        const k = if magnitude(u[1]) > magnitude(u[0]) && magnitude(u[1]) >= magnitude(u[2]) { 1 }
+            else if magnitude(u[2]) > magnitude(u[0]) && magnitude(u[2]) > magnitude(u[1]) { 2 } else { 0 };
+        return if magnitude(magnitude(u[k]) - 1.0) > 0.000001 { "" } else { ["x", "y", "z"][k] + (if u[k] < 0.0 { "-" } else { "+" }) };
+    }
+
+    // ---- the chain
+
+    /// A name as the importer writes it in a message: "None" when the attribute is missing.
+    fn name_of(e: xml.Element) -> Text = match xml.attr(e, "name") { some(n) => n, none => "None" };
+
+    fn link_of(e: xml.Element, which: Text) -> Text = match xml.first_of(e, which) {
+        some(c) => match xml.attr(c, "link") { some(n) => n, none => "" },
+        none => "",
+    };
+
+    fn sorted(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { out = [y for y in out if before(y, x)] + [x] + [y for y in out if !before(y, x)]; }
+        return out;
+    }
+
+    fn before(a: Text, b: Text) -> Bool {
+        var decided = false;
+        var less = false;
+        for i in 0..min(len(a), len(b)) { if !decided && a[i] != b[i] { decided = true; less = code(a[i]) < code(b[i]); } }
+        return if decided { less } else { len(a) < len(b) };
+    }
+
+    fn unique(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !any([y == x for y in out]) { out = out + [x]; } }
+        return out;
+    }
+
+    /// The file's text read as the importer reads it; `tip` is "" when none was named.
+    export fn read(t: Text, tip: Text) -> Read = match xml.parse(t) {
+        none => unknown,  // not well-formed: the importer's message is the XML parser's own words
+        some(root) => if xml.tag(root) != "robot" { refused("the top element is <" + xml.tag(root) + ">, not <robot>") } else { robot(root, tip) },
+    };
+
+    fn robot(root: xml.Element, tip0: Text) -> Read {
+        const links = unique([name_of(l) for l in xml.all_of(root, "link")]);
+        const joints = xml.all_of(root, "joint");
+        const broken = [j for j in joints if !has_child(j, "parent") || !has_child(j, "child")];
+        const children = [link_of(j, "child") for j in joints];
+        const parents = [link_of(j, "parent") for j in joints];
+        const roots = [n for n in links if !any([c == n for c in children])];
+        const leaves = [n for n in links if !any([p == n for p in parents]) && any([c == n for c in children])];
+        const tip = if tip0 != "" { tip0 } else if len(leaves) == 1 { leaves[0] } else { "" };
+        return if len(broken) > 0 { refused("joint '" + name_of(broken[0]) + "' needs a <parent> and a <child>") }
+            else if len(roots) != 1 { refused("a robot has one root link; this file has " + text(len(roots)) + " (" + (if len(roots) == 0 { "none" } else { join(roots, ", ") }) + ")") }
+            else if tip0 == "" && len(leaves) != 1 { refused_help("the robot branches into " + text(len(leaves)) + " tips (" + join(sorted(leaves), ", ") + ")",
+                "name the one the chain ends at: tip: \"" + (if len(leaves) == 0 { "tool" } else { sorted(leaves)[0] }) + "\"") }
+            else if !any([n == tip for n in links]) { refused("there is no link '" + tip + "' (links: " + join(sorted(links), ", ") + ")") }
+            else if len(chain_to(joints, tip)) == 0 { refused("'" + tip + "' is the root link: there is no chain to it") }
+            else { chain(root, chain_to(joints, tip)) };
+    }
+
+    fn has_child(e: xml.Element, tag: Text) -> Bool = match xml.first_of(e, tag) { some(_) => true, none => false };
+
+    /// The joints from the root link to `tip`, root first (the last joint whose child is a link counts, as in a map).
+    fn chain_to(joints: Array<xml.Element>, tip: Text) -> Array<xml.Element> {
+        var path: Array<xml.Element> = [];
+        var at = tip;
+        var going = true;
+        for _ in 0..len(joints) + 1 {
+            const by = [j for j in joints if link_of(j, "child") == at];
+            if going && len(by) > 0 {
+                const j = by[len(by) - 1];
+                path = [j] + path;
+                at = link_of(j, "parent");
+            } else { going = false; }
+        }
+        return path;
+    }
+
+    /// The joints of the chain in order: each fixed rotation is pushed down, each axis checked, each limit read.
+    fn chain(root: xml.Element, path: Array<xml.Element>) -> Read {
+        var c = identity;
+        var names: Array<Text> = [];
+        var kinds: Array<Text> = [];
+        var notes: Array<Text> = [];
+        var out: Array<Joint> = [];
+        var error = "";
+        var help = "";
+        var known = true;
+        for j in path {
+            if error == "" && known {
+                const name = name_of(j);
+                const jtype = match xml.attr(j, "type") { some(t) => t, none => "None" };
+                const kind = if jtype == "revolute" || jtype == "continuous" { "revolute" } else if jtype == "prismatic" || jtype == "fixed" { jtype } else { "" };
+                const origin = xml.first_of(j, "origin");
+                const xyz = floats(match origin { some(o) => xml.attr(o, "xyz"), none => none }, 3);
+                const angles = floats(match origin { some(o) => xml.attr(o, "rpy"), none => none }, 3);
+                const axis_el = xml.first_of(j, "axis");
+                const axis = match axis_el { some(a) => floats(xml.attr(a, "xyz"), 3), none => Floats(values: [1.0, 0.0, 0.0], ok: true, error: "") };
+                const limit = xml.first_of(j, "limit");
+                const numbers = link_numbers(root, link_of(j, "child")) && limit_numbers(limit);
+                if kind == "" { error = "joint '" + name + "' is " + jtype + ": a Da Ponte chain has revolute, prismatic and fixed joints"; }
+                else if !xyz.ok || !angles.ok || !axis.ok || !numbers { known = false; }
+                else if xyz.error != "" { error = xyz.error; }
+                else if angles.error != "" { error = angles.error; }
+                else {
+                    const offset = mv(c, xyz.values);
+                    c = mm(c, rpy(angles.values[0], angles.values[1], angles.values[2]));
+                    const turned = if kind == "fixed" { "z+" } else if axis.error != "" { "?" } else { cardinal(mv(c, axis.values)) };
+                    if axis.error != "" { error = axis.error; }
+                    else if turned == "" {
+                        error = "joint '" + name + "' turns about (" + join([val.g_sig(x, 3) for x in unit(mv(c, axis.values))], ", ") + ") in the base's axes: a Da Ponte chain's joints turn about x, y or z";
+                        help = "the importer handles rotations between links that are quarter turns; this one is not";
+                    }
+                    else if kind == "prismatic" && jtype != "continuous" && !is_some_el(limit) {
+                        error = "prismatic joint '" + name + "' has no <limit lower upper>: a slide needs its travel"; }
+                    else {
+                        if kind != "fixed" && jtype != "continuous" && !is_some_el(limit) { notes = notes + ["joint '" + name + "' gives no limits: taken as ±180°"]; }
+                        if slice(turned, 1, 2) == "-" {
+                            const letter = slice(turned, 0, 1);
+                            notes = notes + ["joint '" + name + "' turns about -" + letter + " in the URDF: in Da Ponte it turns about +" + letter + ", so its value is the URDF's negated"];
+                        }
+                        if kind != "fixed" { names = names + [name]; kinds = kinds + [kind]; }
+                        const flipped = slice(turned, 1, 2) == "-";
+                        const lo = if kind == "fixed" { 0.0 } else if jtype == "continuous" || !is_some_el(limit) { 0.0 - pi } else { limit_value(limit, "lower") };
+                        const hi = if kind == "fixed" { 0.0 } else if jtype == "continuous" || !is_some_el(limit) { pi } else { limit_value(limit, "upper") };
+                        out = out + [link_joint(root, link_of(j, "child"), c, Joint(name: name, kind: kind, axis: slice(turned, 0, 1), offset: offset,
+                                                                                   lower: if flipped { 0.0 - hi } else { lo }, upper: if flipped { 0.0 - lo } else { hi },
+                                                                                   mass: 0.0, com: [0.0, 0.0, 0.0], inertia: []))];
+                    }
+                }
+            }
+        }
+        return if !known { unknown } else if error != "" { refused_help(error, help) }
+            else { Read(known: true, error: "", help: "", names: names, kinds: kinds, notes: notes, joints: out, turn: c) };
+    }
+
+    fn number_at(e: xml.Element, attr: Text, otherwise: Scalar) -> Scalar = match xml.attr(e, attr) {
+        some(t) => match parse_number(trim(t)) { some(x) => x, none => otherwise },
+        none => otherwise,
+    };
+
+    fn limit_value(limit: Option<xml.Element>, which: Text) -> Scalar = match limit { some(l) => number_at(l, which, 0.0), none => 0.0 };
+
+    /// A joint with its child link's mass, centre of mass and inertia (turned by `c`, the child frame's axes in the
+    /// base's), as the importer reads the link's <inertial>.
+    fn link_joint(root: xml.Element, name: Text, c: Array<Array<Scalar>>, j: Joint) -> Joint {
+        const links = [l for l in xml.all_of(root, "link") if name_of(l) == name];
+        const inertial = if len(links) == 0 { none } else { xml.first_of(links[len(links) - 1], "inertial") };
+        return match inertial {
+            none => j,
+            some(i) => inertial_joint(i, c, j),
+        };
+    }
+
+    fn inertial_joint(i: xml.Element, c: Array<Array<Scalar>>, j: Joint) -> Joint {
+        const mass = match xml.first_of(i, "mass") { some(m) => number_at(m, "value", 0.0), none => 0.0 };
+        const origin = xml.first_of(i, "origin");
+        const ixyz = floats(match origin { some(o) => xml.attr(o, "xyz"), none => none }, 3).values;
+        const irpy = floats(match origin { some(o) => xml.attr(o, "rpy"), none => none }, 3).values;
+        const com = mv(c, ixyz);
+        return match xml.first_of(i, "inertia") {
+            none => Joint(j, mass: mass, com: com),
+            some(e) => Joint(j, mass: mass, com: com, inertia: turned_inertia(e, mm(c, rpy(irpy[0], irpy[1], irpy[2])))),
+        };
+    }
+
+    /// R I R^T: the inertia in the base's axes, from its own (R: base <- the inertia's axes).
+    fn turned_inertia(e: xml.Element, r: Array<Array<Scalar>>) -> Array<Scalar> {
+        const g = [number_at(e, k, 0.0) for k in ["ixx", "ixy", "ixz", "iyy", "iyz", "izz"]];
+        const local = [[g[0], g[1], g[2]], [g[1], g[3], g[4]], [g[2], g[4], g[5]]];
+        const t = mm(mm(r, local), transposed(r));
+        return t[0] + t[1] + t[2];
+    }
+
+    fn is_some_el(o: Option<xml.Element>) -> Bool = match o { some(_) => true, none => false };
+
+    fn number_or(e: xml.Element, attr: Text) -> Bool = match xml.attr(e, attr) { some(t) => is_number(t), none => true };
+
+    fn is_number(t: Text) -> Bool = match parse_number(trim(t)) { some(_) => true, none => false };
+
+    /// Whether the numbers a joint's limits give can be read (the importer fails on one that cannot).
+    fn limit_numbers(limit: Option<xml.Element>) -> Bool = match limit { some(l) => number_or(l, "lower") && number_or(l, "upper"), none => true };
+
+    /// Whether the numbers of a link's <inertial> can be read: its mass, its origin (three each, as the importer
+    /// counts them) and its inertia. Anything else is left unjudged, as the importer would fail or refuse there.
+    fn link_numbers(root: xml.Element, name: Text) -> Bool {
+        const links = [l for l in xml.all_of(root, "link") if name_of(l) == name];
+        const inertial = if len(links) == 0 { none } else { xml.first_of(links[len(links) - 1], "inertial") };
+        return match inertial {
+            none => true,
+            some(i) => (match xml.first_of(i, "mass") { some(m) => number_or(m, "value"), none => true })
+                && (match xml.first_of(i, "origin") { some(o) => three(xml.attr(o, "xyz")) && three(xml.attr(o, "rpy")), none => true })
+                && (match xml.first_of(i, "inertia") { some(n) => all([number_or(n, k) for k in ["ixx", "ixy", "ixz", "iyy", "iyz", "izz"]]), none => true }),
+        };
+    }
+
+    fn three(t: Option<Text>) -> Bool = match t { none => true, some(s) => len(words(s)) == 3 && all([is_number(w) for w in words(s)]) };
+}

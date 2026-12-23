@@ -5,8 +5,8 @@ from pathlib import Path
 
 from helpers import check_text, wrap
 
-from veyra import ir
-from veyra.driver import check_file
+from daponte import ir
+from daponte.driver import check_file
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,7 +20,7 @@ def lower(src: str) -> ir.Program:
 
 class Lowering(unittest.TestCase):
     def test_controller_example(self):
-        r = check_file(ROOT / "examples/controller_math.vey")
+        r = check_file(ROOT / "examples/controller_math.dp")
         syms = [s for s in r.checker.symbols if s.kind in ("fn", "const") and r.in_entry(s)]
         p = ir.lower(r.checker, syms)
         self.assertEqual(sorted(p.functions), ["clamp_angle", "next_mode", "smooth", "step_toward"])
@@ -60,7 +60,7 @@ class Lowering(unittest.TestCase):
         self.assertIsInstance(body[1].body[0].then[0], ir.Set)
 
     def test_domain_values_are_host_only(self):
-        from veyra import std_cad
+        from daponte import std_cad
         if not std_cad.available():
             self.skipTest("CadQuery is not installed")
         p = lower(wrap("@cad module parts {\n import std.cad as cad;\n"
@@ -68,7 +68,7 @@ class Lowering(unittest.TestCase):
         self.assertIn("parts.b", p.skipped)
 
     def test_dump_is_readable(self):
-        r = check_file(ROOT / "examples/controller_math.vey")
+        r = check_file(ROOT / "examples/controller_math.dp")
         syms = [s for s in r.checker.symbols if s.kind in ("fn", "const") and r.in_entry(s)]
         text = ir.dump(ir.lower(r.checker, syms))
         self.assertIn("fn @step_toward(current: Angle", text)

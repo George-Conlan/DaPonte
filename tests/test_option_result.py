@@ -4,7 +4,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra.evaluator import OptVal, ResVal, fmt_value
+from daponte.evaluator import OptVal, ResVal, fmt_value
 
 MODE = "enum Mode { hold, track, stop }\n"
 

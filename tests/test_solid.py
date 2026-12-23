@@ -1,4 +1,4 @@
-"""std.solid (roadmap item 178j): solids written in Veyra on OpenCascade through Gmsh's C API agree with std.cad
+"""std.solid (roadmap item 178j): solids written in Da Ponte on OpenCascade through Gmsh's C API agree with std.cad
 (CadQuery's OpenCascade) on the same parts: volumes, a mass, an area, a centre and a bounding box, from a constant
 and from a native program. The two OpenCascade versions may differ in the last digits of a rounded part, so the
 volumes are compared to a part in a billion."""
@@ -13,8 +13,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (puts src on the path)
 
-from veyra import clibs
-from veyra.driver import check_file, evaluate
+from daponte import clibs
+from daponte.driver import check_file, evaluate
 
 HAVE_GMSH = importlib.util.find_spec("gmsh") is not None
 HAVE_CQ = importlib.util.find_spec("cadquery") is not None
@@ -77,7 +77,7 @@ def solid_source() -> str:
 
 def values(src: str) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "x.vey"
+        path = Path(tmp) / "x.dp"
         path.write_text(src, encoding="utf-8")
         r = check_file(path)
         if not r.ok:
@@ -142,10 +142,10 @@ class Solid(unittest.TestCase):
         self.assertAlmostEqual(volume, self.got["plate"].n * 1e9, delta=1e-6)
 
     def test_a_program_gives_the_same(self):
-        from veyra import native
+        from daponte import native
 
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "compared.vey"
+            src = Path(tmp) / "compared.dp"
             src.write_text(solid_source(), encoding="utf-8")
             exe = native.build(src, Path(tmp) / "out", "compared")
             run = subprocess.run([str(exe)], capture_output=True, timeout=600, env=dict(os.environ))

@@ -40,7 +40,7 @@ COMPARED = ["rotor", "winding", "stator", "housing", "winding inside"]
 TOLERANCE = 1e-3  # of each temperature's rise above the air
 
 
-# ------------------------------------------------------------------------------------------ the network, in Veyra
+# ------------------------------------------------------------------------------------------ the network, in Da Ponte
 
 def network(parts=PARTS, ends: float = 0.0) -> dict:
     """std.thermal's temperatures (K) of each part's mean and of the winding's inside face."""
@@ -324,7 +324,7 @@ def fea(parts=PARTS, ends: float = 0.0, size: float = 0.004, layers_along: int =
     """CalculiX's mean temperature (K) of each part, and the winding's inside face's mean."""
     nodes, elements = mesh(parts, size, layers_along)
     cmd, env, _ = ccx_command()
-    with tempfile.TemporaryDirectory(prefix="veyra-ccx-", ignore_cleanup_errors=True) as tmp:
+    with tempfile.TemporaryDirectory(prefix="daponte-ccx-", ignore_cleanup_errors=True) as tmp:
         (Path(tmp) / "job.inp").write_text(deck(parts, nodes, elements, ends), encoding="utf-8", newline="\n")
         run = (cmd[:1] + ["--cd", tmp] + cmd[1:]) if cmd[0] == "wsl" else cmd
         r = subprocess.run(run + ["-i", "job"], cwd=tmp, env=env, capture_output=True, text=True, timeout=900)

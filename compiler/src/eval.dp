@@ -1,0 +1,2503 @@
+/// The evaluator, written in Da Ponte (roadmap item 178k): a checked program's constants worked out, the same values as
+/// src/daponte/evaluator.py gives them, and `daponte eval`'s report of them written the same way, to the last digit.
+///
+/// The values themselves, their arithmetic and how they are written out are in values.dp: a number is a quantity
+/// with its tolerance, and Bool, Text, lists, maps, records, enum variants, options, results, frames, points,
+/// rotations and transforms are held as such. The standard modules' operations are worked out by their own files
+/// (mechanics.dp, kinematics.dp ...), which take the arguments as values and give a value or an error.
+///
+/// Da Ponte values never change, so the evaluator's state (`Ev`: the constants worked out, the tolerance sources,
+/// the budgets, the first error) goes into each step and comes back out of it with the value (`R`). The first
+/// error stops everything after it. What this evaluator does not work out yet (the standard modules still written
+/// only in Python, `choose`, C functions) stops it the same way, as NOT_EVALUATED, naming what.
+module eval {
+    import std.io as io;
+    import self.lexer as lexer;
+    import self.syntax as ast;
+    import self.types as types;
+    import self.units as units;
+    import self.checker as checker;
+    import self.values as val;
+    import self.pyrandom as pyrandom;
+    import self.catalog as catalog;
+    import self.mechanics as mechanics;
+    import self.urdf as urdf;
+    import self.dap as dap;
+    import self.kinematics as kinematics;
+    import self.motion as motion;
+    import self.sim as sim;
+    import self.component as component;
+    import self.marine as marine;
+    import self.dynamics as dynamics;
+    import self.arm as arm;
+    import self.parallel as parallel;
+    import self.actuators as actuators;
+    import self.teleop as teleop;
+    import self.ik as ik;
+    import self.testing as testing;
+    import self.battery as battery;
+    import self.estimate as estimate;
+    import self.rotor as rotor;
+    import self.cfd as cfd;
+    import self.fea as fea;
+    import self.balance as balance;
+    import self.cable as cable;
+    import self.continuum as continuum;
+    import self.medical as medical;
+    import self.ftc as ftc;
+    import self.frc as frc;
+    import self.aerial as aerial;
+    import self.cad as cad;
+    import self.millk as millk;
+    import self.material as material;
+    import self.electrical as electrical;
+    import self.asm as asm;
+    import self.pull as pull;
+    import self.tool as tool;
+    import self.pcb as pcb;
+    import self.sworks as sworks;
+    import self.spatial as spatial;
+    import self.nav as nav;
+    import self.json as json;
+    import self.fleet as fleet;
+    import self.signal as signal;
+    import self.vision as vision;
+    import self.task as task;
+    import self.bom as bom;
+    import self.engine as engine;
+    import self.cnc as cnc;
+    import self.drawing as drawing;
+    import self.blueprint as bprint;
+    import self.vehicle as vehicle;
+    import self.firmware as firmware;
+    import self.deploy as deploy;
+    import self.cffi as cffi;
+    import self.humanoid as humanoid;
+    import self.composite as composite;
+    import self.ctlstab as ctlstab;
+    import self.hv as hv;
+    import self.measure as measure;
+    import self.electronics as electronics;
+    import self.jet as jet;
+    import self.motor as pm_motor;
+    import self.sensor as sensor;
+    import self.aircraft as aircraft;
+    import self.fab as fab;
+    import self.ros as ros;
+    import self.pio as pio;
+    import self.product as product;
+    import self.schematic as sch;
+    import self.kicad as kc;
+    import self.schbot as schbot;
+    import self.diagram as diagram;
+    import self.runlog as runlog;
+    import self.replay as replay;
+    import self.board as brd;
+    import self.system as system;
+
+    /// The evaluator's state.
+    export record Ev {
+        values: Map<Text, val.Value>;
+        progress: Array<Text>;
+        sources: Map<Text, val.Src>;
+        steps: Int;
+        depth: Int;
+        /// the places of the calls being worked out, outermost first
+        calls: Array<ast.Span>;
+        /// the error that stopped the evaluation (none, or one)
+        error: Array<checker.Diag>;
+        /// how many standard calls have been worked out: what one makes is told apart by its number (std.electrical)
+        made: Int;
+        /// a Monte Carlo sample being taken (none, or one): each tolerance source then takes one value from its band
+        sampling: Array<Sampling>;
+        /// `daponte debug`'s session (none, or one): the evaluation stops where it asks (dap.dp)
+        debug: Array<dap.Session>;
+    }
+
+    /// A Monte Carlo sample (spec 6.8): the generator, the deviation each source has drawn in this sample (a source
+    /// used in several places takes the same value everywhere), and whether deviations are normal (±3σ = the band,
+    /// clipped to it) rather than uniform.
+    export record Sampling { g: pyrandom.Gen; drawn: Map<Text, Scalar>; normal: Bool; }
+
+    record Sampled { ev: Ev; d: Scalar; }
+
+    /// A value worked out, and the state after it.
+    export record R { ev: Ev; v: val.Value; }
+
+    /// Statements run: the state and the locals after them.
+    record S { ev: Ev; env: Map<Text, val.Value>; }
+
+    /// What the evaluation reads and never changes: the checked program, and how many tolerances each declaration
+    /// writes (a source is labelled by its declaration, and by its place when there are several).
+    export record Cx { ck: checker.Ck; tols: Map<Text, Int>; cad: Text; num: Text; sim: Text; mesh: Text; kicad: sch.Kicad;
+                       /// daponte.choices as read (none while `daponte resolve` searches: a choose not yet settled is unresolved)
+                       choices: Option<json.Value>; }
+
+    const max_depth = 200;
+    const max_steps = 1000000;
+
+    export fn start() -> Ev = Ev(values: [:], progress: [], sources: [:], steps: 0, depth: 0, calls: [], error: [], made: 0, sampling: [], debug: []);
+
+    fn done(ev: Ev, v: val.Value) -> R = R(ev: ev, v: v);
+
+    fn bad(r: R) -> Bool = len(r.ev.error) > 0;
+
+    fn failed(ev: Ev) -> Bool = len(ev.error) > 0;
+
+    fn failure(ev: Ev, code_name: Text, span: ast.Span, message: Text) -> R = failure_helped(ev, code_name, span, message);
+
+    /// A standard operation's failure: its message, and the help after a line "help: " when it gives one.
+    fn failure_helped(ev: Ev, code_name: Text, span: ast.Span, message: Text) -> R {
+        const parts = split(message, mechanics.help_mark);
+        const head = split(parts[0], mechanics.note_mark);
+        return R(ev: Ev(ev, error: [checker.Diag(code: code_name, start: span.start, end: span.end, message: head[0],
+                                                  help: if len(parts) > 1 { parts[1] } else { "" }, notes: [head[k] for k in 1..len(head)], related: [])]), v: val.Value.empty);
+    }
+
+    /// What this evaluator does not work out yet: it stops, naming it.
+    fn not_yet(ev: Ev, span: ast.Span, what: Text) -> R = failure(ev, "NOT_EVALUATED", span, what + " is not worked out by the evaluator in Da Ponte yet");
+
+    fn key(s: ast.Span) -> Text = text(s.start) + ":" + text(s.end);
+
+    fn sym(cx: Cx, q: Text) -> checker.Sym = match get(cx.ck.symbols, q) {
+        some(s) => s,
+        none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: ast.Decl.frame(span: ast.Span(start: 0, end: 0), name: "", name_span: ast.Span(start: 0, end: 0), exported: false, kind: "", doc: none)),
+    };
+
+    fn type_of(cx: Cx, e: ast.Expr) -> types.Type = match get(cx.ck.at_types, checker.at_key(ast.span_of(e))) { some(t) => t, none => types.Type.error };
+
+    fn callee_attr(callee: ast.Expr) -> Text = match callee { ast.Expr.member(attr) => attr, ast.Expr.name(ident) => ident, _ => "" };
+
+    fn arg_name(a: ast.Arg) -> Text = match a.name { some(n) => n, none => "" };
+
+    // ---------------------------------------------------------------- expressions
+
+    /// An expression worked out with these locals, in the declaration `owner` (what labels its tolerances).
+    export fn eval(cx: Cx, ev: Ev, e: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R = match e {
+        ast.Expr.number(digits, whole) => done(ev, if whole { match parse_int(digits) { some(i) => val.number(val.int_q(i)), none => val.number(val.over_q(match parse_number(digits) { some(x) => x, none => 0.0 }, join(split(digits, "_"), ""))) } }
+                                              else { val.number(val.scalar(match parse_number(digits) { some(x) => x, none => 0.0 })) }),
+        ast.Expr.quantity(value, unit) => done(ev, val.number(written(value, unit))),
+        ast.Expr.boolean(value) => done(ev, val.Value.flag(b: value)),
+        ast.Expr.text(span, value) => done(ev, match checker.file_at(cx.ck, span) { some(p) => tool.file_value(p), none => val.Value.words(t: value) }),
+        ast.Expr.name(span, ident) => match get(env, ident) { some(v) => done(ev, v), none => named(cx, ev, span, ident) },
+        ast.Expr.member(span, obj, attr) => member(cx, ev, span, obj, attr, env, owner),
+        ast.Expr.call(span, callee, args) => call(cx, ev, e, span, callee, args, env, owner),
+        ast.Expr.index(span, obj, at) => index(cx, ev, obj, at, env, owner),
+        ast.Expr.array(items) => listed(cx, ev, items, env, owner),
+        ast.Expr.map(entries) => mapped(cx, ev, entries, env, owner),
+        ast.Expr.comprehension(span, elem, variable, low, high, items, cond) => comprehension(cx, ev, span, elem, variable, low, high, items, cond, env, owner),
+        ast.Expr.unary(span, op, operand) => unary(cx, ev, span, op, operand, env, owner),
+        ast.Expr.binary(span, op, left, right) => binary(cx, ev, span, op, left, right, env, owner),
+        ast.Expr.toleranced(span, nominal, minus, plus) => toleranced(cx, ev, span, nominal, minus, plus, env, owner),
+        ast.Expr.nothing => done(ev, val.none_value),
+        ast.Expr.matching(subject, arms) => matching(cx, ev, subject, arms, env, owner),
+        ast.Expr.choice(cond, then, otherwise) => choice(cx, ev, cond, then, otherwise, env, owner),
+        ast.Expr.chosen(span, low, options) => chosen_value(cx, ev, span, low, options, env, owner),
+    };
+
+    /// A `choose`: the value daponte.choices records for its constant (an option by its index; or a number with the
+    /// range's dimension, kind and unit), as the Python evaluator reads it. Elaboration never searches.
+    fn chosen_value(cx: Cx, ev: Ev, span: ast.Span, low: Option<ast.Expr>, options: Option<Array<ast.Expr>>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const rec = match cx.choices { some(v) => json.path(v, ["choices", owner, "value"]), none => none };
+        return match rec {
+            none => failure(ev, "CHOICE_UNRESOLVED", span, "this `choose` has no recorded resolution"),
+            some(v) => match options {
+                some(os) => option_at(cx, ev, span, os, json.field(v, "index"), env, owner),
+                none => match low { some(lo) => in_range(cx, ev, span, lo, json.field(v, "si"), env, owner), none => not_yet(ev, span, "a `choose` with no range") },
+            },
+        };
+    }
+
+    fn option_at(cx: Cx, ev: Ev, span: ast.Span, os: Array<ast.Expr>, index: Option<json.Value>, env: Map<Text, val.Value>, owner: Text) -> R = match index {
+        some(i) => match i {
+            json.Value.number(n, whole) => if whole && floor(n) >= 0 && floor(n) < len(os) { eval(cx, ev, os[floor(n)], env, owner) } else { not_yet(ev, span, "a recorded option that is not one of the choose's") },
+            _ => not_yet(ev, span, "a recorded option that is not one of the choose's"),
+        },
+        none => not_yet(ev, span, "a recorded option that is not one of the choose's"),
+    };
+
+    fn in_range(cx: Cx, ev: Ev, span: ast.Span, lo: ast.Expr, si: Option<json.Value>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const r = eval(cx, ev, lo, env, owner);
+        return if failed(r.ev) { r } else { match si {
+            some(x) => match x {
+                json.Value.number(n, whole) => match r.v {
+                    val.Value.number(q) => done(r.ev, val.number(val.Q(q, n: n, i: floor(n), whole: whole, over: false, c: [:], iv: none))),
+                    _ => not_yet(ev, span, "a `choose` over a range of something other than numbers"),
+                },
+                _ => not_yet(ev, span, "a recorded value that is not a number"),
+            },
+            none => not_yet(ev, span, "a recorded value that is not a number"),
+        } };
+    }
+
+    /// A number written with a unit, in SI.
+    fn written(value: Scalar, u: units.Unit) -> val.Q = val.Q(val.scalar(value * u.scale + u.offset), dim: u.dim, kind: u.kind, unit: some(u));
+
+    /// A result checked: an Int that overflowed, or a Scalar that is not finite, is an error here.
+    fn checked_q(ev: Ev, q: val.Q, span: ast.Span) -> R =
+        if q.whole && q.over { failure(ev, "INT_OVERFLOW", span, "Int arithmetic overflowed: the result does not fit in a signed 64-bit integer" + mechanics.note_mark + "the exact result would be " + q.exact) }
+        else if !q.whole && !val.finite(q.n) { failure(ev, "NUMERIC_NONFINITE", span, "result is not a finite number") }
+        else if q.kind == "temperature" && q.n < 0.0 { failure(ev, "NUMERIC_DOMAIN", span, "a temperature below absolute zero (0 K)") }  // item 179d
+        else { done(ev, val.number(q)) };
+
+    fn named(cx: Cx, ev: Ev, span: ast.Span, ident: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
+        some(q) => if sym(cx, q).kind == "const" { constant(cx, ev, q) } else if sym(cx, q).kind == "fn" { done(ev, val.Value.func(q: q)) }
+            else if sym(cx, q).kind == "frame" || sym(cx, q).kind == "clock" { done(ev, val.Value.frame(q: q, name: sym(cx, q).name)) } else { not_yet(ev, span, "the name " + q) },
+        none => not_yet(ev, span, "the name " + ident),
+    };
+
+    /// A module's constant, worked out once.
+    export fn constant(cx: Cx, ev: Ev, q: Text) -> R = match get(ev.values, q) {
+        some(v) => done(ev, v),
+        none => if any([p == q for p in ev.progress]) { cycle(cx, ev, q) }
+            else if debugging(ev) && any([f == q for f in ev.debug[0].failed]) { failure(ev, "DEPENDENCY_FAILED", checker.decl_span(sym(cx, q).decl), q) }
+            else { worked_out(cx, ev, q) },
+    };
+
+    fn cycle(cx: Cx, ev: Ev, q: Text) -> R {
+        const at = match first([j for j in 0..len(ev.progress) if ev.progress[j] == q]) { some(j) => j, none => 0 };
+        const chain = [ev.progress[j] for j in at..len(ev.progress)] + [q];
+        const span = match sym(cx, q).decl { ast.Decl.constant(name_span) => name_span, _ => ast.Span(start: 0, end: 0) };
+        return failure(ev, "CONST_CYCLE", span, "constant evaluation cycle: " + join(chain, " → "));
+    }
+
+    /// A constant declared in a unit (`const d: [N*m/kg] = ...`) is shown in it, as evaluator.py shows it.
+    fn shown_in(v: val.Value, te: Option<ast.Type>) -> val.Value = match v {
+        val.Value.number(q) => match te {
+            some(t) => match t {
+                ast.Type.named(name, args) => if starts_with(name, "[") && len(args) > 0 {
+                    match args[0] {
+                        ast.TypeArg.of_expr(e) => match e {
+                            ast.Expr.quantity(unit) => if types.same_dim(unit.dim, q.dim) { val.number(val.Q(q, unit: some(unit))) } else { v },
+                            _ => v,
+                        },
+                        _ => v,
+                    } } else { v },
+            },
+            none => v,
+        },
+        _ => v,
+    };
+
+    fn worked_out(cx: Cx, ev0: Ev, q: Text) -> R {
+        const value = match sym(cx, q).decl { ast.Decl.constant(value) => value, _ => ast.Expr.nothing(span: ast.Span(start: 0, end: 0)) };
+        // debugged, the constant is a frame: entered (and perhaps stopped at) before it is worked out, left after
+        const ev = if debugging(ev0) { stop_at(cx, Ev(ev0, debug: [dap.push(ev0.debug[0], q, file_at(cx, ev0, checker.decl_span(sym(cx, q).decl).start),
+                                                                              line_at(cx.ck, checker.decl_span(sym(cx, q).decl).start), [:])]), [:]) } else { ev0 };
+        const r0 = eval(cx, Ev(ev, progress: ev.progress + [q]), value, [:], q);
+        const r = if debugging(ev0) && len(r0.ev.debug) > 0 { R(ev: Ev(r0.ev, debug: [failed_too(dap.pop(r0.ev.debug[0]), bad(r0), q)]), v: r0.v) } else { r0 };
+        const kinded = val.kinded(r.v, match get(cx.ck.types, q) { some(t) => t, none => types.Type.error });
+        const v = shown_in(kinded, match sym(cx, q).decl { ast.Decl.constant(type_expr) => type_expr, _ => none });
+        return if bad(r) { R(ev: Ev(r.ev, progress: ev.progress), v: r.v) } else { R(ev: Ev(r.ev, progress: ev.progress, values: put(r.ev.values, q, v)), v: v) };
+    }
+
+    fn member(cx: Cx, ev: Ev, span: ast.Span, obj: ast.Expr, attr: Text, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
+        some(q) => if sym(cx, q).kind == "enum" { done(ev, val.Value.variant(q: q, name: sym(cx, q).name, tag: attr, names: [], fields: [])) }
+            else if sym(cx, q).kind == "const" { constant(cx, ev, q) }
+            else if sym(cx, q).kind == "fn" { done(ev, val.Value.func(q: q)) }
+            else if sym(cx, q).kind == "frame" || sym(cx, q).kind == "clock" { done(ev, val.Value.frame(q: q, name: sym(cx, q).name)) }
+            else { not_yet(ev, span, q) },
+        none => field(cx, eval(cx, ev, obj, env, owner), span, attr, type_of(cx, obj)),
+    };
+
+    /// A record's field, or its computed member (a function of the record, worked out when it is read).
+    fn field(cx: Cx, r: R, span: ast.Span, attr: Text, t: types.Type) -> R = if bad(r) { r } else { match r.v {
+        val.Value.rec(q, names, fields) => match first([j for j in 0..len(names) if names[j] == attr]) {
+            some(j) => done(r.ev, fields[j]),
+            none => if checker.computed_member(cx.ck, q, attr) != "" { invoke(cx, r.ev, checker.computed_member(cx.ck, q, attr), put(val.no_values, "self", r.v), span) } else { not_yet(r.ev, span, "the member " + attr) },
+        },
+        val.Value.vec(xyz) => done(r.ev, val.number(xyz[if attr == "x" { 0 } else if attr == "y" { 1 } else { 2 }])),
+        // a joint vector (std.mechanics): its value for a joint, by the joint's name
+        val.Value.seq(items) => match first([j for j in 0..len(joint_names(t)) if joint_names(t)[j] == attr && j < len(items)]) {
+            some(j) => done(r.ev, items[j]),
+            none => not_yet(r.ev, span, "the member " + attr + " of this list"),
+        },
+        val.Value.motor(m) => if attr == "continuous" { done(r.ev, val.number(m.continuous)) }
+            else if attr == "peak" { done(r.ev, val.Value.opt(present: len(m.peak) > 0, inner: [val.number(x) for x in m.peak])) }
+            else { done(r.ev, val.Value.opt(present: len(m.max_speed) > 0, inner: [val.number(x) for x in m.max_speed])) },
+        val.Value.tree(t: tr) => if attr == "joints" { done(r.ev, val.number(val.int_q(val.tree_joints(tr)))) }
+            else { done(r.ev, val.Value.words(t: val.tree_report(tr))) },
+        val.Value.thing(cls, names) => if any([n == attr for n in names]) { done(r.ev, val.member_of(r.v, attr)) }
+            else if cls == "Blueprint" && any([attr == k for k in ["report", "scale", "sheet", "thinnest_wall", "narrowest_gap"]]) { blueprint_member(cx, r, span, attr) }
+            else if cls == "DrawingSet" && attr == "report" { set_report(cx, r, span) }
+            else if cls == "AssemblyDrawing" && attr == "report" { assembly_report(cx, r, span) }
+            else if cls == "WiringMap" && attr == "report" { wiring_report(cx, r, span) }
+            else { not_yet(r.ev, span, "the member " + attr + " of this value") },
+        val.Value.stability(s) => if attr == "margin" { done(r.ev, val.number(val.Q(val.scalar(s.margin), dim: units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), unit: units.lookup("mm")))) }
+            else if attr == "stable" { done(r.ev, val.Value.flag(b: s.stable)) }
+            else { done(r.ev, val.Value.words(t: s.report)) },
+        // a File (std.tool): the text that names it; its name is the file's, without its folders
+        val.Value.words(t: named) => if attr == "name" && types.is_opaque(t, "File") { done(r.ev, val.Value.words(t: tool.file_name(named))) }
+            else { not_yet(r.ev, span, "the member " + attr + " of this value") },
+        _ => not_yet(r.ev, span, "the member " + attr + " of this value"),
+    } };
+
+    /// A blueprint's report, scale, sheet, thinnest wall or narrowest gap: its sheet drawn through the workers.
+    fn blueprint_member(cx: Cx, r: R, span: ast.Span, attr: Text) -> R {
+        const d = bprint.drawn_value(r.v, cx.cad, cx.mesh, cx.kicad.work);
+        const kind = if attr == "thinnest_wall" { 1.0 } else { 0.0 };
+        const sizes = [w[2] for w in d.walls if w[1] == kind];
+        const least = if len(sizes) > 0 { min_list(sizes) } else if attr == "thinnest_wall" && len(d.overall) == 3 { min_list(d.overall) } else { 0.0 };
+        return if d.code != "" { failure(r.ev, d.code, span, d.message) }
+            else if attr == "report" { done(r.ev, val.Value.words(t: bprint.report(val.text_value(val.member_of(r.v, "@name")), d))) }
+            else if attr == "scale" { done(r.ev, val.Value.words(t: text(d.scale[0]) + ":" + text(d.scale[1]))) }
+            else if attr == "sheet" { done(r.ev, val.Value.words(t: d.size)) }
+            else { done(r.ev, val.number(val.Q(val.scalar(least * 0.001), dim: units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), unit: units.lookup("mm")))) };
+    }
+
+    /// A drawing set's report: its title, drawings and pages, then the first line of each drawing's report.
+    fn set_report(cx: Cx, r: R, span: ast.Span) -> R {
+        const s = bprint.set_drawn(r.v, cx.cad, cx.mesh, cx.kicad.work);
+        return if s.code != "" { failure(r.ev, s.code, span, s.message) } else { done(r.ev, val.Value.words(t: s.report)) };
+    }
+
+    /// An assembly drawing's report: its items and parts, sheet and scale, then each item.
+    fn assembly_report(cx: Cx, r: R, span: ast.Span) -> R {
+        const d = bprint.assembly_drawn(r.v, cx.cad, cx.mesh, cx.kicad.work);
+        return if d.code != "" { failure(r.ev, d.code, span, d.message) } else { done(r.ev, val.Value.words(t: d.report)) };
+    }
+
+    fn wiring_report(cx: Cx, r: R, span: ast.Span) -> R {
+        const d = bprint.wiring_drawn(r.v, cx.cad, cx.mesh, cx.kicad.work);
+        return if d.code != "" { failure(r.ev, d.code, span, d.message) } else { done(r.ev, val.Value.words(t: d.report)) };
+    }
+
+    fn min_list(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { m = min(m, x); }
+        return m;
+    }
+
+    fn index(cx: Cx, ev: Ev, obj: ast.Expr, at: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R {
+        const a = eval(cx, ev, obj, env, owner);
+        const i = if bad(a) { a } else { eval(cx, a.ev, at, env, owner) };
+        const size = match a.v { val.Value.seq(items) => len(items), val.Value.words(t) => len(t), _ => 0 };
+        const k = val.q_of(i.v);
+        const good = val.is_whole(k.n) && k.n >= 0.0 && k.n < 0.0 + size;
+        return if bad(i) { i }
+            else if !good { failure(i.ev, "INDEX_OUT_OF_RANGE", ast.span_of(at), "index " + val.g_text(k.n) + " is outside 0.." + text(size - 1)) }
+            else { done(i.ev, match a.v { val.Value.seq(items) => items[val.whole_part(k.n)], val.Value.words(t) => val.Value.words(t: t[val.whole_part(k.n)]), _ => val.Value.empty }) };
+    }
+
+    /// Expressions worked out in order: their values, or the first error.
+    record Many { ev: Ev; vs: Array<val.Value>; }
+
+    fn many(cx: Cx, ev0: Ev, es: Array<ast.Expr>, env: Map<Text, val.Value>, owner: Text) -> Many {
+        var ev = ev0;
+        var vs: Array<val.Value> = [];
+        for e in es {
+            if !failed(ev) {
+                const r = eval(cx, ev, e, env, owner);
+                ev = r.ev;
+                vs = vs + [r.v];
+            }
+        }
+        return Many(ev: ev, vs: vs);
+    }
+
+    fn listed(cx: Cx, ev: Ev, items: Array<ast.Expr>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const m = many(cx, ev, items, env, owner);
+        return done(m.ev, val.Value.seq(items: m.vs));
+    }
+
+    fn mapped(cx: Cx, ev0: Ev, entries: Array<ast.Entry>, env: Map<Text, val.Value>, owner: Text) -> R {
+        var ev = ev0;
+        var out: Map<Text, val.Pair> = [:];
+        for x in entries {
+            if !failed(ev) {
+                const k = eval(cx, ev, x.key, env, owner);
+                const twice = !bad(k) && has(out, val.map_key(k.v));
+                const v = if bad(k) { k } else if twice { failure(k.ev, "DUPLICATE_DECLARATION", ast.span_of(x.key), "key " + val.fmt_value(k.v) + " is given twice in this map") } else { eval(cx, k.ev, x.value, env, owner) };
+                ev = v.ev;
+                if !bad(v) { out = put(out, val.map_key(k.v), val.Pair(key: k.v, value: v.v)); }
+            }
+        }
+        return done(ev, val.Value.table(entries: out));
+    }
+
+    /// What a loop or a comprehension runs over: a list's items, or the Ints of low..high (whole bounds).
+    record Range { r: R; values: Array<val.Value>; }
+
+    fn range_of(cx: Cx, ev: Ev, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>, env: Map<Text, val.Value>, owner: Text, what: Text) -> Range = match items {
+        some(xs) => listed_range(eval(cx, ev, xs, env, owner)),
+        none => bounded(cx, ev, opt_expr(low), opt_expr(high), env, owner, what),
+    };
+
+    fn listed_range(r: R) -> Range = Range(r: r, values: val.items_of(r.v));
+
+    fn opt_expr(e: Option<ast.Expr>) -> ast.Expr = match e { some(x) => x, none => ast.Expr.nothing(span: ast.Span(start: 0, end: 0)) };
+
+    fn bounded(cx: Cx, ev: Ev, low: ast.Expr, high: ast.Expr, env: Map<Text, val.Value>, owner: Text, what: Text) -> Range {
+        const lo = eval(cx, ev, low, env, owner);
+        const hi = if bad(lo) { lo } else { eval(cx, lo.ev, high, env, owner) };
+        const a = val.q_of(lo.v);
+        const b = val.q_of(hi.v);
+        const r = if bad(hi) { hi }
+            else if !val.is_whole(a.n) { failure(hi.ev, "LOOP_BOUND_INVALID", ast.span_of(low), what + " bounds must be whole numbers, got " + val.g_text(a.n)) }
+            else if !val.is_whole(b.n) { failure(hi.ev, "LOOP_BOUND_INVALID", ast.span_of(high), what + " bounds must be whole numbers, got " + val.g_text(b.n)) }
+            else { hi };
+        const first_i = if bad(r) { 0 } else { val.whole_part(a.n) };
+        const last_i = if bad(r) { 0 } else { val.whole_part(b.n) };
+        // the count first: a range too long for the budget is not made
+        const most = limit_of(cx, "loop_steps", max_steps);
+        const count = if last_i > first_i && last_i - first_i <= most + 1 { last_i - first_i } else { 0 };
+        const too_long = last_i > first_i && last_i - first_i > most + 1;
+        return Range(r: if too_long { R(r, v: val.Value.flag(b: true)) } else { r }, values: [val.number(val.int_q(first_i + j)) for j in 0..count]);
+    }
+
+    /// The loop budget (spec 20.4) charged with n more iterations: the program's own loops; a standard library
+    /// module's loops are bounded by what it is given, and are not charged.
+    fn charged(cx: Cx, ev: Ev, n: Int, span: ast.Span, help: Text) -> R =
+        if span.start > cx.ck.entry_size && in_library(cx.ck, span, checker.whole_path(cx.ck.stdlib)) { done(ev, val.Value.empty) }
+        else if ev.steps + n > limit_of(cx, "loop_steps", max_steps) { failure(ev, "EVAL_BUDGET_EXCEEDED", span, "loops ran more than " + val.grouped(limit_of(cx, "loop_steps", max_steps)) + " iterations" + mechanics.note_mark + "the result is incomplete, not wrong: evaluation stopped at the budget (spec 20.4)" + mechanics.help_mark + help) }
+        else { done(Ev(ev, steps: ev.steps + n), val.Value.empty) };
+
+    fn too_long(rg: Range) -> Bool = match rg.r.v { val.Value.flag(b) => b && len(rg.values) == 0, _ => false };
+
+    fn comprehension(cx: Cx, ev0: Ev, span: ast.Span, elem: ast.Expr, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>,
+                     items: Option<ast.Expr>, cond: Option<ast.Expr>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const rg = range_of(cx, ev0, low, high, items, env, owner, "range");
+        const paid = if bad(rg.r) { rg.r } else { charged(cx, rg.r.ev, if too_long(rg) { limit_of(cx, "loop_steps", max_steps) + 1 } else { len(rg.values) }, span, "check the list or range, or raise loop_steps under [limits] in daponte.toml") };
+        var ev = paid.ev;
+        var out: Array<val.Value> = [];
+        if !bad(paid) {
+            for v in rg.values {
+                if !failed(ev) {
+                    const inner = put(env, variable, v);
+                    const keep = match cond { some(c) => eval(cx, ev, c, inner, owner), none => done(ev, val.Value.flag(b: true)) };
+                    const r = if bad(keep) || !val.bool_of(keep.v) { keep } else { eval(cx, keep.ev, elem, inner, owner) };
+                    ev = r.ev;
+                    if !bad(r) && val.bool_of(keep.v) { out = out + [r.v]; }
+                }
+            }
+        }
+        return done(ev, val.Value.seq(items: out));
+    }
+
+    fn unary(cx: Cx, ev: Ev, span: ast.Span, op: Text, operand: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R = match operand {
+        // a negative literal: -20 degC is 253.15 K, not -293.15 K
+        ast.Expr.quantity(value, unit) => if op == "-" { checked_q(ev, written(-value, unit), span) } else { negated(cx, ev, span, op, operand, env, owner) },
+        ast.Expr.number(digits, whole) => if op == "-" && checker.least_int(operand) { done(ev, val.number(val.int_q(val.int_min))) } else { negated(cx, ev, span, op, operand, env, owner) },
+        _ => negated(cx, ev, span, op, operand, env, owner),
+    };
+
+    fn negated(cx: Cx, ev: Ev, span: ast.Span, op: Text, operand: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R {
+        const r = eval(cx, ev, operand, env, owner);
+        return if bad(r) { r }
+            else if op == "!" { done(r.ev, val.Value.flag(b: !val.bool_of(r.v))) }
+            else { match r.v {
+                val.Value.number(q) => checked_q(r.ev, val.qneg(q), span),
+                val.Value.vec(geo, frame, fname, xyz) => done(r.ev, val.Value.vec(geo: geo, frame: frame, fname: fname, xyz: [val.qneg(c) for c in xyz])),
+                _ => not_yet(r.ev, span, "negating this value"),
+            } };
+    }
+
+    fn choice(cx: Cx, ev: Ev, cond: ast.Expr, then: ast.Expr, otherwise: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R {
+        const c = eval(cx, ev, cond, env, owner);
+        return if bad(c) { c } else if val.bool_of(c.v) { eval(cx, c.ev, then, env, owner) } else { eval(cx, c.ev, otherwise, env, owner) };
+    }
+
+    fn binary(cx: Cx, ev: Ev, span: ast.Span, op: Text, left: ast.Expr, right: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R {
+        const a = eval(cx, ev, left, env, owner);
+        const short = (op == "&&" && !val.bool_of(a.v)) || (op == "||" && val.bool_of(a.v));
+        return if bad(a) { a }
+            else if (op == "&&" || op == "||") && short { done(a.ev, val.Value.flag(b: op == "||")) }
+            else if op == "&&" || op == "||" { logic(eval(cx, a.ev, right, env, owner)) }
+            else if op == "^" { power(cx, a, span, right, env, owner) }
+            else { combined(a.v, eval(cx, a.ev, right, env, owner), op, span) };
+    }
+
+    fn logic(r: R) -> R = if bad(r) { r } else { done(r.ev, val.Value.flag(b: val.bool_of(r.v))) };
+
+    fn combined(a: val.Value, b: R, op: Text, span: ast.Span) -> R = if bad(b) { b } else { match a {
+        // two numbers first: most of what a program works out, and neither is a wrench, twist, time or vector
+        val.Value.number(q: x) => match b.v { val.Value.number(q: y) => arithmetic(b.ev, x, y, op, span), _ => combined_other(a, b, op, span) },
+        _ => combined_other(a, b, op, span),
+    } };
+
+    fn combined_other(a: val.Value, b: R, op: Text, span: ast.Span) -> R =
+        if spatial.is_a(a, "Wrench") || spatial.is_a(a, "Twist") { from_out(b.ev, span, spatial.added(a, b.v)) }
+        else if spatial.is_a(a, "Timestamp") || spatial.is_a(b.v, "Timestamp") { done(b.ev, spatial.time_binary(op, a, b.v)) }
+        else if val.is_vec(a) || val.is_vec(b.v) { geometric(b.ev, a, b.v, op, span) } else { match a {
+        val.Value.number(q: x) => match b.v { val.Value.number(q: y) => arithmetic(b.ev, x, y, op, span), _ => not_yet(b.ev, span, "this arithmetic") },
+        val.Value.words(t: s) => if op == "==" { done(b.ev, val.Value.flag(b: val.same(a, b.v))) } else if op == "!=" { done(b.ev, val.Value.flag(b: !val.same(a, b.v))) } else { done(b.ev, val.Value.words(t: s + val.text_value(b.v))) },
+        val.Value.seq(items: xs) => if op == "==" { done(b.ev, val.Value.flag(b: val.same(a, b.v))) } else if op == "!=" { done(b.ev, val.Value.flag(b: !val.same(a, b.v))) } else { done(b.ev, val.Value.seq(items: xs + val.items_of(b.v))) },
+        _ => if op == "==" { done(b.ev, val.Value.flag(b: val.same(a, b.v))) } else if op == "!=" { done(b.ev, val.Value.flag(b: !val.same(a, b.v))) } else { not_yet(b.ev, span, "this operation") },
+    } };
+
+    fn arithmetic(ev: Ev, a: val.Q, b: val.Q, op: Text, span: ast.Span) -> R =
+        if op == "==" { done(ev, val.Value.flag(b: val.num_eq(a, b))) }
+        else if op == "!=" { done(ev, val.Value.flag(b: !val.num_eq(a, b))) }
+        else if op == "+" { checked_q(ev, val.qadd(a, b), span) }
+        else if op == "-" { checked_q(ev, val.qsub(a, b), span) }
+        else if op == "*" { checked_q(ev, val.qmul(a, b), span) }
+        else if op == "/" { if b.n == 0.0 { failure(ev, "NUMERIC_DIVISION_BY_ZERO", span, "division by zero" + mechanics.note_mark + "the divisor evaluated to exactly zero") } else { checked_q(ev, val.qdiv(a, b), span) } }
+        else if op == "%" { if b.n == 0.0 { failure(ev, "NUMERIC_DIVISION_BY_ZERO", span, "remainder of a division by zero" + mechanics.note_mark + "the divisor evaluated to exactly zero") } else { done(ev, val.number(val.qmod(a, b))) } }
+        else if op == "<" { done(ev, val.Value.flag(b: val.less(a, b))) }
+        else if op == "<=" { done(ev, val.Value.flag(b: val.less(a, b) || val.num_eq(a, b))) }
+        else if op == ">" { done(ev, val.Value.flag(b: val.less(b, a))) }
+        else { done(ev, val.Value.flag(b: val.less(b, a) || val.num_eq(a, b))) };
+
+    /// x^k: an Int to a whole power is exact.
+    fn power(cx: Cx, a: R, span: ast.Span, right: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R {
+        const k = eval(cx, a.ev, right, env, owner);
+        const x = val.q_of(a.v);
+        const e = val.q_of(k.v);
+        return if bad(k) { k }
+            else if len(e.c) > 0 { failure(k.ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "cannot propagate a tolerance through the exponent of x^k" + mechanics.help_mark + "give the exponent without a tolerance, or bound the result by hand") }
+            else if x.n == 0.0 && e.n < 1.0 && len(x.c) > 0 { failure(k.ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "cannot propagate a tolerance through x^k at x = 0") }
+            else if x.n == 0.0 && e.n < 0.0 { failure(k.ev, "NUMERIC_NONFINITE", span, "power produced a non-finite result") }
+            else if x.n < 0.0 && !val.is_whole(e.n) && val.finite(e.n) { failure(k.ev, "NUMERIC_NONFINITE", span, "power of a negative value has no real result") }
+            else { checked_q(k.ev, powered(x, e, literal_exponent(right)), span) };
+    }
+
+    /// Whether an exponent is written as a number (perhaps negated): only then can Int ^ Int be an Int, as the
+    /// checker types it; a computed exponent gives a Number (2 ^ 3 ^ 2 is 512.0).
+    fn literal_exponent(right: ast.Expr) -> Bool = match right {
+        ast.Expr.number => true,
+        ast.Expr.unary(op, operand) => op == "-" && match operand { ast.Expr.number => true, _ => false },
+        _ => false,
+    };
+
+    fn int_power(a: Int, k: Int) -> val.Q {
+        var r = 1;
+        var fits = true;
+        var approx = 1.0;
+        const steps = if a == 0 || a == 1 { if k > 0 { 1 } else { 0 } } else if a == -1 { k % 2 } else if k > 70 { 70 } else { k };
+        for j in 0..steps {
+            if fits && val.mul_fits(r, a) { r = r * a; } else { fits = false; }
+            approx = approx * a;
+            if abs(approx) > 1e300 { approx = approx * 1e10; }
+        }
+        return if a == -1 && k % 2 == 1 { val.int_q(-1) } else if fits { val.int_q(r) } else { val.over_q(approx, val.exact_power(a, k, approx)) };
+    }
+
+    fn powered(x: val.Q, e: val.Q, literal: Bool) -> val.Q {
+        const k = e.n;
+        const n = if literal && x.whole && e.whole && e.i >= 0 { int_power(x.i, e.i) } else { val.scalar(x.n ^ k) };
+        const d = if val.dim_eq(x.dim, units.dimless) { units.dimless } else { units.dim_pow(x.dim, val.whole_part(k)) };
+        const deriv = if len(x.c) > 0 { k * x.n ^ (k - 1.0) } else { 0.0 };
+        const iv = if !val.touched(x) { val.no_band } else { match val.ivq(x) { some(i) => val.pow_band(i, k), none => val.no_band } };
+        return val.Q(n, dim: d, kind: if k == 1.0 { x.kind } else { "" }, unit: if k == 1.0 { x.unit } else { val.no_unit }, c: val.tscale(x.c, deriv), iv: iv);
+    }
+
+    fn toleranced(cx: Cx, ev: Ev, span: ast.Span, nominal: ast.Expr, minus: ast.Expr, plus: ast.Expr, env: Map<Text, val.Value>, owner: Text) -> R {
+        const nom = eval(cx, ev, nominal, env, owner);
+        const p = if bad(nom) { nom } else { eval(cx, nom.ev, plus, env, owner) };
+        const m = if bad(p) { p } else { eval(cx, p.ev, minus, env, owner) };
+        const x = val.q_of(nom.v);
+        const up = val.q_of(p.v);
+        const down = val.q_of(m.v);
+        const label = source_label(cx, span, owner);
+        const plain_nom = val.Q(x, c: val.no_bands, iv: val.no_band);
+        const unit = match x.unit { some(u) => u, none => val.display_unit(x.dim, x.kind) };
+        return if bad(m) { m }
+            else if up.n < 0.0 { failure(m.ev, "TOLERANCE_INVALID", ast.span_of(plus), "tolerance deviations are magnitudes and cannot be negative") }
+            else if down.n < 0.0 { failure(m.ev, "TOLERANCE_INVALID", ast.span_of(minus), "tolerance deviations are magnitudes and cannot be negative") }
+            else if up.n == 0.0 && down.n == 0.0 { done(m.ev, val.number(plain_nom)) }
+            else if len(m.ev.sampling) > 0 { sampled_value(Ev(m.ev, sources: put(m.ev.sources, label, val.Src(label: label, minus: down.n, plus: up.n, unit: unit))), label, down.n, up.n, plain_nom) }
+            else { done(Ev(m.ev, sources: put(m.ev.sources, label, val.Src(label: label, minus: down.n, plus: up.n, unit: unit))),
+                        val.number(val.Q(plain_nom, c: put(val.no_bands, label, val.Band(lo: -down.n, hi: up.n)), iv: some(val.Band(lo: x.n - down.n, hi: x.n + up.n))))) };
+    }
+
+    /// A source's value in a Monte Carlo sample: its nominal value moved by the deviation drawn for it.
+    fn sampled_value(ev: Ev, label: Text, minus: Scalar, plus: Scalar, nom: val.Q) -> R {
+        const s = ev.sampling[0];
+        const kept = get(s.drawn, label);
+        const r = match kept {
+            some(d) => pyrandom.Number(g: s.g, x: d),
+            none => if s.normal { pyrandom.gauss(s.g, (plus - minus) / 2.0, (plus + minus) / 6.0) } else { pyrandom.uniform(s.g, -minus, plus) },
+        };
+        const d = match kept { some(x) => x, none => if s.normal { min(plus, max(-minus, r.x)) } else { r.x } };
+        return done(Ev(ev, sampling: [Sampling(g: r.g, drawn: put(s.drawn, label, d), normal: s.normal)]), val.number(val.Q(nom, n: nom.n + d)));
+    }
+
+    /// A tolerance source is named by its declaration, and by its place when the declaration writes several.
+    fn source_label(cx: Cx, span: ast.Span, owner: Text) -> Text {
+        const base = if owner == "" { "<annotation>" } else { owner };
+        const count = match get(cx.tols, base) { some(n) => n, none => 0 };
+        return if count <= 1 { base } else { base + "@" + line_col(cx.ck, span.start) };
+    }
+
+    /// "line:col" of a place, in the file it is in, counted from 1.
+    fn line_col(ck: checker.Ck, at: Int) -> Text {
+        const us = [j for j in 0..len(ck.units) if at > ck.entry_size && at >= ck.units[j].base && at <= ck.units[j].base + ck.units[j].size];
+        const src = if len(us) == 0 { ck.texts[0] } else { ck.texts[us[len(us) - 1] + 1] };
+        const off = if len(us) == 0 { at } else { at - ck.units[us[len(us) - 1]].base };
+        var line = 1;
+        var start = 0;
+        for j in 0..off {
+            if src[j] == "\n" { line = line + 1; start = j + 1; }
+        }
+        const bom = if line == 1 && off > 0 && len(src) > 0 && src[0] == char(65279) { 1 } else { 0 };  // not a character (179h-7)
+        return text(line) + ":" + text(off - start + 1 - bom);
+    }
+
+    // ---- matches
+
+    record Fit { ok: Bool; binds: Map<Text, val.Value>; }
+
+    fn fits(p: ast.Pattern, v: val.Value, binds: Map<Text, val.Value>) -> Fit = match p {
+        ast.Pattern.pattern(kind, bind, variant, sub, fields) =>
+            if kind == "wild" { Fit(ok: true, binds: binds) }
+            else if kind == "bind" { Fit(ok: true, binds: match bind { some(b) => put(binds, b, v), none => binds }) }
+            else if kind == "variant" { variant_fits(match variant { some(e) => callee_attr(e), none => "" }, fields, v, binds) }
+            else if kind == "some" || kind == "none" { match v {
+                val.Value.opt(present, inner) => if present != (kind == "some") { Fit(ok: false, binds: binds) } else if kind == "none" { Fit(ok: true, binds: binds) } else { inner_fits(sub, inner[0], binds) },
+                _ => Fit(ok: false, binds: binds),
+            } }
+            else { match v {
+                val.Value.res(ok, inner) => if ok != (kind == "ok") { Fit(ok: false, binds: binds) } else { inner_fits(sub, inner, binds) },
+                _ => Fit(ok: false, binds: binds),
+            } },
+    };
+
+    fn inner_fits(sub: Option<ast.Pattern>, v: val.Value, binds: Map<Text, val.Value>) -> Fit = match sub { some(s) => fits(s, v, binds), none => Fit(ok: true, binds: binds) };
+
+    fn variant_fits(name: Text, fields: Option<Array<ast.FieldPattern>>, v: val.Value, binds: Map<Text, val.Value>) -> Fit = match v {
+        val.Value.variant(tag, names, fields: vs) => if tag != name { Fit(ok: false, binds: binds) } else {
+            match fields {
+                none => Fit(ok: true, binds: binds),
+                some(fps) => fields_fit(fps, names, vs, binds),
+            } },
+        _ => Fit(ok: false, binds: binds),
+    };
+
+    fn fields_fit(fps: Array<ast.FieldPattern>, names: Array<Text>, vs: Array<val.Value>, binds0: Map<Text, val.Value>) -> Fit {
+        var ok = true;
+        var binds = binds0;
+        for fp in fps {
+            if ok {
+                const v = match first([j for j in 0..len(names) if names[j] == fp.name]) { some(j) => vs[j], none => val.Value.empty };
+                const f = fits(fp.pattern, v, binds);
+                ok = f.ok;
+                binds = f.binds;
+            }
+        }
+        return Fit(ok: ok, binds: binds);
+    }
+
+    fn matching(cx: Cx, ev: Ev, subject: ast.Expr, arms: Array<ast.Arm>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const s = eval(cx, ev, subject, env, owner);
+        var result = s;
+        var found = bad(s);
+        for arm in arms {
+            if !found {
+                const f = fits(arm.pattern, s.v, [:]);
+                if f.ok {
+                    found = true;
+                    var inner = env;
+                    for b in keys(f.binds) { inner = put(inner, b, match get(f.binds, b) { some(x) => x, none => val.Value.empty }); }
+                    result = eval(cx, s.ev, arm.body, inner, owner);
+                }
+            }
+        }
+        return result;
+    }
+
+    // ---------------------------------------------------------------- calls
+
+    fn call(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
+        some(q) => called(cx, ev, q, sym(cx, q).kind, span, callee, args, env, owner),
+        none => match callee {
+            ast.Expr.name(ident) => if has(env, ident) { not_yet(ev, span, "a call of a local") } else { builtin(cx, ev, e, span, ident, args, env, owner) },
+            ast.Expr.member(obj, attr) => if has(cx.ck.at_ops, checker.at_key(span)) { std_op(cx, ev, span, match get(cx.ck.at_ops, checker.at_key(span)) { some(k) => k, none => "" }, args, env, owner) }
+                else if is_geometric(type_of(cx, obj)) { method(cx, ev, span, obj, attr, args, env, owner) } else { not_yet(ev, span, "the standard operation " + callee_attr(obj) + "." + attr) },
+            _ => not_yet(ev, span, "this call"),
+        },
+    };
+
+    fn called(cx: Cx, ev: Ev, q: Text, kind: Text, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R =
+        if kind == "fn" { fn_call(cx, ev, q, span, args, env, owner) }
+        else if kind == "record" { record_made(cx, ev, q, args, env, owner) }
+        else if kind == "enum" { variant_made(cx, ev, q, callee_attr(callee), args, env, owner) }
+        else { not_yet(ev, span, "a call of " + q) };
+
+    /// The labels of a laser job's parts: each part as written in the list ("parts.plate #1"), or "part #K".
+    fn laser_labels(cx: Cx, args: Array<ast.Arg>, count: Int) -> Array<Text> {
+        const given = [x for x in args if match x.name { some(n) => n == "parts", none => true }];
+        const items = if len(given) > 0 { match given[0].value { ast.Expr.array(items) => [some_text(cx, x) for x in items], _ => [] } } else { [] };
+        return if len(given) > 0 && is_array(given[0].value) { [(if items[k] != "" { items[k] } else { "part" }) + " #" + text(k + 1) for k in 0..len(items)] }
+            else { ["part #" + text(k + 1) for k in 0..count] };
+    }
+
+    fn is_array(e: ast.Expr) -> Bool = match e { ast.Expr.array => true, _ => false };
+
+    /// Where each File a std.tool call names is: the text that names it, found next to the source.
+    fn file_paths(cx: Cx, bound: Map<Text, val.Value>) -> Map<Text, Text> {
+        const one = match get(bound, "file") { some(v) => [tool.file_path(v)], none => [] };
+        const many = match get(bound, "files") { some(v) => [tool.file_path(x) for x in val.items_of(v)], none => [] };
+        var out: Map<Text, Text> = [:];
+        for rel in one + many { out = put(out, rel, checker.asset_path(cx.ck, rel)); }
+        return out;
+    }
+
+    fn some_text(cx: Cx, e: ast.Expr) -> Text = match e {
+        ast.Expr.name(span) => checker.text_of(cx.ck, span),
+        ast.Expr.member(span) => checker.text_of(cx.ck, span),
+        _ => "",
+    };
+
+    fn joint_names(t: types.Type) -> Array<Text> = match t { types.Type.dom(cls, names) => if cls == "JointVector" { names } else { [] }, _ => [] };
+
+    /// A call of a standard operation (`op` as std.mechanics.fk): its arguments worked out in the order written and
+    /// bound to its parameters by name or place, then the module's own code (mechanics.dp ...).
+    fn std_op(cx: Cx, ev0: Ev, span: ast.Span, op: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const dot = match find_last(op, ".") { some(k) => k, none => 0 };
+        const ns = slice(op, 0, dot);
+        const name = slice(op, dot + 1, len(op));
+        const sig = match catalog.std_sig(ns, name) { some(ps) => [p.name for p in ps], none => [] };
+        const names = in_order(sig, args);
+        var ev = ev0;
+        var bound: Map<Text, val.Value> = [:];
+        for j in 0..len(args) {
+            if !failed(ev) {
+                const r = eval(cx, ev, args[j].value, env, owner);
+                ev = r.ev;
+                bound = put(bound, names[j], r.v);
+            }
+        }
+        const query = ns == "std.cad" && cad.is_query(name);  // plain numbers, asked hundreds of thousands of times
+        const extreme = if failed(ev) || query { "" } else { extreme_arg(ns, names, args, bound) };
+        const out = if failed(ev) || op == "std.control.run" || op == "std.control.controller" || op == "std.control.stability" || op == "std.aerial.fly_with" { mechanics.Out(v: val.Value.empty, code: "", message: "") }
+            else if extreme != "" { mechanics.Out(v: val.Value.empty, code: "NUMERIC_DOMAIN", message: extreme) }
+            else if op == "std.mechanics.link_from" { material.link_from(bound, cx.cad) }
+            else if op == "std.mechanics.from_urdf" {
+                mechanics.from_urdf(bound, urdf.read(checker.file_text(cx.ck, file_arg(bound)), val.text_value(match get(bound, "tip") { some(v) => v, none => val.Value.empty }))) }
+            else if ns == "std.mechanics" { mechanics.call(name, bound) }
+            else if ns == "std.kinematics" { if name == "walk" { kinematics.walk_call(bound, cx.sim, cx.kicad.work) } else if name == "settle" { kinematics.settle_call(bound, cx.sim, cx.kicad.work) } else { kinematics.call(name, bound) } }
+            else if ns == "std.motion" { motion.call(name, bound, owner, cx.cad) }
+            else if ns == "std.component" { component.call(name, bound, cx.cad) }
+            else if ns == "std.marine" { marine.call(name, bound, cx.cad, cx.mesh, cx.num, cx.kicad.work) }
+            else if ns == "std.sim" { sim.call(name, bound, cx.sim, cx.kicad.work) }
+            else if ns == "std.scenario" { sim.scenario(name, bound, cx.sim, cx.kicad.work) }
+            else if ns == "std.dynamics" { dynamics.call(name, bound) }
+            else if ns == "std.arm" { arm.call(name, bound) }
+            else if ns == "std.parallel" { parallel.call(name, bound) }
+            else if ns == "std.driver" { actuators.driver(name, bound) }
+            else if ns == "std.device" { actuators.call(name, bound) }
+            else if ns == "std.teleop" { teleop.call(name, bound) }
+            else if ns == "std.ik" { ik.call(name, bound) }
+            else if ns == "std.test" { testing.call(name, bound) }
+            else if ns == "std.analysis" { testing.analysis(name, bound) }
+            else if ns == "std.battery" { battery.call(name, bound) }
+            else if ns == "std.estimate" { estimate.call(name, bound) }
+            else if ns == "std.rotor" { rotor.call(name, bound, cx.num) }
+            else if ns == "std.cfd" { cfd.call(name, bound, cx.cad, cx.mesh, cx.kicad.work) }
+            else if ns == "std.fea" { fea.call(name, bound, cx.cad, cx.kicad.work) }
+            else if ns == "std.balance" { balance.call(name, bound) }
+            else if ns == "std.cable" { cable.call(name, bound) }
+            else if ns == "std.continuum" { continuum.call(name, bound) }
+            else if ns == "std.medical" { medical.call(name, bound) }
+            else if ns == "std.ftc" { ftc.call(name, bound) }
+            else if ns == "std.frc" { frc.call(name, bound) }
+            else if ns == "std.aerial" { aerial.call(name, bound) }
+            else if query { cad.query(name, bound) }
+            else if op == "std.cad.board" { pcb.board(match get(bound, "snapshot") { some(v) => v, none => val.Value.empty }, cx.cad) }
+            else if op == "std.cad.opening" { pcb.opening(bound, cx.cad) }
+            else if op == "std.cad.import_step" { cad.import_step(checker.asset_path(cx.ck, val.text_value(match get(bound, "path") { some(v) => v, none => val.Value.empty })), cx.cad) }
+            else if ns == "std.cad" { cad.call(name, bound, cx.cad, cx.mesh, cx.kicad.work) }
+            else if ns == "std.pcb" { pcb.call(name, bound, if name == "load_snapshot" { checker.asset_path(cx.ck, file_arg(bound)) } else { "" }, cx.cad) }
+            else if ns == "std.material" { material.call(name, bound, cx.cad) }
+            else if ns == "std.assembly" { asm.call(name, bound, cx.cad) }
+            else if ns == "std.electrical" { electrical.call(name, bound, text(ev.made)) }
+            else if ns == "std.map" { nav.map_call(name, bound) }
+            else if ns == "std.navigate" { nav.nav_call(name, bound) }
+            else if ns == "std.fleet" { fleet.call(name, bound) }
+            else if ns == "std.signal" { signal.call(name, bound, text(ev.made)) }
+            else if ns == "std.vision" { vision.call(name, bound) }
+            else if ns == "std.task" { task.call(name, bound) }
+            else if ns == "std.bom" { bom.call(name, bound) }
+            else if ns == "std.engine" { engine.call(name, bound) }
+            else if ns == "std.cnc" { cnc.call(name, bound, cx.cad) }
+            else if ns == "std.drawing" { drawing.call(name, bound) }
+            else if op == "std.vehicle.cycle_file" { vehicle.cycle_file(bound, checker.file_text(cx.ck, file_arg(bound)), file_arg(bound)) }
+            else if ns == "std.vehicle" { vehicle.call(name, bound) }
+            else if ns == "std.firmware" { firmware.call(name, bound) }
+            else if ns == "std.deploy" { deploy.call(name, bound) }
+            else if ns == "std.humanoid" { humanoid.call(name, bound) }
+            else if ns == "std.composite" { composite.call(name, bound) }
+            else if ns == "std.hv" { hv.call(name, bound) }
+            else if op == "std.measure.inspect" { measure.inspect(bound) }
+            else if op == "std.measure.fit_offsets" { measure.fit_offsets(bound, checker.file_text(cx.ck, data_arg(bound)), checker.asset_name(cx.ck, data_arg(bound))) }
+            else if op == "std.measure.apply" { measure.apply(bound) }
+            else if ns == "std.electronics" { electronics.call(name, bound) }
+            else if ns == "std.jet" { jet.call(name, bound) }
+            else if ns == "std.motor" { pm_motor.call(name, bound, cx.cad, cx.num, cx.kicad.work) }
+            else if op == "std.sensor.recording" { sensor.recording(bound, checker.file_text(cx.ck, val.text_value(match get(bound, "file") { some(v) => v, none => val.Value.empty })),
+                                                                    checker.asset_name(cx.ck, val.text_value(match get(bound, "file") { some(v) => v, none => val.Value.empty }))) }
+            else if ns == "std.sensor" { sensor.call(name, bound) }
+            else if op == "std.record.load" { replay.load(checker.file_text(cx.ck, file_arg(bound)), checker.asset_name(cx.ck, file_arg(bound))) }
+            else if op == "std.record.trajectory" { replay.trajectory(bound) }
+            else if op == "std.replay.load" { replay.csv(bound, checker.file_text(cx.ck, file_arg(bound)), checker.asset_name(cx.ck, file_arg(bound))) }
+            else if ns == "std.visualize" { replay.viz(name, bound) }
+            else if ns == "std.aircraft" { aircraft.call(name, bound, cx.cad) }
+            else if op == "std.schematic.robot" { schbot.call(bound, cx.kicad) }
+            else if op == "std.schematic.system" { diagram.call(bound) }
+            else if ns == "std.schematic" { sch.call(name, bound, cx.kicad) }
+            else if ns == "std.board" { brd.call(name, bound, cx.kicad) }
+            else if ns == "std.system" { system.call(name, bound) }
+            else if op == "std.control.lag" || op == "std.control.inertia" { ctlstab.plant(name, bound) }
+            else if ns == "std.print3d" { fab.print_call(name, bound, cx.cad, cx.mesh, cx.kicad.work) }
+            else if ns == "std.laser" { fab.laser_call(name, bound, laser_labels(cx, args, len(val.items_of(match get(bound, "parts") { some(v) => v, none => val.Value.empty }))), cx.cad, cx.mesh, cx.kicad.work) }
+            else if ns == "std.product" { product.call(name, bound, cx.cad) }
+            else if ns == "std.tool" { tool.call(name, bound, file_paths(cx, bound), cx.kicad.work) }
+            // the evaluator runs no program: files and the console are out of reach (`daponte run` reaches them)
+            else if ns == "std.io" { mechanics.Out(v: val.Value.empty, code: "IO_OUTSIDE_PROGRAM", message: "io." + name
+                                                   + " acts on the world, so it runs only inside a program run by `daponte run`, not while a design is checked, built or tested") }
+            else { mechanics.Out(v: val.Value.empty, code: "NOT_EVALUATED", message: "the standard operation " + op + " is not worked out by the evaluator in Da Ponte yet") };
+        return if failed(ev) { done(ev, val.Value.empty) }
+            else if op == "std.control.run" { control_run(cx, ev, span, match get(bound, "inputs") { some(v) => val.items_of(v), none => [] }, owner) }
+            else if op == "std.control.controller" { done(ev, controller(cx, owner)) }
+            else if op == "std.control.stability" { control_stability(cx, ev, span, bound, owner) }
+            else if op == "std.aerial.fly_with" { fly_with(cx, ev, span, bound) }
+            else if out.code != "" { failure_helped(ev, out.code, span, out.message) }
+            else if op == "std.material.named" { done(with_sources(ev, material.named_source(bound)), out.v) }
+            else { done(Ev(ev, made: ev.made + 1), out.v) };
+    }
+
+    /// An argument no standard operation can work with (item 179b): a magnitude past 1e100 or below 1e-100 in SI
+    /// units, which overflows or underflows in the module's arithmetic. Named in the order the arguments are written.
+    /// In std.cad a length is at most 1000 km: past that the CAD kernel's tolerance (1e-7 of a model unit) is lost.
+    fn extreme_arg(ns: Text, names: Array<Text>, args: Array<ast.Arg>, bound: Map<Text, val.Value>) -> Text =
+        first_said([extreme_said(ns, names[j], match get(bound, names[j]) { some(x) => x, none => val.Value.empty }) for j in 0..len(args)]);
+
+    fn extreme_said(ns: Text, name: Text, v: val.Value) -> Text {
+        const how = extreme_of(v);
+        return if how != "" { "the argument " + name + " is too " + how + " to work with: a standard operation takes magnitudes from 1e-100 to 1e100 (in SI units), or zero" }
+            else if ns == "std.cad" && cad_too_long(v) { "the argument " + name + " is too large for the CAD kernel: a length is at most 1000 km" }
+            else { "" };
+    }
+
+    fn cad_too_long(v: val.Value) -> Bool = match v {
+        val.Value.number(q) => q.dim.m == 1 && q.dim.kg == 0 && q.dim.s == 0 && q.dim.a == 0 && q.dim.k == 0 && q.dim.mol == 0 && q.dim.cd == 0 && abs(q.n) > 1e6,
+        val.Value.seq(items) => any([cad_too_long(x) for x in items]),
+        val.Value.vec(geo, frame, fname, xyz) => any([abs(q.n) > 1e6 for q in xyz]),
+        _ => false,
+    };
+
+    fn extreme_of(v: val.Value) -> Text = match v {
+        val.Value.number(q) => extreme_n(q.n),
+        val.Value.seq(items) => first_said([extreme_of(x) for x in items]),
+        val.Value.vec(geo, frame, fname, xyz) => first_said([extreme_n(q.n) for q in xyz]),
+        _ => "",
+    };
+
+    fn extreme_n(n: Scalar) -> Text = if n == 0.0 || !val.finite(n) { "" } else if abs(n) > 1e100 { "large" } else if abs(n) < 1e-100 { "small" } else { "" };
+
+    fn first_said(xs: Array<Text>) -> Text {
+        const said = [x for x in xs if x != ""];
+        return if len(said) > 0 { said[0] } else { "" };
+    }
+
+    /// The tolerance sources a standard operation brings, registered so reports list them.
+    fn with_sources(ev: Ev, srcs: Array<val.Src>) -> Ev {
+        var out = ev.sources;
+        for s in srcs { out = put(out, s.label, s); }
+        return Ev(ev, sources: out);
+    }
+
+    /// control.run: the controller's tick on the host, once per input, from `initial`; an input older than the
+    /// declared max_input_age goes to on_stale instead.
+    fn control_run(cx: Cx, ev0: Ev, span: ast.Span, inputs: Array<val.Value>, owner: Text) -> R {
+        const scope = checker.control_scope(cx.ck, owner);
+        const tick = checker.member_q(cx.ck, scope, "tick");
+        const stale = checker.member_q(cx.ck, scope, "on_stale");
+        var ages: Array<Scalar> = [];
+        for a in checker.annotations_of(checker.scope_of(cx.ck, scope).decl) {
+            if a.name == "control" {
+                for arg in a.args {
+                    if checker.arg_name(arg) == "max_input_age" { ages = ages + [match arg.value { ast.Expr.quantity(value, unit) => written(value, unit).n, _ => 0.0 }]; }
+                }
+            }
+        }
+        const tick_names = params_of(cx, tick);
+        const stale_names = params_of(cx, stale);
+        const start = constant(cx, ev0, checker.member_q(cx.ck, scope, "initial"));
+        var ev = start.ev;
+        var state = start.v;
+        var steps: Array<val.Value> = [];
+        for x in inputs {
+            if !failed(ev) {
+                const old = len(ages) > 0 && stale != "" && val.q_of(match get(fields_of(x), "age") { some(v) => v, none => val.Value.empty }).n > ages[0];
+                const r = if old { invoke(cx, ev, stale, put(val.no_values, stale_names[0], state), span) }
+                    else { invoke(cx, ev, tick, put(put(val.no_values, tick_names[0], state), tick_names[1], x), span) };
+                ev = r.ev;
+                state = match get(fields_of(r.v), "state") { some(v) => v, none => val.Value.empty };
+                steps = steps + [r.v];
+            }
+        }
+        return done(ev, val.Value.seq(items: steps));
+    }
+
+    fn numbers_of(v: val.Value, names: Array<Text>) -> Array<Scalar> = [val.q_of(match get(fields_of(v), k) { some(x) => x, none => val.Value.empty }).n for k in names];
+
+    /// A record with some of its number fields given new values.
+    fn with_numbers(v: val.Value, names: Array<Text>, xs: Array<Scalar>) -> val.Value = match v {
+        val.Value.rec(q, name, names: fnames, fields) => val.Value.rec(q: q, name: name, names: fnames,
+            fields: [match first([xs[i] for i in 0..len(names) if names[i] == fnames[k]]) { some(x) => val.number(val.Q(val.q_of(fields[k]), n: x, whole: false)), none => fields[k] } for k in 0..len(fnames)]),
+        _ => v,
+    };
+
+    /// control.stability: the tick linearised where it runs, from its initial state with the input `around`, each
+    /// number field of the state and the measured value nudged in turn (control_stability.py), then the loop closed
+    /// with the plant in ctlstab.dp.
+    fn control_stability(cx: Cx, ev0: Ev, span: ast.Span, a: Map<Text, val.Value>, owner: Text) -> R {
+        const scope = checker.control_scope(cx.ck, owner);
+        const tick = checker.member_q(cx.ck, scope, "tick");
+        const names = params_of(cx, tick);
+        const rate = match first(control_setting(cx, scope, "rate")) { some(x) => x, none => 0.0 };
+        const start = constant(cx, ev0, checker.member_q(cx.ck, scope, "initial"));
+        const state0 = start.v;
+        const around = match get(a, "around") { some(v) => v, none => val.Value.empty };
+        const measured = val.text_value(match get(a, "measured") { some(v) => v, none => val.Value.empty });
+        const command = val.text_value(match get(a, "command") { some(v) => v, none => val.Value.empty });
+        const snames = match state0 { val.Value.rec(names: fnames, fields) => [fnames[k] for k in 0..len(fnames) if match fields[k] { val.Value.number => true, _ => false }], _ => [] };
+        const s0 = numbers_of(state0, snames);
+        const y0 = numbers_of(around, [measured])[0];
+        const n = len(snames);
+        var ev = start.ev;
+        var outs: Array<Array<Scalar>> = [];
+        var hs: Array<Scalar> = [];
+        for i in 0..n + 2 {
+            if !failed(ev) {
+                const j = i - 1;
+                const h = if j < 0 { 0.0 } else if j < n { 1.0e-6 * max(1.0, abs(s0[j])) } else { 1.0e-6 * max(1.0, abs(y0)) };
+                const s = [if k == j { s0[k] + h } else { s0[k] } for k in 0..n];
+                const y = if j == n { y0 + h } else { y0 };
+                const r = invoke(cx, ev, tick, put(put(val.no_values, names[0], with_numbers(state0, snames, s)), names[1], with_numbers(around, [measured], [y])), span);
+                ev = r.ev;
+                const nxt = match get(fields_of(r.v), "state") { some(v) => v, none => val.Value.empty };
+                outs = outs + [numbers_of(nxt, snames) + numbers_of(r.v, [command])];
+                hs = hs + [h];
+            }
+        }
+        return if failed(ev) { done(ev, val.Value.empty) }
+            else { done(Ev(ev, made: ev.made + 1), closed_loop(cx, scope, a, outs, hs, snames, measured, y0, rate)) };
+    }
+
+    fn closed_loop(cx: Cx, scope: Text, a: Map<Text, val.Value>, outs: Array<Array<Scalar>>, hs: Array<Scalar>, snames: Array<Text>, measured: Text, y0: Scalar, rate: Scalar) -> val.Value {
+        const n = len(snames);
+        const cols = [[(outs[i + 1][r] - outs[0][r]) / hs[i + 1] for r in 0..n + 1] for i in 0..n + 1];
+        const ac = [[cols[i][r] for i in 0..n] for r in 0..n];
+        const plant = match get(a, "plant") { some(v) => v, none => val.Value.empty };
+        const gm = match get(a, "min_gain_margin") { some(v) => val.q_of(v).n, none => 2.0 };
+        const pm = match get(a, "min_phase_margin") { some(v) => mechanics.degrees_of(val.q_of(v).n), none => 30.0 };
+        return ctlstab.analyse(checker.scope_of(cx.ck, scope).name, rate, val.text_value(val.member_of(plant, "@kind")),
+                               val.q_of(val.member_of(plant, "@a")).n, val.q_of(val.member_of(plant, "@b")).n, ac, [cols[n][r] for r in 0..n],
+                               [cols[i][n] for i in 0..n], cols[n][n], snames, measured, y0, gm, pm);
+    }
+
+    /// aerial.fly_with: the user's controller flown in the multirotor simulation (aerial.dp), its tick worked out
+    /// at the controller's declared rate as control.run works it out, from the Input fields the simulation fills.
+    fn fly_with(cx: Cx, ev0: Ev, span: ast.Span, a: Map<Text, val.Value>) -> R {
+        const ctl = match get(a, "controller") { some(v) => v, none => val.Value.empty };
+        const craft = match get(a, "craft") { some(v) => v, none => val.Value.empty };
+        const scope = val.text_value(val.member_of(ctl, "@scope"));
+        const tick = checker.member_q(cx.ck, scope, "tick");
+        const sig = match get(cx.ck.sigs, tick) { some(s) => s, none => checker.Sig(params: [], ret: types.Type.error, generic: false) };
+        const in_t = if len(sig.params) > 1 { sig.params[1].t } else { types.Type.error };
+        const inputs = rec_fields(cx, in_t);
+        const command = rec_fields(cx, field_type(rec_fields(cx, sig.ret), "command"));
+        const unknown = [f.name for f in inputs if !any([x == f.name for x in aerial.flight_inputs])];
+        const n = aerial.rotors(craft);
+        const dur = match get(a, "duration") { some(v) => val.q_of(v).n, none => 5.0 };
+        const disturb = match get(a, "disturb") { some(v) => val.q_of(v).n, none => 0.05 };
+        const climb = match get(a, "climb") { some(v) => val.q_of(v).n, none => 0.0 };
+        const names = params_of(cx, tick);
+        return if !(0.0 < dur && dur <= 60.0) { failure(ev0, "AERIAL_INVALID", span, "duration is between 0 and 60 s") }
+            else if len(unknown) > 0 { failure(ev0, "AERIAL_INVALID", span, "the flight simulation cannot fill Input." + unknown[0] + mechanics.help_mark + "Input fields it fills: " + join(aerial.flight_inputs, ", ")) }
+            else if len(command) != n || !all([dimless_q(f.t) for f in command]) {
+                failure(ev0, "AERIAL_INVALID", span, "Step.command must be a record of " + text(n) + " Scalars, one per rotor in layout order (each rotor's share of its full thrust)")
+            }
+            else { flown(cx, ev0, span, aerial.sim_start(craft, climb, val.q_of(val.member_of(ctl, "rate")).n, dur, disturb), tick, names, in_t, inputs, command,
+                         checker.member_q(cx.ck, scope, "initial")) };
+    }
+
+    /// An Input field's value as the simulation has it, as a quantity of the field's type.
+    fn sim_field(s: aerial.Sim, f: types.FieldType) -> val.Value {
+        const k = aerial.input_kind(f.name);
+        const d = if k == "rate" { val.dm(0, 0, -1, 0, 0) } else if k == "length" { val.dm(1, 0, 0, 0, 0) } else if k == "speed" { val.dm(1, 0, -1, 0, 0) }
+            else if k == "time" { val.dm(0, 0, 1, 0, 0) } else { units.dimless };
+        return val.kinded(val.number(val.Q(val.scalar(aerial.sim_input(s, f.name)), dim: d)), f.t);
+    }
+
+    fn flown(cx: Cx, ev0: Ev, span: ast.Span, s0: aerial.Sim, tick: Text, names: Array<Text>, in_t: types.Type, inputs: Array<types.FieldType>,
+             command: Array<types.FieldType>, initial: Text) -> R {
+        const start = constant(cx, ev0, initial);
+        var ev = start.ev;
+        var state = start.v;
+        var s = s0;
+        for k in 0..s0.steps {
+            if !failed(ev) && !s.crashed {
+                if k % s.every == 0 {
+                    const inp = val.Value.rec(q: rec_name(in_t), name: sym(cx, rec_name(in_t)).name, names: [f.name for f in inputs], fields: [sim_field(s, f) for f in inputs]);
+                    const r = invoke(cx, ev, tick, put(put(val.no_values, names[0], state), names[1], inp), span);
+                    ev = r.ev;
+                    const got = fields_of(r.v);
+                    state = match get(got, "state") { some(v) => v, none => val.Value.empty };
+                    const cmd = fields_of(match get(got, "command") { some(v) => v, none => val.Value.empty });
+                    s = aerial.sim_command(s, [val.q_of(match get(cmd, f.name) { some(v) => v, none => val.Value.empty }).n for f in command]);
+                }
+                s = aerial.sim_step(s, k);
+            }
+        }
+        return if failed(ev) { done(ev, val.Value.empty) } else { done(Ev(ev, made: ev.made + 1), aerial.sim_result(s)) };
+    }
+
+    /// An @control module's literal setting (rate:, max_input_age:) in SI, if written.
+    fn control_setting(cx: Cx, scope: Text, name: Text) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for a in checker.annotations_of(checker.scope_of(cx.ck, scope).decl) {
+            if a.name == "control" {
+                for arg in a.args {
+                    if checker.arg_name(arg) == name { out = out + [match arg.value { ast.Expr.quantity(value, unit) => written(value, unit).n, _ => 0.0 }]; }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// control.controller(): the artifact a deployment names: the module, its declared rate and the content
+    /// revision of its tick (and on_stale) and all they reach.
+    fn controller(cx: Cx, owner: Text) -> val.Value {
+        const scope = checker.control_scope(cx.ck, owner);
+        const tick = checker.member_q(cx.ck, scope, "tick");
+        const stale = checker.member_q(cx.ck, scope, "on_stale");
+        const rev = checker.revision_of(cx.ck, [tick] + (if stale != "" { [stale] } else { [] }));
+        const rate = match first(control_setting(cx, scope, "rate")) { some(x) => x, none => 0.0 };
+        const age = control_setting(cx, scope, "max_input_age");
+        const rep = checker.scope_of(cx.ck, scope).name + " rev " + rev + " at " + val.g_text(rate) + " Hz (declared)"
+            + join(["; input older than " + val.g_text(x * 1000.0) + " ms -> on_stale" for x in age], "");
+        const hz = match units.lookup("Hz") { some(u) => u, none => units.Unit(text: "Hz", scale: 1.0, dim: units.dimless, kind: "", offset: 0.0) };
+        const shape = controller_shape(cx, tick, checker.member_q(cx.ck, scope, "initial"));
+        var m = put(put(put(val.no_values, "rate", val.number(written(rate, hz))), "revision", val.Value.words(t: rev)), "report", val.Value.words(t: rep));
+        m = put(put(put(put(m, "@scope", val.Value.words(t: scope)), "@module", val.Value.words(t: checker.scope_of(cx.ck, scope).name)), "@on_stale", val.Value.flag(b: stale != "")),
+            "@max_age", match first(age) { some(x) => val.some_value(val.number(val.scalar(x))), none => val.none_value });
+        for k in keys(shape) { m = put(m, k, match get(shape, k) { some(v) => v, none => val.Value.empty }); }
+        return val.thing("Controller", "Controller(" + rep + ")", m);
+    }
+
+    /// A record type's fields (as the checker resolved them).
+    fn rec_fields(cx: Cx, t: types.Type) -> Array<types.FieldType> = match t {
+        types.Type.rec(qualified, fields) => match get(cx.ck.records, qualified) { some(fs) => fs, none => fields },
+        _ => [],
+    };
+
+    fn data_arg(bound: Map<Text, val.Value>) -> Text = val.text_value(match get(bound, "data") { some(v) => v, none => val.Value.empty });
+
+    fn file_arg(bound: Map<Text, val.Value>) -> Text = val.text_value(match get(bound, "file") { some(v) => v, none => val.Value.empty });
+
+    fn rec_name(t: types.Type) -> Text = match t { types.Type.rec(qualified) => qualified, _ => "" };
+
+    fn field_type(fs: Array<types.FieldType>, name: Text) -> types.Type = match first([f.t for f in fs if f.name == name]) { some(t) => t, none => types.Type.error };
+
+    fn dimless_q(t: types.Type) -> Bool = match t { types.Type.quantity(dim) => val.dim_eq(dim, units.dimless), _ => false };
+
+    fn names_v(fs: Array<types.FieldType>) -> val.Value = val.Value.seq(items: [val.Value.words(t: f.name) for f in fs]);
+
+    /// A field's type as engine firmware checks it: "q <m kg s a k mol cd> <kind>" for a quantity, "bool", or "other".
+    fn type_key(t: types.Type) -> Text = match t {
+        types.Type.quantity(dim, kind) => "q " + join([text(x) for x in [dim.m, dim.kg, dim.s, dim.a, dim.k, dim.mol, dim.cd]], " ") + " " + kind,
+        types.Type.boolean => "bool",
+        _ => "other",
+    };
+
+    fn keys_v(fs: Array<types.FieldType>) -> val.Value = val.Value.seq(items: [val.Value.words(t: type_key(f.t)) for f in fs]);
+
+    fn tnames_v(fs: Array<types.FieldType>) -> val.Value = val.Value.seq(items: [val.Value.words(t: types.name(f.t)) for f in fs]);
+
+    /// What firmware needs of a controller's records (firmware.py's _controller_records, flight_fw.records): the
+    /// Input's fields, the target's and the command's, whether they have the shape an arm or body needs, whether
+    /// the command is all Scalars (a flight board's motors), and whether State.at is the target's record.
+    fn controller_shape(cx: Cx, tick: Text, initial: Text) -> Map<Text, val.Value> {
+        const sig = match get(cx.ck.sigs, tick) { some(s) => s, none => checker.Sig(params: [], ret: types.Type.error, generic: false) };
+        const inp = rec_fields(cx, if len(sig.params) > 1 { sig.params[1].t } else { types.Type.error });
+        const step = rec_fields(cx, sig.ret);
+        const target_t = field_type(inp, "target");
+        const command_t = field_type(step, "command");
+        const target = rec_fields(cx, target_t);
+        const command = rec_fields(cx, command_t);
+        const state = rec_fields(cx, match get(cx.ck.types, initial) { some(t) => t, none => types.Type.error });
+        const at = rec_name(field_type(state, "at"));
+        const shape = rec_name(target_t) != "" && rec_name(command_t) != "" && any([f.name == "age" for f in inp]);
+        const m = put(put(put(put(put(put(val.no_values, "@inputs", names_v(inp)), "@target", names_v(target)), "@command", names_v(command)),
+            "@shape", val.Value.flag(b: shape)), "@scalars", val.Value.flag(b: rec_name(command_t) != "" && len(command) > 0 && all([dimless_q(f.t) for f in command]))),
+            "@at", val.Value.flag(b: at != "" && at == rec_name(target_t)));
+        return put(put(put(put(m, "@input_keys", keys_v(inp)), "@input_types", tnames_v(inp)), "@command_keys", keys_v(command)),
+            "@command_rec", val.Value.flag(b: rec_name(command_t) != ""));
+    }
+
+    fn params_of(cx: Cx, q: Text) -> Array<Text> = if q == "" { [] } else { match sym(cx, q).decl { ast.Decl.function(params) => [p.name for p in params], _ => [] } };
+
+    fn find_last(s: Text, part: Text) -> Option<Int> {
+        var at: Option<Int> = none;
+        for k in 0..len(s) { if slice(s, k, k + 1) == part { at = some(k); } }
+        return at;
+    }
+
+    fn is_geometric(t: types.Type) -> Bool = match t {
+        types.Type.rotation => true, types.Type.transform => true, types.Type.quaternion => true, types.Type.clock_map => true,
+        types.Type.measurement => true, types.Type.spatial => true, _ => false,
+    };
+
+    /// The arguments' expressions by the name of what they give: by name, or by place in `names`.
+    fn in_order(names: Array<Text>, args: Array<ast.Arg>) -> Array<Text> {
+        var out: Array<Text> = [];
+        var pos = 0;
+        for a in args {
+            out = out + [if arg_name(a) != "" { arg_name(a) } else if pos < len(names) { names[pos] } else { "" }];
+            if arg_name(a) == "" { pos = pos + 1; }
+        }
+        return out;
+    }
+
+    fn is_option(t: types.Type) -> Bool = match t { types.Type.option => true, _ => false };
+
+    fn fn_call(cx: Cx, ev0: Ev, q: Text, span: ast.Span, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const sig = match get(cx.ck.sigs, q) { some(s) => s, none => checker.Sig(params: [], ret: types.Type.error, generic: false) };
+        const names = in_order([p.name for p in sig.params], args);
+        var ev = ev0;
+        var call_env: Map<Text, val.Value> = [:];
+        for j in 0..len(args) {
+            if !failed(ev) {
+                const r = eval(cx, ev, args[j].value, env, owner);
+                const pt = match first([p.t for p in sig.params if p.name == names[j]]) { some(t) => t, none => types.Type.error };
+                // a plain value for an Option parameter is some(value)
+                const lifted = is_option(pt) && !is_option(type_of(cx, args[j].value));
+                ev = r.ev;
+                call_env = put(call_env, names[j], if lifted { val.some_value(r.v) } else { r.v });
+            }
+        }
+        // a function declared inside another reads the enclosing locals it uses: the caller's, by name
+        for c in match get(cx.ck.captures, q) { some(cs) => cs, none => [] } {
+            call_env = match get(env, c) { some(v) => put(call_env, c, v), none => call_env };
+        }
+        const defaults = match sym(cx, q).decl { ast.Decl.function(params) => params, _ => [] };
+        for p in sig.params {
+            if !failed(ev) && !has(call_env, p.name) {
+                const r = defaulted(cx, ev, defaults, p.name, q);
+                ev = r.ev;
+                call_env = put(call_env, p.name, r.v);
+            }
+        }
+        for p in sig.params {
+            call_env = match get(call_env, p.name) { some(v) => put(call_env, p.name, val.kinded(v, p.t)), none => call_env };
+        }
+        return if failed(ev) { done(ev, val.Value.empty) } else { invoke(cx, ev, q, call_env, span) };
+    }
+
+    /// A parameter's default value, worked out in its function.
+    fn defaulted(cx: Cx, ev: Ev, params: Array<ast.Param>, name: Text, q: Text) -> R {
+        var r = done(ev, val.Value.empty);
+        for p in params {
+            if p.name == name { r = match p.default { some(x) => eval(cx, ev, x, [:], q), none => r }; }
+        }
+        return r;
+    }
+
+    /// A function's body run with its parameters bound (a call, or a record's computed member).
+    fn invoke(cx: Cx, ev: Ev, q: Text, call_env: Map<Text, val.Value>, span: ast.Span) -> R {
+        // std.mill3d's per-station kernel, compiled (millk.dp): the same functions, the same numbers, run in place
+        const compiled = if millk.is_kernel(q) && !debugging(ev) { millk.call(q, call_env) } else { [] };
+        return if len(compiled) > 0 { done(ev, val.kinded(compiled[0], match get(cx.ck.sigs, q) { some(s) => s.ret, none => types.Type.error })) } else { interpreted(cx, ev, q, call_env, span) };
+    }
+
+    fn interpreted(cx: Cx, ev: Ev, q: Text, call_env: Map<Text, val.Value>, span: ast.Span) -> R {
+        const body = match sym(cx, q).decl { ast.Decl.function(body) => body, _ => ast.Body.nobody };
+        const ret = match get(cx.ck.sigs, q) { some(s) => s.ret, none => types.Type.error };
+        const inside = Ev(ev, depth: ev.depth + 1, calls: ev.calls + [span]);
+        const r = match body {
+            ast.Body.nobody => c_called(cx, ev, q, call_env, span),
+            ast.Body.expr(e) => if inside.depth > limit_of(cx, "call_depth", max_depth) { too_deep(cx, inside, span) } else { eval(cx, inside, e, call_env, q) },
+            ast.Body.block(stmts, result) => if inside.depth > limit_of(cx, "call_depth", max_depth) { too_deep(cx, inside, span) } else { framed(cx, inside, stmts, result, call_env, q) },
+        };
+        return R(ev: Ev(r.ev, depth: ev.depth, calls: ev.calls), v: val.kinded(r.v, ret));
+    }
+
+    /// A C function of an @native module, called through the library built from the module (cffi.dp).
+    fn c_called(cx: Cx, ev: Ev, q: Text, call_env: Map<Text, val.Value>, span: ast.Span) -> R {
+        const r = cffi.call(cx.ck, q, call_env);
+        return if r.ok { done(ev, r.v) } else { failure(ev, "NATIVE_BUILD_FAILED", span, "C function " + sym(cx, q).name + " cannot be called: " + r.why
+            + mechanics.help_mark + "a native program built with `daponte compile --program` calls it the same way") };
+    }
+
+    fn too_deep(cx: Cx, ev: Ev, span: ast.Span) -> R = failure(ev, "EVAL_BUDGET_EXCEEDED", span, "call depth exceeded " + val.grouped(limit_of(cx, "call_depth", max_depth)) + " (unbounded recursion?)" + mechanics.note_mark + "the result is incomplete, not wrong: evaluation stopped at the budget (spec 20.4)" + mechanics.help_mark + "if the recursion is intended, raise call_depth under [limits] in daponte.toml");
+
+    /// A budget (spec 20.4): the entry package's [limits], or the default.
+    fn limit_of(cx: Cx, k: Text, default: Int) -> Int = match get(cx.ck.limits, k) { some(n) => n, none => default };
+
+    /// A function's body run; debugged, it is a frame of its own, at its first statement (or the function).
+    fn framed(cx: Cx, ev: Ev, stmts: Array<ast.Stmt>, result: ast.Expr, call_env: Map<Text, val.Value>, q: Text) -> R {
+        const at = if len(stmts) > 0 { stmt_start(stmts[0]) } else { checker.decl_span(sym(cx, q).decl).start };
+        const inside = if debugging(ev) { Ev(ev, debug: [dap.push(ev.debug[0], q, file_at(cx, ev, at), line_at(cx.ck, at), call_env)]) } else { ev };
+        const r = block_value(cx, exec(cx, inside, stmts, call_env, q, true), result, q);
+        return if debugging(ev) && len(r.ev.debug) > 0 { R(ev: Ev(r.ev, debug: [dap.pop(r.ev.debug[0])]), v: r.v) } else { r };
+    }
+
+    fn block_value(cx: Cx, s: S, result: ast.Expr, owner: Text) -> R = if failed(s.ev) { done(s.ev, val.Value.empty) } else { eval(cx, s.ev, result, s.env, owner) };
+
+    fn record_made(cx: Cx, ev0: Ev, q: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const declared = match get(cx.ck.records, q) { some(fs) => fs, none => [] };
+        const base_arg = [a.value for a in args if arg_name(a) == ""];
+        const base = if len(base_arg) > 0 { eval(cx, ev0, base_arg[0], env, owner) } else { done(ev0, val.Value.empty) };
+        var ev = base.ev;
+        var given = fields_of(base.v);
+        for a in args {
+            if !failed(ev) && arg_name(a) != "" {
+                const r = eval(cx, ev, a.value, env, owner);
+                const ft = match first([f.t for f in declared if f.name == arg_name(a)]) { some(t) => t, none => types.Type.error };
+                ev = r.ev;
+                given = put(given, arg_name(a), val.kinded(r.v, ft));
+            }
+        }
+        return done(ev, val.Value.rec(q: q, name: sym(cx, q).name, names: [f.name for f in declared],
+                                  fields: [match get(given, f.name) { some(v) => v, none => val.Value.empty } for f in declared]));
+    }
+
+    /// A record's fields by name (none for anything else).
+    fn fields_of(v: val.Value) -> Map<Text, val.Value> {
+        var out: Map<Text, val.Value> = [:];
+        const names = match v { val.Value.rec(names) => names, _ => [] };
+        const fields = match v { val.Value.rec(fields) => fields, _ => [] };
+        for j in 0..len(names) { out = put(out, names[j], fields[j]); }
+        return out;
+    }
+
+    fn variant_made(cx: Cx, ev0: Ev, q: Text, tag: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const declared = match get(cx.ck.variants, q + "." + tag) { some(fs) => fs, none => [] };
+        const names = in_order([f.name for f in declared], args);
+        var ev = ev0;
+        var given: Map<Text, val.Value> = [:];
+        for j in 0..len(args) {
+            if !failed(ev) {
+                const r = eval(cx, ev, args[j].value, env, owner);
+                const ft = match first([f.t for f in declared if f.name == names[j]]) { some(t) => t, none => types.Type.error };
+                ev = r.ev;
+                given = put(given, names[j], val.kinded(r.v, ft));
+            }
+        }
+        return done(ev, val.Value.variant(q: q, name: sym(cx, q).name, tag: tag, names: [f.name for f in declared],
+                                      fields: [match get(given, f.name) { some(v) => v, none => val.Value.empty } for f in declared]));
+    }
+
+    // ---- built-in functions
+
+    const geometry = ["point", "vector", "direction", "rot_x", "rot_y", "rot_z", "transform", "norm", "distance", "dot",
+                      "quaternion", "euler", "wrench", "twist", "timestamp", "clock_map", "measurement", "verdict"];
+    const markers = ["synthetic", "catalog", "measured", "fitted", "inferred", "unwrap_provenance"];
+    const collections = ["sum", "min", "max", "any", "all", "first", "get", "has", "keys", "values", "put", "remove"];
+    const text_tools = ["code", "char", "slice", "find", "starts_with", "ends_with", "split", "join", "trim", "parse_int",
+                        "parse_number", "bit_and", "bit_or", "bit_xor", "shift_left", "shift_right"];
+    const kind_makers = ["torque", "energy", "frequency", "angular_velocity"];
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    fn builtin(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, n: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R =
+        if among(markers, n) { eval(cx, ev, match first([a.value for a in args if arg_name(a) == ""]) { some(x) => x, none => args[0].value }, env, owner) }
+        else if among(["point", "vector", "direction", "rot_x", "rot_y", "rot_z", "transform", "norm", "distance", "dot"], n) { geometry_call(cx, ev, span, n, args, env, owner) }
+        else if n == "verdict" { verdict_of(cx, ev, args, env, owner) }
+        else if among(["quaternion", "euler", "wrench", "twist", "timestamp", "clock_map", "measurement"], n) { spatial_call(cx, ev, span, n, args, env, owner) }
+        else if among(geometry, n) { not_yet(ev, span, n + "()") }
+        else if n == "text" { text_call(cx, ev, args, env, owner) }
+        else if n == "len" { sized(eval(cx, ev, args[0].value, env, owner)) }
+        else if among(collections, n) { collection(cx, ev, e, span, n, args, env, owner) }
+        else if among(text_tools, n) { text_tool(cx, ev, span, n, args, env, owner) }
+        else if n == "atan2" { atan2_of(cx, ev, args, env, owner) }
+        else { one_arg(cx, eval(cx, ev, args[0].value, env, owner), n, span) };
+
+    /// verdict(ok, message): a test's result; an Option<Bool> that is none is a check that cannot be decided.
+    fn verdict_of(cx: Cx, ev: Ev, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const ok = eval(cx, ev, args[0].value, env, owner);
+        const said = if bad(ok) { ok } else { eval(cx, ok.ev, args[1].value, env, owner) };
+        const status = match ok.v {
+            val.Value.opt(present, inner) => if !present { "unknown" } else if (match first(inner) { some(val.Value.flag(b)) => b, _ => false }) { "pass" } else { "fail" },
+            val.Value.flag(b) => if b { "pass" } else { "fail" },
+            _ => "fail",
+        };
+        return if bad(said) { said } else { done(said.ev, val.Value.verdict(status: status, message: val.text_value(said.v))) };
+    }
+
+    fn sized(r: R) -> R = if bad(r) { r } else { done(r.ev, val.number(val.int_q(match r.v { val.Value.seq(items) => len(items), val.Value.table(entries) => len(entries), val.Value.words(t) => len(t), _ => 0 }))) };
+
+    fn text_call(cx: Cx, ev: Ev, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const value = match first([a.value for a in args if arg_name(a) == ""]) { some(x) => x, none => args[0].value };
+        const r = eval(cx, ev, value, env, owner);
+        const literal = [match a.value { ast.Expr.number(digits) => match parse_int(digits) { some(k) => k, none => -1 }, _ => -1 } for a in args];
+        const names = [arg_name(a) for a in args];
+        const digits = match first([literal[j] for j in 0..len(args) if names[j] == "digits"]) { some(k) => k, none => -1 };
+        const sig = match first([literal[j] for j in 0..len(args) if names[j] == "significant"]) { some(k) => k, none => -1 };
+        const unit = match first([a.value for a in args if arg_name(a) == "unit"]) { some(ast.Expr.text(value: u)) => units.parse(u), _ => val.no_unit };
+        return if bad(r) { r }
+            else if any([x == "exact" for x in names]) { done(r.ev, val.Value.words(t: val.exact_text(val.q_of(r.v)))) }
+            else { done(r.ev, val.Value.words(t: val.text_of(r.v, unit, digits, sig))) };
+    }
+
+    fn atan2_of(cx: Cx, ev: Ev, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const m = many(cx, ev, [a.value for a in args], env, owner);
+        const y = val.q_of(m.vs[0]);
+        const x = if len(m.vs) > 1 { val.q_of(m.vs[1]) } else { val.scalar(0.0) };
+        const r2 = y.n * y.n + x.n * x.n;
+        const c = if r2 == 0.0 { val.no_bands } else { val.tadd(val.tscale(y.c, x.n / r2), val.tscale(x.c, -y.n / r2)) };
+        return if failed(m.ev) { done(m.ev, val.Value.empty) }
+            else { done(m.ev, val.number(val.Q(val.scalar(val.r_atan2(y.n, x.n)), kind: "angle", unit: units.lookup("deg"), c: c, iv: val.no_band))) };
+    }
+
+    /// A built-in function of one number.
+    fn one_arg(cx: Cx, r: R, n: Text, span: ast.Span) -> R {
+        const a = val.q_of(r.v);
+        return if bad(r) { r }
+            else if n == "some" { done(r.ev, val.some_value(r.v)) }
+            else if n == "ok" || n == "err" { done(r.ev, val.Value.res(ok: n == "ok", inner: r.v)) }
+            else if n == "nominal" { done(r.ev, val.number(val.Q(a, c: val.no_bands, iv: val.no_band))) }
+            else if n == "upper" || n == "lower" { done(r.ev, val.number(bound(a, n == "upper"))) }
+            else if n == "round" || n == "floor" || n == "ceil" { rounded(r.ev, a, n, span) }
+            else if n == "abs" { absolute(r.ev, a, span) }
+            else if n == "sqrt" { root(r.ev, a, span) }
+            else if n == "sin" { done(r.ev, val.number(val.qsin(a))) }
+            else if n == "cos" { done(r.ev, val.number(val.qcos(a))) }
+            else if among(["tan", "asin", "acos", "atan", "exp", "ln"], n) { math_of(r.ev, a, n, span) }
+            else if n == "radians" { done(r.ev, val.number(val.Q(a, dim: units.dimless, kind: "", unit: val.no_unit))) }
+            else if among(kind_makers, n) { done(r.ev, val.number(val.Q(a, kind: n))) }
+            else { not_yet(r.ev, span, n + "()") };
+    }
+
+    fn bound(a: val.Q, upper: Bool) -> val.Q {
+        const r = val.analyze(a.c);
+        return if len(a.c) == 0 { val.Q(a, c: val.no_bands, iv: val.no_band) } else { val.Q(val.scalar(a.n + (if upper { r.wc_upper } else { r.wc_lower })), dim: a.dim, kind: a.kind, unit: a.unit) };
+    }
+
+    fn rounded(ev: Ev, a: val.Q, n: Text, span: ast.Span) -> R {
+        // round: not floor(x + 0.5), whose sum can round up (round(0.49999999999999994) is 0; item 179c)
+        const whole = floor_s(abs(a.n));
+        const x = if n == "round" { (if a.n < 0.0 { -1.0 } else { 1.0 }) * (if abs(a.n) - whole >= 0.5 { whole + 1.0 } else { whole }) } else if n == "floor" { floor_s(a.n) } else { -floor_s(-a.n) };
+        return if a.whole { done(ev, val.number(val.int_q(a.i))) }
+            else if !val.finite(a.n) { failure(ev, "NUMERIC_NONFINITE", span, n + "() of a non-finite number") }
+            else if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { failure(ev, "INT_OVERFLOW", span, "Int arithmetic overflowed: the result does not fit in a signed 64-bit integer") }
+            else { done(ev, val.number(val.int_q(val.whole_part(x)))) };
+    }
+
+    /// The largest whole number not above x, as a Scalar (x may be beyond an Int).
+    fn floor_s(x: Scalar) -> Scalar = if abs(x) >= 4.5e15 { x } else { 0.0 + floor(x) };
+
+    fn absolute(ev: Ev, a: val.Q, span: ast.Span) -> R {
+        const sign = if a.n >= 0.0 { 1.0 } else { -1.0 };
+        const n = if a.whole { if a.i != val.int_min { val.int_q(if a.i < 0 { -a.i } else { a.i }) } else { val.over_q(-a.n, val.exact_neg(a.i)) } } else { val.scalar(abs(a.n)) };
+        return if a.n == 0.0 && len(a.c) > 0 { failure(ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "abs() is not differentiable at 0") }
+            else { checked_q(ev, val.with_n(n, val.Q(a, c: val.tscale(a.c, sign), iv: val.one_iv(a, "abs"))), span) };  // abs of the least Int overflows (item 179c)
+    }
+
+    fn root(ev: Ev, a: val.Q, span: ast.Span) -> R {
+        const r = sqrt(abs(a.n));
+        return if a.n < 0.0 { failure(ev, "NUMERIC_NONFINITE", span, "sqrt of a negative value") }
+            else if a.n == 0.0 && len(a.c) > 0 { failure(ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "sqrt() is not differentiable at 0") }
+            else { done(ev, val.number(val.Q(val.scalar(r), dim: val.half_dim(a.dim), c: if len(a.c) > 0 { val.tscale(a.c, 0.5 / r) } else { val.no_bands }, iv: val.one_iv(a, "sqrt")))) };
+    }
+
+
+
+    fn math_of(ev: Ev, a: val.Q, n: Text, span: ast.Span) -> R {
+        const x = a.n;
+        const pi = 3.141592653589793;
+        const f = if n == "tan" { val.r_tan(x) } else if n == "asin" { val.r_asin(val.clamp(x)) } else if n == "acos" { val.r_acos(val.clamp(x)) } else if n == "atan" { val.r_atan(x) } else if n == "exp" { exp(x) } else { ln(if x > 0.0 { x } else { 1.0 }) };
+        const big = 1.0e308 * 10.0;
+        const d = if n == "tan" { 1.0 / (val.r_cos(x) * val.r_cos(x)) }
+            else if n == "asin" { if abs(x) < 1.0 { 1.0 / sqrt(1.0 - x * x) } else { big } }
+            else if n == "acos" { if abs(x) < 1.0 { -1.0 / sqrt(1.0 - x * x) } else { -big } }
+            else if n == "atan" { 1.0 / (1.0 + x * x) }
+            else if n == "exp" { exp(x) }
+            else if x != 0.0 { 1.0 / x } else { big };
+        const angle = n == "asin" || n == "acos" || n == "atan";
+        return if (n == "asin" || n == "acos") && abs(x) > 1.0 { failure(ev, "NUMERIC_DOMAIN", span, n + "(" + val.g_text(x) + "): the argument must be between -1 and 1") }
+            else if n == "ln" && x <= 0.0 { failure(ev, "NUMERIC_DOMAIN", span, "ln(" + val.g_text(x) + "): the argument must be positive") }
+            else if n == "tan" && abs(val.r_cos(x)) < 1e-12 { failure(ev, "NUMERIC_DOMAIN", span, "tan of " + val.g_text(x * 180.0 / pi) + " deg is infinite") }
+            else { checked_q(ev, val.Q(val.scalar(f), kind: if angle { "angle" } else { "" }, unit: if angle { units.lookup("deg") } else { val.no_unit },
+                                   c: if len(a.c) > 0 { val.tscale(a.c, d) } else { val.no_bands }, iv: val.one_iv(a, n)), span) };
+    }
+
+    // ---- lists and maps
+
+    fn collection(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, n: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const m = many(cx, ev, [a.value for a in args], env, owner);
+        const first_arg = if len(m.vs) > 0 { m.vs[0] } else { val.Value.empty };
+        const xs = val.items_of(first_arg);
+        return if failed(m.ev) { done(m.ev, val.Value.empty) }
+            else if n == "any" { done(m.ev, val.Value.flag(b: any([val.bool_of(x) for x in xs]))) }
+            else if n == "all" { done(m.ev, val.Value.flag(b: all([val.bool_of(x) for x in xs]))) }
+            else if n == "first" { done(m.ev, if len(xs) > 0 { val.some_value(xs[0]) } else { val.none_value }) }
+            else if n == "put" || n == "remove" { done(m.ev, val.Value.table(entries: changed(first_arg, n, m.vs))) }
+            else { match first_arg {
+                val.Value.table(entries) => done(m.ev, from_map(entries, n, m.vs)),
+                _ => from_list(cx, m.ev, e, span, n, xs, m.vs),
+            } };
+    }
+
+    fn changed(map: val.Value, n: Text, vs: Array<val.Value>) -> Map<Text, val.Pair> {
+        const entries = match map { val.Value.table(entries: es) => es, _ => [:] };
+        return if n == "put" { put(entries, val.map_key(vs[1]), val.Pair(key: vs[1], value: vs[2])) } else { remove(entries, val.map_key(vs[1])) };
+    }
+
+    fn from_map(entries: Map<Text, val.Pair>, n: Text, vs: Array<val.Value>) -> val.Value =
+        if n == "get" { match get(entries, val.map_key(vs[1])) { some(p) => val.some_value(p.value), none => val.none_value } }
+        else if n == "has" { val.Value.flag(b: has(entries, val.map_key(vs[1]))) }
+        else if n == "keys" { val.Value.seq(items: [p.key for p in values(entries)]) }
+        else { val.Value.seq(items: [p.value for p in values(entries)]) };
+
+    fn from_list(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, n: Text, xs: Array<val.Value>, vs: Array<val.Value>) -> R {
+        const k = if len(vs) > 1 { val.q_of(vs[1]) } else { val.scalar(0.0) };
+        const at = if val.is_whole(k.n) { val.whole_part(k.n) } else if abs(k.n) < 9.2e18 { val.whole_part(k.n) } else { -1 };
+        const pool = if len(vs) == 1 { xs } else { vs };
+        return if n == "get" { done(ev, if at >= 0 && at < len(xs) { val.some_value(xs[at]) } else { val.none_value }) }
+            else if n == "sum" { summed(cx, ev, e, span, xs) }
+            else if len(pool) == 0 { failure(ev, "EMPTY_LIST", span, n + "() of an empty list has no value" + mechanics.help_mark + "check len(xs) > 0 first, or take first(xs), which is an Option") }
+            else { done(ev, picked(pool, n == "min")) };
+    }
+
+    fn summed(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, xs: Array<val.Value>) -> R {
+        var total = if len(xs) > 0 { val.q_of(xs[0]) } else { val.scalar(0.0) };
+        for j in 1..len(xs) { total = val.qadd(total, val.q_of(xs[j])); }
+        const zero_dim = match type_of(cx, e) { types.Type.quantity(dim) => dim, _ => units.dimless };
+        return if len(xs) == 0 { done(ev, val.number(val.Q(val.scalar(0.0), dim: zero_dim))) } else { checked_q(ev, total, span) };
+    }
+
+    fn picked(xs: Array<val.Value>, smallest: Bool) -> val.Value {
+        var pick = xs[0];
+        for x in xs {
+            if (smallest && val.less(val.q_of(x), val.q_of(pick))) || (!smallest && val.less(val.q_of(pick), val.q_of(x))) { pick = x; }
+        }
+        return pick;
+    }
+
+    // ---- text (item 178b)
+
+    fn text_tool(cx: Cx, ev: Ev, span: ast.Span, n: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const m = many(cx, ev, [a.value for a in args], env, owner);
+        return if failed(m.ev) { done(m.ev, val.Value.empty) } else { text_done(m.ev, span, n, m.vs) };
+    }
+
+    fn not_whole(ev: Ev, span: ast.Span, n: Text, what: Text, q: val.Q) -> R =
+        failure(ev, "TYPE_MISMATCH", span, n + "(): " + what + " must be a whole number, found " + val.g_text(q.n));
+
+    fn whole_of(q: val.Q) -> Int = if q.whole { q.i } else { val.whole_part(q.n) };
+
+    fn text_done(ev: Ev, span: ast.Span, n: Text, vs: Array<val.Value>) -> R {
+        const t = val.text_value(vs[0]);
+        const a = val.q_of(vs[0]);
+        const b = if len(vs) > 1 { val.q_of(vs[1]) } else { val.scalar(0.0) };
+        return if among(["bit_and", "bit_or", "bit_xor", "shift_left", "shift_right"], n) {
+                if !val.is_whole(a.n) && !a.whole { not_whole(ev, span, n, "the value", a) }
+                else if !val.is_whole(b.n) && !b.whole { not_whole(ev, span, n, "the second value", b) }
+                else { bits(ev, span, n, whole_of(a), whole_of(b)) } }
+            else if n == "code" { if len(t) != 1 { failure(ev, "TEXT_INVALID", span, "code() takes one character, found " + text(len(t)) + ": " + val.py_repr(t)) } else { done(ev, val.number(val.int_q(code(t)))) } }
+            else if n == "char" { character(ev, span, a) }
+            else if n == "slice" { sliced(ev, span, t, vs) }
+            else if n == "find" { found_in(ev, span, t, vs) }
+            else if n == "starts_with" { done(ev, val.Value.flag(b: starts_with(t, val.text_value(vs[1])))) }
+            else if n == "ends_with" { done(ev, val.Value.flag(b: ends_with(t, val.text_value(vs[1])))) }
+            else if n == "split" { if val.text_value(vs[1]) == "" { failure(ev, "TEXT_INVALID", span, "split() needs a separator that is not empty; for the characters, index the text: t[i]") }
+                                   else { done(ev, val.Value.seq(items: [val.Value.words(t: x) for x in split(t, val.text_value(vs[1]))])) } }
+            else if n == "join" { done(ev, val.Value.words(t: join([val.text_value(x) for x in val.items_of(vs[0])], val.text_value(vs[1])))) }
+            else if n == "trim" { done(ev, val.Value.words(t: trim(t))) }
+            else if n == "parse_int" { done(ev, match parse_int(t) { some(k) => val.some_value(val.number(val.int_q(k))), none => val.none_value }) }
+            else { done(ev, match parse_number(t) { some(x) => val.some_value(val.number(val.scalar(x))), none => val.none_value }) };
+    }
+
+    fn bits(ev: Ev, span: ast.Span, n: Text, a: Int, b: Int) -> R =
+        if (n == "shift_left" || n == "shift_right") && (b < 0 || b > 63) { failure(ev, "INDEX_OUT_OF_RANGE", span, n + "() shifts by 0 to 63 bits, not " + text(b)) }
+        else if n == "bit_and" { done(ev, val.number(val.int_q(bit_and(a, b)))) }
+        else if n == "bit_or" { done(ev, val.number(val.int_q(bit_or(a, b)))) }
+        else if n == "bit_xor" { done(ev, val.number(val.int_q(bit_xor(a, b)))) }
+        else if n == "shift_right" { done(ev, val.number(val.int_q(shift_right(a, b)))) }
+        else { checked_q(ev, int_power_of_two(a, b), span) };
+
+    /// a << b: a times 2^b, an overflow where it does not fit.
+    fn int_power_of_two(a: Int, b: Int) -> val.Q {
+        var r = a;
+        var fits = true;
+        for j in 0..b { if fits && val.mul_fits(r, 2) { r = r * 2; } else { fits = false; } }
+        return if fits { val.int_q(r) } else { val.over_q((0.0 + a) * 2.0 ^ (0.0 + b), val.exact_scaled(a, 2, b, (0.0 + a) * 2.0 ^ (0.0 + b))) };
+    }
+
+    fn character(ev: Ev, span: ast.Span, a: val.Q) -> R {
+        const k = whole_of(a);
+        return if !a.whole && !val.is_whole(a.n) { not_whole(ev, span, "char", "the character's number", a) }
+            else if k < 0 || k > 1114111 || (k >= 55296 && k <= 57343) { failure(ev, "TEXT_INVALID", span, "char(): " + text(k) + " is not a character's number") }
+            else { done(ev, val.Value.words(t: char(k))) };
+    }
+
+    fn sliced(ev: Ev, span: ast.Span, t: Text, vs: Array<val.Value>) -> R {
+        const a = val.q_of(vs[1]);
+        const b = val.q_of(vs[2]);
+        const i = whole_of(a);
+        const j = whole_of(b);
+        return if !a.whole && !val.is_whole(a.n) { not_whole(ev, span, "slice", "start", a) }
+            else if !b.whole && !val.is_whole(b.n) { not_whole(ev, span, "slice", "end", b) }
+            else if !(0 <= i && i <= j && j <= len(t)) { failure(ev, "INDEX_OUT_OF_RANGE", span, "slice(" + text(i) + ", " + text(j) + ") is outside the text's 0.." + text(len(t))) }
+            else { done(ev, val.Value.words(t: slice(t, i, j))) };
+    }
+
+    fn found_in(ev: Ev, span: ast.Span, t: Text, vs: Array<val.Value>) -> R {
+        const s = if len(vs) > 2 { val.q_of(vs[2]) } else { val.int_q(0) };
+        const from = whole_of(s);
+        return if !s.whole && !val.is_whole(s.n) { not_whole(ev, span, "find", "start", s) }
+            else if !(0 <= from && from <= len(t)) { failure(ev, "INDEX_OUT_OF_RANGE", span, "find() from " + text(from) + " is outside the text's 0.." + text(len(t))) }
+            else { done(ev, match find(slice(t, from, len(t)), val.text_value(vs[1])) { some(k) => val.some_value(val.number(val.int_q(k + from))), none => val.none_value }) };
+    }
+
+
+    // ---------------------------------------------------------------- frames and geometry (spec 6.4)
+
+
+
+
+
+    fn sqrt_problem(ev: Ev, a: val.Q, span: ast.Span) -> R =
+        if a.n < 0.0 { failure(ev, "NUMERIC_NONFINITE", span, "sqrt of a negative value") }
+        else if a.n == 0.0 && len(a.c) > 0 { failure(ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "sqrt() is not differentiable at 0") }
+        else { done(ev, val.number(val.sqrt_q(a))) };
+
+
+
+
+    /// p + v, p - q, v * k, v / k ...: the geometric result's kind, and its components.
+    fn geometric(ev: Ev, a: val.Value, b: val.Value, op: Text, span: ast.Span) -> R =
+        if val.is_vec(a) && val.is_vec(b) {
+            done(ev, val.with_xyz(a, geo_sum(op, val.geo_of(a), val.geo_of(b)), [if op == "+" { val.qadd(val.vec_of(a)[j], val.vec_of(b)[j]) } else { val.qsub(val.vec_of(a)[j], val.vec_of(b)[j]) } for j in 0..3]))
+        } else {
+            scaled(ev, if val.is_vec(a) { a } else { b }, val.q_of(if val.is_vec(a) { b } else { a }), op, span)
+        };
+
+    fn geo_sum(op: Text, a: Text, b: Text) -> Text =
+        if op == "+" { if a == "Vector" && b == "Vector" { "Vector" } else { "Point" } }
+        else if a == "Point" && b == "Point" { "Vector" } else if a == "Point" { "Point" } else { "Vector" };
+
+    fn scaled(ev: Ev, v: val.Value, k: val.Q, op: Text, span: ast.Span) -> R =
+        if op == "/" { if k.n == 0.0 { failure(ev, "NUMERIC_DIVISION_BY_ZERO", span, "division by zero" + mechanics.note_mark + "the divisor evaluated to exactly zero") } else { done(ev, val.with_xyz(v, val.geo_of(v), [val.qdiv(c, k) for c in val.vec_of(v)])) } }
+        else { done(ev, val.with_xyz(v, if val.geo_of(v) == "Direction" { "Vector" } else { val.geo_of(v) }, [val.qmul(c, k) for c in val.vec_of(v)])) };
+
+
+
+
+
+
+
+    /// point(), vector(), direction(), rot_x(), transform(), norm(), distance() and dot().
+    fn geometry_call(cx: Cx, ev: Ev, span: ast.Span, n: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const params = if n == "point" || n == "vector" || n == "direction" { ["x", "y", "z", "frame"] }
+            else if n == "rot_x" || n == "rot_y" || n == "rot_z" { ["angle"] }
+            else if n == "transform" { ["from", "to", "rotation", "translation"] }
+            else if n == "norm" { ["v"] } else { ["a", "b"] };
+        const names = in_order(params, args);
+        const m = many(cx, ev, [a.value for a in args], env, owner);
+        var b: Map<Text, val.Value> = [:];
+        for j in 0..len(m.vs) { b = put(b, names[j], m.vs[j]); }
+        return if failed(m.ev) { done(m.ev, val.Value.empty) } else { geometry_made(m.ev, span, n, b) };
+    }
+
+    fn arg_of(b: Map<Text, val.Value>, name: Text) -> val.Value = match get(b, name) { some(v) => v, none => val.Value.empty };
+
+    /// quaternion, euler, wrench, twist, timestamp, clock_map and measurement (spatial.dp).
+    fn spatial_call(cx: Cx, ev: Ev, span: ast.Span, n: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const params = if n == "quaternion" { ["w", "x", "y", "z", "normalize"] } else if n == "euler" { ["convention", "angles"] }
+            else if n == "wrench" { ["force", "moment", "about"] } else if n == "twist" { ["angular", "linear", "about"] }
+            else if n == "timestamp" { ["time", "clock"] } else if n == "clock_map" { ["from", "to", "offset", "drift"] }
+            else { ["value", "at", "sensor", "calibration", "sigma", "bound"] };
+        const names = in_order(params, args);
+        const m = many(cx, ev, [a.value for a in args], env, owner);
+        var b: Map<Text, val.Value> = [:];
+        for j in 0..len(m.vs) { b = put(b, names[j], m.vs[j]); }
+        return if failed(m.ev) { done(m.ev, val.Value.empty) } else { spatial_made(m.ev, span, n, b) };
+    }
+
+    fn present_arg(b: Map<Text, val.Value>, name: Text) -> Array<val.Value> = match get(b, name) { some(v) => [v], none => [] };
+
+    fn spatial_made(ev: Ev, span: ast.Span, n: Text, b: Map<Text, val.Value>) -> R =
+        if n == "quaternion" { from_out(ev, span, spatial.quaternion([val.q_of(arg_of(b, k)) for k in ["w", "x", "y", "z"]], val.bool_of(arg_of(b, "normalize")))) }
+        else if n == "euler" { from_out(ev, span, spatial.euler(val.text_value(arg_of(b, "convention")), [val.q_of(x) for x in val.items_of(arg_of(b, "angles"))])) }
+        else if n == "wrench" || n == "twist" { from_out(ev, span, spatial.spatial(n, b)) }
+        else if n == "timestamp" { done(ev, spatial.time_value(frame_q(arg_of(b, "clock")), frame_name(arg_of(b, "clock")), val.q_of(arg_of(b, "time")))) }
+        else if n == "clock_map" { done(ev, spatial.clock_map_value(frame_q(arg_of(b, "from")), frame_name(arg_of(b, "from")), frame_q(arg_of(b, "to")), frame_name(arg_of(b, "to")),
+                                                                 val.q_of(arg_of(b, "offset")), if has(b, "drift") { val.q_of(arg_of(b, "drift")) } else { val.scalar(0.0) })) }
+        else { done(ev, spatial.measurement_value(arg_of(b, "value"), arg_of(b, "at"), val.text_value(arg_of(b, "sensor")), val.text_value(arg_of(b, "calibration")),
+                                                  present_arg(b, "sigma"), present_arg(b, "bound"))) };
+
+    fn geometry_made(ev: Ev, span: ast.Span, n: Text, b: Map<Text, val.Value>) -> R {
+        const fq = frame_q(arg_of(b, "frame"));
+        const fname = frame_name(arg_of(b, "frame"));
+        const xyz = [val.q_of(arg_of(b, "x")), val.q_of(arg_of(b, "y")), val.q_of(arg_of(b, "z"))];
+        const v = val.vec_of(arg_of(b, "v"));
+        const va = val.vec_of(arg_of(b, "a"));
+        const vb = val.vec_of(arg_of(b, "b"));
+        return if n == "point" || n == "vector" { done(ev, val.Value.vec(geo: if n == "point" { "Point" } else { "Vector" }, frame: fq, fname: fname, xyz: xyz)) }
+            else if n == "direction" { directed(ev, span, fq, fname, xyz) }
+            else if n == "rot_x" || n == "rot_y" || n == "rot_z" { done(ev, val.Value.rot(m: val.rot_axis(slice(n, 4, 5), val.q_of(arg_of(b, "angle"))))) }
+            else if n == "transform" { transformed(ev, arg_of(b, "from"), arg_of(b, "to"), val.rot_of(arg_of(b, "rotation")), val.vec_of(arg_of(b, "translation"))) }
+            else if n == "norm" { with_unit(length_of(ev, v, span), v[0].unit) }
+            else if n == "distance" { with_unit(length_of(ev, [val.qsub(va[j], vb[j]) for j in 0..3], span), val.either_unit(va[0], vb[0])) }
+            else { done(ev, val.number(val.q_sum([val.qmul(va[j], vb[j]) for j in 0..3]))) };
+    }
+
+    /// sqrt(x² + y² + z²), its components scaled by a power of two first when they are huge or tiny, so the squares
+    /// neither overflow nor underflow (item 179c-6). The scaling is exact: other results are unchanged.
+    fn length_of(ev: Ev, cs: Array<val.Q>, span: ast.Span) -> R {
+        var m = 0.0;
+        for c in cs { m = max(m, abs(c.n)); }
+        const s = if val.finite(m) && m > 0.0 && !(m > 1e-150 && m < 1e150) { 2.0 ^ round(ln(m) / ln(2.0)) } else { 1.0 };
+        const r = sqrt_problem(ev, val.q_sum([val.qmul(c, c) for c in [val.qmul(x, val.scalar(1.0 / s)) for x in cs]]), span);
+        return if s == 1.0 || bad(r) { r } else { done(r.ev, val.number(val.qmul(val.q_of(r.v), val.scalar(s)))) };
+    }
+
+    fn with_unit(r: R, u: Option<units.Unit>) -> R = if bad(r) { r } else { done(r.ev, val.number(val.Q(val.q_of(r.v), unit: u))) };
+
+    fn directed(ev: Ev, span: ast.Span, fq: Text, fname: Text, xyz: Array<val.Q>) -> R {
+        const n = sqrt_problem(ev, val.q_sum([val.qmul(c, c) for c in xyz]), span);
+        const size = val.q_of(n.v);
+        return if bad(n) { n }
+            else if size.n < 1e-12 { failure(n.ev, "DIRECTION_ZERO", span, "a direction cannot be the zero vector") }
+            else { done(n.ev, val.Value.vec(geo: "Direction", frame: fq, fname: fname, xyz: [val.qdiv(c, size) for c in xyz])) };
+    }
+
+    fn transformed(ev: Ev, src: val.Value, dst: val.Value, r: Array<val.Q>, t: Array<val.Q>) -> R =
+        done(ev, val.Value.xform(src: frame_q(src), src_name: frame_name(src), dst: frame_q(dst), dst_name: frame_name(dst), r: r, t: t));
+
+    fn frame_q(v: val.Value) -> Text = match v { val.Value.frame(q) => q, _ => "" };
+
+    fn frame_name(v: val.Value) -> Text = match v { val.Value.frame(name) => name, _ => "" };
+
+    /// A method of a rotation or a transform: inverse, then, apply.
+    fn method(cx: Cx, ev: Ev, span: ast.Span, obj: ast.Expr, attr: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
+        const o = eval(cx, ev, obj, env, owner);
+        const m = if bad(o) { Many(ev: o.ev, vs: []) } else { many(cx, o.ev, [a.value for a in args], env, owner) };
+        return if bad(o) { o } else if failed(m.ev) { done(m.ev, val.Value.empty) } else { applied(m.ev, span, o.v, attr, m.vs) };
+    }
+
+    fn applied(ev: Ev, span: ast.Span, obj: val.Value, attr: Text, args: Array<val.Value>) -> R = match obj {
+        val.Value.rot(m) => if attr == "inverse" { done(ev, val.Value.rot(m: val.rot_transpose(m))) }
+            else if attr == "then" { done(ev, val.Value.rot(m: val.rot_compose(m, val.rot_of(args[0])))) }
+            else if attr == "to_quaternion" { from_out(ev, span, spatial.rot_to_quat(m)) }
+            else { not_yet(ev, span, "Rotation." + attr + "()") },
+        val.Value.xform(src, src_name, dst, dst_name, r, t) => if attr == "inverse" {
+                done(ev, val.Value.xform(src: dst, src_name: dst_name, dst: src, dst_name: src_name, r: val.rot_transpose(r), t: [val.qneg(c) for c in val.rot_apply(val.rot_transpose(r), t)])) }
+            else if attr == "then" { then_xform(ev, span, src, src_name, r, t, args[0]) }
+            else { apply_xform(ev, span, dst, dst_name, r, t, args[0]) },
+        val.Value.thing(cls) => if cls == "Quaternion" { done(ev, val.Value.rot(m: spatial.quat_to_rot(obj))) }
+            else if cls == "ClockMap" && attr == "inverse" { from_out(ev, span, spatial.clock_inverse(obj)) }
+            else if cls == "ClockMap" { done(ev, spatial.clock_apply(obj, args[0])) }
+            else if cls == "Measurement" { done(ev, spatial.time_binary("-", args[0], val.member_of(obj, "at"))) }
+            else if cls == "Wrench" || cls == "Twist" { done(ev, spatial.moved_to(obj, args[0])) }
+            else { not_yet(ev, span, "the method " + attr + "()") },
+        _ => not_yet(ev, span, "the method " + attr + "()"),
+    };
+
+    /// What a standard operation gave, or its failure here.
+    fn from_out(ev: Ev, span: ast.Span, o: mechanics.Out) -> R = if o.code != "" { failure(ev, o.code, span, o.message) } else { done(ev, o.v) };
+
+    fn then_xform(ev: Ev, span: ast.Span, src: Text, src_name: Text, r: Array<val.Q>, t: Array<val.Q>, other: val.Value) -> R = match other {
+        val.Value.xform(dst, dst_name, r: r2, t: t2) => done(ev, val.Value.xform(src: src, src_name: src_name, dst: dst, dst_name: dst_name, r: val.rot_compose(r, r2),
+                                                                         t: [val.qadd(val.rot_apply(r2, t)[j], t2[j]) for j in 0..3])),
+        _ => not_yet(ev, span, "Transform.then() of this value"),
+    };
+
+    fn apply_xform(ev: Ev, span: ast.Span, dst: Text, dst_name: Text, r: Array<val.Q>, t: Array<val.Q>, other: val.Value) -> R = match other {
+        val.Value.vec(geo, xyz) => done(ev, val.Value.vec(geo: geo, frame: dst, fname: dst_name, xyz: if geo == "Point" { [val.qadd(val.rot_apply(r, xyz)[j], t[j]) for j in 0..3] } else { val.rot_apply(r, xyz) })),
+        val.Value.thing => done(ev, spatial.transformed(r, other, dst, dst_name, val.Value.vec(geo: "Point", frame: dst, fname: dst_name,
+                                                                                          xyz: [val.qadd(val.rot_apply(r, val.vec_of(val.member_of(other, "about")))[j], t[j]) for j in 0..3]))),
+        _ => not_yet(ev, span, "Transform.apply() of this value"),
+    };
+
+    // ---------------------------------------------------------------- statements
+
+    fn exec(cx: Cx, ev0: Ev, stmts: Array<ast.Stmt>, env0: Map<Text, val.Value>, owner: Text, keep: Bool) -> S {
+        var ev = ev0;
+        var env = env0;
+        var declared: Array<Text> = [];
+        for st in stmts {
+            if !failed(ev) {
+                if debugging(ev) { ev = stop_at(cx, Ev(ev, debug: [dap.at(ev.debug[0], line_at(cx.ck, stmt_start(st)), env)]), env); }
+                const s = step(cx, ev, st, env, owner);
+                ev = s.ev;
+                env = s.env;
+                declared = declared + (match st { ast.Stmt.local(name) => [name], _ => [] });
+            }
+        }
+        if !keep { for n in declared { env = remove(env, n); } }
+        return S(ev: ev, env: env);
+    }
+
+    // ---------------------------------------------------------------- daponte debug
+
+    fn debugging(ev: Ev) -> Bool = len(ev.debug) > 0 && !ev.debug[0].gone;
+
+    /// A constant that failed, remembered by the session.
+    fn failed_too(s: dap.Session, failed: Bool, q: Text) -> dap.Session = if failed { dap.Session(s, failed: s.failed + [q]) } else { s };
+
+    /// Where the evaluation is: stopped there when the session asks (a breakpoint, or a step).
+    fn stop_at(cx: Cx, ev: Ev, env: Map<Text, val.Value>) -> Ev = Ev(ev, debug: [dap.hook(ev.debug[0])]);
+
+    fn stmt_start(st: ast.Stmt) -> Int = match st {
+        ast.Stmt.local(span) => span.start, ast.Stmt.assign(span) => span.start, ast.Stmt.loop(span) => span.start,
+        ast.Stmt.branch(span) => span.start, ast.Stmt.require(span) => span.start, ast.Stmt.call(span) => span.start,
+        ast.Stmt.local_fn(span) => span.start,
+    };
+
+    /// The file a place is in: the program's own, or a file loaded beside it.
+    fn file_at(cx: Cx, ev: Ev, at: Int) -> Text {
+        const us = [j for j in 0..len(cx.ck.units) if at > cx.ck.entry_size && at >= cx.ck.units[j].base && at <= cx.ck.units[j].base + cx.ck.units[j].size];
+        return if len(us) == 0 { ev.debug[0].program } else { dap.place(cx.ck.units[us[len(us) - 1]].file) };
+    }
+
+    /// The line of a place, in the file it is in, counted from 1.
+    fn line_at(ck: checker.Ck, at: Int) -> Int {
+        const lc = line_col(ck, at);
+        return match find(lc, ":") { some(k) => match parse_int(slice(lc, 0, k)) { some(n) => n, none => 1 }, none => 1 };
+    }
+
+    /// `daponte debug`'s evaluation, as debugger.Session.run does it: each exported constant of the program's own file
+    /// worked out in turn (stopping where the session asks) and written to the console, or why it failed.
+    export fn debugged(ck: checker.Ck, s0: dap.Session, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad) -> dap.Session {
+        const cx = Cx(ck: ck, tols: tolerance_counts(ck), cad: cad_worker, num: num_worker, sim: sim_worker, mesh: mesh_worker, kicad: kicad, choices: checker.recorded_choices(ck));
+        var ev = Ev(start(), debug: [s0]);
+        for q in ck.order {
+            const s = sym(cx, q);
+            if s.kind == "const" && s.exported && checker.decl_span(s.decl).start <= ck.entry_size && !ev.debug[0].gone {
+                const r = constant(cx, Ev(ev, error: []), q);
+                const after = if len(r.ev.debug) > 0 { r.ev.debug[0] } else { ev.debug[0] };
+                const said = if bad(r) { dap.output(after, "stderr", q + ": " + r.ev.error[0].message + "\n") }
+                             else { dap.output(after, "stdout", q + " = " + val.fmt_value(r.v) + "\n") };
+                ev = Ev(r.ev, error: [], debug: [said]);
+            }
+        }
+        return ev.debug[0];
+    }
+
+    fn step(cx: Cx, ev: Ev, st: ast.Stmt, env: Map<Text, val.Value>, owner: Text) -> S = match st {
+        ast.Stmt.local(name, value) => declared_local(eval(cx, ev, value, env, owner), env, name),
+        ast.Stmt.assign(name, value) => assigned(eval(cx, ev, value, env, owner), env, name),
+        ast.Stmt.loop(span, variable, low, high, items, body) => looped(cx, ev, span, variable, low, high, items, body, env, owner),
+        ast.Stmt.branch(cond, then, otherwise) => branched(cx, eval(cx, ev, cond, env, owner), then, otherwise, env, owner),
+        ast.Stmt.require(span, cond, why, code) => required(cx, eval(cx, ev, cond, env, owner), span, why, code, env, owner),
+        ast.Stmt.call(call) => S(ev: eval(cx, ev, call, env, owner).ev, env: env),
+        ast.Stmt.local_fn => S(ev: ev, env: env),
+    };
+
+    fn declared_local(r: R, env: Map<Text, val.Value>, name: Text) -> S = S(ev: r.ev, env: if bad(r) { env } else { put(env, name, r.v) });
+
+    fn assigned(r: R, env: Map<Text, val.Value>, name: Text) -> S {
+        const old = match get(env, name) { some(v) => v, none => val.Value.empty };
+        const v = match old { val.Value.number(q) => match r.v { val.Value.number(q: n) => if q.kind != "" && n.kind == "" { val.number(val.Q(n, kind: q.kind)) } else { r.v }, _ => r.v }, _ => r.v };
+        return S(ev: r.ev, env: if bad(r) { env } else { put(env, name, v) });
+    }
+
+    fn looped(cx: Cx, ev: Ev, span: ast.Span, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>,
+              body: Array<ast.Stmt>, env0: Map<Text, val.Value>, owner: Text) -> S {
+        const rg = range_of(cx, ev, low, high, items, env0, owner, "loop");
+        const paid = if bad(rg.r) { rg.r } else { charged(cx, rg.r.ev, if too_long(rg) { limit_of(cx, "loop_steps", max_steps) + 1 } else { len(rg.values) }, span, "check the loop bounds, or raise loop_steps under [limits] in daponte.toml") };
+        var now = paid.ev;
+        var env = env0;
+        if !bad(paid) {
+            for v in rg.values {
+                if !failed(now) {
+                    const s = exec(cx, now, body, put(env, variable, v), owner, false);
+                    now = s.ev;
+                    env = s.env;
+                }
+            }
+        }
+        return S(ev: now, env: remove(env, variable));
+    }
+
+    fn branched(cx: Cx, c: R, then: Array<ast.Stmt>, otherwise: Option<Array<ast.Stmt>>, env: Map<Text, val.Value>, owner: Text) -> S =
+        if bad(c) { S(ev: c.ev, env: env) }
+        else if val.bool_of(c.v) { exec(cx, c.ev, then, env, owner, false) }
+        else { match otherwise { some(o) => exec(cx, c.ev, o, env, owner, false), none => S(ev: c.ev, env: env) } };
+
+    fn required(cx: Cx, c: R, span: ast.Span, why: ast.Expr, code: Option<Text>, env: Map<Text, val.Value>, owner: Text) -> S {
+        const w = if bad(c) || val.bool_of(c.v) { c } else { eval(cx, c.ev, why, env, owner) };
+        const at = user_call_site(cx, w.ev, span);
+        return if bad(c) || val.bool_of(c.v) { S(ev: c.ev, env: env) }
+            else if bad(w) { S(ev: w.ev, env: env) }
+            else { S(ev: failure(w.ev, match code { some(x) => x, none => "REQUIREMENT_FAILED" }, at, val.text_of(w.v, val.no_unit, -1, -1)).ev, env: env) };
+    }
+
+    /// Where a requirement failed, for the one who called: the innermost call made from outside the standard library.
+    fn user_call_site(cx: Cx, ev: Ev, here: ast.Span) -> ast.Span {
+        const lib = checker.whole_path(cx.ck.stdlib);
+        const outside = [s for s in ev.calls if !in_library(cx.ck, s, lib)];
+        return if len(outside) > 0 { outside[len(outside) - 1] } else { here };
+    }
+
+    fn in_library(ck: checker.Ck, s: ast.Span, lib: Text) -> Bool {
+        const us = [u for u in ck.units if s.start > ck.entry_size && s.start >= u.base && s.start <= u.base + u.size];
+        return lib != "" && len(us) > 0 && starts_with(checker.whole_path(us[len(us) - 1].file), lib);
+    }
+
+    // ---------------------------------------------------------------- tolerances counted
+
+    /// How many tolerances each declaration writes.
+    export fn tolerance_counts(ck: checker.Ck) -> Map<Text, Int> {
+        var out: Map<Text, Int> = [:];
+        for q in ck.order {
+            const s = match get(ck.symbols, q) { some(x) => x, none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: ast.Decl.frame(span: ast.Span(start: 0, end: 0), name: "", name_span: ast.Span(start: 0, end: 0), exported: false, kind: "", doc: none)) };
+            const n = match s.decl {
+                ast.Decl.constant(value) => tols(value),
+                ast.Decl.function(params, body) => sum([match p.default { some(d) => tols(d), none => 0 } for p in params]) + body_tols(body),
+                _ => 0,
+            };
+            if n > 0 { out = put(out, q, n); }
+        }
+        return out;
+    }
+
+    fn body_tols(b: ast.Body) -> Int = match b {
+        ast.Body.expr(e) => tols(e),
+        ast.Body.block(stmts, result) => stmts_tols(stmts) + tols(result),
+        ast.Body.nobody => 0,
+    };
+
+    fn stmts_tols(ss: Array<ast.Stmt>) -> Int = sum([stmt_tols(s) for s in ss]);
+
+    fn stmt_tols(s: ast.Stmt) -> Int = match s {
+        ast.Stmt.local(value) => tols(value),
+        ast.Stmt.assign(value) => tols(value),
+        ast.Stmt.loop(low, high, items, body) => opt_tols(low) + opt_tols(high) + opt_tols(items) + stmts_tols(body),
+        ast.Stmt.branch(cond, then, otherwise) => tols(cond) + stmts_tols(then) + match otherwise { some(o) => stmts_tols(o), none => 0 },
+        ast.Stmt.require(cond, why) => tols(cond) + tols(why),
+        ast.Stmt.call(call) => tols(call),
+        ast.Stmt.local_fn => 0,
+    };
+
+    fn opt_tols(e: Option<ast.Expr>) -> Int = match e { some(x) => tols(x), none => 0 };
+
+    fn tols(e: ast.Expr) -> Int = match e {
+        ast.Expr.member(obj) => tols(obj),
+        ast.Expr.call(callee, args) => tols(callee) + sum([tols(a.value) for a in args]),
+        ast.Expr.index(obj, at) => tols(obj) + tols(at),
+        ast.Expr.array(items) => sum([tols(x) for x in items]),
+        ast.Expr.map(entries) => sum([tols(x.key) + tols(x.value) for x in entries]),
+        ast.Expr.comprehension(elem, low, high, items, cond) => tols(elem) + opt_tols(low) + opt_tols(high) + opt_tols(items) + opt_tols(cond),
+        ast.Expr.unary(operand) => tols(operand),
+        ast.Expr.binary(left, right) => tols(left) + tols(right),
+        ast.Expr.toleranced(nominal, minus, plus, symmetric) => 1 + tols(nominal) + tols(minus) + (if symmetric { 0 } else { tols(plus) }),
+        ast.Expr.matching(subject, arms) => tols(subject) + sum([tols(a.body) for a in arms]),
+        ast.Expr.choice(cond, then, otherwise) => tols(cond) + tols(then) + tols(otherwise),
+        ast.Expr.chosen(low, high, options, objective, constraints) => opt_tols(low) + opt_tols(high) + (match options { some(xs) => sum([tols(x) for x in xs]), none => 0 }) + opt_tols(objective) + sum([tols(x) for x in constraints]),
+        _ => 0,
+    };
+
+    // ---------------------------------------------------------------- the report (daponte eval)
+
+    fn is_public(ck: checker.Ck, s: checker.Sym) -> Bool {
+        var ok = s.exported;
+        var scope = s.scope;
+        for j in 0..64 {
+            const here = match get(ck.scopes, scope) { some(x) => x, none => checker.Scope(key: "", name: "", parent: "", decl: s.decl, members: [:], supported: true, annotations: [], process: "") };
+            if ok && here.parent != "" {
+                const up = match get(ck.scopes, here.parent) { some(x) => x, none => here };
+                const mine = match get(up.members, here.name) { some(q) => q, none => "" };
+                ok = mine != "" && match get(ck.symbols, mine) { some(m) => m.exported, none => false };
+                scope = here.parent;
+            }
+        }
+        return ok;
+    }
+
+    fn in_entry(ck: checker.Ck, s: checker.Sym) -> Bool = match s.decl { ast.Decl.constant(span) => span.start <= ck.entry_size, _ => false };
+
+    /// A record's fields, one row each: link.length, link.mass, ...
+    record Row { name: Text; v: val.Value; data: Text; }
+
+    fn flattened(name: Text, v: val.Value) -> Array<Row> = match v {
+        val.Value.rec(names, fields) => flat_fields(name, names, fields),
+        val.Value.vec(geo, fname, xyz) => [Row(name: name + ".x  [" + geo + "<" + fname + ">]", v: val.number(xyz[0]), data: ""),
+                                       Row(name: name + ".y", v: val.number(xyz[1]), data: ""), Row(name: name + ".z", v: val.number(xyz[2]), data: "")],
+        _ => [Row(name: name, v: v, data: "")],
+    };
+
+    fn flat_fields(name: Text, names: Array<Text>, fields: Array<val.Value>) -> Array<Row> {
+        var out: Array<Row> = [];
+        for j in 0..len(names) { out = out + flattened(name + "." + names[j], fields[j]); }
+        return out;
+    }
+
+    /// The marked data a value rests on (spec 7.7), one line: "synthetic: a · catalog: b".
+    export fn data_line(ck: checker.Ck, q: Text) -> Text {
+        const nothing_seen: Map<Text, Bool> = [:];
+        var seen = put(nothing_seen, q, true);
+        var queue = [q];
+        var found: Array<checker.Source> = [];
+        var at = 0;
+        for guard in 0..100000 {
+            if at < len(queue) {
+                const cur = queue[at];
+                at = at + 1;
+                found = found + match get(ck.prov, cur) { some(xs) => xs, none => [] };
+                for d in match get(ck.deps, cur) { some(m) => keys(m), none => [] } {
+                    if !has(seen, d) { seen = put(seen, d, true); queue = queue + [d]; }
+                }
+            }
+        }
+        var parts: Array<Text> = [];
+        for kind in ["synthetic", "catalog", "measured", "fitted:sim", "fitted:bench", "fitted:hardware", "inferred"] {
+            var labels: Array<Text> = [];
+            for s in found { if s.kind == kind && !any([x == s.label for x in labels]) { labels = labels + [s.label]; } }
+            const shown = if starts_with(kind, "fitted:") { "fitted (" + slice(kind, 7, len(kind)) + ")" } else { kind };
+            if len(labels) > 0 { parts = parts + [shown + ": " + join(checker.sorted_texts(labels), ", ")]; }
+        }
+        return join(parts, " · ");
+    }
+
+    fn hidden_spread(q: val.Q) -> Bool = len(q.c) == 0 && match q.iv { some(b) => b.hi - b.lo > 1e-12 * val.highest([1.0, abs(q.n)]), none => false };
+
+    fn reportable(q: val.Q, sources: Map<Text, val.Src>) -> Bool {
+        const ks = keys(q.c);
+        const vs = values(q.c);
+        const derived = len(ks) > 1 || (len(ks) == 1 && match get(sources, ks[0]) {
+            some(s) => !(abs(vs[0].lo + s.minus) < 1e-15 && abs(vs[0].hi - s.plus) < 1e-15),
+            none => true,
+        });
+        return derived || hidden_spread(q);
+    }
+
+    /// The tolerance report under a value: every method named (spec 6.8).
+    export fn tolerance_lines(q: val.Q) -> Array<Text> {
+        const u = val.unit_for(q);
+        const sfx = if u.text == "" { "" } else { " " + u.text };
+        const r = val.analyze(q.c);
+        const has_c = len(q.c) > 0;
+        const head = if has_c {
+                ["worst_case_linear  +" + dev(r.wc_upper, u) + "/-" + dev(-r.wc_lower, u) + sfx,
+                 "rss                ± " + dev(r.rss, u) + sfx + (if r.shift != 0.0 { " (center shifted " + dev(r.shift, u) + sfx + ")" } else { "" })] }
+            else { ["worst_case_linear  0 (every source's linearized effect is zero here)", "rss                0 (same reason)"] };
+        const note = if has_c { "conservative enclosure; may be much wider than reality" }
+            else { "conservative enclosure; the linear methods see none: a real second-order effect, or one source counted twice" };
+        const interval = match q.iv {
+            some(b) => "interval           +" + dev(b.hi - q.n, u) + "/-" + dev(q.n - b.lo, u) + sfx + " (" + note + ")",
+            none => "interval           not available: an operation on the way has no interval rule",
+        };
+        const shares = if has_c { ["contributors (rss share): " + join([s.source + " " + val.fixed_text(s.share * 100.0, 1) + "%" for s in r.shares], ", ")] } else { [] };
+        return head + [interval] + shares;
+    }
+
+    fn dev(x: Scalar, u: units.Unit) -> Text = val.fmt_num(x / u.scale, 3);
+
+    fn padded(s: Text, width: Int) -> Text {
+        var out = s;
+        for j in len(s)..width { out = out + " "; }
+        return out;
+    }
+
+    fn report_lines(v: val.Value, sources: Map<Text, val.Src>) -> Array<Text> = match v {
+        val.Value.number(q) => if reportable(q, sources) { tolerance_lines(q) } else { [] },
+        _ => [],
+    };
+
+    // ---- Monte Carlo (spec 6.8, montecarlo.py)
+
+    /// What `daponte eval --monte-carlo` asks: how many samples (0: none), the seed and the distribution.
+    export record Carlo { samples: Int; seed: Int; distribution: Text; }
+
+    export const no_carlo = Carlo(samples: 0, seed: 1, distribution: "uniform");
+
+    const no_lines: Array<Text> = [];
+
+    /// One row's samples: the values of those that worked out (SI), how many did not, and the first error.
+    record Stats { values: Array<Scalar>; failed: Int; first: Text; }
+
+    /// Every row's samples, and whether a sample met what this evaluator leaves to Python.
+    record Sampled_all { rows: Array<Stats>; deferred: Bool; }
+
+    /// The constant q worked out once per sample (montecarlo.run), the generator seeded once for it; each row of the
+    /// value as flattened keeps its number from each sample that worked out.
+    fn carlo_run(cx: Cx, q: Text, mc: Carlo, n_rows: Int) -> Sampled_all {
+        const no_values: Array<Scalar> = [];
+        var g = pyrandom.seeded(mc.seed);
+        var got: Array<Array<Scalar>> = [no_values for i in 0..n_rows];
+        var missed = [0 for i in 0..n_rows];
+        var errors: Array<Text> = [];
+        var deferred = false;
+        for k in 0..mc.samples {
+            if !deferred {
+                const r = constant(cx, Ev(start(), sampling: [Sampling(g: g, drawn: [:], normal: mc.distribution == "normal")]), q);
+                if len(r.ev.sampling) > 0 { g = r.ev.sampling[0].g; }
+                if failed(r.ev) && r.ev.error[0].code == "NOT_EVALUATED" { deferred = true; }
+                else if failed(r.ev) {
+                    errors = errors + [r.ev.error[0].code + ": " + r.ev.error[0].message];
+                    missed = [x + 1 for x in missed];
+                } else {
+                    const flat = flattened(q, r.v);
+                    for i in 0..n_rows {
+                        const x = if i < len(flat) { match flat[i].v { val.Value.number => [val.q_of(flat[i].v).n], _ => no_values } } else { no_values };
+                        if len(x) > 0 { got = [if j == i { got[j] + x } else { got[j] } for j in 0..n_rows]; }
+                        else { missed = [if j == i { missed[j] + 1 } else { missed[j] } for j in 0..n_rows]; }
+                    }
+                }
+            }
+        }
+        return Sampled_all(rows: [Stats(values: got[i], failed: missed[i], first: if len(errors) > 0 { errors[0] } else { "" }) for i in 0..n_rows], deferred: deferred);
+    }
+
+    /// The monte_carlo lines of a row's report (evaluator.tolerance_lines): the mean, σ and the observed spread,
+    /// and how many samples failed.
+    fn carlo_lines(q: val.Q, s: Stats, mc: Carlo) -> Array<Text> {
+        const u = val.unit_for(q);
+        const sfx = if u.text == "" { "" } else { " " + u.text };
+        const n = len(s.values);
+        const mean = if n > 0 { val.py_sum(s.values) / (0.0 + n) } else { 0.0 };
+        const sd = if n < 2 { 0.0 } else { sqrt(val.py_sum([(v - mean) * (v - mean) for v in s.values]) / (0.0 + (n - 1))) };
+        const how = text(mc.samples) + " samples, seed " + text(mc.seed) + ", " + mc.distribution + (if mc.distribution == "normal" { " with ±3σ = the band, clipped to it" } else { "" });
+        return (if n > 0 { ["monte_carlo        mean " + val.fmt_num(val.from_si(mean, u), 6) + sfx + ", σ " + dev(sd, u) + sfx + ", observed +" + dev(max(s.values) - q.n, u)
+                            + "/-" + dev(q.n - min(s.values), u) + sfx + " (" + how + ")"] } else { [] })
+            + (if s.failed > 0 { ["monte_carlo        " + text(s.failed) + " of " + text(mc.samples) + " samples failed to evaluate; first: " + s.first] } else { [] });
+    }
+
+    /// A row's report with its monte_carlo lines after the interval line (before the rss shares).
+    fn report_with(v: val.Value, sources: Map<Text, val.Src>, carlo: Array<Text>) -> Array<Text> {
+        const lines = report_lines(v, sources);
+        const shares = match v { val.Value.number(q) => len(q.c) > 0, _ => false };
+        return if len(lines) == 0 { lines }
+            else if shares { [lines[k] for k in 0..len(lines) - 1] + carlo + [lines[len(lines) - 1]] }
+            else { lines + carlo };
+    }
+
+    /// `daponte eval`: every constant worked out; the public ones of the source printed, with their tolerance
+    /// reports and the data they rest on (`all`: every constant). An error is written as the checker writes one
+    /// (CODE START END MESSAGE) and gives 1; what this evaluator does not work out yet gives 3.
+    /// daponte build (item 178i): the constant q worked out and its files written into the folder `out`, as cli.py's
+    /// _write_artifact writes them: what it says of the artifact, then "@@wrote PATH" for each file. A part goes to
+    /// STL and STEP; anything else (and an error, which the Python evaluator reports with its source lines) stops it
+    /// with exit 3 or 1.
+    export fn artifact(ck: checker.Ck, q: Text, out: Text, formats: Array<Text>, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad,
+                       runtime: Text, file: Text, slicer: Text) -> Int {
+        const b = artifact_built(ck, q, out, formats, cad_worker, num_worker, sim_worker, mesh_worker, kicad, runtime, file, slicer);
+        for l in b.errors { io.print_error(l); }
+        for l in b.lines { io.print(l); }
+        return b.code;
+    }
+
+    /// An artifact built: what build says of it, then "@@wrote PATH" for each file it lists and "@@kept PATH" for
+    /// each it writes but does not list; the errors (each as checker.placed writes it); and 0, 1 for an error, or
+    /// 3 for what the evaluator in Da Ponte does not build yet.
+    export record Built { code: Int; lines: Array<Text>; errors: Array<Text>;
+                          /// the value that fails, when it is the value itself (not its writer) that fails
+                          failure: Array<checker.Diag>; }
+
+    export fn artifact_built(ck: checker.Ck, q: Text, out: Text, formats: Array<Text>, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad,
+                             runtime: Text, file: Text, slicer: Text) -> Built {
+        const cx = Cx(ck: ck, tols: tolerance_counts(ck), cad: cad_worker, num: num_worker, sim: sim_worker, mesh: mesh_worker, kicad: kicad, choices: checker.recorded_choices(ck));
+        const r = constant(cx, start(), q);
+        const stem = out + "/" + join(split(q, "."), "_");
+        const cls = if failed(r.ev) { "" } else { match r.v { val.Value.thing(cls: c) => c, _ => "" } };
+        const w = if cls == "Part" { with_solidworks(part_files(cx, q, r.v, stem, plain_formats(formats)), stem, formats, tagged(ck, q, file), runtime, cx.kicad.work) }
+                  else if cls == "Assembly" { with_solidworks(asm.assembly_files(q, r.v, stem, plain_formats(formats), cx.cad, cx.mesh, cx.kicad.work), stem, formats,
+                                                              asm.solidworks_plan(r.v) + tagged(ck, q, file), runtime, cx.kicad.work) }
+                  else if cls == "CollisionView" || cls == "MeasuredView" { view_files(cx, q, r.v, stem) } else if cls == "Bom" { bom_files(q, r.v, stem) }
+                  else if !failed(r.ev) && is_robot(r.v) { robot_files(q, mechanics.robot_of(r.v), stem) }
+                  else if !failed(r.ev) && is_tree(r.v) { tree_files(q, r.v, stem) }
+                  else if cls == "Job" { cnc_files(q, r.v, stem) }
+                  else if cls == "PrintJob" { fab.print_files(q, r.v, stem, slicer, cx.cad, cx.mesh, cx.kicad.work) }
+                  else if cls == "PrintBuild" { fab.build_files(q, r.v, stem, cx.cad, cx.mesh, cx.kicad.work) }
+                  else if cls == "LaserJob" { fab.laser_files(q, r.v, stem, cx.cad, cx.mesh, cx.kicad.work) }
+                  else if cls == "Schematic" { schematic_files(cx, q, r.v, out) }
+                  else if cls == "Ros2Package" { ros_files(q, r.v, out) }
+                  else if cls == "SystemDiagram" { diagram_file(q, r.v, out) }
+                  else if cls == "Drawing" { drawing.drawing_files(q, r.v, out, cx.cad, cx.mesh, cx.kicad.work) }
+                  else if cls == "Blueprint" { bprint.blueprint_files(q, r.v, out, cx.cad, cx.mesh, cx.kicad.work, runtime, any([f == "solidworks" for f in formats])) }
+                  else if cls == "WiringMap" { bprint.wiring_files(q, r.v, out, cx.cad, cx.mesh, cx.kicad.work, runtime, any([f == "solidworks" for f in formats])) }
+                  else if cls == "AssemblyDrawing" { bprint.assembly_files(q, r.v, out, cx.cad, cx.mesh, cx.kicad.work, runtime, any([f == "solidworks" for f in formats])) }
+                  else if cls == "DrawingSet" { bprint.set_files(q, r.v, out, cx.cad, cx.mesh, cx.kicad.work, runtime, any([f == "solidworks" for f in formats])) }
+                  else if cls == "Board" { board_files(brd.build(q, r.v, out, cx.kicad)) }
+                  else if cls == "Topology" { log_file(stem + ".svg", fea.topology_svg(r.v), q + ": " + val.text_value(val.member_of(r.v, "report"))) }
+                  else if cls == "Plot" { log_file(stem + ".svg", replay.svg(r.v), q + ": plot '" + val.text_value(val.member_of(r.v, "@title")) + "', " + text(len(val.items_of(val.member_of(r.v, "@series")))) + " series") }
+                  else if cls == "SimRun" { sim_files(q, r.v, stem) }
+                  else if cls == "Walk" { walk_file(q, r.v, stem) }
+                  else if cls == "TeleopRun" { log_file(stem + ".vlog", runlog.teleop(r.v), q + ": teleop rehearsal, " + val.text_value(val.member_of(r.v, "report"))) }
+                  else if cls == "ArmFirmware" { pio_files(q, r.v, out, pio.arm_project(ck, r.v, runtime, file)) }
+                  else if cls == "EngineFirmware" { pio_files(q, r.v, out, pio.engine_project(ck, r.v, runtime, file)) }
+                  else if cls == "BodyFirmware" { pio_files(q, r.v, out, pio.body_project(ck, r.v, runtime, file)) }
+                  else if cls == "FlightFirmware" { pio_files(q, r.v, out, pio.flight_project(ck, r.v, runtime, file)) }
+                  else if cls == "GloveFirmware" { pio_files(q, r.v, out, pio.glove_project(r.v)) }
+                  else if cls == "FrcConstants" { java_file(out + "/" + val.text_value(val.member_of(r.v, "@name")) + ".java", val.text_value(val.member_of(r.v, "@java")),
+                                                            q + ": " + val.text_value(val.member_of(r.v, "report"))) }
+                  else if cls == "FtcOpMode" { java_file(out + "/" + val.text_value(val.member_of(r.v, "@class")) + ".java", val.text_value(val.member_of(r.v, "@java")),
+                                                         q + ": " + val.text_value(val.member_of(r.v, "report"))) }
+                  else if !failed(r.ev) && plugin_lower(ck, record_of(r.v)) != "" { extension_files(cx, q, r.v, stem, plugin_lower(ck, record_of(r.v))) }
+                  else { cad.Written(files: [], code: "NOT_EVALUATED", message: "building this value is not worked out by the evaluator in Da Ponte yet") };
+        const errors = if failed(r.ev) { [checker.placed(ck, d) for d in r.ev.error] }
+                       else if w.code != "" { [w.code + " 0 0 " + q + ": " + w.message] } else { [] };
+        const lines = if failed(r.ev) || w.code != "" { [] }
+                      else { [if starts_with(f, "@@said ") || starts_with(f, "@@kept ") { slice(f, if starts_with(f, "@@said ") { 7 } else { 0 }, len(f)) } else { "@@wrote " + f } for f in w.files] };
+        const code = if failed(r.ev) { r.ev.error[0].code } else { w.code };
+        return Built(code: if code == "" { 0 } else if code == "NOT_EVALUATED" { 3 } else { 1 }, lines: lines, errors: errors,
+                     failure: if failed(r.ev) && code != "NOT_EVALUATED" { [r.ev.error[0]] } else { [] });
+    }
+
+    /// The file a value is declared in: the source built, or the file loaded beside it that declares it.
+    fn declared_in(ck: checker.Ck, q: Text, file: Text) -> Text {
+        const start = match get(ck.symbols, q) { some(s) => checker.decl_span(s.decl).start, none => 0 };
+        const us = [u for u in ck.units if start >= u.base && start <= u.base + u.size];
+        return if start <= ck.entry_size || len(us) == 0 { checker.whole_path(file) } else { checker.whole_path(us[len(us) - 1].file) };
+    }
+
+    /// The SolidWorks driver's lines that make the file's dimensions the document's global variables and name the
+    /// file as its "Da Ponte source" (pull.dp), as solidworks._tag does.
+    fn tagged(ck: checker.Ck, q: Text, file: Text) -> Array<Text> {
+        const source = declared_in(ck, q, file);
+        const dims = pull.dimensions(match io.read_text(source) { ok(t) => lexer.universal_newlines(t), err(_) => "" });
+        return ["global\t" + pull.sw_equation(d) for d in dims] + ["property\t" + source];
+    }
+
+    /// The formats Da Ponte writes itself: a SolidWorks request needs the STEP that SolidWorks imports.
+    fn plain_formats(formats: Array<Text>) -> Array<Text> {
+        const plain = [f for f in formats if f != "solidworks"];
+        return if any([f == "solidworks" for f in formats]) && !any([f == "step" for f in plain]) { plain + ["step"] } else { plain };
+    }
+
+    /// A part's or an assembly's files, then, when asked, the STEP saved natively by SolidWorks (cli._solidworks):
+    /// what SolidWorks said, and its files after Da Ponte's.
+    fn with_solidworks(w: cad.Written, stem: Text, formats: Array<Text>, plan: Array<Text>, runtime: Text, work: Text) -> cad.Written {
+        const reply = if w.code == "" && any([f == "solidworks" for f in formats]) { sworks.convert(stem + ".step", stem + "_solidworks", plan, runtime, work) }
+                      else { sworks.Reply(lines: [], files: []) };
+        return cad.Written(w, files: w.files + ["@@said " + x for x in reply.lines] + reply.files);
+    }
+
+    /// A part's STL and STEP; its first "file" is what build says of it ("@@said ...").
+    fn part_files(cx: Cx, q: Text, v: val.Value, stem: Text, formats: Array<Text>) -> cad.Written {
+        const p = cad.part_of(v);
+        const size = [p.high[k] - p.low[k] for k in 0..3];
+        const names = [f.name for f in p.feats];
+        const said = "@@said " + q + ": " + val.g_sig(size[0], 4) + " × " + val.g_sig(size[1], 4) + " × " + val.g_sig(size[2], 4) + " mm, features: "
+            + (if len(names) > 0 { join(names, ", ") } else { "none" });
+        var w = if all([f == "stl" || f == "step" || f == "3mf" for f in formats]) { cad.Written(files: [], code: "", message: "") }
+                else { cad.Written(files: [], code: "NOT_EVALUATED", message: "building a part as " + join(formats, ", ") + " is not worked out by the evaluator in Da Ponte yet") };
+        for f in formats {  // each in the order given, as std_cad.export writes them
+            if w.code == "" {
+                const one = if f == "3mf" { cad.three_mf(p, stem, q, cx.cad, cx.mesh, cx.kicad.work) } else { cad.exported(p, stem, [f], cx.cad, cx.mesh, cx.kicad.work) };
+                w = cad.Written(files: w.files + one.files, code: one.code, message: one.message);
+            }
+        }
+        return cad.Written(w, files: [said] + w.files);
+    }
+
+    /// A view of a part (cli.py's ViewVal): the view's shape as STL, and what it is beside it as JSON.
+    fn view_files(cx: Cx, q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const p = cad.part_of(val.member_of(v, "@part"));
+        const approx = val.text_value(val.member_of(v, "approximation"));
+        const source = val.text_value(val.member_of(v, "source_revision"));
+        const view = val.text_value(val.member_of(v, "@view"));
+        const bound = match val.member_of(v, "error_bound") { val.Value.opt(present, inner) => if present { [val.q_of(inner[0]).n * 1000.0] } else { [] }, _ => [] };
+        const mesh = view == "collision" && len(bound) > 0;
+        const w = if mesh { cad.exported_at(p, stem, ["stl"], bound[0], 0.2, cx.cad, cx.mesh, cx.kicad.work) } else { cad.exported(p, stem, ["stl"], cx.cad, cx.mesh, cx.kicad.work) };
+        const side = stem + ".view.json";
+        const info = "{\n  \"view\": " + json_text(view) + ",\n  \"revision\": " + json_text(val.text_value(val.member_of(v, "revision"))) + ",\n  \"source_revision\": "
+            + json_text(source) + ",\n  \"approximation\": " + json_text(approx) + ",\n  \"error_bound_mm\": " + (if len(bound) > 0 { text(bound[0], exact: true) } else { "null" }) + "\n}\n";
+        const wrote = w.code == "" && match io.write_text(side, info) { ok(_) => true, err(_) => false };
+        return if w.code != "" { w }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + side) }
+            else { cad.Written(w, files: ["@@said " + q + ": " + view + " view of part rev " + source + " (" + approx + ")"] + w.files + [side]) };
+    }
+
+    /// A text as json.dumps writes it: what is not ASCII as a backslash-u escape (a pair of them past U+FFFF).
+    fn json_text(t: Text) -> Text {
+        const q = json.quoted(t);
+        return join([ascii_of(q[i]) for i in 0..len(q)], "");
+    }
+
+    fn ascii_of(c: Text) -> Text {
+        const n = code(c);
+        return if n < 127 { c } else if n < 65536 { u4(n) } else { u4(55296 + shift_right(n - 65536, 10)) + u4(56320 + bit_and(n - 65536, 1023)) };
+    }
+
+    fn u4(n: Int) -> Text {
+        const hex = "0123456789abcdef";
+        return "\\u" + hex[shift_right(n, 12)] + hex[bit_and(shift_right(n, 8), 15)] + hex[bit_and(shift_right(n, 4), 15)] + hex[bit_and(n, 15)];
+    }
+
+    fn is_robot(v: val.Value) -> Bool = match v { val.Value.robot(r) => true, _ => false };
+
+    fn is_tree(v: val.Value) -> Bool = match v { val.Value.tree(t) => true, _ => false };
+
+    /// A schematic's KiCad project in a folder of its name: said as Python says it, its files kept but not listed.
+    fn schematic_files(cx: Cx, q: Text, v: val.Value, out: Text) -> cad.Written {
+        const name = val.text_value(val.member_of(v, "@name"));
+        const folder = out + "/" + name;
+        const b = sch.build(v, cx.kicad, folder);
+        return if b.code != "" { cad.Written(files: [], code: b.code, message: b.message) }
+            else { cad.Written(files: ["@@said " + q + ": " + val.fmt_value(v), "@@said   wrote " + folder + " (KiCad read it back: the netlist is exactly the declared nets)"]
+                                      + ["@@kept " + f for f in b.files], code: "", message: "") };
+    }
+
+    /// A PlatformIO project in a folder of the firmware's name: said as Python says it, its files kept but not listed.
+    fn pio_files(q: Text, v: val.Value, out: Text, p: pio.Project) -> cad.Written {
+        const root = out + "/" + val.text_value(val.member_of(v, "@name"));
+        var ok = p.code == "";
+        for f in p.files {
+            const path = root + "/" + f.path;
+            const parts = split(path, "/");
+            const folder = join([parts[k] for k in 0..len(parts) - 1], "/");
+            ok = ok && match io.make_dir(folder) { ok(_) => true, err(_) => false } && match io.write_text(path, f.body) { ok(_) => true, err(_) => false };
+        }
+        return if p.code != "" { cad.Written(files: [], code: p.code, message: p.message) }
+            else if ok { cad.Written(files: ["@@said " + q + ": " + val.fmt_value(v), "@@said   wrote " + root + " (" + text(len(p.files)) + " files; build and flash with `pio run -d " + root + " -t upload`)"]
+                                          + ["@@kept " + root + "/" + f.path for f in p.files], code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + root) };
+    }
+
+    /// A ROS 2 description package in a folder of its name: said as Python says it, its files kept but not listed.
+    fn ros_files(q: Text, v: val.Value, out: Text) -> cad.Written {
+        const name = val.text_value(val.member_of(v, "@package"));
+        const root = out + "/" + name;
+        const fs = ros.files(val.member_of(v, "@mechanics"), name, val.q_of(val.member_of(v, "@rate")).n);
+        var ok = true;
+        for f in fs {
+            const path = root + "/" + f.path;
+            const parts = split(path, "/");
+            const folder = join([parts[k] for k in 0..len(parts) - 1], "/");
+            ok = ok && match io.make_dir(folder) { ok(_) => true, err(_) => false } && match io.write_text(path, f.body) { ok(_) => true, err(_) => false };
+        }
+        return if ok { cad.Written(files: ["@@said " + q + ": " + val.text_value(val.member_of(v, "report")), "@@said   wrote " + root + " (" + text(len(fs)) + " files)"]
+                                          + ["@@kept " + root + "/" + f.path for f in fs], code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + root) };
+    }
+
+    /// A robot's system diagram (sch.system): its SVG sheet, with the cross-checks it states.
+    fn diagram_file(q: Text, v: val.Value, out: Text) -> cad.Written {
+        const sh = diagram.sheet(v);
+        const path = out + "/" + val.text_value(val.member_of(v, "@name")) + ".svg";
+        return match io.write_text(path, sh.svg) {
+            ok(_) => cad.Written(files: ["@@said " + q + ": " + val.text_value(val.member_of(v, "report"))] + ["@@said   checked: " + c for c in sh.checks] + [path], code: "", message: ""),
+            err(_) => cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + path),
+        };
+    }
+
+    /// A simulated run's trace (CSV) and run log.
+    fn sim_files(q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const ok1 = match io.write_text(stem + ".trace.csv", runlog.sim_csv(v)) { ok(_) => true, err(_) => false };
+        const ok2 = match io.write_text(stem + ".vlog", runlog.sim(v)) { ok(_) => true, err(_) => false };
+        const rows = len(val.items_of(val.member_of(v, "@trace")));
+        const said = q + ": simulation trace, " + text(rows) + " rows over " + val.g_text(val.q_of(val.member_of(v, "duration")).n) + " s; tracking error "
+            + val.g_sig(val.q_of(val.member_of(v, "tracking_error")).n * 1000.0, 3) + " mm; contact: " + val.text_value(val.member_of(v, "contact"));
+        return if ok1 && ok2 { cad.Written(files: ["@@said " + said, stem + ".trace.csv", stem + ".vlog"], code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + stem + ".trace.csv") };
+    }
+
+    /// A run log (`daponte.run-log/1`).
+    /// A board's project folder: what the build says, and its files kept (cli.py lists them by folder).
+    fn board_files(b: brd.Built) -> cad.Written =
+        cad.Written(files: ["@@said " + x for x in b.said] + ["@@kept " + f for f in b.files], code: b.code, message: b.message);
+
+    fn log_file(path: Text, body: Text, said: Text) -> cad.Written =
+        match io.write_text(path, body) { ok(_) => cad.Written(files: ["@@said " + said, path], code: "", message: ""),
+                                          err(_) => cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + path) };
+
+    fn record_of(v: val.Value) -> Text = match v { val.Value.rec(q) => q, _ => "" };
+
+    /// The `lower` function of a plugin written in Da Ponte that lowers records of type rq (spec 14.3), "" when none
+    /// does: exported by the namespace module that declares the record, taking a record and a profile.
+    export fn plugin_lower(ck: checker.Ck, rq: Text) -> Text {
+        const ns = match get(ck.symbols, rq) { some(s) => if s.kind == "record" { s.scope } else { "" }, none => "" };
+        const lq = ns + ".lower";
+        const lowers = ns != "" && has(ck.unit_state, "@namespace " + ns) && match get(ck.symbols, lq) { some(s) => s.kind == "fn" && s.exported, none => false }
+            && match get(ck.sigs, lq) { some(g) => len(g.params) == 2 && match g.params[0].t { types.Type.rec(qualified) => qualified == rq, _ => false }, none => false };
+        return if lowers { lq } else { "" };
+    }
+
+    /// A value lowered by its plugin's backend: `lower(value, "default")` gives each file's suffix and text, and
+    /// every file is written beside the others or none is (extensions.lower_daponte).
+    fn extension_files(cx: Cx, q: Text, v: val.Value, stem: Text, lq: Text) -> cad.Written {
+        const g = match get(cx.ck.sigs, lq) { some(s) => s, none => checker.Sig(params: [], ret: types.Type.error, generic: false) };
+        const name = slice(lq, 0, len(lq) - len(".lower"));
+        const base = file_of(stem);
+        const none_bound: Map<Text, val.Value> = [:];
+        const r = invoke(cx, start(), lq, put(put(none_bound, g.params[0].name, v), g.params[1].name, val.Value.words(t: "default")), ast.Span(start: 0, end: 0));
+        const pairs = if failed(r.ev) { [] } else { match r.v { val.Value.table(entries) => values(entries), _ => [] } };
+        const suffixes = [val.text_value(p.key) for p in pairs];
+        const outside = [s for s in suffixes if val.is_found(find(s, "/")) || val.is_found(find(s, "\\")) || val.is_found(find(s, ".."))];
+        const tmps = [stem + suffixes[k] + ".tmp" for k in 0..len(pairs)];
+        const wrote = len(outside) == 0 && all([match io.write_text(tmps[k], val.text_value(pairs[k].value)) { ok(_) => true, err(_) => false } for k in 0..len(pairs)]);
+        const moved = wrote && all([match io.rename(tmps[k], stem + suffixes[k]) { ok(_) => true, err(_) => false } for k in 0..len(pairs)]);
+        return if failed(r.ev) { cad.Written(files: [], code: "EXTENSION_BACKEND_FAILED", message: "backend " + name + " rejected " + base + ": " + r.ev.error[0].code + ": " + r.ev.error[0].message) }
+            else if len(pairs) == 0 { cad.Written(files: [], code: "EXTENSION_BACKEND_FAILED", message: "backend " + name + " returned no files") }
+            else if len(outside) > 0 { cad.Written(files: [], code: "EXTENSION_BACKEND_FAILED", message: "backend " + name + " named a file outside the build folder: '" + outside[0] + "'") }
+            else if !moved { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + stem + suffixes[0]) }
+            else { cad.Written(files: ["@@said " + q + ": " + record_of(v) + " via extension backend " + name] + [stem + s for s in suffixes], code: "", message: "") };
+    }
+
+    fn file_of(path: Text) -> Text {
+        const parts = split(path, "/");
+        return parts[len(parts) - 1];
+    }
+
+    /// A Java file of an FTC or FRC robot.
+    fn java_file(path: Text, java: Text, said: Text) -> cad.Written =
+        match io.write_text(path, java) { ok(_) => cad.Written(files: ["@@said " + said, path], code: "", message: ""),
+                                          err(_) => cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + path) };
+
+    /// A CNC job's G-code and setup sheet.
+    fn cnc_files(q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const files = [stem + ".nc", stem + ".setup.md"];
+        const ok1 = match io.write_text(files[0], cnc.gcode(v, q)) { ok(_) => true, err(_) => false };
+        const ok2 = match io.write_text(files[1], cnc.setup_sheet(v, q)) { ok(_) => true, err(_) => false };
+        const minutes = val.q_of(val.member_of(v, "@minutes")).n;
+        const said = q + ": CNC program, " + text(val.q_of(val.member_of(v, "@steps")).i) + " steps, about " + text(nav.ceil_int(minutes)) + " min";
+        return if ok1 && ok2 { cad.Written(files: ["@@said " + said] + files, code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + files[0]) };
+    }
+
+    /// A walk's recording, 25 frames a second.
+    fn walk_file(q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const csv = kinematics.walk_recording(v);
+        const frames = len(split(csv, "\n")) - 2;
+        const said = q + ": walk recording, " + text(frames) + " frames over " + val.g_text(val.q_of(val.member_of(v, "@duration")).n) + " s; " + val.text_value(val.member_of(v, "report"));
+        return log_file(stem + ".walk.csv", csv, said);
+    }
+
+    /// A kinematic tree's MuJoCo model and SDF.
+    fn tree_files(q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const t = match v { val.Value.tree(t) => t, _ => val.Tree(base: "", base_name: "", branches: [], body_mass: 0.0, body_com: [], body_inertia: [], foot: []) };
+        const files = [stem + ".xml", stem + ".sdf"];
+        const ok1 = match io.write_text(files[0], kinematics.tree_model(t)) { ok(_) => true, err(_) => false };
+        const ok2 = match io.write_text(files[1], sim.sdf_tree(t, join(split(q, "."), "_"))) { ok(_) => true, err(_) => false };
+        return if ok1 && ok2 { cad.Written(files: ["@@said " + q + ": MuJoCo model and SDF of a kinematic tree (" + val.tree_report(t) + ")"] + files, code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + files[0]) };
+    }
+
+    /// A robot's MuJoCo model, URDF and SDF.
+    fn robot_files(q: Text, robot: val.Robot, stem: Text) -> cad.Written {
+        const name = join(split(q, "."), "_");
+        const files = [stem + ".xml", stem + ".urdf", stem + ".sdf"];
+        const texts = [sim.build_mjcf(robot), sim.urdf(robot, name), sim.sdf_chain(robot, name)];
+        var ok = true;
+        for k in 0..3 { ok = ok && match io.write_text(files[k], texts[k]) { ok(_) => true, err(_) => false }; }
+        return if ok { cad.Written(files: ["@@said " + q + ": MuJoCo model, URDF and SDF, " + text(len(robot.joints)) + " joints ("
+                                           + join([j.name for j in mechanics.movable(robot)], ", ") + ")"] + files, code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + files[0]) };
+    }
+
+    /// A bill of materials as CSV and Markdown.
+    fn bom_files(q: Text, v: val.Value, stem: Text) -> cad.Written {
+        const files = [stem + ".csv", stem + ".md"];
+        const ok1 = match io.write_text(files[0], bom.csv(v)) { ok(_) => true, err(_) => false };
+        const ok2 = match io.write_text(files[1], bom.markdown(v)) { ok(_) => true, err(_) => false };
+        return if ok1 && ok2 { cad.Written(files: ["@@said " + q + ": " + val.text_value(val.member_of(v, "report"))] + files, code: "", message: "") }
+            else { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + files[0]) };
+    }
+
+    /// The codes of an evaluation that says nothing either way: a test stopped by one is unknown, not failed.
+    const inconclusive = ["SOLVER_INCONCLUSIVE", "EVAL_BUDGET_EXCEEDED", "CHOICE_UNRESOLVED", "CHOICE_BUDGET_EXCEEDED", "INTERNAL_ERROR"];
+
+    fn is_test(ck: checker.Ck, s: checker.Sym, q: Text) -> Bool =
+        s.kind == "const" && in_entry(ck, s) && any([a == "test" for a in checker.scope_of(ck, s.scope).annotations])
+        && match get(ck.types, q) { some(t) => types.is_opaque(t, "TestResult"), none => false };
+
+    /// daponte test (spec 9.5): each test constant of the entry file's @test modules worked out on its own, as testing.py
+    /// does, so one failing test does not hide the others. Each outcome is printed as "@@test STATUS NAME", its
+    /// message, and "@@end". Something not worked out yet stops it, named (exit 3).
+    export fn tests(ck: checker.Ck, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad) -> Int {
+        const got = test_outcomes(ck, cad_worker, num_worker, sim_worker, mesh_worker, kicad);
+        if len(got.refused) == 0 { for o in got.outcomes { io.print("@@test " + o.status + " " + o.name); io.print(o.message); io.print("@@end"); } }
+        for d in got.refused { io.print_error(checker.placed(ck, d)); }
+        return if len(got.refused) > 0 { 3 } else { 0 };
+    }
+
+    /// A test's outcome: its name (qualified), pass, fail or unknown, and what it says.
+    export record Outcome { name: Text; status: Text; message: Text; }
+
+    /// The outcomes of a source's tests, or what stopped them: something not worked out yet (NOT_EVALUATED).
+    export record Outcomes { outcomes: Array<Outcome>; refused: Array<checker.Diag>; }
+
+    /// Each test constant of the entry file's @test modules worked out on its own.
+    export fn test_outcomes(ck: checker.Ck, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad) -> Outcomes {
+        const cx = Cx(ck: ck, tols: tolerance_counts(ck), cad: cad_worker, num: num_worker, sim: sim_worker, mesh: mesh_worker, kicad: kicad, choices: checker.recorded_choices(ck));
+        var refused: Array<checker.Diag> = [];
+        var outcomes: Array<Outcome> = [];
+        for q in ck.order {
+            const s = sym(cx, q);
+            if len(refused) == 0 && is_test(ck, s, q) {
+                const r = constant(cx, start(), q);
+                const code = if failed(r.ev) { r.ev.error[0].code } else { "" };
+                if code == "NOT_EVALUATED" { refused = [r.ev.error[0]]; }
+                const status = if code != "" { if any([c == code for c in inconclusive]) { "unknown" } else { "fail" } }
+                    else { match r.v { val.Value.verdict(status) => status, _ => "unknown" } };
+                const message = if code != "" { code + ": " + r.ev.error[0].message }
+                    else { match r.v { val.Value.verdict(message) => message, _ => "the test gave no verdict" } };
+                outcomes = outcomes + [Outcome(name: q, status: status, message: message)];
+            }
+        }
+        return Outcomes(outcomes: outcomes, refused: refused);
+    }
+
+    /// Exported at every boundary from its file's root module (spec 5.2), and declared in the entry file.
+    export fn public_in_entry(ck: checker.Ck, s: checker.Sym) -> Bool = is_public(ck, s) && checker.decl_span(s.decl).start <= ck.entry_size;
+
+    export fn report(ck: checker.Ck, all_consts: Bool, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad) -> Int =
+        report_carlo(ck, all_consts, cad_worker, num_worker, sim_worker, mesh_worker, kicad, no_carlo);
+
+    /// `daponte eval`, with --monte-carlo: each printed constant with a tolerance report sampled too (cli._monte_carlo).
+    export fn report_carlo(ck: checker.Ck, all_consts: Bool, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad, mc: Carlo) -> Int {
+        const r = report_full(ck, all_consts, cad_worker, num_worker, sim_worker, mesh_worker, kicad, mc);
+        for d in r.error { io.print_error(checker.placed(ck, d)); }
+        return r.code;
+    }
+
+    /// What `daponte eval` came to: its exit code (0, 1 for an error, 3 for what is left to Python) and the error.
+    export record Reported { code: Int; error: Array<checker.Diag>; }
+
+    /// `daponte eval`: the constants written, or the error that stopped them given back.
+    export fn report_full(ck: checker.Ck, all_consts: Bool, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad, mc: Carlo) -> Reported {
+        const cx = Cx(ck: ck, tols: tolerance_counts(ck), cad: cad_worker, num: num_worker, sim: sim_worker, mesh: mesh_worker, kicad: kicad, choices: checker.recorded_choices(ck));
+        var ev = start();
+        for q in ck.order {
+            if !failed(ev) && sym(cx, q).kind == "const" { ev = constant(cx, ev, q).ev; }
+        }
+        var rows: Array<Row> = [];
+        var carlo: Map<Text, Array<Text>> = [:];
+        var carlo_deferred = false;
+        if !failed(ev) {
+            for q in ck.order {
+                const s = sym(cx, q);
+                if s.kind == "const" && (all_consts || (is_public(ck, s) && in_entry(ck, s))) {
+                    const flat = flattened(q, match get(ev.values, q) { some(v) => v, none => val.Value.empty });
+                    const data = data_line(ck, q);
+                    const unshown = [r for r in flat if val.is_found(find(val.fmt_value(r.v), electrical.unshown))];
+                    if len(unshown) > 0 && !failed(ev) {
+                        const what = val.fmt_value(unshown[0].v);
+                        const at = match find(what, electrical.unshown) { some(k) => k + len(electrical.unshown), none => 0 };
+                        const cls = match find(slice(what, at, len(what)), ")") { some(k) => slice(what, at, at + k), none => slice(what, at, len(what)) };
+                        ev = failure(ev, "NOT_EVALUATED", checker.decl_span(s.decl), "showing " + cls + " is not worked out by the evaluator in Da Ponte yet").ev;
+                    }
+                    rows = rows + [Row(flat[j], data: if j == len(flat) - 1 { data } else { "" }) for j in 0..len(flat)];
+                    if mc.samples > 0 && any([match r.v { val.Value.number => reportable(val.q_of(r.v), ev.sources), _ => false } for r in flat]) {
+                        const sampled = carlo_run(cx, q, mc, len(flat));
+                        if sampled.deferred { carlo_deferred = true; }
+                        for j in 0..len(flat) {
+                            carlo = put(carlo, flat[j].name, match flat[j].v { val.Value.number => carlo_lines(val.q_of(flat[j].v), sampled.rows[j], mc), _ => no_lines });
+                        }
+                    }
+                }
+            }
+        }
+        var width = 0;
+        for r in rows { if len(r.name) > width { width = len(r.name); } }
+        if carlo_deferred { ev = failure(ev, "NOT_EVALUATED", ast.Span(start: -1, end: -1), "a Monte Carlo sample is not worked out by the evaluator in Da Ponte yet").ev; }
+        if !failed(ev) {
+            if len(rows) == 0 { io.print("(no exported constants; use --all to show private ones)"); }
+            for r in rows {
+                io.print(padded(r.name, width) + " = " + val.fmt_value(r.v));
+                for line in report_with(r.v, ev.sources, match get(carlo, r.name) { some(ls) => ls, none => [] }) { io.print(padded("", width) + "   " + line); }
+                if r.data != "" { io.print(padded("", width) + "   data: " + r.data); }
+            }
+        }
+        return Reported(code: if !failed(ev) { 0 } else if ev.error[0].code == "NOT_EVALUATED" { 3 } else { 1 }, error: ev.error);
+    }
+
+    /// A constant's value as `daponte explain` shows it (fmt_value): its text; or that it fails (the state before it,
+    /// so that what comes after is not stopped by it); and whether this evaluator leaves it to Python.
+    export record Shown { ev: Ev; text: Text; failed: Bool; deferred: Bool; }
+
+    export fn shown_constant(cx: Cx, ev0: Ev, q: Text) -> Shown {
+        const r = constant(cx, ev0, q);
+        const shown = if failed(r.ev) { "" } else { val.fmt_value(r.v) };
+        return if failed(r.ev) { Shown(ev: ev0, text: "", failed: true, deferred: r.ev.error[0].code == "NOT_EVALUATED") }
+            else { Shown(ev: r.ev, text: shown, failed: false, deferred: val.is_found(find(shown, electrical.unshown))) };
+    }
+}

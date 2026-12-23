@@ -1,4 +1,4 @@
-"""Roadmap item 191d: `veyra import part.step` writes a part from another CAD program as Veyra source. The STEP files
+"""Roadmap item 191d: `daponte import part.step` writes a part from another CAD program as Da Ponte source. The STEP files
 here are made with CadQuery, as any CAD program would write them; each written source is built again and compared
 with the file, and a part it cannot write exactly is kept as the file's solid, never written wrong."""
 import contextlib
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from helpers import needs_cad
 
-from veyra.cli import main as cli_main
+from daponte.cli import main as cli_main
 
 try:
     import cadquery as cq
@@ -43,7 +43,7 @@ def bracket():
 @needs_cad
 class Import(unittest.TestCase):
     def setUp(self):
-        from veyra import cad_import
+        from daponte import cad_import
         self.ci = cad_import
         self.tmp = Path(tempfile.mkdtemp())
 
@@ -337,10 +337,10 @@ class Import(unittest.TestCase):
         self.assertIn('export const block = cad.import_step("block.step");', src)
         self.assertIn("not converted to features: a face is curved other than round", src)
         # the written file, beside the STEP file, builds the file's part
-        (self.tmp / "block.vey").write_text(src, encoding="utf-8", newline="\n")
+        (self.tmp / "block.dp").write_text(src, encoding="utf-8", newline="\n")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(cli_main(["eval", str(self.tmp / "block.vey"), "--python"]), 0)
+            self.assertEqual(cli_main(["eval", str(self.tmp / "block.dp"), "--python"]), 0)
         self.assertIn("parts.block = Part(volume", out.getvalue())
 
     def test_a_freeform_part_is_kept_at_once(self):
@@ -402,15 +402,15 @@ class Import(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli_main(["import", str(f)]), 0)
         self.assertIn("converted", out.getvalue())
-        self.assertTrue((self.tmp / "plate.vey").is_file())
+        self.assertTrue((self.tmp / "plate.dp").is_file())
         again = io.StringIO()
         with contextlib.redirect_stdout(again):
             self.assertEqual(cli_main(["import", str(f)]), 0)  # the same file again: already up to date
         self.assertIn("already up to date", again.getvalue())
-        (self.tmp / "plate.vey").write_text("module mine {}\n", encoding="utf-8")
+        (self.tmp / "plate.dp").write_text("module mine {}\n", encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             cli_main(["import", str(f)])  # the person's own file, the STEP file unchanged: nothing to carry in
-        self.assertEqual((self.tmp / "plate.vey").read_text(encoding="utf-8"), "module mine {}\n")
+        self.assertEqual((self.tmp / "plate.dp").read_text(encoding="utf-8"), "module mine {}\n")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""std.deploy and `veyra deploy` (roadmap item 77; spec 11.6, 7.7): bundles name the controller revision,
+"""std.deploy and `daponte deploy` (roadmap item 77; spec 11.6, 7.7): bundles name the controller revision,
 robot revision, bindings, calibration and driver requirements; targets name what is installed; a mismatch
 or a provenance violation stops deployment before anything is written; build, install and activate are
 separate steps, and nothing is sent to hardware."""
@@ -12,8 +12,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra.cli import main
-from veyra.std_cad import revision
+from daponte.cli import main
+from daponte.std_cad import revision
 
 GAIN = "120 [deg/s]"
 
@@ -110,7 +110,7 @@ class DeployCommand(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
 
     def run_deploy(self, src: str, *extra) -> tuple[int, str]:
-        f = self.tmp / "arm.vey"
+        f = self.tmp / "arm.dp"
         f.write_text(src, encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):

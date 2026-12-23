@@ -52,7 +52,7 @@ class Kinematics(unittest.TestCase):
     def test_ik_round_trip(self):
         random.seed(11)
         rob = values(src("export const z = 1;"))["m.trunk"]
-        from veyra.std_continuum import solve_ik
+        from daponte.std_continuum import solve_ik
 
         for _ in range(8):
             bends = [[random.uniform(0.2, 1.0), random.uniform(-3, 3)] for _ in range(2)]
@@ -62,8 +62,8 @@ class Kinematics(unittest.TestCase):
             self.assertLess(math.dist(rob.tip(got), target), 1e-6)
         v = values(src("export const k = cont.ik(trunk, target: [60 mm, 30 mm, 200 mm]);\n"
                        "export const far = cont.ik(trunk, target: [0 mm, 0 mm, 400 mm]);"))
-        self.assertTrue(v["m.k"].veyra_member("reached"))
-        self.assertFalse(v["m.far"].veyra_member("reached"))  # longer than the robot
+        self.assertTrue(v["m.k"].daponte_member("reached"))
+        self.assertFalse(v["m.far"].daponte_member("reached"))  # longer than the robot
 
 
 class Statics(unittest.TestCase):
@@ -75,7 +75,7 @@ class Statics(unittest.TestCase):
         self.assertEqual(v["m.c"].status, "pass")
 
     def test_two_tendons_share(self):
-        from veyra.std_continuum import SegmentVal, tensions_for
+        from daponte.std_continuum import SegmentVal, tensions_for
 
         seg = SegmentVal(0.12, 0.001, 70e9, 0.02, 0.008, 3)
         M = (0.0, 0.05)  # about +y: bending toward +x... rotated to 60 deg: between tendons 0 and 1

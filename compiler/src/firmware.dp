@@ -1,0 +1,907 @@
+/// std.firmware worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_firmware.py works it
+/// out: the boards and their pins, the glove's sources and IMUs, servo buses, stepper and DC motor outputs, servo
+/// drivers, CAN and emergency stops, and the firmware of an arm, its glove, a body co-processor and a flight board,
+/// each checked against its board, its device system and the shape of its controller. Writing the PlatformIO
+/// projects stays with `daponte build`; an engine's ECU is checked as engine_fw.py checks it.
+module firmware {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.units as units;
+    import self.checker as checker;
+
+    export record Board { key: Text; label: Text; adc: Array<Int>; outputs: Array<Int>; i2c: Array<Int>; family: Text; uarts: Array<Array<Int>>;
+                          interrupts: Array<Int>; every_int: Bool; pwm: Array<Int>; every_pwm: Bool; servo_timer: Array<Int>; }
+
+    /// One output of an arm or a body as the firmware drives it (firmware.ServoOut, the part checks need).
+    /// `act` is its actuator; `direction`, `zero` and `ratio` its binding's; `source` "joint" or the glove channel it
+    /// follows, with its `scale` and `offset` (rad).
+    record Servo { field: Text; driver: Text; gpio: Int; roles: Array<Text>; pins: Array<Int>; protocol: Text; rate: Scalar; micro: Int;
+                   act: val.Value; direction: Int; zero: Scalar; ratio: Scalar; source: Text; scale: Scalar; offset: Scalar; }
+
+    /// One serial bus of a body and the servos on it.
+    record Line { tx: Int; rx: Int; name: Text; protocol: Text; servos: Array<Servo>; baud: Int; }
+
+    record Imu { name: Text; addr: Int; bus: Int; sda: Int; scl: Int; }
+
+    fn span(a: Int, b: Int) -> Array<Int> = [k for k in a..b];
+
+    fn esp(key: Text, label: Text, adc: Array<Int>, outputs: Array<Int>, i2c: Array<Int>) -> Board =
+        Board(key: key, label: label, adc: adc, outputs: outputs, i2c: i2c, family: "esp32", uarts: [], interrupts: [], every_int: true, pwm: [], every_pwm: true, servo_timer: []);
+
+    fn avr(key: Text, label: Text, adc: Array<Int>, outputs: Array<Int>, i2c: Array<Int>, uarts: Array<Array<Int>>, interrupts: Array<Int>, pwm: Array<Int>, timer: Array<Int>) -> Board =
+        Board(key: key, label: label, adc: adc, outputs: outputs, i2c: i2c, family: "avr", uarts: uarts, interrupts: interrupts, every_int: false, pwm: pwm, every_pwm: false, servo_timer: timer);
+
+    /// The boards this build writes firmware for (firmware.BOARDS).
+    fn boards() -> Array<Board> = [
+        esp("esp32-s3-devkitc-1", "Espressif ESP32-S3-DevKitC-1", span(1, 11), span(1, 19) + [21, 38, 39, 40, 41, 42, 47, 48], [8, 9]),
+        esp("seeed_xiao_esp32s3", "Seeed XIAO ESP32-S3", span(1, 10), span(1, 10) + [43, 44], [5, 6]),
+        Board(key: "pico", label: "Raspberry Pi Pico (RP2040)", adc: [26, 27, 28], outputs: span(0, 23) + [26, 27, 28], i2c: [4, 5], family: "rp2040", uarts: [[0, 1]],
+              interrupts: [], every_int: true, pwm: [], every_pwm: true, servo_timer: []),
+        avr("uno", "Arduino Uno (ATmega328P)", span(14, 20), span(2, 20), [18, 19], [], [2, 3], [3, 5, 6, 9, 10, 11], [9, 10]),
+        avr("nano", "Arduino Nano (ATmega328P)", span(14, 22), span(2, 20), [18, 19], [], [2, 3], [3, 5, 6, 9, 10, 11], [9, 10]),
+        avr("mega", "Arduino Mega 2560", span(54, 70), span(2, 70), [20, 21], [[18, 19], [16, 17], [14, 15]], [2, 3, 18, 19, 20, 21], span(2, 14) + [44, 45, 46], [44, 45, 46]),
+    ];
+
+    fn bus_uarts(b: Board) -> Int = if b.family == "esp32" { 2 } else { len(b.uarts) };
+
+    // ---------------------------------------------------------------- reading values
+
+    fn int_v(i: Int) -> val.Value = val.number(val.int_q(i));
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn i_of(v: val.Value, name: Text) -> Int = val.q_of(val.member_of(v, name)).i;
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn texts_of(v: val.Value, name: Text) -> Array<Text> = [val.text_value(x) for x in val.items_of(val.member_of(v, name))];
+
+    fn ints_of(v: val.Value, name: Text) -> Array<Int> = [val.q_of(x).i for x in val.items_of(val.member_of(v, name))];
+
+    fn flag_of(v: val.Value, name: Text) -> Bool = match val.member_of(v, name) { val.Value.flag(b) => b, _ => false };
+
+    fn int_arg(a: Map<Text, val.Value>, name: Text, otherwise: Int) -> Int = match get(a, name) { some(v) => val.q_of(v).i, none => otherwise };
+
+    fn list_arg(a: Map<Text, val.Value>, name: Text) -> Array<val.Value> = val.items_of(mech.arg(a, name));
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    fn holds(xs: Array<Int>, x: Int) -> Bool = any([y == x for y in xs]);
+
+    fn repeats(xs: Array<Int>) -> Bool = any([any([xs[j] == xs[k] for j in 0..k]) for k in 0..len(xs)]);
+
+    fn repeats_t(xs: Array<Text>) -> Bool = any([any([xs[j] == xs[k] for j in 0..k]) for k in 0..len(xs)]);
+
+    fn distinct_t(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !among(out, x) { out = out + [x]; } }
+        return out;
+    }
+
+    fn same_texts(a: Array<Text>, b: Array<Text>) -> Bool = len(a) == len(b) && all([a[k] == b[k] for k in 0..len(a)]);
+
+    fn ints_text(xs: Array<Int>) -> Text = join([text(x) for x in xs], ", ");
+
+    fn upper_hex(n: Int) -> Text {
+        const h = "0123456789ABCDEF";
+        return h[shift_right(n, 4) % 16] + h[n % 16];
+    }
+
+    fn bad(code: Text, message: Text) -> mech.Out = mech.fail(code, message);
+
+    fn pin_err(message: Text) -> mech.Out = mech.fail("FIRMWARE_PIN_INVALID", message);
+
+    /// What is wrong with driving (or, analog, reading) a GPIO on a board: "" when nothing.
+    fn pin_problem(b: Board, gpio: Int, what: Text, analog: Bool) -> Text {
+        const allowed = if analog { b.adc } else { b.outputs };
+        const kind = if analog { "an ADC1 pin (ADC2 does not work with the radio on)" } else { "a pin that can drive an output" };
+        return if holds(allowed, gpio) { "" } else { what + ": GPIO " + text(gpio) + " is not " + kind + " on the " + b.label + mech.help_mark + "usable: " + ints_text(allowed) };
+    }
+
+    /// The first problem of pins in order, as an error ("" code when none).
+    fn first_pin(b: Board, gpios: Array<Int>, whats: Array<Text>) -> mech.Out {
+        var out = mech.gave(val.Value.empty);
+        for k in 0..len(gpios) {
+            const p = pin_problem(b, gpios[k], whats[k], false);
+            if out.code == "" && p != "" { out = pin_err(p); }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- the parts of a firmware
+
+    fn py_tuple(parts: Array<Text>) -> Text = "(" + join(parts, ", ") + ")";
+
+    fn opaque(cls: Text, shown: Text, m: Map<Text, val.Value>) -> mech.Out = mech.gave(val.thing(cls, shown, m));
+
+    fn source(kind: Text, what: Text, pin: Int) -> mech.Out =
+        opaque("GloveSource", "GloveSource(" + kind + " " + what + ")", put(put(put(val.no_values, "kind", words(kind)), "what", words(what)), "pin", int_v(pin)));
+
+    fn bno085(a: Map<Text, val.Value>) -> mech.Out {
+        const addr = int_arg(a, "address", 74);
+        const bus = int_arg(a, "bus", 0);
+        const name = mech.text_arg(a, "name", "");
+        const sda = int_arg(a, "sda", -1);
+        const scl = int_arg(a, "scl", -1);
+        const pins = [if mech.given(a, "sda") { text(sda) } else { "None" }, if mech.given(a, "scl") { text(scl) } else { "None" }];
+        return if addr != 74 && addr != 75 { pin_err("a BNO085's I2C address is 0x4A (74) or 0x4B (75, its DI pad bridged), not " + text(addr)) }
+            else if bus != 0 && bus != 1 { pin_err("a glove has I2C bus 0 (the board's) or 1 (a second)") }
+            else if bus == 1 && (!mech.given(a, "sda") || !mech.given(a, "scl")) { pin_err("IMU " + name + " on bus 1 needs its sda and scl pins") }
+            else { opaque("GloveImu", py_tuple(["'bno085'", val.py_repr(name), text(addr), text(bus)] + pins),
+                          put(put(put(put(put(val.no_values, "name", words(name)), "addr", int_v(addr)), "bus", int_v(bus)), "sda", int_v(sda)), "scl", int_v(scl))) };
+    }
+
+    fn output(kind: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const roles = [k for k in ["step", "dir", "enable", "pwm", "a", "b"] if mech.given(a, k)];
+        const pins = [int_arg(a, k, 0) for k in roles];
+        const ch = int_arg(a, "channel", 0);
+        return opaque("FirmwareOutput", "FirmwareOutput(" + kind + " channel " + text(ch) + ": " + join([roles[k] + " GPIO " + text(pins[k]) for k in 0..len(roles)], ", ") + ")",
+            put(put(put(put(val.no_values, "kind", words(kind)), "channel", int_v(ch)), "roles", val.Value.seq(items: [words(r) for r in roles])),
+                "pins", val.Value.seq(items: [int_v(p) for p in pins])));
+    }
+
+    fn part(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const sensor = mech.text_arg(a, "sensor", "imu");
+        const angle = mech.text_arg(a, "angle", "");
+        const addr = int_arg(a, "address", 64);
+        const rate = int_arg(a, "bitrate", 1000000);
+        const sda = int_arg(a, "sda", 0);
+        const scl = int_arg(a, "scl", 0);
+        const tx = int_arg(a, "tx", 0);
+        const rx = int_arg(a, "rx", 0);
+        return if op == "analog" { source("analog", text(int_arg(a, "pin", 0)), int_arg(a, "pin", 0)) }
+            else if op == "imu" { source("imu", if sensor == "imu" { angle } else { sensor + "." + angle }, -1) }
+            else if op == "bno085" { bno085(a) }
+            else if op == "stick" {
+                opaque("Stick", py_tuple([val.py_repr(mech.text_arg(a, "field", "")), val.py_repr(mech.text_arg(a, "channel", ""))]),
+                       put(put(val.no_values, "field", words(mech.text_arg(a, "field", ""))), "channel", words(mech.text_arg(a, "channel", ""))))
+            }
+            else if op == "mpu6050" { opaque("FlightImu", "FlightImu(MPU-6050 on SDA GPIO " + text(sda) + ", SCL GPIO " + text(scl) + ")", put(put(val.no_values, "sda", int_v(sda)), "scl", int_v(scl))) }
+            else if op == "pca9685" {
+                if !(64 <= addr && addr <= 127) { pin_err("a PCA9685's I2C address is 0x40..0x7F (64..127), not " + text(addr) + mech.help_mark + "0x40 (64) with no address pads bridged") }
+                else { opaque("ServoDriver", "ServoDriver(PCA9685 at 0x" + upper_hex(addr) + " on SDA GPIO " + text(sda) + ", SCL GPIO " + text(scl) + ")",
+                              put(put(put(val.no_values, "sda", int_v(sda)), "scl", int_v(scl)), "address", int_v(addr))) }
+            }
+            else if op == "estop" { opaque("EStop", py_tuple(["'estop'", text(int_arg(a, "pin", 0))]), put(val.no_values, "pin", int_v(int_arg(a, "pin", 0)))) }
+            else if op == "can" {
+                if !(rate == 125000 || rate == 250000 || rate == 500000 || rate == 1000000) { pin_err("CAN bitrate " + text(rate) + ": this build sets 125k, 250k, 500k or 1M") }
+                else { opaque("CanBus", "CanBus(TX GPIO " + text(tx) + ", RX GPIO " + text(rx) + ", " + text(floor(rate / 1000)) + " kbit/s)",
+                              put(put(put(val.no_values, "tx", int_v(tx)), "rx", int_v(rx)), "bitrate", int_v(rate))) }
+            }
+            else if op == "stepper_out" { output("stepper", a) }
+            else if op == "dc_out" { output("dc", a) }
+            else if op == "bus" { serial_bus(a, tx, rx) }
+            else { extra_servo(a) };
+    }
+
+    fn serial_bus(a: Map<Text, val.Value>, tx: Int, rx: Int) -> mech.Out {
+        const baud = int_arg(a, "baud", 1000000);
+        return opaque("FirmwareBus", "FirmwareBus(TX GPIO " + text(tx) + ", RX GPIO " + text(rx) + ", " + text(baud) + " baud)",
+                      put(put(put(put(put(val.no_values, "tx", int_v(tx)), "rx", int_v(rx)), "baud", int_v(baud)), "protocol", words(mech.text_arg(a, "protocol", ""))),
+                          "name", words(mech.text_arg(a, "name", ""))));
+    }
+
+    fn extra_servo(a: Map<Text, val.Value>) -> mech.Out {
+        const name = mech.text_arg(a, "name", "");
+        const pin = int_arg(a, "pin", 0);
+        const channel = mech.text_arg(a, "channel", "");
+        return opaque("FirmwareServo", "FirmwareServo(" + name + " on GPIO " + text(pin) + ", following " + channel + ")",
+                      put(put(put(put(put(put(val.no_values, "name", words(name)), "actuator", mech.arg(a, "actuator")), "pin", int_v(pin)), "channel", words(channel)),
+                          "scale", num(mech.q_arg(a, "scale", val.scalar(1.0)).n)), "offset", num(mech.q_arg(a, "offset", val.zero_q).n)));
+    }
+
+    // ---------------------------------------------------------------- actuators
+
+    const protocols = ["feetech_sts", "feetech_scs", "dynamixel2"];
+
+    fn family(protocol: Text) -> Text = if protocol == "dynamixel2" { "dynamixel" } else { "feetech" };
+
+    /// What firmware.py's _servo_out refuses for an actuator on a GPIO or bus id ("" when nothing).
+    fn act_problem(act: val.Value, gpio: Int) -> Text {
+        const d = t_of(act, "driver");
+        const p = t_of(act, "protocol");
+        return if d != "bus" { "" }
+            else if !among(protocols, p) { t_of(act, "name") + ": this build generates firmware for the bus protocols " + join(protocols, ", ") + ", not '" + p + "'" + mech.help_mark + "Feetech STS servos (STS3215, STS3032) use feetech_sts; SCS servos (SCS0009) feetech_scs; Dynamixel X series (XL430, XM430) dynamixel2" }
+            else if !(0 <= gpio && gpio <= 253) { t_of(act, "name") + ": bus id " + text(gpio) + " is not 0..253" }
+            else { "" };
+    }
+
+    fn act_code(act: val.Value) -> Text = if among(protocols, t_of(act, "protocol")) { "FIRMWARE_PIN_INVALID" } else { "FIRMWARE_DRIVER_UNSUPPORTED" };
+
+    fn servo(field: Text, act: val.Value, gpio: Int, roles: Array<Text>, pins: Array<Int>) -> Servo =
+        Servo(field: field, driver: t_of(act, "driver"), gpio: gpio, roles: roles, pins: pins, protocol: t_of(act, "protocol"), rate: val.q_of(val.member_of(act, "rate")).n,
+              micro: floor(val.q_of(val.member_of(act, "microsteps")).n), act: act, direction: 1, zero: 0.0, ratio: 1.0, source: "joint", scale: 1.0, offset: 0.0);
+
+    /// A servo with its binding's direction, zero and ratio.
+    fn bound(s: Servo, bd: val.Value) -> Servo =
+        Servo(s, direction: floor(val.q_of(val.member_of(bd, "direction")).n), zero: val.q_of(val.member_of(bd, "zero")).n, ratio: val.q_of(val.member_of(bd, "ratio")).n);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    /// A servo output as the schematic of the robot reads it (hidden from programs).
+    fn servo_v(s: Servo) -> val.Value = val.thing("ServoOut", "", ["@field": words(s.field), "@driver": words(s.driver), "@gpio": int_v(s.gpio),
+        "@roles": val.Value.seq(items: [words(r) for r in s.roles]), "@pins": val.Value.seq(items: [int_v(g) for g in s.pins]), "@protocol": words(s.protocol),
+        "@microsteps": int_v(s.micro), "@act": s.act, "@direction": int_v(s.direction), "@zero": num(s.zero), "@ratio": num(s.ratio), "@source": words(s.source),
+        "@scale": num(s.scale), "@offset": num(s.offset)]);
+
+    fn bus_v(tx: Int, rx: Int, servos: Array<Servo>, baud: Int, serial: Int) -> val.Value =
+        val.thing("BusOut", "", ["@tx": int_v(tx), "@rx": int_v(rx), "@servos": val.Value.seq(items: [servo_v(s) for s in servos]), "@baud": int_v(baud), "@serial": int_v(serial)]);
+
+    fn board_of(key: Text) -> Array<Board> = [b for b in boards() if b.key == key];
+
+    // ---------------------------------------------------------------- the controller's shape
+
+    fn shape_problem(ctl: val.Value) -> Text =
+        if flag_of(ctl, "@shape") { "" }
+        else { "controller " + t_of(ctl, "@module") + " must take Input { target: <a record of joint angles>; age: Time } and return Step { state; command: <a record of joint angles>; ... }"
+            + mech.help_mark + "name each field of target and command after the joint or servo it drives" };
+
+    /// The controller's target and command name every field: "" when they do.
+    /// Its help names the fields there are (`listed`), or says how to name them.
+    fn fields_problem(ctl: val.Value, fields: Array<Text>, whose: Array<Text>, listed: Bool) -> Text {
+        var out = "";
+        for k in 0..len(fields) {
+            for what in ["target", "command"] {
+                if out == "" && !among(texts_of(ctl, "@" + what), fields[k]) { out = "the controller's " + what + " has no field '" + fields[k] + "' for " + whose[k] + mech.help_mark
+                    + (if listed { what + ": " + join(texts_of(ctl, "@" + what), ", ") } else { "name each field after its joint, with '_' for '.'" }); }
+            }
+        }
+        return out;
+    }
+
+    fn link_of(a: Map<Text, val.Value>) -> Int = int_arg(a, "link", 0);
+
+    fn link_bad(k: Int) -> mech.Out = bad("FIRMWARE_LINK_INVALID", "a glove link is a number from 0 to 255, not " + text(k));
+
+    // ---------------------------------------------------------------- an arm
+
+    record OutKey { kind: Text; channel: Int; v: val.Value; }
+
+    fn robot_names(robot: val.Value) -> Array<Text> = match robot {
+        val.Value.tree(t: tr) => tree_names(tr),
+        _ => [j.name for j in mech.movable(mech.robot_of(robot))],
+    };
+
+    fn tree_names(t: val.Tree) -> Array<Text> {
+        var out: Array<Text> = [];
+        for b in t.branches { for j in b.joints { if j.kind != "fixed" { out = out + [b.name + "." + j.name]; } } }
+        return out;
+    }
+
+    fn all_pins(ss: Array<Servo>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for s in ss { out = out + s.pins; }
+        return out;
+    }
+
+    /// Bindings in the order the arm drives them: PWM ones by channel, then the others by channel.
+    fn arm_order(bs: Array<val.Value>) -> Array<val.Value> {
+        var out: Array<val.Value> = [];
+        for pwm in [true, false] {
+            const part = [b for b in bs if (t_of(val.member_of(b, "actuator"), "driver") == "pwm") == pwm];
+            var placed: Array<Bool> = [false for b in part];
+            for round in 0..len(part) {
+                var best = -1;
+                for k in 0..len(part) {
+                    if !placed[k] && (best < 0 || i_of(part[k], "channel") < i_of(part[best], "channel")) { best = k; }
+                }
+                if best >= 0 {
+                    out = out + [part[best]];
+                    placed = [if j == best { true } else { placed[j] } for j in 0..len(placed)];
+                }
+            }
+        }
+        return out;
+    }
+
+    fn sorted_ints(xs: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for x in xs {
+            const lower = [y for y in out if y <= x];
+            const higher = [y for y in out if y > x];
+            out = lower + [x] + higher;
+        }
+        return out;
+    }
+
+    fn outs_of(a: Map<Text, val.Value>) -> Array<OutKey> {
+        var out: Array<OutKey> = [];
+        for o in list_arg(a, "outputs") {
+            const k = OutKey(kind: t_of(o, "kind"), channel: i_of(o, "channel"), v: o);
+            if !any([x.kind == k.kind && x.channel == k.channel for x in out]) { out = out + [k]; }
+        }
+        return out;
+    }
+
+    fn arm(a: Map<Text, val.Value>, b: Board) -> mech.Out {
+        const system = mech.arg(a, "system");
+        const mapping = mech.arg(a, "mapping");
+        const ctl = mech.arg(a, "controller");
+        const bindings = val.items_of(val.member_of(system, "bindings"));
+        const extra = list_arg(a, "extra");
+        const pins = [val.q_of(p).i for p in list_arg(a, "pins")];
+        const has_pca = mech.given(a, "servo_driver");
+        const pca = mech.arg(a, "servo_driver");
+        const chans = [t_of(c, "name") for c in val.items_of(val.member_of(val.member_of(mapping, "glove"), "channels"))];
+        var out = mech.gave(val.Value.empty);
+        if !same_texts(robot_names(val.member_of(mapping, "robot")), [t_of(bd, "joint") for bd in bindings]) { out = bad("FIRMWARE_MISMATCH", "the teleop map and the device system are for different robots"); }
+        for act in [val.member_of(bd, "actuator") for bd in bindings] + [val.member_of(s, "actuator") for s in extra] {
+            const p = act_problem(act, 0);
+            if out.code == "" && p != "" { out = bad(act_code(act), p); }
+        }
+        if out.code == "" && has_pca {
+            const p = first_pin(b, [i_of(pca, "sda"), i_of(pca, "scl")], ["the servo driver's SDA", "the servo driver's SCL"]);
+            if p.code != "" { out = p; }
+            else if i_of(pca, "sda") == i_of(pca, "scl") { out = pin_err("the servo driver's SDA and SCL are the same GPIO"); }
+            else {
+                for ch in pins + [i_of(s, "pin") for s in extra if t_of(val.member_of(s, "actuator"), "driver") == "pwm"] {
+                    if out.code == "" && !(0 <= ch && ch <= 15) { out = pin_err("a PCA9685 has channels 0..15, not " + text(ch) + mech.help_mark + "with servo_driver:, pins: are the driver's channels"); }
+                }
+            }
+        }
+        const channels = sorted_ints([i_of(bd, "channel") for bd in bindings if t_of(val.member_of(bd, "actuator"), "driver") == "pwm"]);
+        if out.code == "" && !(len(channels) == len(pins) && all([channels[k] == k for k in 0..len(channels)])) { out = pin_err(text(len(pins)) + " pins for PWM device channels [" + ints_text(channels) + "]" + mech.help_mark + "give one GPIO per PWM device channel, channel 0 first (a bus servo's channel is its bus id, and needs no pin)"); }
+        var servos: Array<Servo> = [];
+        var outs = outs_of(a);
+        for bd in arm_order(bindings) {
+            const act = val.member_of(bd, "actuator");
+            const d = t_of(act, "driver");
+            const joint = t_of(bd, "joint");
+            const ch = i_of(bd, "channel");
+            if out.code == "" {
+                if d == "pwm" {
+                    const p = if has_pca { "" } else { pin_problem(b, pins[ch], "joint " + joint, false) };
+                    if p != "" { out = pin_err(p); } else { servos = servos + [bound(servo(joint, act, pins[ch], [], []), bd)]; }
+                } else if d == "stepper" || d == "dc" {
+                    const found = [o for o in outs if o.kind == d && o.channel == ch];
+                    if len(found) == 0 {
+                        out = pin_err("joint " + joint + " is on " + d + " channel " + text(ch) + ", and no output gives its pins" + mech.help_mark + "add "
+                                      + (if d == "stepper" { "fw.stepper_out(channel:, step:, dir:)" } else { "fw.dc_out(channel:, pwm:, dir:, a:, b:)" }) + " to outputs");
+                    } else {
+                        outs = [o for o in outs if !(o.kind == d && o.channel == ch)];
+                        const roles = texts_of(found[0].v, "roles");
+                        const gpios = ints_of(found[0].v, "pins");
+                        const p = first_pin(b, gpios, ["joint " + joint + " (" + r + ")" for r in roles]);
+                        if p.code != "" { out = p; } else { servos = servos + [bound(servo(joint, act, -1, roles, gpios), bd)]; }
+                    }
+                } else {
+                    const p = act_problem(act, ch);
+                    if p != "" { out = bad(act_code(act), p); } else { servos = servos + [bound(servo(joint, act, ch, [], []), bd)]; }
+                }
+            }
+        }
+        for s in extra {
+            const act = val.member_of(s, "actuator");
+            const name = t_of(s, "name");
+            const pin = i_of(s, "pin");
+            if out.code == "" {
+                if !among(chans, t_of(s, "channel")) { out = bad("FIRMWARE_SOURCE_INVALID", "servo " + name + " follows '" + t_of(s, "channel") + "', which the glove does not have" + mech.help_mark + "channels: " + join(checker.sorted_texts(chans), ", ")); }
+                else if t_of(act, "driver") == "pwm" && !has_pca && pin_problem(b, pin, "servo " + name, false) != "" { out = pin_err(pin_problem(b, pin, "servo " + name, false)); }
+                else if act_problem(act, pin) != "" { out = bad(act_code(act), act_problem(act, pin)); }
+                else { servos = servos + [Servo(servo(name, act, pin, [], []), source: t_of(s, "channel"), scale: val.q_of(val.member_of(s, "scale")).n, offset: val.q_of(val.member_of(s, "offset")).n)]; }
+            }
+        }
+        if out.code == "" && len(outs) > 0 { out = pin_err("the " + outs[0].kind + " output on channel " + text(outs[0].channel) + " drives no joint"); }
+        const used = (if has_pca { [i_of(pca, "sda"), i_of(pca, "scl")] } else { [s.gpio for s in servos if s.driver == "pwm"] }) + all_pins(servos);
+        if out.code == "" && repeats(used) { out = pin_err("two outputs are on the same GPIO"); }
+        if out.code == "" && has_pca {
+            const rates = sorted_rates([s.rate for s in servos if s.driver == "pwm"]);
+            if repeats([s.gpio for s in servos if s.driver == "pwm"]) { out = pin_err("two servos are on the same servo-driver channel"); }
+            else if len(rates) > 1 { out = pin_err("the servos on a PCA9685 run at " + join([val.g_text(r) + " Hz" for r in rates], " and ") + ": it has one frame rate" + mech.help_mark + "give every servo on the driver the same rate (50 Hz is usual)"); }
+        }
+        const ids = [s.gpio for s in servos if s.driver == "bus"];
+        const on_bus = [s for s in servos if s.driver == "bus"];
+        const bv = mech.arg(a, "bus");
+        if out.code == "" && repeats(ids) { out = pin_err("two bus servos have the same id" + mech.help_mark + "set each servo's id with the maker's tool before assembly"); }
+        if out.code == "" && len(ids) > 0 {
+            if len(distinct_t([family(s.protocol) for s in on_bus])) > 1 { out = bad("FIRMWARE_DRIVER_UNSUPPORTED", "Dynamixel and Feetech servos on one bus: their packets differ" + mech.help_mark + "use one family of servo on the arm's bus"); }
+            else if len(distinct_t([if s.protocol == "feetech_scs" { "big" } else { "little" } for s in on_bus])) > 1 {
+                out = bad("FIRMWARE_DRIVER_UNSUPPORTED", "SCS and STS servos on one bus: they store positions in opposite byte orders" + mech.help_mark + "put each protocol on its own bus");
+            }
+            else if !mech.given(a, "bus") { out = pin_err("bus servos need a serial bus" + mech.help_mark + "add bus: fw.bus(tx: 17, rx: 18) (through a half-duplex adapter)"); }
+            else {
+                const p = first_pin(b, [i_of(bv, "tx"), i_of(bv, "rx")], ["bus TX", "bus RX"]);
+                if p.code != "" { out = p; }
+                else if holds(used, i_of(bv, "tx")) || holds(used, i_of(bv, "rx")) { out = pin_err("a bus pin is also a PWM servo's pin"); }
+            }
+        }
+        if out.code == "" && shape_problem(ctl) != "" { out = bad("FIRMWARE_CONTROLLER_SHAPE", shape_problem(ctl)); }
+        const fp = fields_problem(ctl, [s.field for s in servos], ["the " + s.field + " servo" for s in servos], true);
+        if out.code == "" && fp != "" { out = bad("FIRMWARE_CONTROLLER_SHAPE", fp); }
+        const k = link_of(a);
+        if out.code == "" && !(0 <= k && k <= 255) { out = link_bad(k); }
+        const shown = "ArmFirmware(" + mech.text_arg(a, "name", "") + ": " + b.label + ", controller " + t_of(ctl, "@module") + ", " + text(len(servos)) + " servos, ESP-NOW from the glove)";
+        const pca_v = if has_pca { val.Value.seq(items: [int_v(i_of(pca, "sda")), int_v(i_of(pca, "scl")), int_v(i_of(pca, "address"))]) } else { val.Value.seq(items: []) };
+        return if out.code != "" { out } else { opaque("ArmFirmware", shown, ["@board": words(b.key), "@label": words(b.label),
+            "@servos": val.Value.seq(items: [servo_v(s) for s in servos]),
+            "@buses": val.Value.seq(items: if len(on_bus) > 0 && mech.given(a, "bus") { [bus_v(i_of(bv, "tx"), i_of(bv, "rx"), on_bus, i_of(bv, "baud"), 1)] } else { [] }),
+            "@servo_driver": pca_v, "@estop": int_v(-1), "@ctl": ctl, "@name": words(mech.text_arg(a, "name", "")), "@map": mapping, "@link": int_v(k),
+            "@family": words(b.family), "@disconnect": num(mech.q_arg(a, "disconnect", val.scalar(0.5)).n),
+            "@events": val.Value.seq(items: [words(e) for e in policy_events]), "@responses": val.Value.seq(items: [words(t_of(val.member_of(system, "faults"), e)) for e in policy_events])]) };
+    }
+
+    fn sorted_rates(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in xs {
+            if !any([y == x for y in out]) {
+                const lower = [y for y in out if y < x];
+                const higher = [y for y in out if y > x];
+                out = lower + [x] + higher;
+            }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- a glove
+
+    fn imu_of(v: val.Value) -> Imu = Imu(name: t_of(v, "name"), addr: i_of(v, "addr"), bus: i_of(v, "bus"), sda: i_of(v, "sda"), scl: i_of(v, "scl"));
+
+    fn sensor_of(what: Text) -> Text = match find(what, ".") { some(k) => slice(what, 0, k), none => "imu" };
+
+    fn glove(a: Map<Text, val.Value>, b: Board) -> mech.Out {
+        const chans = [t_of(c, "name") for c in val.items_of(val.member_of(mech.arg(a, "glove"), "channels"))];
+        const sources = list_arg(a, "sources");
+        const analog = [s for s in sources if t_of(s, "kind") == "analog"];
+        const pins = [i_of(s, "pin") for s in analog];
+        const any_imu = any([t_of(s, "kind") == "imu" for s in sources]);
+        const given = [imu_of(v) for v in list_arg(a, "imus")];
+        const imus = if len(given) == 0 && any_imu { [Imu(name: "imu", addr: 74, bus: 0, sda: -1, scl: -1)] } else { given };
+        const names = [i.name for i in imus];
+        const second = [i for i in imus if i.bus == 1];
+        var out = mech.gave(val.Value.empty);
+        if len(sources) != len(chans) { out = bad("FIRMWARE_SOURCE_INVALID", text(len(sources)) + " sources for the glove's " + text(len(chans)) + " channels" + mech.help_mark + "one source per channel, in order: " + join(chans, ", ")); }
+        for k in 0..min(len(sources), len(chans)) {
+            if out.code == "" && t_of(sources[k], "kind") == "analog" {
+                const p = pin_problem(b, i_of(sources[k], "pin"), "channel " + chans[k], true);
+                if p != "" { out = pin_err(p); }
+            }
+        }
+        if out.code == "" && repeats(pins) { out = pin_err("two glove channels read the same pin"); }
+        if out.code == "" && any_imu && (holds(pins, b.i2c[0]) || holds(pins, b.i2c[1])) {
+            out = pin_err("the IMU's I2C pins (GPIO " + text(b.i2c[0]) + ", " + text(b.i2c[1]) + ") are also used as analog inputs");
+        }
+        if out.code == "" && repeats_t(names) { out = bad("FIRMWARE_SOURCE_INVALID", "two IMUs have the same name"); }
+        if out.code == "" && repeats([i.bus * 1000 + i.addr for i in imus]) { out = pin_err("two IMUs on the same bus at the same address" + mech.help_mark + "a BNO085 is at 0x4A, or 0x4B with its DI pad bridged: two per bus"); }
+        for k in 0..min(len(sources), len(chans)) {
+            const sensor = sensor_of(t_of(sources[k], "what"));
+            if out.code == "" && t_of(sources[k], "kind") == "imu" && !among(names, sensor) {
+                out = bad("FIRMWARE_SOURCE_INVALID", "channel " + chans[k] + " reads IMU '" + sensor + "', which the glove does not have" + mech.help_mark + "IMUs: " + join(names, ", "));
+            }
+        }
+        if out.code == "" && len(distinct_t([text(i.sda) + "," + text(i.scl) for i in second])) > 1 { out = pin_err("the IMUs on bus 1 give different pins"); }
+        for i in second {
+            for w in [[i.sda, 0], [i.scl, 1]] {
+                const what = if w[1] == 0 { "SDA" } else { "SCL" };
+                const p = pin_problem(b, w[0], "IMU " + i.name + "'s " + what, false);
+                if out.code == "" && p != "" { out = pin_err(p); }
+                else if out.code == "" && (holds(pins, w[0]) || holds(b.i2c, w[0])) { out = pin_err("IMU " + i.name + "'s " + what + " (GPIO " + text(w[0]) + ") is already used"); }
+            }
+        }
+        const k = link_of(a);
+        if out.code == "" && !(0 <= k && k <= 255) { out = link_bad(k); }
+        const rate = val.q_of(mech.arg(a, "rate")).n;
+        const shown = "GloveFirmware(" + mech.text_arg(a, "name", "") + ": " + b.label + ", " + text(len(sources)) + " channels at " + val.g_text(rate) + " Hz, ESP-NOW broadcast)";
+        return if out.code != "" { out } else { opaque("GloveFirmware", shown, ["@channels": int_v(len(sources)), "@label": words(b.label), "@board": words(b.key),
+            "@name": words(mech.text_arg(a, "name", "")), "@rate": num(rate), "@samples": int_v(int_arg(a, "samples", 8)), "@i2c": val.Value.seq(items: [int_v(g) for g in b.i2c]),
+            "@imus": val.Value.seq(items: [val.Value.seq(items: [words(i.name), int_v(i.addr), int_v(i.bus), int_v(i.sda), int_v(i.scl)]) for i in imus]),
+            "@kinds": val.Value.seq(items: [words(t_of(x, "kind")) for x in sources]), "@whats": val.Value.seq(items: [words(t_of(x, "what")) for x in sources]),
+            "@glove": mech.arg(a, "glove"), "@link": int_v(k)]) };
+    }
+
+    // ---------------------------------------------------------------- a flight board
+
+    const board_inputs = ["roll", "pitch", "yaw", "roll_rate", "pitch_rate", "yaw_rate", "age"];
+
+    fn flight(a: Map<Text, val.Value>, b: Board) -> mech.Out {
+        const ctl = mech.arg(a, "controller");
+        const fields = texts_of(ctl, "@inputs");
+        const motors = texts_of(ctl, "@command");
+        const channels = [t_of(c, "name") for c in val.items_of(val.member_of(mech.arg(a, "radio"), "channels"))];
+        const sticks = list_arg(a, "sticks");
+        const given = [t_of(s, "field") for s in sticks];
+        const arm_c = mech.text_arg(a, "arm", "");
+        const escs = [val.q_of(p).i for p in list_arg(a, "escs")];
+        const imu = if mech.given(a, "imu") { [i_of(mech.arg(a, "imu"), "sda"), i_of(mech.arg(a, "imu"), "scl")] } else { b.i2c };
+        var out = mech.gave(val.Value.empty);
+        if !flag_of(ctl, "@scalars") {
+            out = bad("FIRMWARE_CONTROLLER_SHAPE", "controller " + t_of(ctl, "@module") + "'s Step.command must be a record of Scalars, one per motor (each a share of its full thrust)");
+        }
+        for s in sticks {
+            const f = t_of(s, "field");
+            const ch = t_of(s, "channel");
+            if out.code == "" && !among(channels, ch) { out = bad("FIRMWARE_SOURCE_INVALID", "the " + f + " stick reads channel '" + ch + "', which the radio does not have" + mech.help_mark + "channels: " + join(channels, ", ")); }
+            else if out.code == "" && !among(fields, f) { out = bad("FIRMWARE_CONTROLLER_SHAPE", "a stick gives " + f + ", but the controller's Input has no field " + f + mech.help_mark + "Input fields: " + join(fields, ", ")); }
+        }
+        if out.code == "" && repeats_t(given) { out = bad("FIRMWARE_SOURCE_INVALID", "two sticks give the same field"); }
+        if out.code == "" && !among(channels, arm_c) { out = bad("FIRMWARE_SOURCE_INVALID", "the arm switch is channel '" + arm_c + "', which the radio does not have" + mech.help_mark + "channels: " + join(channels, ", ")); }
+        for f in fields {
+            if out.code == "" && !among(board_inputs, f) && !among(given, f) {
+                out = bad("FIRMWARE_CONTROLLER_SHAPE", "the flight board cannot fill Input." + f + ": the IMU gives roll, pitch, yaw and their rates, the link its age, and sticks the rest" + mech.help_mark
+                    + (if f == "altitude" || f == "climb_rate" || f == "target_altitude" { "add fw.stick(field: \"" + f + "\", channel: ...) or drop the field (no altimeter on this board)" } else { "add fw.stick(...) for it" }));
+            }
+        }
+        if out.code == "" && len(escs) != len(motors) {
+            out = bad("FIRMWARE_MISMATCH", text(len(escs)) + " ESC pins for the controller's " + text(len(motors)) + " motors (" + join(motors, ", ") + ")");
+        }
+        if out.code == "" {
+            const p = first_pin(b, escs + imu, ["ESC for " + m for m in motors] + ["IMU SDA", "IMU SCL"]);
+            if p.code != "" { out = p; }
+            else if repeats(escs + imu) { out = pin_err("two of the ESCs and the IMU share a pin"); }
+        }
+        const rate = val.q_of(val.member_of(ctl, "rate")).n;
+        const shown = "FlightFirmware(" + mech.text_arg(a, "name", "") + ": " + b.label + ", controller " + t_of(ctl, "@module") + " at " + val.g_text(rate) + " Hz, "
+            + text(len(escs)) + " ESCs, MPU-6050, sticks by ESP-NOW)";
+        return if out.code != "" { out } else { opaque("FlightFirmware", shown, ["@escs": int_v(len(escs)), "@label": words(b.label), "@board": words(b.key),
+            "@name": words(mech.text_arg(a, "name", "")), "@ctl": ctl, "@radio": mech.arg(a, "radio"), "@stick_fields": val.Value.seq(items: [words(f) for f in given]),
+            "@stick_channels": val.Value.seq(items: [words(t_of(x, "channel")) for x in sticks]), "@arm": words(arm_c), "@esc_pins": val.Value.seq(items: [int_v(p) for p in escs]),
+            "@i2c": val.Value.seq(items: [int_v(g) for g in imu]), "@disconnect": num(mech.q_arg(a, "disconnect", val.scalar(0.5)).n)]) };
+    }
+
+    // ---------------------------------------------------------------- a body
+
+    fn field_of(joint: Text) -> Text = join(split(joint, "."), "_");
+
+    fn uart_index(b: Board, tx: Int, rx: Int) -> Int {
+        var at = -1;
+        for k in 0..len(b.uarts) { if at < 0 && b.uarts[k][0] == tx && b.uarts[k][1] == rx { at = k; } }
+        return at;
+    }
+
+    fn body(a: Map<Text, val.Value>, b: Board) -> mech.Out {
+        const system = mech.arg(a, "system");
+        const ctl = mech.arg(a, "controller");
+        const bindings = val.items_of(val.member_of(system, "bindings"));
+        const joints = [t_of(bd, "joint") for bd in bindings];
+        const buses = list_arg(a, "buses");
+        const pins = [val.q_of(p).i for p in list_arg(a, "pins")];
+        const has_can = mech.given(a, "can");
+        const cb = mech.arg(a, "can");
+        const has_estop = mech.given(a, "estop");
+        var lines = [Line(tx: i_of(bv, "tx"), rx: i_of(bv, "rx"), name: t_of(bv, "name"), protocol: t_of(bv, "protocol"), servos: [], baud: i_of(bv, "baud")) for bv in buses];
+        var out = mech.gave(val.Value.empty);
+        if len(buses) > bus_uarts(b) { out = pin_err(text(len(buses)) + " buses, but the " + b.label + " has " + text(bus_uarts(b)) + " UART(s) free beside the link to the brain" + mech.help_mark + "a Mega has three, an ESP32 two, a Pico one, an Uno or Nano none"); }
+        for l in lines {
+            if out.code == "" && b.family != "esp32" && uart_index(b, l.tx, l.rx) < 0 {
+                out = pin_err("a bus on TX " + text(l.tx) + ", RX " + text(l.rx) + ": the " + b.label + "'s UARTs are on fixed pins" + mech.help_mark + "UARTs (tx, rx): " + join(["(" + text(u[0]) + ", " + text(u[1]) + ")" for u in b.uarts], ", "));
+            }
+        }
+        var bus_pins: Array<Int> = [];
+        for l in lines { bus_pins = bus_pins + [l.tx, l.rx]; }
+        if out.code == "" && repeats(bus_pins) { out = pin_err("two buses share a pin"); }
+        for l in lines {
+            const p = first_pin(b, [l.tx, l.rx], ["bus TX", "bus RX"]);
+            if out.code == "" && p.code != "" { out = p; }
+        }
+        const named = [l.name for l in lines if l.name != ""];
+        if out.code == "" && repeats_t(named) { out = pin_err("two buses have the same name"); }
+        var protos: Array<Text> = [];
+        for l in lines {
+            if out.code == "" {
+                if l.protocol != "" {
+                    if among(protos, l.protocol) { out = pin_err("two buses carry " + l.protocol + mech.help_mark + "name the buses (fw.bus(name: \"left\", ...)) and put bus: on each binding"); } else { protos = protos + [l.protocol]; }
+                } else if l.name == "" { out = pin_err("each of a body's buses names its protocol or its name" + mech.help_mark + "fw.bus(tx: 17, rx: 18, protocol: \"feetech_sts\"), or name: \"left\""); }
+            }
+        }
+        var outs = outs_of(a);
+        var local: Array<Servo> = [];
+        var used = bus_pins;
+        for bd in bindings {
+            const act = val.member_of(bd, "actuator");
+            const d = t_of(act, "driver");
+            const joint = t_of(bd, "joint");
+            const ch = i_of(bd, "channel");
+            const proto = t_of(act, "protocol");
+            if out.code == "" {
+                if d == "pwm" {
+                    if ch >= len(pins) { out = pin_err(joint + " is on PWM channel " + text(ch) + ", and pins: lists " + text(len(pins)) + mech.help_mark + "pins: [GPIO for channel 0, channel 1, ...]"); }
+                    else if pin_problem(b, pins[ch], "joint " + joint, false) != "" { out = pin_err(pin_problem(b, pins[ch], "joint " + joint, false)); }
+                    else {
+                        local = local + [bound(servo(field_of(joint), act, pins[ch], [], []), bd)];
+                        used = used + [pins[ch]];
+                    }
+                } else if d == "can" {
+                    const limit = if proto == "odrive" { 63 } else { 127 };
+                    if !has_can { out = pin_err(joint + " is on a CAN drive, and the body has no CAN bus" + mech.help_mark + "can: fw.can(tx:, rx:) (through a CAN transceiver)"); }
+                    else if b.family != "esp32" { out = bad("FIRMWARE_DRIVER_UNSUPPORTED", "CAN drives need the ESP32's TWAI controller; the " + b.label + " has none" + mech.help_mark + "use an ESP32 board for a CAN body"); }
+                    else if !(1 <= ch && ch <= limit) { out = pin_err(joint + ": node id " + text(ch) + " is not 1.." + text(limit) + " (" + proto + ")"); }
+                    else { local = local + [bound(servo(field_of(joint), act, -1, ["node"], [ch]), bd)]; }
+                } else if d == "stepper" || d == "dc" {
+                    const found = [o for o in outs if o.kind == d && o.channel == ch];
+                    if len(found) == 0 { out = pin_err("joint " + joint + " is on " + d + " channel " + text(ch) + ", and no output gives its pins"); }
+                    else {
+                        outs = [o for o in outs if !(o.kind == d && o.channel == ch)];
+                        const roles = texts_of(found[0].v, "roles");
+                        const gpios = ints_of(found[0].v, "pins");
+                        for k in 0..len(roles) {
+                            const g = gpios[k];
+                            const r = roles[k];
+                            if out.code == "" {
+                                if pin_problem(b, g, "joint " + joint + " (" + r + ")", false) != "" { out = pin_err(pin_problem(b, g, "joint " + joint + " (" + r + ")", false)); }
+                                else if (r == "a" || r == "b") && !b.every_int && !holds(b.interrupts, g) {
+                                    out = pin_err("joint " + joint + "'s encoder " + (if r == "a" { "A" } else { "B" }) + " is on GPIO " + text(g) + ", which has no interrupt on the " + b.label + mech.help_mark + "interrupt pins: " + ints_text(b.interrupts));
+                                }
+                                else if r == "pwm" && !b.every_pwm && !holds(b.pwm, g) { out = pin_err("joint " + joint + "'s motor PWM is on GPIO " + text(g) + ", which has no hardware PWM on the " + b.label + mech.help_mark + "PWM pins: " + ints_text(b.pwm)); }
+                                else { used = used + [g]; }
+                            }
+                        }
+                        if out.code == "" { local = local + [bound(servo(field_of(joint), act, -1, roles, gpios), bd)]; }
+                    }
+                } else {
+                    const bus_name = t_of(bd, "bus");
+                    const at = if bus_name != "" { first_line(lines, bus_name, "") } else { first_line(lines, "", proto) };
+                    if len(lines) == 0 { out = pin_err(joint + "'s servo is on a serial bus, and the body has none" + mech.help_mark + "buses: [fw.bus(tx:, rx:, protocol: \"feetech_sts\")]"); }
+                    else if bus_name != "" && at < 0 { out = pin_err(joint + " is on bus '" + bus_name + "', which no fw.bus names" + mech.help_mark + "buses: " + (if len(named) > 0 { join(named, ", ") } else { "none named" })); }
+                    else if at < 0 { out = pin_err(joint + "'s servo speaks " + proto + ", and no bus carries it" + mech.help_mark + "add fw.bus(tx:, rx:, protocol: \"" + proto + "\")"); }
+                    else if lines[at].protocol != "" && lines[at].protocol != proto { out = pin_err(joint + "'s servo speaks " + proto + ", but its bus is for " + lines[at].protocol); }
+                    else if act_problem(act, ch) != "" { out = bad(act_code(act), act_problem(act, ch)); }
+                    else {
+                        const s = bound(servo(field_of(joint), act, ch, [], []), bd);
+                        lines = [if k == at { Line(lines[k], servos: lines[k].servos + [s]) } else { lines[k] } for k in 0..len(lines)];
+                    }
+                }
+            }
+        }
+        if out.code == "" && len(outs) > 0 { out = pin_err("the " + outs[0].kind + " output on channel " + text(outs[0].channel) + " drives no joint"); }
+        if out.code == "" && has_estop {
+            const g = i_of(mech.arg(a, "estop"), "pin");
+            if pin_problem(b, g, "emergency stop", false) != "" { out = pin_err(pin_problem(b, g, "emergency stop", false)); } else { used = used + [g]; }
+        }
+        if out.code == "" && has_can {
+            const p = first_pin(b, [i_of(cb, "tx"), i_of(cb, "rx")], ["CAN TX", "CAN RX"]);
+            if p.code != "" { out = p; }
+            else {
+                used = used + [i_of(cb, "tx"), i_of(cb, "rx")];
+                if repeats([s.pins[0] for s in local if s.driver == "can"]) { out = pin_err("two CAN drives have the same node id"); }
+            }
+        }
+        if out.code == "" && repeats(used) { out = pin_err("two outputs are on the same GPIO"); }
+        if out.code == "" && any([s.driver == "pwm" for s in local]) {
+            var clash: Array<Int> = [];
+            for s in local {
+                for k in 0..len(s.roles) { if s.driver == "dc" && s.roles[k] == "pwm" && holds(b.servo_timer, s.pins[k]) { clash = clash + [s.pins[k]]; } }
+            }
+            if len(clash) > 0 { out = pin_err("motor PWM on GPIO " + text(clash[0]) + ": the Servo library takes that pin's timer on the " + b.label + mech.help_mark + "move the motor's PWM to another PWM pin"); }
+        }
+        for l in lines {
+            if out.code == "" && len(distinct_t([family(s.protocol) for s in l.servos])) > 1 { out = bad("FIRMWARE_DRIVER_UNSUPPORTED", "Dynamixel and Feetech servos on one bus: their packets differ" + mech.help_mark + "give each family its own bus"); }
+            else if out.code == "" && repeats([s.gpio for s in l.servos]) { out = pin_err("two servos on one bus have the same id" + mech.help_mark + "set each servo's id with the maker's tool before assembly"); }
+        }
+        if out.code == "" && shape_problem(ctl) != "" { out = bad("FIRMWARE_CONTROLLER_SHAPE", shape_problem(ctl)); }
+        const fp = fields_problem(ctl, [field_of(j) for j in joints], ["joint " + j for j in joints], false);
+        if out.code == "" && fp != "" { out = bad("FIRMWARE_CONTROLLER_SHAPE", fp); }
+        if out.code == "" && !flag_of(ctl, "@at") {
+            out = bad("FIRMWARE_CONTROLLER_SHAPE", "a body's controller keeps its joints in State.at (the same record as Input.target), so torque can come on from where the joints are" + mech.help_mark + "export record State { at: Joints; }");
+        }
+        var seen: Array<Text> = [];
+        for s in list_arg(a, "ik") {
+            for n in texts_of(s, "@names") {
+                if out.code == "" && !among(joints, n) { out = bad("FIRMWARE_MISMATCH", "IK chain " + t_of(s, "@chain") + " solves joint " + n + ", which the body's robot does not have" + mech.help_mark + "make the solver from the same robot as the system"); }
+                else if out.code == "" && among(seen, n) { out = bad("FIRMWARE_MISMATCH", "joint " + n + " is in two IK chains"); }
+                seen = seen + [n];
+            }
+        }
+        const carrying = [l for l in lines if len(l.servos) > 0];
+        const own = [s for s in local if s.driver != "can"];
+        const cans = [s for s in local if s.driver == "can"];
+        const where = (if len(carrying) > 0 { [text(len(carrying)) + " bus(es)"] } else { [] }) + (if len(own) > 0 { [text(len(own)) + " on its own pins"] } else { [] })
+            + (if len(cans) > 0 { [text(len(cans)) + " on CAN"] } else { [] });
+        const shown = "BodyFirmware(" + mech.text_arg(a, "name", "") + ": " + b.label + ", controller " + t_of(ctl, "@module") + ", " + text(len(joints)) + " joints ("
+            + join(where, ", ") + "), commands from the brain over USB)";
+        return if out.code != "" { out } else { opaque("BodyFirmware", shown, ["@board": words(b.key), "@label": words(b.label),
+            "@servos": val.Value.seq(items: [servo_v(s) for s in local]),
+            "@buses": val.Value.seq(items: [bus_v(lines[k].tx, lines[k].rx, lines[k].servos, lines[k].baud, serial_of(b, lines[k], k)) for k in 0..len(lines)]),
+            "@servo_driver": val.Value.seq(items: []), "@estop": int_v(if has_estop { i_of(mech.arg(a, "estop"), "pin") } else { -1 }),
+            "@name": words(mech.text_arg(a, "name", "")), "@ctl": ctl, "@family": words(b.family), "@joints": val.Value.seq(items: [words(j) for j in robot_joint_names(system)]),
+            "@limits": val.Value.seq(items: [num(x) for x in robot_limits(system)]), "@disconnect": num(mech.q_arg(a, "disconnect", val.scalar(0.5)).n),
+            "@events": val.Value.seq(items: [words(e) for e in policy_events]), "@responses": val.Value.seq(items: [words(t_of(val.member_of(system, "faults"), e)) for e in policy_events]),
+            "@ik": val.Value.seq(items: list_arg(a, "ik")),
+            "@can": val.Value.seq(items: if has_can { [int_v(i_of(cb, "tx")), int_v(i_of(cb, "rx")), int_v(i_of(cb, "bitrate"))] } else { [] })]) };
+    }
+
+    const policy_events = ["disconnected", "stale", "rejected", "driver_error"];
+
+    /// The board's SerialN for a bus: on the ESP32 its place in the list from 1, elsewhere its UART's from 1.
+    fn serial_of(b: Board, l: Line, k: Int) -> Int = if b.family == "esp32" { k + 1 } else { uart_index(b, l.tx, l.rx) + 1 };
+
+    /// The robot's movable joints, a tree's as "<branch>.<joint>", in the robot's order.
+    fn robot_joint_names(system: val.Value) -> Array<Text> = robot_names(val.member_of(system, "@robot"));
+
+    /// Their lower and upper limits in turn (rad or m).
+    fn robot_limits(system: val.Value) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for j in robot_joints(val.member_of(system, "@robot")) { out = out + [j.lower.n, j.upper.n]; }
+        return out;
+    }
+
+    fn robot_joints(robot: val.Value) -> Array<val.Joint> = match robot { val.Value.tree(t: tr) => tree_joints(tr), _ => mech.movable(mech.robot_of(robot)) };
+
+    fn tree_joints(t: val.Tree) -> Array<val.Joint> {
+        var out: Array<val.Joint> = [];
+        for b in t.branches { out = out + [j for j in b.joints if j.kind != "fixed"]; }
+        return out;
+    }
+
+    /// The bus a servo goes on: the one named `name`, or else the one carrying `protocol` (-1 when none).
+    fn first_line(lines: Array<Line>, name: Text, protocol: Text) -> Int {
+        var at = -1;
+        for k in 0..len(lines) {
+            if at < 0 && ((name != "" && lines[k].name == name) || (name == "" && lines[k].protocol == protocol)) { at = k; }
+        }
+        return at;
+    }
+
+    // ---------------------------------------------------------------- an engine's ECU (engine_fw.py)
+
+    const max_cylinders = 12;
+
+    fn dims_text(d: units.Dim) -> Text = join([text(x) for x in [d.m, d.kg, d.s, d.a, d.k, d.mol, d.cd]], " ");
+
+    fn degrees(x: Scalar) -> Scalar = x * (180.0 / 3.141592653589793);
+
+    fn num_v(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn engine_part(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const pin = int_arg(a, "pin", 0);
+        const field = mech.text_arg(a, "field", "");
+        return if op == "crank" { crank(a, pin) } else if op == "linear" { linear(a, pin, field) } else { thermistor(a, pin, field) };
+    }
+
+    fn crank(a: Map<Text, val.Value>, pin: Int) -> mech.Out {
+        const teeth = int_arg(a, "teeth", 0);
+        const missing = int_arg(a, "missing", 1);
+        const tdc = degrees(mech.q_arg(a, "tdc", val.scalar(0.0)).n);
+        const shown = "Crank(" + text(teeth) + "-" + text(missing) + " wheel on GPIO " + text(pin) + ", cylinder 1 TDC " + val.g_text(tdc) + " deg after the gap)";
+        return if teeth < 4 || teeth > 120 || missing < 1 || missing > floor(teeth / 4) {
+                bad("FIRMWARE_SOURCE_INVALID", "a " + text(teeth) + "-" + text(missing) + " crank wheel: give 4 to 120 teeth with 1 to a quarter of them missing" + mech.help_mark + "36-1 and 60-2 are the usual wheels")
+            }
+            else { opaque("Crank", shown, ["pin": int_v(pin), "teeth": int_v(teeth), "missing": int_v(missing), "tdc": num_v(tdc)]) };
+    }
+
+    fn sensor_v(kind: Text, field: Text, pin: Int, params: Array<Scalar>, dims: Text) -> mech.Out =
+        opaque("EngineSensor", "EngineSensor(" + kind + " " + field + " on GPIO " + text(pin) + ")",
+               ["kind": words(kind), "field": words(field), "pin": int_v(pin), "params": val.Value.seq(items: [num_v(x) for x in params]), "dims": words(dims)]);
+
+    fn linear(a: Map<Text, val.Value>, pin: Int, field: Text) -> mech.Out {
+        const v_lo = mech.q_arg(a, "v_lo", val.scalar(0.0)).n;
+        const v_hi = mech.q_arg(a, "v_hi", val.scalar(0.0)).n;
+        const lo = val.q_of(mech.arg(a, "lo"));
+        const hi = val.q_of(mech.arg(a, "hi"));
+        const div = mech.q_arg(a, "divider", val.scalar(1.0)).n;
+        return if v_hi <= v_lo || v_lo < 0.0 { bad("FIRMWARE_SOURCE_INVALID", "the " + field + " sensor's v_lo..v_hi must rise from 0 V or more") }
+            else if div <= 0.0 || div > 1.0 { bad("FIRMWARE_SOURCE_INVALID", "the " + field + " sensor's divider is the pin's volts over the sensor's, between 0 and 1, not " + val.g_text(div)) }
+            else if v_hi * div > 3.3 + 0.000000001 { pin_err("the " + field + " sensor reaches " + val.g_sig(v_hi * div, 3) + " V at the pin, more than the board's 3.3 V" + mech.help_mark + "add a divider: divider: " + val.g_sig(3.1 / v_hi, 2) + " or less") }
+            else if !val.dim_eq(lo.dim, hi.dim) { bad("FIRMWARE_SOURCE_INVALID", "the " + field + " sensor's lo and hi are in different units") }
+            else { sensor_v("linear", field, pin, [v_lo, v_hi, lo.n, hi.n, div], dims_text(lo.dim)) };
+    }
+
+    fn thermistor(a: Map<Text, val.Value>, pin: Int, field: Text) -> mech.Out {
+        const ohm = units.Dim(m: 2, kg: 1, s: -3, a: -2, k: 0, mol: 0, cd: 0);
+        const bad_r = [k for k in ["pullup", "r25"] if !val.dim_eq(val.q_of(mech.arg(a, k)).dim, ohm) || val.q_of(mech.arg(a, k)).n <= 0.0];
+        const beta = mech.q_arg(a, "beta", val.scalar(0.0)).n;
+        return if len(bad_r) > 0 { bad("FIRMWARE_SOURCE_INVALID", "the " + field + " thermistor's " + bad_r[0] + " is a resistance, e.g. 2.49 kohm") }
+            else if beta <= 0.0 { bad("FIRMWARE_SOURCE_INVALID", "the " + field + " thermistor's beta must be positive") }
+            else { sensor_v("thermistor", field, pin, [val.q_of(mech.arg(a, "pullup")).n, val.q_of(mech.arg(a, "r25")).n, beta], "") };
+    }
+
+    /// The 7 dimensions of a field's type key ("q <dims> <kind>"), or "" when it is not a quantity.
+    fn key_dims(key: Text) -> Text {
+        const parts = split(key, " ");
+        return if len(parts) >= 9 && parts[0] == "q" { join([parts[k] for k in 1..8], " ") } else { "" };
+    }
+
+    fn key_kind(key: Text) -> Text {
+        const parts = split(key, " ");
+        return if len(parts) >= 9 { parts[8] } else { "" };
+    }
+
+    fn field_key(names: Array<Text>, keys: Array<Text>, f: Text) -> Text = match first([keys[k] for k in 0..len(names) if names[k] == f]) { some(x) => x, none => "" };
+
+    const time_dims = "0 0 1 0 0 0 0";
+
+    /// engine_fw.check_records: the controller's Input and command against what the board gives and drives ("" code when they fit).
+    fn engine_records(ctl: val.Value, sensors: Array<val.Value>, pump: Bool) -> mech.Out {
+        const inputs = texts_of(ctl, "@inputs");
+        const in_keys = texts_of(ctl, "@input_keys");
+        const in_types = texts_of(ctl, "@input_types");
+        const commands = texts_of(ctl, "@command");
+        const cmd_keys = texts_of(ctl, "@command_keys");
+        const given = [t_of(s, "field") for s in sensors];
+        const firsts = distinct_t(given);
+        const shape = "FIRMWARE_CONTROLLER_SHAPE";
+        const source = "FIRMWARE_SOURCE_INVALID";
+        var out = mech.gave(val.Value.empty);
+        if !flag_of(ctl, "@command_rec") { out = bad(shape, "controller " + t_of(ctl, "@module") + "'s Step must have a command record (pulse: Time, advance: Angle; fuel_cut and pump: Bool if wanted)"); }
+        else if key_dims(field_key(inputs, in_keys, "speed")) != "0 0 -1 0 0 0 0" { out = bad(shape, "the engine controller's Input needs speed: AngularVelocity (the crank gives it)"); }
+        else if key_dims(field_key(inputs, in_keys, "age")) != time_dims { out = bad(shape, "the engine controller's Input needs age: Time (the time since the last crank tooth)"); }
+        for k in 0..len(inputs) {
+            const f = inputs[k];
+            if out.code == "" && f != "speed" && f != "age" {
+                if !among(given, f) { out = bad(shape, "no sensor gives Input." + f + mech.help_mark + "add fw.linear(field: \"" + f + "\", ...) or fw.thermistor(field: \"" + f + "\", ...) to sensors"); }
+                else if key_dims(in_keys[k]) == "" { out = bad(shape, "Input." + f + " is " + in_types[k] + ": a sensor gives a number or quantity"); }
+            }
+        }
+        for f in firsts {
+            if out.code == "" && !among(inputs, f) { out = bad(source, "a sensor gives " + f + ", but the controller's Input has no field " + f + mech.help_mark + "Input fields: " + join(inputs, ", ")); }
+        }
+        for s in sensors {
+            const f = t_of(s, "field");
+            const key = field_key(inputs, in_keys, f);
+            const tname = field_key(inputs, in_types, f);
+            if out.code == "" && t_of(s, "kind") == "thermistor" && key_dims(key) != "0 0 0 0 1 0 0" { out = bad(source, "a thermistor gives a temperature, but Input." + f + " is " + tname); }
+            else if out.code == "" && t_of(s, "kind") == "linear" && key_dims(key) != t_of(s, "dims") { out = bad(source, "the " + f + " sensor's lo and hi are not in the units of Input." + f + " (" + tname + ")"); }
+        }
+        if out.code == "" && key_dims(field_key(commands, cmd_keys, "pulse")) != time_dims { out = bad(shape, "the engine controller's command needs pulse: Time (each injector's opening per cycle)"); }
+        else if out.code == "" && (key_dims(field_key(commands, cmd_keys, "advance")) != "0 0 0 0 0 0 0" || key_kind(field_key(commands, cmd_keys, "advance")) != "angle") {
+            out = bad(shape, "the engine controller's command needs advance: Angle (spark before top dead centre)");
+        }
+        for k in 0..len(commands) {
+            const f = commands[k];
+            if out.code == "" && f != "pulse" && f != "advance" && ((f != "fuel_cut" && f != "pump") || cmd_keys[k] != "bool") { out = bad(shape, "nothing on the board takes command." + f + mech.help_mark + "the board takes pulse (Time), advance (Angle), and fuel_cut and pump (Bool)"); }
+        }
+        if out.code == "" && among(commands, "pump") && !pump { out = pin_err("the controller commands the pump, but the board has no pump pin" + mech.help_mark + "add pump: <GPIO> (the pump relay's driver)"); }
+        return out;
+    }
+
+    fn engine(a: Map<Text, val.Value>, b: Board) -> mech.Out {
+        const ctl = mech.arg(a, "controller");
+        const firing = [val.q_of(x).i for x in list_arg(a, "firing")];
+        const n = len(firing);
+        const inj = [val.q_of(x).i for x in list_arg(a, "injectors")];
+        const coils = [val.q_of(x).i for x in list_arg(a, "coils")];
+        const ck = mech.arg(a, "crank");
+        const cam = int_arg(a, "cam", -1);
+        const pump = int_arg(a, "pump", -1);
+        const sensors = list_arg(a, "sensors");
+        const outs = inj + coils + [i_of(ck, "pin")] + (if mech.given(a, "cam") { [cam] } else { [] }) + (if mech.given(a, "pump") { [pump] } else { [] });
+        const whats = ["cylinder " + text(k + 1) + "'s injector" for k in 0..len(inj)] + ["cylinder " + text(k + 1) + "'s coil" for k in 0..len(coils)] + ["the crank sensor"]
+            + (if mech.given(a, "cam") { ["the cam sensor"] } else { [] }) + (if mech.given(a, "pump") { ["the pump"] } else { [] });
+        const used = outs + [i_of(s, "pin") for s in sensors];
+        const dwell = mech.q_arg(a, "dwell", val.scalar(0.003)).n;
+        const inject_end = if mech.given(a, "inject_end") { degrees(val.q_of(mech.arg(a, "inject_end")).n) } else { 360.0 };
+        var out = mech.gave(val.Value.empty);
+        if n < 1 || n > max_cylinders || !all([sorted_ints(firing)[k] == k + 1 for k in 0..n]) {
+            out = bad("FIRMWARE_SOURCE_INVALID", "the firing order names each cylinder from 1 to " + text(n) + " once, not [" + ints_text(firing) + "]" + mech.help_mark + "1 to " + text(max_cylinders) + " cylinders, e.g. [1, 3, 4, 2]");
+        }
+        else if len(inj) != n { out = bad("FIRMWARE_MISMATCH", text(len(inj)) + " injector pins for " + text(n) + " cylinders" + mech.help_mark + "one GPIO per cylinder, cylinder 1 first"); }
+        else if len(coils) != n { out = bad("FIRMWARE_MISMATCH", text(len(coils)) + " coil pins for " + text(n) + " cylinders" + mech.help_mark + "one GPIO per cylinder, cylinder 1 first"); }
+        if out.code == "" { out = first_pin(b, outs, whats); }
+        for s in sensors {
+            const p = pin_problem(b, i_of(s, "pin"), "the " + t_of(s, "field") + " sensor", true);
+            if out.code == "" && p != "" { out = pin_err(p); }
+        }
+        if out.code == "" && repeats(used) {
+            const dup = match first([p for p in used if len([q for q in used if q == p]) > 1]) { some(p) => p, none => 0 };
+            const whose = [whats[k] for k in 0..len(outs) if outs[k] == dup];
+            out = pin_err("GPIO " + text(dup) + " is used twice" + mech.help_mark + (if len(whose) > 0 { join(whose, ", ") } else { "two sensors" }));
+        }
+        if out.code == "" && (dwell < 0.0005 || dwell > 0.01) { out = bad("FIRMWARE_SOURCE_INVALID", "a dwell of " + val.g_text(dwell * 1000.0) + " ms: a coil charges in 0.5 to 10 ms" + mech.help_mark + "the coil's data sheet gives it; 3 ms is usual for coil-on-plug"); }
+        if out.code == "" { out = engine_records(ctl, sensors, mech.given(a, "pump")); }
+        const how = if mech.given(a, "cam") { "sequential, cam on GPIO " + text(cam) } else { "wasted spark, no cam" };
+        const shown = "EngineFirmware(" + mech.text_arg(a, "name", "") + ": " + b.label + ", controller " + t_of(ctl, "@module") + " at " + val.g_text(val.q_of(val.member_of(ctl, "rate")).n)
+            + " Hz, " + text(n) + " cylinders, " + text(i_of(ck, "teeth")) + "-" + text(i_of(ck, "missing")) + " wheel, " + how + ")";
+        return if out.code != "" { out } else { opaque("EngineFirmware", shown, ["@name": words(mech.text_arg(a, "name", "")), "@label": words(b.label), "@board": words(b.key),
+            "@ctl": ctl, "@crank": ck, "@cam": int_v(cam), "@pump": int_v(pump), "@firing": val.Value.seq(items: [int_v(x) for x in firing]),
+            "@injectors": val.Value.seq(items: [int_v(x) for x in inj]), "@coils": val.Value.seq(items: [int_v(x) for x in coils]), "@sensors": val.Value.seq(items: sensors),
+            "@dwell": num_v(dwell), "@inject_end": num_v(inject_end)]) };
+    }
+
+    // ---------------------------------------------------------------- std.firmware
+
+    const parts = ["analog", "imu", "bno085", "stick", "mpu6050", "pca9685", "estop", "can", "stepper_out", "dc_out", "bus", "servo"];
+
+    /// One operation of std.firmware.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const key = mech.text_arg(a, "board", "");
+        const found = board_of(key);
+        const radio = op != "body";
+        return if among(parts, op) { part(op, a) }
+            else if op == "crank" || op == "linear" || op == "thermistor" { engine_part(op, a) }
+            else if len(found) == 0 { bad("FIRMWARE_BOARD_UNKNOWN", "no firmware support for board '" + key + "' in this build") }
+            else if radio && found[0].family != "esp32" { bad("FIRMWARE_BOARD_UNKNOWN", "the " + found[0].label + " has no radio: arm and glove firmware talk by ESP-NOW, so they need an ESP32 board") }
+            else if op == "body" { body(a, found[0]) }
+            else if op == "flight" { flight(a, found[0]) }
+            else if op == "glove" { glove(a, found[0]) }
+            else if op == "engine" { engine(a, found[0]) }
+            else { arm(a, found[0]) };
+    }
+}

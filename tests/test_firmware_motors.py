@@ -15,7 +15,7 @@ from pathlib import Path
 from helpers import check_text, evaluate, values, wrap
 from test_firmware import MODEL, _platformio_ready
 
-from veyra import firmware
+from daponte import firmware
 
 DEVICES = """export @device module devices {
     import std.driver as drv;

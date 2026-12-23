@@ -33,11 +33,11 @@ class DragEdit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pkg = Path(tmp) / "forearm"
             shutil.copytree(ROOT / "examples" / "forearm", pkg, ignore=shutil.ignore_patterns("build"))
-            src = pkg / "src" / "forearm.vey"
+            src = pkg / "src" / "forearm.dp"
             shutil.copy(src, pkg / "src" / "forearm.orig")
             env = {"PYTHONPATH": str(ROOT / "src") + os.pathsep + os.environ.get("PYTHONPATH", ""),
                    "PYTHONIOENCODING": "utf-8", "TMP": tmp, "TEMP": tmp, "TMPDIR": tmp}
-            how = {"command": sys.executable, "args": ["-m", "veyra"], "env": env}
+            how = {"command": sys.executable, "args": ["-m", "daponte"], "env": env}
             # the scratch copies go in this test's own folder (Node's os.tmpdir() reads TMP)
             self.node(ROOT / "tests" / "drag_edit_session.js", src, json.dumps(how), env={"TMP": tmp, "TEMP": tmp, "TMPDIR": tmp})
 

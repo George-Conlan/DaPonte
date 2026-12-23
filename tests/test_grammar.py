@@ -12,19 +12,19 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (adds src to sys.path)
 
-from veyra import lexer
-from veyra.diagnostics import VeyraError
-from veyra.parser import parse_expression, parse_source
-from veyra.source import SourceFile
-from veyra.syntax import (Binary, Call, Choose, IfExpr, Index, Match, Member, Name, NoneLit, NumberLit, QuantityLit,
+from daponte import lexer
+from daponte.diagnostics import DaPonteError
+from daponte.parser import parse_expression, parse_source
+from daponte.source import SourceFile
+from daponte.syntax import (Binary, Call, Choose, IfExpr, Index, Match, Member, Name, NoneLit, NumberLit, QuantityLit,
                           TextLit, Toleranced, Unary)
 
 ROOT = Path(__file__).resolve().parents[1]
-MARK = "(* veyra-grammar: robotics-1 *)"
+MARK = "(* daponte-grammar: robotics-1 *)"
 
 
 def grammar_text() -> str:
-    spec = (ROOT / "Veyra_Unified_Robotics_Specification.md").read_text(encoding="utf-8")
+    spec = (ROOT / "DaPonte_Unified_Robotics_Specification.md").read_text(encoding="utf-8")
     start = spec.index(MARK)
     return spec[start:spec.index("```", start)]
 
@@ -213,7 +213,7 @@ class Grammar(unittest.TestCase):
             for src in ([srcs] if isinstance(srcs, str) else srcs):
                 try:
                     parse(kind, src)
-                except VeyraError as err:
+                except DaPonteError as err:
                     self.fail(f"{rule}: {src!r} did not parse: {err.diagnostic.message}")
 
     def test_precedence_and_associativity(self):
@@ -248,7 +248,7 @@ class Grammar(unittest.TestCase):
 
     def test_rejected(self):
         for kind, src in REJECTED:
-            with self.assertRaises(VeyraError, msg=src):
+            with self.assertRaises(DaPonteError, msg=src):
                 parse(kind, src)
 
 

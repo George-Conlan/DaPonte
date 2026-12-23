@@ -1,6 +1,6 @@
 """Brushless motors, ESCs and your own flight controller (roadmap item 156). The motor model balances V = I R + omega
 / kv against the propeller's torque (checked by putting the answer back); power_check fails a too-small ESC; and a
-flight controller written in Veyra as a @control module (altitude and attitude PD, quad-X mixing) holds a hover in
+flight controller written in Da Ponte as a @control module (altitude and attitude PD, quad-X mixing) holds a hover in
 the 6-DOF simulation, while one with its roll correction backwards falls over."""
 
 import math
@@ -8,7 +8,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.std_aerial import RHO, motor_speed
+from daponte.std_aerial import RHO, motor_speed
 
 QUAD = """export @mechanics module air_m {
     import std.aerial as air;

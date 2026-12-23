@@ -85,10 +85,10 @@ class Turbo(unittest.TestCase):
         self.assertAlmostEqual(v["hub_out"].n, math.atan2(c2 * k - u / k, ca), places=12)
         self.assertAlmostEqual(v["hub_vane"].n, math.atan2(c2 * k, ca), places=12)
         self.assertAlmostEqual(v["hub_r"].n, 1 - (1 - rx) * k * k, places=12)  # the textbook free-vortex reaction
-        self.assertNotIn("negative", str(v["hub"].veyra_fmt()))
+        self.assertNotIn("negative", str(v["hub"].daponte_fmt()))
         low = values(model("const s = " + AXIAL.format(n=1).replace("reaction: 0.5", "reaction: 0.2") + ";\n"
                            "    export const hub = jet.angles(s, radius: 150 mm);"))
-        self.assertIn("the reaction is negative here", low["hub"].veyra_fmt())
+        self.assertIn("the reaction is negative here", low["hub"].daponte_fmt())
 
     def test_mistakes(self):
         self.assertIn("TYPE_MISMATCH", codes(model("const s = " + AXIAL.format(n=1).replace('"compressor"', '"fan"') + ";")))

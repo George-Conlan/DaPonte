@@ -8,7 +8,7 @@ from pathlib import Path
 
 from helpers import values
 
-FILE = Path(__file__).resolve().parents[1] / "examples" / "electric_aircraft.vey"
+FILE = Path(__file__).resolve().parents[1] / "examples" / "electric_aircraft.dp"
 
 
 class ElectricAircraft(unittest.TestCase):
@@ -28,7 +28,7 @@ class ElectricAircraft(unittest.TestCase):
         self.assertTrue(45 < minutes < 90, minutes)  # about 50 minutes plus a reserve
         self.assertLess(v["flight.matched"].run["power"], 49e3)  # cruise inside the continuous rating
         self.assertTrue(v["flight.stab"].stable, v["flight.stab"].report())
-        self.assertTrue(v["flight.matched"].veyra_member("ok"), v["flight.matched"].report())
+        self.assertTrue(v["flight.matched"].daponte_member("ok"), v["flight.matched"].report())
         self.assertTrue(v["flight.takeoff"].ok)
 
     def test_structure_holds(self):

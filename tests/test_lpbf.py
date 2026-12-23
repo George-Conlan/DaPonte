@@ -1,8 +1,8 @@
-"""Metal parts by laser powder-bed fusion (roadmap item 186; std.lpbf, written in Veyra). Checked on parts whose
+"""Metal parts by laser powder-bed fusion (roadmap item 186; std.lpbf, written in Da Ponte). Checked on parts whose
 answers are known: a slotted block stood upside down needs no support and as modelled needs its slot's ceiling
 supported; a sealed sphere inside a block is trapped powder of its own volume; a 0.25 mm wall is thinner than
 titanium's 0.3 mm, over both its faces; the point of a cone hanging under an arm is an island; a bar too long to
-stand fits lying down; the time is the volume over the alloy's rate plus a recoat per layer; and `veyra build`
+stand fits lying down; the time is the volume over the alloy's rate plus a recoat per layer; and `daponte build`
 writes the part, as it stands, as a 3MF on the plate with its build sheet."""
 
 import math
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra.evaluator import OptVal
+from daponte.evaluator import OptVal
 
 try:
     import cadquery  # noqa: F401
@@ -141,14 +141,14 @@ class Plans(unittest.TestCase):
 class Build(unittest.TestCase):
     def test_writes_the_part_on_the_plate(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "bracket.vey"
+            path = Path(tmp) / "bracket.dp"
             path.write_text(src('export const plan = lpbf.plan(parts.slotted, machine: big, alloy: "316l");\n'
                                 'export const job = lpbf.job(plan);'), encoding="utf-8")
             out = Path(tmp) / "out"
-            r = subprocess.run([sys.executable, "-m", "veyra", "build", "--python", str(path), "--out", str(out)],
+            r = subprocess.run([sys.executable, "-m", "daponte", "build", "--python", str(path), "--out", str(out)],
                                capture_output=True, text=True, cwd=ROOT, env={**__import__("os").environ,
                                                                              "PYTHONPATH": str(ROOT / "src"),
-                                                                             "VEYRA_EVAL": "python"})
+                                                                             "DAPONTE_EVAL": "python"})
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("powder-bed build, about", r.stdout)
             sheet = (out / "make_job.build.md").read_text(encoding="utf-8")

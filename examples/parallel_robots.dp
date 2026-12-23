@@ -1,0 +1,54 @@
+// Three mechanisms that are not serial chains (roadmap item 152): a four-bar gripper, a delta pick-and-place
+// robot, and a Stewart motion platform.
+//
+//   python -m daponte eval examples/parallel_robots.dp     every check below, with what it compared
+//
+// Servo and actuator numbers are synthetic placeholders: replace them with catalog(...) values from datasheets.
+
+module parallel_robots {
+    /// A gripper jaw on a four-bar: a servo turns the 20 mm crank, the 50 mm rocker carries the jaw.
+    export @mechanics module gripper {
+        import std.linkage as lk;
+
+        export const jaw = lk.fourbar(ground: 60 mm, input: 20 mm, coupler: 70 mm, output: 50 mm,
+                                      point: [35 mm, 20 mm]);
+        export const kind = jaw.kind;  // crank-rocker: the servo may turn all the way round
+        /// The servo works from 0 to 180 deg; the jaw must never be driven near a dead point.
+        export const sweep = lk.fourbar_sweep(jaw, from: 0 deg, to: 180 deg, samples: 90);
+        export const drives_well = lk.transmission_check(sweep, min: 30 deg);
+        export const opening = sweep.swing;
+        /// Holding the jaw shut with 0.3 N*m at the rocker, the servo must give this much at 120 deg:
+        export const servo_needs = lk.fourbar_torque(jaw, input: 120 deg, load: 0.3 [N*m]);
+        export const servo_enough = servo_needs < synthetic(0.25 [N*m]);
+    }
+
+    /// A delta robot for light pick-and-place: three servos over a 160 mm circle of reach.
+    export @mechanics module picker {
+        import std.mechanics as mech;
+        import std.parallel as par;
+
+        const servo = mech.motor(continuous: synthetic(1.5 [N*m]), peak: synthetic(3 [N*m]));
+        export const robot = par.delta(base: 100 mm, effector: 30 mm, upper: 120 mm, lower: 280 mm,
+                                       limits: [-40 deg, 90 deg], motor: servo);
+        /// Every point of a 160 mm wide, 80 mm deep cylinder is reachable within the motors' limits.
+        export const reach = par.delta_workspace(robot, radius: 80 mm, top: -220 mm, bottom: -300 mm);
+        export const q = par.delta_ik(robot, at: [40 mm, -20 mm, -260 mm]);
+        /// Holding a 200 g part at the edge of the workspace, continuously.
+        export const holds = par.delta_check(robot, at: [80 mm, 0 mm, -300 mm], payload: 200 g);
+    }
+
+    /// A Stewart platform: six linear actuators from 200 to 300 mm move a 100 mm platform.
+    export @mechanics module platform {
+        import std.parallel as par;
+
+        export const rig = par.stewart(base: 150 mm, platform: 100 mm, base_gap: 20 deg, platform_gap: 20 deg,
+                                       legs: [200 mm, 300 mm], joint_max: 40 deg);
+        /// It must move 15 mm each way and tilt 5 deg anywhere in that box.
+        export const room = par.stewart_workspace(rig, at: [0 mm, 0 mm, 250 mm], travel: [15 mm, 15 mm, 15 mm],
+                                                  tilt: 5 deg);
+        export const tilted = par.stewart_ik(rig, at: [0 mm, 0 mm, 250 mm], roll: 5 deg, pitch: -3 deg);
+        /// Carrying 6 kg (59 N) off-centre: the leg forces (negative: compression).
+        export const forces = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: [0 N, 0 N, -59 N],
+                                                 moment: [0.6 [N*m], 0 [N*m], 0 [N*m]]);
+    }
+}

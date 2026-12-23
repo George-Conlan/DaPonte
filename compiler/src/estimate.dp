@@ -1,0 +1,240 @@
+/// std.estimate worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_estimate.py works it
+/// out: a Kalman filter fusing sensor streams of one quantity on one clock (model "constant", a random walk, or
+/// "constant_velocity", the quantity and its rate), the estimate at a time with its sigma, and a linear model
+/// refused when its observability matrix loses rank, naming the states it cannot see.
+module estimate {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.spatial as spatial;
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn seq(xs: Array<Scalar>) -> val.Value = val.Value.seq(items: [num(x) for x in xs]);
+
+    fn nums(v: val.Value, k: Text) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(val.member_of(v, k))];
+
+    fn hidden(v: val.Value, k: Text) -> Scalar = val.q_of(val.member_of(v, k)).n;
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("ESTIMATE_INVALID", message);
+
+    // ---------------------------------------------------------------- the filter
+
+    /// The state (one or two numbers) and its covariance, row by row.
+    record Belief { x: Array<Scalar>; p: Array<Scalar>; }
+
+    fn predict(model: Text, b: Belief, dt: Scalar, q: Scalar) -> Belief =
+        if model == "constant" { Belief(x: [b.x[0]], p: [b.p[0] + q * q * dt]) } else { with_rate(b, dt, q) };
+
+    fn with_rate(b: Belief, dt: Scalar, q: Scalar) -> Belief {
+        const p = b.p;
+        // F P F^T + Q with F = [[1, dt], [0, 1]], each product summed as Python's _mat_mul sums it
+        const fp = [p[0] + dt * p[2], p[1] + dt * p[3], 0.0 * p[0] + 1.0 * p[2], 0.0 * p[1] + 1.0 * p[3]];
+        const fpf = [1.0 * fp[0] + dt * fp[1], 0.0 * fp[0] + 1.0 * fp[1], 1.0 * fp[2] + dt * fp[3], 0.0 * fp[2] + 1.0 * fp[3]];
+        const qq = [q * q * dt ^ 4.0 / 4.0, q * q * dt ^ 3.0 / 2.0, q * q * dt ^ 3.0 / 2.0, q * q * dt * dt];
+        return Belief(x: [b.x[0] + dt * b.x[1], b.x[1]], p: [fpf[0] + qq[0], fpf[1] + qq[1], fpf[2] + qq[2], fpf[3] + qq[3]]);
+    }
+
+    /// One reading: when it was taken, its value, whether it is there, and its stream.
+    record Sample { t: Scalar; v: Scalar; present: Bool; stream: Int; }
+
+    /// Samples in order of the time taken, keeping the order of equal times (Python's sort is stable).
+    fn by_time(xs: Array<Sample>) -> Array<Sample> {
+        const n = len(xs);
+        return if n < 2 { xs } else { merged(by_time([xs[k] for k in 0..floor(n / 2)]), by_time([xs[k] for k in floor(n / 2)..n])) };
+    }
+
+    fn merged(a: Array<Sample>, b: Array<Sample>) -> Array<Sample> {
+        var out: Array<Sample> = [];
+        var i = 0;
+        var j = 0;
+        for k in 0..len(a) + len(b) {
+            if j >= len(b) || (i < len(a) && a[i].t <= b[j].t) { out = out + [a[i]]; i = i + 1; }
+            else { out = out + [b[j]]; j = j + 1; }
+        }
+        return out;
+    }
+
+    fn saturated(s: val.Value, v: Scalar) -> Bool {
+        const lo = hidden(s, "@lo");
+        const hi = hidden(s, "@hi");
+        const span = hi - lo;
+        return v <= lo + 1.0e-9 * abs(span) || v >= hi - 1.0e-9 * abs(span);
+    }
+
+    fn sigma_of(s: val.Value) -> Array<val.Value> = match val.member_of(s, "@sigma") { val.Value.opt(inner) => inner, _ => [] };
+
+    fn kalman(a: Map<Text, val.Value>) -> mech.Out {
+        const streams = val.items_of(mech.arg(a, "streams"));
+        const sensors = [val.member_of(st, "@sensor") for st in streams];
+        const names = [val.text_value(val.member_of(s, "@name")) for s in sensors];
+        const model = mech.text_arg(a, "model", "");
+        const q = val.q_of(mech.arg(a, "process_noise")).n;
+        const blind = [k for k in 0..len(sensors) if len(sigma_of(sensors[k])) == 0];
+        var samples: Array<Sample> = [];
+        for k in 0..len(streams) {
+            const ts = nums(streams[k], "@times");
+            const vs = nums(streams[k], "@values");
+            const there = [val.bool_of(x) for x in val.items_of(val.member_of(streams[k], "@present"))];
+            samples = samples + [Sample(t: ts[j], v: vs[j], present: there[j], stream: k) for j in 0..len(ts)];
+        }
+        var b = Belief(x: [], p: []);
+        var started = false;
+        var last_t = 0.0;
+        var used = 0;
+        var skipped = 0;
+        var times: Array<Scalar> = [];
+        var xs: Array<Array<Scalar>> = [];
+        var ps: Array<Array<Scalar>> = [];
+        if len(blind) == 0 {
+            for r in by_time(samples) {
+                const s = sensors[r.stream];
+                if !r.present || saturated(s, r.v) { skipped = skipped + 1; }
+                else {
+                    const sg = val.q_of(sigma_of(s)[0]).n;
+                    const var_r = sg ^ 2.0;
+                    if !started {
+                        const span = hidden(s, "@hi") - hidden(s, "@lo");
+                        b = if model == "constant" { Belief(x: [r.v], p: [var_r]) } else { Belief(x: [r.v, 0.0], p: [var_r, 0.0, 0.0, span * span]) };
+                        started = true;
+                    } else {
+                        const pr = predict(model, b, r.t - last_t, q);
+                        const y = r.v - pr.x[0];
+                        const sv = pr.p[0] + var_r;
+                        const n = len(pr.x);
+                        const gain = [pr.p[i * n] / sv for i in 0..n];
+                        b = Belief(x: [pr.x[i] + gain[i] * y for i in 0..n], p: [pr.p[k] - gain[floor(k / n)] * pr.p[k % n] for k in 0..n * n]);
+                    }
+                    last_t = r.t;
+                    used = used + 1;
+                    times = times + [r.t];
+                    xs = xs + [b.x];
+                    ps = ps + [b.p];
+                }
+            }
+        }
+        const first = sensors[0];
+        const shown = "Estimate(" + model + " Kalman over " + join(names, " + ") + ": " + text(used) + " readings used, " + text(skipped) + " skipped)";
+        return if len(blind) > 0 { invalid(names[blind[0]] + " has no sigma, so its readings cannot be weighted" + mech.help_mark + "give the sensor its measurement noise: sensor.define(..., sigma: ...)") }
+            else if len(times) == 0 { invalid("the streams hold no usable readings") }
+            else { mech.gave(val.thing("Estimate", shown, ["@model": words(model), "@sensors": val.Value.seq(items: [words(x) for x in names]),
+                       "@lo": val.member_of(first, "@lo"), "@clock": val.member_of(first, "@clock"), "@q": num(q), "@times": seq(times),
+                       "@xs": val.Value.seq(items: [seq(x) for x in xs]), "@ps": val.Value.seq(items: [seq(p) for p in ps])])) };
+    }
+
+    fn at(a: Map<Text, val.Value>) -> mech.Out {
+        const est = mech.arg(a, "estimate");
+        const t = val.q_of(val.member_of(mech.arg(a, "t"), "time")).n;
+        const times = nums(est, "@times");
+        const i = len([x for x in times if x <= t]);
+        return if i == 0 { mech.gave(val.Value.res(ok: false, inner: words("no estimate yet: the first usable reading is at " + val.g_text(times[0]) + " s"))) }
+            else { mech.gave(val.Value.res(ok: true, inner: measured(est, i - 1, t))) };
+    }
+
+    /// The estimate at t, predicted on from the update k.
+    fn measured(est: val.Value, k: Int, t: Scalar) -> val.Value {
+        const model = val.text_value(val.member_of(est, "@model"));
+        const xs = val.items_of(val.member_of(est, "@xs"));
+        const ps = val.items_of(val.member_of(est, "@ps"));
+        const u = val.q_of(val.member_of(est, "@lo"));
+        const clock = val.member_of(est, "@clock");
+        const sensors = [val.text_value(x) for x in val.items_of(val.member_of(est, "@sensors"))];
+        const b = predict(model, Belief(x: [val.q_of(x).n for x in val.items_of(xs[k])], p: [val.q_of(x).n for x in val.items_of(ps[k])]),
+                          t - nums(est, "@times")[k], hidden(est, "@q"));
+        const value = val.number(val.Q(val.scalar(b.x[0]), dim: u.dim, kind: u.kind, unit: u.unit));
+        const sigma = val.number(val.Q(val.scalar(sqrt(max(b.p[0], 0.0))), dim: u.dim, kind: u.kind, unit: u.unit));
+        return spatial.measurement_value(value,
+            spatial.time_value(mech.frame_q(clock), mech.frame_name(clock), val.Q(val.scalar(t), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("s"))),
+            "estimate(" + join(sensors, " + ") + ")", "kalman " + model, [sigma], []);
+    }
+
+    // ---------------------------------------------------------------- observability
+
+    fn mat_mul(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> =
+        [[sum_of([a[i][k] * b[k][j] for k in 0..len(b)]) for j in 0..len(b[0])] for i in 0..len(a)];
+
+    /// Python's sum: from the integer 0, left to right.
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    /// The row from `rows` (from `from` on) with the largest magnitude in column c, the first of equals.
+    fn pivot_row(m: Array<Array<Scalar>>, from: Int, c: Int) -> Int {
+        var best = from;
+        for i in from..len(m) { if abs(m[i][c]) > abs(m[best][c]) { best = i; } }
+        return best;
+    }
+
+    /// States with a component in the unobservable subspace of (F, H).
+    fn unobservable(states: Array<Text>, f: Array<Array<Scalar>>, h: Array<Array<Scalar>>) -> Array<Text> {
+        const n = len(states);
+        var rows: Array<Array<Scalar>> = [];
+        var fk = [[if i == j { 1.0 } else { 0.0 } for j in 0..n] for i in 0..n];
+        for k in 0..n {
+            rows = rows + mat_mul(h, fk);
+            fk = mat_mul(fk, f);
+        }
+        var m = rows;
+        var pivots: Array<Int> = [];
+        var r = 0;
+        for c in 0..n {
+            if r < len(m) {
+                const piv = pivot_row(m, r, c);
+                if abs(m[piv][c]) >= 1.0e-9 {
+                    const top = m[piv];
+                    const other = m[r];
+                    m = [if i == r { top } else if i == piv { other } else { m[i] } for i in 0..len(m)];
+                    const lead = m[r][c];
+                    const scaled = [v / lead for v in m[r]];
+                    m = [if i == r { scaled } else { m[i] } for i in 0..len(m)];
+                    for i in 0..len(m) {
+                        if i != r && abs(m[i][c]) > 0.0 {
+                            const g = m[i][c];
+                            const row = [m[i][j] - g * m[r][j] for j in 0..len(m[i])];
+                            m = [if q == i { row } else { m[q] } for q in 0..len(m)];
+                        }
+                    }
+                    pivots = pivots + [c];
+                    r = r + 1;
+                }
+            }
+        }
+        const free = [c for c in 0..n if !any([p == c for p in pivots])];
+        var hidden_set: Array<Bool> = [false for s in states];
+        for fc in free {
+            var vec = [if j == fc { 1.0 } else { 0.0 } for j in 0..n];
+            for k in 0..len(pivots) {
+                const pc = pivots[k];
+                const v = 0.0 - m[k][fc];
+                vec = [if j == pc { v } else { vec[j] } for j in 0..n];
+            }
+            hidden_set = [hidden_set[i] || abs(vec[i]) > 1.0e-9 for i in 0..n];
+        }
+        // a state hides if any state of the same name is hidden (Python keeps a set of names)
+        return [states[i] for i in 0..n if any([hidden_set[j] && states[j] == states[i] for j in 0..n])];
+    }
+
+    fn matrix(v: val.Value) -> Array<Array<Scalar>> = [[val.q_of(x).n for x in val.items_of(row)] for row in val.items_of(v)];
+
+    fn linear_model(a: Map<Text, val.Value>) -> mech.Out {
+        const states = [val.text_value(x) for x in val.items_of(mech.arg(a, "states"))];
+        const f = matrix(mech.arg(a, "F"));
+        const h = matrix(mech.arg(a, "H"));
+        const n = len(states);
+        const fits = len(f) == n && all([len(r) == n for r in f]) && all([len(r) == n for r in h]);
+        const hidden_states = if fits { unobservable(states, f, h) } else { [] };
+        return if !fits { invalid("F must be " + text(n) + " × " + text(n) + " and H must have " + text(n) + " columns for " + text(n) + " states") }
+            else if len(hidden_states) > 0 {
+                mech.fail("ESTIMATE_UNOBSERVABLE", "state(s) " + join(hidden_states, ", ") + " cannot be told apart from the measurements in this model, so no amount of data will estimate them" + mech.help_mark + "add a measurement that sees them, or fix them as known constants") }
+            else { mech.gave(val.thing("LinearModel", "LinearModel(" + join(states, ", ") + ": observable)",
+                       ["@states": val.Value.seq(items: [words(s) for s in states]), "@F": val.Value.seq(items: [seq(r) for r in f]),
+                        "@H": val.Value.seq(items: [seq(r) for r in h])])) };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "kalman" { kalman(a) } else if op == "at" { at(a) } else { linear_model(a) };
+}

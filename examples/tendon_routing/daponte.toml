@@ -1,0 +1,17 @@
+[package]
+name = "tendon"
+version = "0.1.0"
+edition = "robotics-1"
+kind = "library"
+entry = "src/tendon.dp"
+license = "UNLICENSED"
+description = "Sample extension package: tendon paths through guide points (spec 14.1)"
+
+[extension]
+plugin = "plugin/routing.dp"
+namespaces = ["routing"]
+annotation = "mechanics"
+language = ">=0.5, <1.0"
+effects = ["geometry", "file-output"]
+tests = "tests"
+description = "tendon.routing: routes, their length, bends and stretch; a CSV backend"

@@ -1,5 +1,5 @@
-"""`veyra run --view` (roadmap item 175): a robot target's MuJoCo model is written and opened in MuJoCo's viewer
-(here, with VEYRA_NO_GUI set, the command is printed instead), and a target that is not a robot is refused."""
+"""`daponte run --view` (roadmap item 175): a robot target's MuJoCo model is written and opened in MuJoCo's viewer
+(here, with DAPONTE_NO_GUI set, the command is printed instead), and a target that is not a robot is refused."""
 
 import contextlib
 import io
@@ -13,7 +13,7 @@ from unittest import mock
 import helpers  # noqa: F401
 from helpers import needs_cad, needs_sim
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +26,7 @@ class RunView(unittest.TestCase):
             pkg = Path(tmp) / "forearm"
             shutil.copytree(ROOT / "examples" / "forearm", pkg, ignore=shutil.ignore_patterns("build"))
             out = io.StringIO()
-            with mock.patch.dict(os.environ, {"VEYRA_NO_GUI": "1"}), contextlib.redirect_stdout(out), \
+            with mock.patch.dict(os.environ, {"DAPONTE_NO_GUI": "1"}), contextlib.redirect_stdout(out), \
                     contextlib.redirect_stderr(out):
                 rc = main(["run", str(pkg), "--target", "arm_model", "--view"])
             self.assertEqual(rc, 0, out.getvalue())

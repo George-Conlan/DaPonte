@@ -14,8 +14,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import body_link
-from veyra.body_firmware import body_project
+from daponte import body_link
+from daponte.body_firmware import body_project
 from test_firmware import _platformio_ready
 
 
@@ -135,8 +135,8 @@ class LinkInCpp(unittest.TestCase):
         damaged[9] ^= 1
         feed = b"\xff\xa5" + cmd + bytes(damaged)
         harness = r"""#include <stdio.h>
-#include "veyra_link.hpp"
-using namespace veyra_link;
+#include "daponte_link.hpp"
+using namespace daponte_link;
 int main() {
     const unsigned char in[] = {%s};
     Reader r; Command c; int frames = 0;
@@ -155,7 +155,7 @@ int main() {
 }
 """ % ", ".join(str(b) for b in feed)
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_link.hpp").write_text(body_link.HEADER, encoding="utf-8")
+            Path(d, "daponte_link.hpp").write_text(body_link.HEADER, encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-o", str(Path(d, "h")), str(Path(d, "h.cpp"))], check=True, cwd=d)
@@ -170,7 +170,7 @@ class Checks(unittest.TestCase):
     def test_a_good_body(self):
         fw, files = project()
         self.assertEqual([len(b.servos) for b in fw.buses], [2, 2])
-        self.assertIn("include/veyra_link.hpp", files)
+        self.assertIn("include/daponte_link.hpp", files)
         self.assertIn("bus1_to(q);", files["src/main.cpp"])
 
     def test_each_bus_names_its_protocol(self):

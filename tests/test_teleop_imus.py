@@ -12,8 +12,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra import firmware
-from veyra.std_teleop import _qmul, _qnorm, arm_angles
+from daponte import firmware
+from daponte.std_teleop import _qmul, _qnorm, arm_angles
 
 
 def _axis(axis, a):
@@ -138,7 +138,7 @@ class SameInCpp(unittest.TestCase):
         for reads, cal, _ in cases:
             body.append("    { double q[3][4] = {" + ", ".join("{" + ", ".join(repr(c) for c in r) + "}" for r in reads)
                         + "}; double c[3][4] = {" + ", ".join("{" + ", ".join(repr(x) for x in k) + "}" for k in cal)
-                        + "}; double o[7]; veyra_teleop::arm_angles(q, c, o);"
+                        + "}; double o[7]; daponte_teleop::arm_angles(q, c, o);"
                         + " for (int i = 0; i < 7; i++) printf(\"%.12f \", o[i]); printf(\"\\n\"); }")
         prog = "#include <stdio.h>\n#include <stdint.h>\n" + header + "\nint main() {\n" + "\n".join(body) + "\n}\n"
         with tempfile.TemporaryDirectory() as d:

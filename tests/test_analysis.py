@@ -5,7 +5,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import provenance, std_cad
+from daponte import provenance, std_cad
 
 PARTS = """export @cad module parts {
     import std.material as mat;

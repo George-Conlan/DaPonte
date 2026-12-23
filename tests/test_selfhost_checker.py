@@ -1,8 +1,8 @@
-"""The checker written in Veyra (roadmap item 178g, compiler/src/checker.vey) against the Python checker, on every
+"""The checker written in Da Ponte (roadmap item 178g, compiler/src/checker.dp) against the Python checker, on every
 source the test suite checks (captured by tools/capture_corpus.py into tests/fixtures/checker_corpus.txt.gz) and on
 mutants of those sources (tests/checker_mutants.py): wrong programs, where a checker's rules show.
 
-The Veyra checker is built in layers. What a layer does not know yet it leaves unreported, so the rules are:
+The Da Ponte checker is built in layers. What a layer does not know yet it leaves unreported, so the rules are:
 it never reports a diagnostic the Python checker does not (code, place and message), every source the Python
 checker finds clean it finds clean, and the share of sources where the two agree exactly never falls below the
 level reached so far (raised as each layer lands)."""
@@ -18,17 +18,17 @@ import helpers  # noqa: F401
 from helpers import needs_cad
 from checker_mutants import mutants
 
-from veyra.cpp_host import build_program
-from veyra.driver import check_file, check_text
+from daponte.cpp_host import build_program
+from daponte.driver import check_file, check_text
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECKER = ROOT / "compiler" / "src" / "checker.vey"
+CHECKER = ROOT / "compiler" / "src" / "checker.dp"
 CORPUS = ROOT / "tests" / "fixtures" / "checker_corpus.txt.gz"
 SEP = "\n␞␞␞ source ␞␞␞\n"
 HAVE_GXX = shutil.which("g++") is not None
 # where the Python checker reads the files a pathless source names: its folder, as Path.resolve() writes it
 FOLDER = str(Path("<input>").resolve().parent)
-STDLIB = str(ROOT / "src" / "veyra" / "stdlib")  # the standard modules written in Veyra
+STDLIB = str(ROOT / "src" / "daponte" / "stdlib")  # the standard modules written in Da Ponte
 
 AGREEMENT_FLOOR = 0.999  # 2386 of 2388; raise it as each module lands
 # on mutants: what is left is a control tick that cannot be compiled for a device, which needs the IR (item 178l)
@@ -38,7 +38,7 @@ MUTANT_SEED = 1
 
 
 def python_diags(src: str) -> list[str]:
-    """As the checker in Veyra writes them: CODE START END MESSAGE, with @FILE first for one in an imported file
+    """As the checker in Da Ponte writes them: CODE START END MESSAGE, with @FILE first for one in an imported file
     (a standard module's @cad without CadQuery)."""
     r = check_text(src)
     return [("" if d.span.source.name == "<input>" else f"@{d.span.source.name} ")
@@ -46,7 +46,7 @@ def python_diags(src: str) -> list[str]:
 
 
 @unittest.skipUnless(HAVE_GXX, "needs g++")
-class CheckerInVeyra(unittest.TestCase):
+class CheckerInDaPonte(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
@@ -69,13 +69,13 @@ class CheckerInVeyra(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def veyra_diags(self, sources: list, name: str) -> list:
-        """What the checker written in Veyra says of each source, in order."""
+    def daponte_diags(self, sources: list, name: str) -> list:
+        """What the checker written in Da Ponte says of each source, in order."""
         folder = Path(self.tmp.name) / name
         folder.mkdir()
         files = []
         for k, s in enumerate(sources):
-            f = folder / f"s{k}.vey"
+            f = folder / f"s{k}.dp"
             f.write_bytes(s.encode("utf-8"))
             files.append(f)
         got: dict = {}
@@ -93,10 +93,10 @@ class CheckerInVeyra(unittest.TestCase):
         return [got.get(str(f), []) for f in files]
 
     def compare(self, sources: list, name: str):
-        """(sources agreed on, what only the Veyra checker said, sources only it found fault with)."""
+        """(sources agreed on, what only the Da Ponte checker said, sources only it found fault with)."""
         same = 0
         wrong, unclean = [], []
-        for k, (s, have) in enumerate(zip(sources, self.veyra_diags(sources, name))):
+        for k, (s, have) in enumerate(zip(sources, self.daponte_diags(sources, name))):
             want = python_diags(s)
             same += want == have
             wrong += [(k, x) for x in have if x not in want]
@@ -106,24 +106,24 @@ class CheckerInVeyra(unittest.TestCase):
 
     def test_against_the_python_checker(self):
         same, wrong, unclean = self.compare(self.sources, "corpus")
-        self.assertEqual(wrong, [], "the Veyra checker reported what the Python checker does not")
+        self.assertEqual(wrong, [], "the Da Ponte checker reported what the Python checker does not")
         self.assertEqual(unclean, [])
         self.assertGreaterEqual(same / len(self.sources), AGREEMENT_FLOOR, f"agree on {same} of {len(self.sources)}")
 
     @needs_cad
     def test_a_package_of_files(self):
         # files checked as themselves ("@"): a constant named like another file's module (`parts`), a part made in
-        # an `if` keeping its material, and a choose recorded in the package's veyra.choices
+        # an `if` keeping its material, and a choose recorded in the package's daponte.choices
         import contextlib
         import io
 
-        from veyra.cli import main
+        from daponte.cli import main
 
         root = Path(self.tmp.name) / "pkg"
         (root / "src").mkdir(parents=True)
-        (root / "veyra.toml").write_text('[package]\nname = "pkg"\nversion = "0.1.0"\nedition = "robotics-1"\n'
-                                         'entry = "src/main.vey"\n', encoding="utf-8")
-        (root / "src" / "parts.vey").write_text(
+        (root / "daponte.toml").write_text('[package]\nname = "pkg"\nversion = "0.1.0"\nedition = "robotics-1"\n'
+                                         'entry = "src/main.dp"\n', encoding="utf-8")
+        (root / "src" / "parts.dp").write_text(
             "module parts {\n    export @cad module p {\n        import std.cad as cad;\n"
             "        import std.material as mat;\n"
             '        const pla = mat.material(name: "pla", density: 1.24 [g/cm^3]);\n'
@@ -131,7 +131,7 @@ class CheckerInVeyra(unittest.TestCase):
             "                                              else { cad.box([2 mm, 2 mm, 2 mm]) }, pla);\n"
             "        export const blocks = [block(1), block(2)];\n"
             "        export const heavy = mat.mass(blocks[1]);\n    }\n}\n", encoding="utf-8")
-        main_src = root / "src" / "main.vey"
+        main_src = root / "src" / "main.dp"
         main_text = ("module main {\n    import self.parts as pp;\n    export const parts = 3;\n"
                      "    export const twice = parts * 2;\n    const weight = 2;\n"
                      "    fn cost(x: Length) -> Scalar = x / 1 mm * weight + pp.p.heavy / 1 g;\n"
@@ -140,7 +140,7 @@ class CheckerInVeyra(unittest.TestCase):
         quiet = (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()))
         with quiet[0], quiet[1]:
             self.assertEqual(main(["resolve", str(main_src)]), 0)
-        self.assertTrue((root / "veyra.choices").is_file())
+        self.assertTrue((root / "daponte.choices").is_file())
         out = root / "out.txt"
 
         def both(f):
@@ -150,7 +150,7 @@ class CheckerInVeyra(unittest.TestCase):
             want = [f"{d.code} {d.span.start} {d.span.end} {d.message}" for d in check_file(str(f)).diags.items]
             return have, want
 
-        for f in (main_src, root / "src" / "parts.vey"):
+        for f in (main_src, root / "src" / "parts.dp"):
             have, want = both(f)
             self.assertEqual(want, [], f.name)
             self.assertEqual(have, want, f.name)
@@ -179,15 +179,15 @@ class CheckerInVeyra(unittest.TestCase):
         lib, app = root / "geo", root / "app"
         (lib / "src").mkdir(parents=True)
         (app / "src").mkdir(parents=True)
-        (lib / "veyra.toml").write_text('[package]\nname = "geo"\nversion = "0.2.0"\nedition = "robotics-1"\n'
-                                        'kind = "library"\nentry = "src/lib.vey"\nlicense = "UNLICENSED"\n', encoding="utf-8")
-        (lib / "src" / "units.vey").write_text("module units {\n    export const step = 5 mm;\n}\n", encoding="utf-8")
-        (lib / "src" / "lib.vey").write_text(
+        (lib / "daponte.toml").write_text('[package]\nname = "geo"\nversion = "0.2.0"\nedition = "robotics-1"\n'
+                                        'kind = "library"\nentry = "src/lib.dp"\nlicense = "UNLICENSED"\n', encoding="utf-8")
+        (lib / "src" / "units.dp").write_text("module units {\n    export const step = 5 mm;\n}\n", encoding="utf-8")
+        (lib / "src" / "lib.dp").write_text(
             "@library module geo {\n    import self.units as u;\n"
             "    export fn twice(x: Length) -> Length = 2 * x + u.step;\n"
             "    export module inner {\n        export fn half(x: Length) -> Length = x / 2;\n    }\n}\n", encoding="utf-8")
-        (app / "veyra.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "robotics-1"\n'
-                                        'entry = "src/main.vey"\n\n[dependencies]\ng = { path = "../geo" }\n',
+        (app / "daponte.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "robotics-1"\n'
+                                        'entry = "src/main.dp"\n\n[dependencies]\ng = { path = "../geo" }\n',
                                         encoding="utf-8")
         out = root / "out.txt"
         for body, codes_wanted in [
@@ -195,7 +195,7 @@ class CheckerInVeyra(unittest.TestCase):
                  "    export const a = geo.twice(10 mm);\n    export const b = gi.half(a);\n", []),
                 ("    import g as geo;\n    export const a = geo.twice(3 s);\n", ["TYPE_UNIT_MISMATCH"]),
                 ("    import nothing;\n    export const a = 1;\n", ["PACKAGE_UNKNOWN"])]:
-            f = app / "src" / "main.vey"
+            f = app / "src" / "main.dp"
             f.write_text("module main {\n" + body + "}\n", encoding="utf-8")
             subprocess.run([str(self.exe), str(out), ",".join(self.backends) or "-", "@", STDLIB, str(f)], check=True,
                            cwd=f.parent)
@@ -207,10 +207,10 @@ class CheckerInVeyra(unittest.TestCase):
     @needs_cad
     def test_files_that_give_types(self):
         # a run log gives the streams its header declares, a board snapshot its components and mounting holes: the
-        # Veyra checker reads both files (JSON) and judges what rests on them as the Python checker does
+        # Da Ponte checker reads both files (JSON) and judges what rests on them as the Python checker does
         import pcb_fixture
 
-        from veyra import runlog
+        from daponte import runlog
 
         root = Path(self.tmp.name) / "files"
         root.mkdir()
@@ -247,7 +247,7 @@ class CheckerInVeyra(unittest.TestCase):
              "    export const h = cad.board(snap).features.H7;\n}\n", None),
         ]
         out = root / "out.txt"
-        f = root / "main.vey"
+        f = root / "main.dp"
         for body, codes_wanted in cases:
             f.write_text(head + body + "}\n", encoding="utf-8")
             subprocess.run([str(self.exe), str(out), ",".join(self.backends) or "-", "@", STDLIB, str(f)], check=True,
@@ -261,7 +261,7 @@ class CheckerInVeyra(unittest.TestCase):
             self.assertEqual(have, want, body)
 
     def test_urdf(self):
-        # a URDF read by the Veyra checker (its own XML reader): the robot's moving joints, the notes the import
+        # a URDF read by the Da Ponte checker (its own XML reader): the robot's moving joints, the notes the import
         # makes as warnings, and the files it refuses, as the Python checker gives them
         def urdf(axis="0 0 1", joint2="", limit='<limit lower="-3" upper="3"/>', rpy="0 0 0"):
             return ('<?xml version="1.0"?>\n<!-- a pan unit -->\n<robot name="pan">\n  <link name="base"/>\n'
@@ -275,7 +275,7 @@ class CheckerInVeyra(unittest.TestCase):
 
         root = Path(self.tmp.name) / "urdf"
         root.mkdir()
-        f, out, u = root / "main.vey", root / "out.txt", root / "pan.urdf"
+        f, out, u = root / "main.dp", root / "out.txt", root / "pan.urdf"
         branch = ('  <link name="cam"/>\n  <joint name="mount" type="fixed"><parent link="base"/><child link="cam"/>'
                   '</joint>\n')
         cases = [(urdf(), 'tip: "tool0"', ["JOINT_COUNT_MISMATCH"]),          # a 1-joint robot given two angles
@@ -317,7 +317,7 @@ class CheckerInVeyra(unittest.TestCase):
         changed = mutants(self.sources, MUTANT_SEED, MUTANTS)
         self.assertEqual(len(changed), MUTANTS)
         same, wrong, unclean = self.compare(changed, "mutants")
-        self.assertEqual(wrong, [], "the Veyra checker reported what the Python checker does not")
+        self.assertEqual(wrong, [], "the Da Ponte checker reported what the Python checker does not")
         self.assertEqual(unclean, [])
         self.assertGreaterEqual(same / len(changed), MUTANT_FLOOR, f"agree on {same} of {len(changed)}")
 

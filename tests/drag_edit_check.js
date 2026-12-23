@@ -107,7 +107,7 @@ function cylinder(r, h, n = 96) {  // axis z, side and caps
   const page = `<html><script>\nconst D = ${JSON.stringify({ parts: [{ name: "p", pos }] })};\nconst cv = 1;\n</script></html>`;
   const parts = d.pageParts(page);
   assert.deepStrictEqual(Array.from(parts[0].pos), [0, 0, 0, 1, 0, 0, 0, 1, 0]);
-  assert.throws(() => d.pageParts("<html></html>"), /not a Veyra view page/);
+  assert.throws(() => d.pageParts("<html></html>"), /not a Da Ponte view page/);
 }
 
 console.log("ok");

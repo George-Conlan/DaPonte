@@ -12,7 +12,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import firmware
+from daponte import firmware
 
 MODEL = """frame base;
 export @mechanics module m {
@@ -94,14 +94,14 @@ def codes(src: str) -> list[str]:
 
 HARNESS = """#include <stdio.h>
 #include <stdint.h>
-#include "veyra_retarget.hpp"
+#include "daponte_retarget.hpp"
 int main() {
-    veyra_teleop::Retarget r;
+    daponte_teleop::Retarget r;
     int16_t frames[][%(n)d] = {%(frames)s};
     for (unsigned k = 0; k < sizeof frames / sizeof frames[0]; k++) {
-        veyra_teleop::Status s = r.step(frames[k]);
-        printf("%%s", veyra_teleop::STATUS[s]);
-        for (int j = 0; j < veyra_teleop::JOINTS; j++) printf(" %%.12g", r.have_last ? r.last[j] : 0.0);
+        daponte_teleop::Status s = r.step(frames[k]);
+        printf("%%s", daponte_teleop::STATUS[s]);
+        for (int j = 0; j < daponte_teleop::JOINTS; j++) printf(" %%.12g", r.have_last ? r.last[j] : 0.0);
         printf("\\n");
     }
 }
@@ -162,7 +162,7 @@ class Checks(unittest.TestCase):
         lift = v["devices.system"].bindings[1]
         self.assertAlmostEqual(lift.actuator_angle(-1.5707963267948966), -2.356194490192345)  # -90 x 3 + 135 deg
         self.assertAlmostEqual(lift.actuator_angle(0.0), 2.356194490192345)  # the other end of the servo's travel
-        self.assertIn("through 3:1", lift.veyra_fmt())
+        self.assertIn("through 3:1", lift.daponte_fmt())
 
     def test_ratio_beyond_the_servo_is_caught(self):
         src = model().replace("ratio: 3, zero: 135 deg", "ratio: 4, zero: 135 deg")
@@ -204,7 +204,7 @@ class SameAsRehearsal(unittest.TestCase):
         v = values(model(policy=policy))
         run = v["glove.run"]
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_retarget.hpp").write_text(firmware.retarget_header(run.mapping), encoding="utf-8")
+            Path(d, "daponte_retarget.hpp").write_text(firmware.retarget_header(run.mapping), encoding="utf-8")
             rows = ", ".join("{" + ", ".join(str(x) for x in f) + "}" for f in FRAMES)
             Path(d, "h.cpp").write_text(HARNESS % {"n": 3, "frames": rows}, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")

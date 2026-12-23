@@ -10,8 +10,8 @@ from pathlib import Path
 
 from helpers import check_text, values, wrap, needs_cad
 
-from veyra import std_fea
-from veyra.cli import main
+from daponte import std_fea
+from daponte.cli import main
 
 OK, WHY = std_fea.available()
 
@@ -54,13 +54,13 @@ export @test module concept {{
 class FeaInTheLoop(unittest.TestCase):
     def test_thickness_sized_by_stress(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "design.vey"
+            f = Path(tmp) / "design.dp"
             f.write_text(SIZING, encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 code = main(["resolve", str(f)])
             self.assertEqual(code, 0, out.getvalue())
-            entry = json.loads((Path(tmp) / "veyra.choices").read_text(encoding="utf-8"))["choices"]["design.thickness"]
+            entry = json.loads((Path(tmp) / "daponte.choices").read_text(encoding="utf-8"))["choices"]["design.thickness"]
         # beam theory: sigma = 6 P L / (b t^2) <= 276 MPa / 3  ->  t >= 8.1 mm (FEA sees a little more at the root)
         self.assertGreater(entry["value"]["si"], 0.0070)
         self.assertLess(entry["value"]["si"], 0.0095)
@@ -96,7 +96,7 @@ class Topology(unittest.TestCase):
 
     def test_build_writes_the_concept_as_svg(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "topo.vey"
+            f = Path(tmp) / "topo.dp"
             f.write_text(topo(), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["build", str(f), "--out", tmp]), 0)

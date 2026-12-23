@@ -15,9 +15,9 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import std_cad, std_sim
-from veyra.driver import check_file, evaluate
-from veyra.impact import impact
+from daponte import std_cad, std_sim
+from daponte.driver import check_file, evaluate
+from daponte.impact import impact
 
 ROOT = Path(__file__).resolve().parents[1]
 TURRET = ROOT / "examples/turret"
@@ -28,7 +28,7 @@ NEEDS = std_cad.available() and std_sim.available()
 class Turret(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.result = check_file(TURRET / "src/turret.vey")
+        cls.result = check_file(TURRET / "src/turret.dp")
         cls.values = {s.qualified: v for s, v in evaluate(cls.result).values}
 
     def test_checks_and_evaluates_cleanly(self):
@@ -49,9 +49,9 @@ class Turret(unittest.TestCase):
         self.assertAlmostEqual(aim[1].n, -math.atan2(224, math.hypot(2000, 1000)), places=5)
 
     def test_build_exports_parts_from_imported_files(self):
-        from veyra.cli import main
+        from daponte.cli import main
         with tempfile.TemporaryDirectory() as out, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["build", str(TURRET / "src/turret.vey"), "--out", out, "--format", "stl"]), 0)
+            self.assertEqual(main(["build", str(TURRET / "src/turret.dp"), "--out", out, "--format", "stl"]), 0)
             names = sorted(p.name for p in Path(out).iterdir()  # artifacts only: not the cache or metadata
                            if not p.name.startswith(".") and not p.name.endswith(".meta.json"))
             metas = sorted(p.name for p in Path(out).iterdir() if p.name.endswith(".meta.json"))
@@ -70,14 +70,14 @@ class Turret(unittest.TestCase):
 
 # One injected mistake per case: (file, original text, replacement, expected code).
 MISTAKES = [
-    ("specs.vey", "torque(1.2 [N*m])", "energy(1.2 J)", "TYPE_KIND_MISMATCH"),
-    ("turret.vey", "max_speed: specs.pan_servo.speed", "max_speed: specs.pan_servo.stall", "TYPE_UNIT_MISMATCH"),
-    ("specs.vey", "{ 40 mm }", "{ 40 s }", "TYPE_UNIT_MISMATCH"),
-    ("parts.vey", "yoke.features.tilt_end.x", "yoke.features.tilt_axis.x", "FEATURE_REFERENCE_INVALID"),
-    ("turret.vey", "tilt_axis_height, frame: desk)", "tilt_axis_height, frame: camera)", "FRAME_MISMATCH"),
-    ("turret.vey", "start: [-90 deg, 0 deg]", "start: [-90 deg]", "JOINT_COUNT_MISMATCH"),
-    ("turret.vey", "import std.sim as sim;", "import std.cad as sim;", "DOMAIN_CAPABILITY_REQUIRED"),
-    ("turret.vey", "upper(abs(rig.holding[1])) < specs.tilt_servo.stall",
+    ("specs.dp", "torque(1.2 [N*m])", "energy(1.2 J)", "TYPE_KIND_MISMATCH"),
+    ("turret.dp", "max_speed: specs.pan_servo.speed", "max_speed: specs.pan_servo.stall", "TYPE_UNIT_MISMATCH"),
+    ("specs.dp", "{ 40 mm }", "{ 40 s }", "TYPE_UNIT_MISMATCH"),
+    ("parts.dp", "yoke.features.tilt_end.x", "yoke.features.tilt_axis.x", "FEATURE_REFERENCE_INVALID"),
+    ("turret.dp", "tilt_axis_height, frame: desk)", "tilt_axis_height, frame: camera)", "FRAME_MISMATCH"),
+    ("turret.dp", "start: [-90 deg, 0 deg]", "start: [-90 deg]", "JOINT_COUNT_MISMATCH"),
+    ("turret.dp", "import std.sim as sim;", "import std.cad as sim;", "DOMAIN_CAPABILITY_REQUIRED"),
+    ("turret.dp", "upper(abs(rig.holding[1])) < specs.tilt_servo.stall",
      "abs(rig.holding[1]) < specs.tilt_servo.stall", "TOLERANCE_DROPPED"),
 ]
 
@@ -94,7 +94,7 @@ class TurretMistakes(unittest.TestCase):
                 text = target.read_text(encoding="utf-8")
                 self.assertIn(old, text)
                 target.write_text(text.replace(old, new, 1), encoding="utf-8")
-                codes = check_file(work / "turret/src/turret.vey").diags.codes()
+                codes = check_file(work / "turret/src/turret.dp").diags.codes()
                 self.assertIn(code, codes)
 
 

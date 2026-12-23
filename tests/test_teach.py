@@ -1,4 +1,4 @@
-"""`veyra teach` and `veyra diff` (roadmap item 80; spec 11.7, 16.7, N15-N18): demonstrations become new,
+"""`daponte teach` and `daponte diff` (roadmap item 80; spec 11.7, 16.7, N15-N18): demonstrations become new,
 reviewable source with stated fit and checks; traces are compared joint by joint with explicit alignment,
 revisions and missing streams."""
 
@@ -11,10 +11,10 @@ from pathlib import Path
 
 from helpers import check_text, values
 
-from veyra import runlog
-from veyra.cli import main
-from veyra.driver import check_file
-from veyra.std_cad import revision
+from daponte import runlog
+from daponte.cli import main
+from daponte.driver import check_file
+from daponte.std_cad import revision
 
 ROBOT = """module arm {
 frame base;
@@ -60,7 +60,7 @@ def write_log(path: Path, model_rev: str, streams: dict, prefix: str = "q_", kin
 class Teach(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.src = self.tmp / "arm.vey"
+        self.src = self.tmp / "arm.dp"
         self.src.write_text(ROBOT, encoding="utf-8")
         self.rev = revision(values(ROBOT)["m.arm"])
 
@@ -70,7 +70,7 @@ class Teach(unittest.TestCase):
         write_log(p, rev or self.rev, {"shoulder": (ts, sh), "elbow": (ts, el)}, prefix="target_", kind="commanded")
         return p
 
-    def teach(self, *extra, into="taught.vey", log=None) -> tuple[int, str]:
+    def teach(self, *extra, into="taught.dp", log=None) -> tuple[int, str]:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = main(["teach", str(self.src), "--input", str(log or self.log()), "--robot", "m.arm",
@@ -80,12 +80,12 @@ class Teach(unittest.TestCase):
     def test_demonstration_becomes_checked_source(self):
         rc, text = self.teach("--tolerance-deg", "1")
         self.assertEqual(rc, 0, text)
-        gen = (self.tmp / "taught.vey").read_text(encoding="utf-8")
+        gen = (self.tmp / "taught.dp").read_text(encoding="utf-8")
         self.assertIn("segment 2:", gen)  # the pause split the demonstration in two
         self.assertNotIn("segment 3:", gen)
         self.assertIn("measured([", gen)
         self.assertIn("Checks: joint limits pass", gen)
-        r = check_file(self.tmp / "taught.vey")
+        r = check_file(self.tmp / "taught.dp")
         self.assertTrue(r.ok, [d.render() for d in r.diags])
         for line in gen.splitlines():
             if "max deviation" in line:
@@ -99,7 +99,7 @@ class Teach(unittest.TestCase):
         self.assertAlmostEqual(v["use.p"].duration, 1.0, places=6)
 
     def test_N15_never_overwrites(self):
-        target = self.tmp / "taught.vey"
+        target = self.tmp / "taught.dp"
         target.write_text("// mine\n", encoding="utf-8")
         rc, text = self.teach()
         self.assertEqual(rc, 1)
@@ -112,10 +112,10 @@ class Teach(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("TEACH_CHECK_FAILED", text)
         self.assertIn("elbow -95 deg is outside -80..80 deg", text)
-        self.assertFalse((self.tmp / "taught.vey").exists())
+        self.assertFalse((self.tmp / "taught.dp").exists())
         rc, text = self.teach("--draft", log=bad)
         self.assertEqual(rc, 0, text)
-        gen = (self.tmp / "taught.vey").read_text(encoding="utf-8")
+        gen = (self.tmp / "taught.dp").read_text(encoding="utf-8")
         self.assertTrue(gen.startswith("// DRAFT"))
         self.assertIn("joint limits FAILED", gen)
 
@@ -125,7 +125,7 @@ class Teach(unittest.TestCase):
         self.assertIn("MODEL_REVISION_MISMATCH", text)
         rc, text = self.teach("--cross-revision", log=self.log("old2.vlog", rev="0123456789ab"))
         self.assertEqual(rc, 0, text)
-        self.assertIn("CROSS-REVISION", (self.tmp / "taught.vey").read_text(encoding="utf-8"))
+        self.assertIn("CROSS-REVISION", (self.tmp / "taught.dp").read_text(encoding="utf-8"))
 
 
 class Diff(unittest.TestCase):

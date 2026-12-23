@@ -4,9 +4,9 @@ import unittest
 
 from helpers import check_text, codes, values, wrap
 
-from veyra import units
-from veyra import tolerance as tol
-from veyra.evaluator import fmt_value
+from daponte import units
+from daponte import tolerance as tol
+from daponte.evaluator import fmt_value
 
 
 def v(src: str) -> dict:

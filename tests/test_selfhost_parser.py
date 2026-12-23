@@ -1,6 +1,6 @@
-"""The parser written in Veyra (roadmap item 178f, compiler/src/parser.vey) against the Python parser: on every .vey
+"""The parser written in Da Ponte (roadmap item 178f, compiler/src/parser.dp) against the Python parser: on every .dp
 file in the repository and on hand-made cases, the same syntax tree (every node, place and field, printed one way
-by compiler/src/show.vey and by `printed` here) or the same first mistake. The Veyra parser runs natively, built by
+by compiler/src/show.dp and by `printed` here) or the same first mistake. The Da Ponte parser runs natively, built by
 the host C++ backend; a small file also runs on the Python evaluator."""
 
 import contextlib
@@ -13,20 +13,20 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import syntax as S
-from veyra.cli import main
-from veyra.cpp_host import build_program
-from veyra.diagnostics import VeyraError
-from veyra.driver import check_file
-from veyra.parser import parse_source
-from veyra.source import SourceFile
+from daponte import syntax as S
+from daponte.cli import main
+from daponte.cpp_host import build_program
+from daponte.diagnostics import DaPonteError
+from daponte.driver import check_file
+from daponte.parser import parse_source
+from daponte.source import SourceFile
 
 ROOT = Path(__file__).resolve().parents[1]
-SHOW = ROOT / "compiler" / "src" / "show.vey"
+SHOW = ROOT / "compiler" / "src" / "show.dp"
 HAVE_GXX = shutil.which("g++") is not None
 
 CASES = {
-    "everything.vey": '''/// The root.
+    "everything.dp": '''/// The root.
 @test(rate: 50 Hz) export module m {
     import std.cad as cad;
     export import a.b.c as d;
@@ -71,7 +71,7 @@ CASES = {
     /// detached
 }
 ''',
-    "local_functions.vey": '''module m {
+    "local_functions.dp": '''module m {
     fn outer(a: Int) -> Int {
         const b = 2;
         fn twice(x: Int) -> Int = x * b;
@@ -84,27 +84,27 @@ CASES = {
     }
 }
 ''',
-    "local_fn_no_body.vey": "module m { fn f() -> Int { fn g() -> Int } }\n",
-    "export_inside.vey": "module m { fn f() -> Int { export fn g() -> Int = 1; return 0; } }\n",
-    "chained.vey": "module m { const a = 1 < 2 < 3; }\n",
+    "local_fn_no_body.dp": "module m { fn f() -> Int { fn g() -> Int } }\n",
+    "export_inside.dp": "module m { fn f() -> Int { export fn g() -> Int = 1; return 0; } }\n",
+    "chained.dp": "module m { const a = 1 < 2 < 3; }\n",
     # item 179g-2: the outer pattern of some(some(x)) keeps the inner name's place, as Python's parser gives it
-    "nested_pattern.vey": "module m { fn f(o: Option<Option<Int>>) -> Int = match o { some(some(x)) => x, some(none) => 1, none => 0 }; }\n",
-    "two_pm.vey": "module m { const a = 1 ± 2 ± 3; }\n",
-    "unknown_unit.vey": "module m { const a = 3 furlongs; }\n",
-    "var_module.vey": "module m { var a = 1; }\n",
-    "no_return.vey": "module m { fn f() -> Int { const a = 1; } }\n",
-    "early_return.vey": "module m { fn f() -> Int { return 1; const a = 2; } }\n",
-    "two_roots.vey": "module m { } module n { }\n",
-    "keyword_import.vey": "module m { import std.record; }\n",
-    "bad_bound.vey": "module m { fn f<T: bigger>(a: T) -> T = a; }\n",
-    "empty_enum.vey": "module m { enum E { } }\n",
-    "positional_after.vey": "module m { const a = f(x: 1, 2); }\n",
-    "lost_value.vey": "module m { fn f() -> Int { 1 + 2; return 0; } }\n",
-    "bad_pattern.vey": "module m { const a = match x { 3 => 1 }; }\n",
-    "unclosed.vey": "module m { const a = 1;\n",
-    "lex_error.vey": "module m { const a = 1 $ 2; }\n",
-    "unit_exponent.vey": "module m { const a = 1 [m^2.5]; }\n",
-    "member_not_self.vey": "module m { record R { fn f(me) -> Int = 1; } }\n",
+    "nested_pattern.dp": "module m { fn f(o: Option<Option<Int>>) -> Int = match o { some(some(x)) => x, some(none) => 1, none => 0 }; }\n",
+    "two_pm.dp": "module m { const a = 1 ± 2 ± 3; }\n",
+    "unknown_unit.dp": "module m { const a = 3 furlongs; }\n",
+    "var_module.dp": "module m { var a = 1; }\n",
+    "no_return.dp": "module m { fn f() -> Int { const a = 1; } }\n",
+    "early_return.dp": "module m { fn f() -> Int { return 1; const a = 2; } }\n",
+    "two_roots.dp": "module m { } module n { }\n",
+    "keyword_import.dp": "module m { import std.record; }\n",
+    "bad_bound.dp": "module m { fn f<T: bigger>(a: T) -> T = a; }\n",
+    "empty_enum.dp": "module m { enum E { } }\n",
+    "positional_after.dp": "module m { const a = f(x: 1, 2); }\n",
+    "lost_value.dp": "module m { fn f() -> Int { 1 + 2; return 0; } }\n",
+    "bad_pattern.dp": "module m { const a = match x { 3 => 1 }; }\n",
+    "unclosed.dp": "module m { const a = 1;\n",
+    "lex_error.dp": "module m { const a = 1 $ 2; }\n",
+    "unit_exponent.dp": "module m { const a = 1 [m^2.5]; }\n",
+    "member_not_self.dp": "module m { record R { fn f(me) -> Int = 1; } }\n",
 }
 
 
@@ -264,11 +264,11 @@ def decl(d) -> str:
 
 
 def printed(path: Path) -> list[str]:
-    """The Python parser's tree of a file, printed as show.vey prints the Veyra parser's."""
+    """The Python parser's tree of a file, printed as show.dp prints the Da Ponte parser's."""
     text = path.read_text(encoding="utf-8")
     try:
         mod = parse_source(SourceFile(str(path), text))
-    except VeyraError as err:
+    except DaPonteError as err:
         d = err.diagnostic
         return [f"FILE {path}", f"ERROR {d.code} {d.span.start} {d.span.end} {esc(d.message)}"]
     detached = [f"(detached {w.span.start} {w.span.end})" for w in mod.warnings]
@@ -277,11 +277,11 @@ def printed(path: Path) -> list[str]:
 
 def all_vey_files() -> list[Path]:
     skip = {"build", ".git", "node_modules"}
-    return sorted(p for p in ROOT.rglob("*.vey") if not (set(p.relative_to(ROOT).parts) & skip))
+    return sorted(p for p in ROOT.rglob("*.dp") if not (set(p.relative_to(ROOT).parts) & skip))
 
 
 @unittest.skipUnless(HAVE_GXX, "needs g++")
-class ParserInVeyra(unittest.TestCase):
+class ParserInDaPonte(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
@@ -309,7 +309,7 @@ class ParserInVeyra(unittest.TestCase):
             if a != b:
                 at = next(i for i in range(min(len(a), len(b)) + 1) if a[i:i + 1] != b[i:i + 1])
                 self.fail(f"line {k}, character {at}:\nPython ...{a[max(0, at - 150):at + 150]}\n"
-                          f"Veyra  ...{b[max(0, at - 150):at + 150]}")
+                          f"Da Ponte  ...{b[max(0, at - 150):at + 150]}")
         self.assertEqual(len(got), len(want))
 
     def test_hand_made_cases(self):
@@ -322,12 +322,12 @@ class ParserInVeyra(unittest.TestCase):
 
     def test_on_the_python_evaluator_too(self):
         out = Path(self.tmp) / "py_trees.txt"
-        small = next(p for p in self.cases if p.name == "chained.vey")
+        small = next(p for p in self.cases if p.name == "chained.dp")
         with contextlib.redirect_stdout(io.StringIO()):
-            rc = main(["run", str(SHOW), str(out), str(small), str(ROOT / "examples" / "controller_math.vey")])
+            rc = main(["run", str(SHOW), str(out), str(small), str(ROOT / "examples" / "controller_math.dp")])
         self.assertEqual(rc, 0)
         self.assertEqual(out.read_text(encoding="utf-8").split("\n")[:-1],
-                         printed(small) + printed(ROOT / "examples" / "controller_math.vey"))
+                         printed(small) + printed(ROOT / "examples" / "controller_math.dp"))
 
 
 if __name__ == "__main__":

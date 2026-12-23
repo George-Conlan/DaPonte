@@ -1,0 +1,39 @@
+// Machining the forearm on a CNC router (milestone M4).
+// Read it top to bottom: it is the same plan a machinist would write on paper.
+//
+//   python -m daponte eval  examples/forearm/src/machining.dp
+//   python -m daponte build examples/forearm/src/machining.dp   → build/milling_forearm_job.nc + .setup.md
+
+module machining {
+    import self.forearm as forearm;
+
+    export @fabricate(process: cnc) module milling {
+        import std.cnc as cnc;
+
+        // The machine.
+        const router = cnc.machine(name: "Desktop CNC router", travel: [400 mm, 400 mm, 75 mm],
+                                   max_spindle: 24000 rpm, max_feed: 5000 [mm/min]);
+
+        // The tools, each with its own speed and feed.
+        const mill_6mm = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2, spindle: 18000 rpm, feed: 600 [mm/min]);
+        const mill_3mm = cnc.end_mill(number: 2, diameter: 3 mm, flutes: 2, spindle: 20000 rpm, feed: 500 [mm/min]);
+
+        // The job: face the top, bore every hole, then turn the blank over, face the other side
+        // and cut the outline, leaving four tabs and a clean finishing lap.
+        export const forearm_job = cnc.job(
+            part: forearm.parts.forearm,
+            stock: cnc.stock_for(forearm.parts.forearm, margin: 5 mm, extra_top: 2 mm, extra_bottom: 1 mm,
+                                 material: "6061 aluminium"),
+            machine: router,
+            steps: [
+                cnc.face(tool: mill_6mm),
+                cnc.holes(tool: mill_6mm),
+                cnc.flip(),
+                cnc.face(tool: mill_6mm),
+                cnc.profile(tool: mill_3mm, tabs: 4, finish: 0.2 mm)
+            ]
+        );
+
+        export const run_time = cnc.estimated_time(forearm_job);
+    }
+}

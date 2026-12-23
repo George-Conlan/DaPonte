@@ -1,0 +1,362 @@
+/// Argument kinds for the standard modules' operations (roadmap item 178h): the same rules as src/daponte/kinds.py.
+/// Each operation's signature names a kind per parameter (e.g. "length", "angles", "pinref"); `check` says whether
+/// an argument fits, and if not, what to report. The checker reports it, so this module needs no checker state.
+module kinds {
+    import self.syntax as ast;
+    import self.types as types;
+    import self.units as units;
+    import self.catalog as catalog;
+
+    /// "ok"; "bad" (report code and message at span); "want" (the checker checks a quantity against `want`);
+    /// or "unknown" (a rule this layer cannot decide yet: say nothing).
+    export record Verdict { status: Text; code: Text; message: Text; span: ast.Span; want: types.Type; help: Text; notes: Array<Text>;
+                             /// another place the diagnostic shows, and what it says there ("" for none)
+                             also: ast.Span; also_label: Text; }
+
+    const fine = Verdict(status: "ok", code: "", message: "", span: ast.Span(start: 0, end: 0), want: types.Type.error, help: "", notes: [], also: ast.Span(start: 0, end: 0), also_label: "");
+    const unsure = Verdict(status: "unknown", code: "", message: "", span: ast.Span(start: 0, end: 0), want: types.Type.error, help: "", notes: [], also: ast.Span(start: 0, end: 0), also_label: "");
+
+    fn bad(span: ast.Span, message: Text) -> Verdict = Verdict(status: "bad", code: "TYPE_MISMATCH", message: message, span: span, want: types.Type.error, help: "", notes: [], also: ast.Span(start: 0, end: 0), also_label: "");
+
+    fn bad_code(code: Text, span: ast.Span, message: Text) -> Verdict = Verdict(status: "bad", code: code, message: message, span: span, want: types.Type.error, help: "", notes: [], also: ast.Span(start: 0, end: 0), also_label: "");
+
+    /// A wrong argument with what to do about it (a help line) and notes.
+    export fn bad_noted(code: Text, span: ast.Span, message: Text, help: Text, notes: Array<Text>) -> Verdict =
+        Verdict(status: "bad", code: code, message: message, span: span, want: types.Type.error, help: help, notes: notes, also: ast.Span(start: 0, end: 0), also_label: "");
+
+    fn want(t: types.Type) -> Verdict = Verdict(status: "want", code: "", message: "", span: ast.Span(start: 0, end: 0), want: t, help: "", notes: [], also: ast.Span(start: 0, end: 0), also_label: "");
+
+    fn d(m: Int, kg: Int, s: Int, a: Int) -> units.Dim = units.Dim(m: m, kg: kg, s: s, a: a, k: 0, mol: 0, cd: 0);
+
+    fn qt(dim: units.Dim, kind: Text) -> types.Type = types.Type.quantity(dim: dim, kind: kind, tol: false, integer: false);
+
+    fn is_q(t: types.Type) -> Bool = match t { types.Type.quantity => true, _ => false };
+
+    fn dim_of(t: types.Type) -> units.Dim = match t { types.Type.quantity(dim) => dim, _ => d(9, 9, 9, 9) };
+
+    fn kind_of(t: types.Type) -> Text = match t { types.Type.quantity(kind) => kind, _ => "?" };
+
+    fn is_len(t: types.Type) -> Bool = is_q(t) && types.same_dim(dim_of(t), d(1, 0, 0, 0));
+
+    fn plain(t: types.Type) -> Bool = is_q(t) && types.same_dim(dim_of(t), units.dimless) && kind_of(t) == "";
+
+    fn plain_no_tol(t: types.Type) -> Bool = plain(t) && match t { types.Type.quantity(tol) => !tol, _ => false };
+
+    fn elem(t: types.Type) -> types.Type = match t { types.Type.array(elem, known) => if known { elem } else { types.Type.error }, _ => types.Type.error };
+
+    fn is_array(t: types.Type) -> Bool = match t { types.Type.array(known) => known, _ => false };
+
+    fn count_items(e: ast.Expr) -> Int = match e { ast.Expr.array(items) => len(items), _ => -1 };
+
+    fn literal(e: ast.Expr) -> Text = match e { ast.Expr.text(value) => value, _ => "" };
+
+    fn is_literal(e: ast.Expr) -> Bool = match e { ast.Expr.text => true, _ => false };
+
+    fn one_of(e: ast.Expr, choices: Array<Text>) -> Bool = is_literal(e) && any([c == literal(e) for c in choices]);
+
+    fn quoted(xs: Array<Text>) -> Text = join(["\"" + x + "\"" for x in xs], ", ");
+
+    fn opaque_is(t: types.Type, kind: Text) -> Bool = types.is_opaque(t, kind);
+
+    fn list_of_opaque(t: types.Type, kind: Text) -> Bool = is_array(t) && types.is_opaque(elem(t), kind);
+
+    /// Is this a valid name, as Python's str.isidentifier() says for the names people write?
+    export fn identifier(s: Text) -> Bool =
+        len(s) > 0 && !(code(s[0]) >= 48 && code(s[0]) <= 57)
+        && all([(code(s[i]) >= 48 && code(s[i]) <= 57) || (code(s[i]) >= 65 && code(s[i]) <= 90) || (code(s[i]) >= 97 && code(s[i]) <= 122)
+                || s[i] == "_" || code(s[i]) > 127 for i in 0..len(s)]);
+
+    /// The items of a list literal that are list literals of another length than n.
+    fn wrong_inner(e: ast.Expr, n: Int) -> Array<ast.Expr> = match e {
+        ast.Expr.array(items) => [x for x in items if count_items(x) >= 0 && count_items(x) != n],
+        _ => [],
+    };
+
+    const quantity_kinds = ["length", "density", "angle", "mass", "moment", "torque", "angacc", "angjerk", "time",
+                            "stiffness", "angvel", "pressure", "frequency", "speed", "voltage", "current", "charge", "force"];
+
+    fn quantity_kind(kind: Text) -> types.Type =
+        if kind == "length" { qt(d(1, 0, 0, 0), "") } else if kind == "density" { qt(d(-3, 1, 0, 0), "") }
+        else if kind == "angle" { types.angle } else if kind == "mass" { qt(d(0, 1, 0, 0), "") }
+        else if kind == "moment" { qt(d(2, 1, 0, 0), "") } else if kind == "torque" { qt(d(2, 1, -2, 0), "torque") }
+        else if kind == "angacc" { qt(d(0, 0, -2, 0), "") } else if kind == "angjerk" { qt(d(0, 0, -3, 0), "") }
+        else if kind == "time" { qt(d(0, 0, 1, 0), "") } else if kind == "stiffness" { qt(d(2, 1, -2, 0), "") }
+        else if kind == "angvel" { qt(d(0, 0, -1, 0), "angular_velocity") } else if kind == "pressure" { qt(d(-1, 1, -2, 0), "") }
+        else if kind == "frequency" { qt(d(0, 0, -1, 0), "frequency") } else if kind == "speed" { qt(d(1, 0, -1, 0), "") }
+        else if kind == "voltage" { qt(d(2, 1, -3, -1), "") } else if kind == "current" { qt(d(0, 0, 0, 1), "") }
+        else if kind == "charge" { qt(d(0, 0, 1, 1), "") } else { qt(d(1, 1, -2, 0), "") };
+
+    /// Kinds that need the checker's own state (a frame's symbol, the joints inside a list, a material table).
+    const checker_kinds = ["frame", "joints", "material_name"];
+
+    /// Does argument `arg` of type `at` fit parameter `pname` of kind `kind` of operation `ref`? `known` is false when
+    /// this layer does not know at well enough to name it.
+    export fn check(ref: Text, pname: Text, kind: Text, arg: ast.Arg, at: types.Type, known: Bool) -> Verdict {
+        const v = arg.value;
+        const s = arg.span;
+        const r = ref + ": '" + pname + "' ";
+        const n = types.name(at);
+        const shape_only = any([k == kind for k in ["name", "axis", "duty", "view_method", "mech_source", "series_kind", "motion_model",
+                                                  "score_meaning", "check_policy", "facing", "gender", "pinname", "pinkind",
+                                                  "plane_name", "face_name", "print_material", "dialect", "decision_rule",
+                                                  "text_literal", "support"]]);
+        return if any([k == kind for k in checker_kinds]) { unsure }
+            else if !known && !shape_only { unsure }
+            else if any([k == kind for k in quantity_kinds]) { want(quantity_kind(kind)) }
+            else { rules_0(ref, pname, kind, v, s, r, n, at) };
+    }
+
+    /// A plain number (no unit), or lists of them `depth` deep: the surface queries' sizes in mm (item 188g).
+    fn plain_deep(t: types.Type, depth: Int) -> Bool =
+        if depth == 0 { is_q(t) && types.same_dim(dim_of(t), units.dimless) }
+        else { match t { types.Type.array(elem) => plain_deep(elem, depth - 1), _ => false } };
+
+    fn plain_depth(kind: Text) -> Int = if kind == "number" { 0 } else if kind == "numbers" { 1 } else if kind == "numbers2" { 2 } else { 3 };
+
+    fn plain_what(depth: Int) -> Text =
+        if depth == 0 { "a plain number" } else if depth == 1 { "a list of plain numbers" }
+        else if depth == 2 { "a list of lists of plain numbers" } else { "a list of triangles, each three [x, y, z] lists of plain numbers" };
+
+    fn rules_0(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "number" || kind == "numbers" || kind == "numbers2" || kind == "numbers3" {
+                if plain_deep(at, plain_depth(kind)) { fine } else { bad(s, r + "must be " + plain_what(plain_depth(kind)) + " (sizes in mm), found " + n) } }
+        else if kind == "surface" { if opaque_is(at, "Surface") { fine } else { bad(s, r + "must be a surface from cad.surface(...), found " + n) } }
+        else if kind == "length3" || kind == "length2" { lengths(r, s, v, at, if kind == "length3" { 3 } else { 2 }) }
+        else if kind == "sketch" { if opaque_is(at, "Sketch") { fine } else { bad(s, r + "must be a sketch, e.g. cad.rect(40 mm, 20 mm) or cad.circle(5 mm), found " + n) } }
+        else if kind == "points2" || kind == "points3" { points(ref, r, s, v, at, if kind == "points2" { 2 } else { 3 }) }
+        else if kind == "edges" {
+                if types.is_dom(at, "Feature") || opaque_is(at, "Edges") || one_of(v, catalog.edge_sets) { fine }
+                else { bad_noted("EDGE_SELECTION_INVALID", s, r + "must be a feature of the part (e.g. part.features.bore), cad.edges_at(points: ...) or one of " + quoted(catalog.edge_sets), "",
+                                 ["edges are chosen by name so a later edit cannot silently pick different ones (spec 7.3)"]) } }
+        else if kind == "position" {
+                if types.is_dom(at, "Feature") { fine }
+                else if !(is_array(at) && is_len(elem(at))) {
+                    bad(s, r + "must be a position [x, y, z] or a feature of a placed instance, e.g. [0 mm, 0 mm, 8 mm] or base.features.bore") }
+                else if count_items(v) >= 0 && count_items(v) != 3 { bad(s, r + "needs exactly 3 lengths (x, y, z), found " + text(count_items(v))) }
+                else { fine } }
+        else if kind == "instances" { if is_array(at) && types.is_dom(elem(at), "Instance") { fine } else { bad(s, r + "must be a list of placed parts from asm.place(...)") } }
+        else if kind == "assembly" { if types.is_dom(at, "Assembly") { fine } else { bad(s, r + "must be an assembly from asm.assembly(...), found " + n) } }
+        else if kind == "inertia" { if types.is_dom(at, "Inertia") { fine } else { bad(s, r + "must be an inertia tensor, e.g. mat.inertia(...) or props.inertia, found " + n) } }
+        else if kind == "massprops" {
+                if types.is_dom(at, "Link") || types.is_dom(at, "MassProps") { fine }
+                else { bad(s, r + "must be mass properties from mat.properties(part), found " + n) } }
+        else if kind == "motor" || kind == "transmission" {
+                if opaque_is(at, if kind == "motor" { "Motor" } else { "Transmission" }) { fine }
+                else { bad(s, r + "must be a " + kind + " from mech." + kind + "(...), found " + n) } }
+        else { rules_1(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_1(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "duty" { if one_of(v, ["continuous", "peak"]) { fine } else { bad(s, r + "must be \"continuous\" or \"peak\"") } }
+        else if kind == "angvels" || kind == "angaccs" {
+                if is_array(at) && is_q(elem(at)) && types.same_dim(dim_of(elem(at)), if kind == "angvels" { d(0, 0, -1, 0) } else { d(0, 0, -2, 0) }) { fine }
+                else { bad(s, r + "must be a list of joint " + (if kind == "angvels" { "speeds, e.g. [0 [deg/s], 30 [deg/s]]" } else { "accelerations, e.g. [0 [rad/s^2], 2 [rad/s^2]]" })) } }
+        else if kind == "material" { if types.is_dom(at, "Material") { fine } else { bad(s, r + "must be a material, e.g. mat.named(\"pla\"), found " + n) } }
+        else if kind == "view_method" { if one_of(v, ["mesh", "box"]) { fine } else { bad(s, r + "must be \"mesh\" or \"box\"") } }
+        else if any([k == kind for k in ["actuator", "fault_policy", "device_system", "controller", "deploy_bundle", "deploy_target"]]) {
+                if opaque_is(at, device_kind(kind)) { fine } else { bad(s, r + "must be " + device_what(kind) + ", found " + n) } }
+        else if kind == "robot" { if types.is_dom(at, "Robot") { fine } else { bad(s, r + "must be a robot from mech.chain(...), found " + n) } }
+        else if kind == "robot_or_tree" {
+                if types.is_dom(at, "Robot") || types.is_dom(at, "Tree") { fine } else { bad(s, r + "must be a robot from mech.chain(...) or kin.tree(...), found " + n) } }
+        else if kind == "drive" { if opaque_is(at, "Drive") { fine } else { bad(s, r + "must be a drivetrain from kin.drive(...), found " + n) } }
+        else if kind == "tree" { if types.is_dom(at, "Tree") { fine } else { bad(s, r + "must be a robot from kin.tree(...), found " + n) } }
+        else if kind == "drivers" { if list_of_opaque(at, "DriverReq") { fine } else { bad(s, r + "must be a list of deploy.driver(...)") } }
+        else { rules_2(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_2(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "signal" || kind == "event" || kind == "stream" {
+                if rate_of(at) != "?" && (kind == "stream" || (rate_of(at) == "") == (kind == "event")) { fine }
+                else { bad(s, r + "must be " + (if kind == "signal" { "a periodic Signal<T, rate>" } else if kind == "event" { "an Event<T>" } else { "a Signal or Event" }) + ", found " + n) } }
+        else if kind == "collision_view" {
+                if match at { types.Type.dom(cls, kind: k) => cls == "View" && k == "collision", _ => false } { fine } else { bad(s, r + "must be from cad.collision(...), found " + n) } }
+        else if kind == "mech_view" { if opaque_is(at, "MechView") { fine } else { bad(s, r + "must be from comp.mechanical(...), found " + n) } }
+        else if kind == "elecpart" { if types.is_dom(at, "ElecPart") { fine } else { bad(s, r + "must be an electrical part, found " + n) } }
+        else if kind == "mech_source" { if one_of(v, ["design", "measured"]) { fine }
+                else { bad(s, r + "must say where the numbers came from: \"design\" (computed from the design geometry) or \"measured\"") } }
+        else if kind == "comp_params" { if list_of_opaque(at, "ComponentParam") { fine } else { bad(s, r + "must be a list of comp.param(...)") } }
+        else if kind == "map_boxes" { if list_of_opaque(at, "MapBox") { fine } else { bad(s, r + "must be a list of map.box(...)") } }
+        else if kind == "occupancy_map" { if types.is_dom(at, "OccupancyMap") { fine } else { bad(s, r + "must be from map.grid(...), found " + n) } }
+        else if kind == "nav_base" || kind == "nav_route" {
+                if opaque_is(at, if kind == "nav_base" { "NavBase" } else { "Route" }) { fine }
+                else { bad(s, r + "must be a " + (if kind == "nav_base" { "NavBase (nav.base" } else { "Route (nav.route" }) + "(...)), found " + n) } }
+        else if kind == "series_list" { if is_array(at) && types.is_dom(elem(at), "Series") { fine } else { bad(s, r + "must be a list of series (viz.joint, viz.stream, viz.log)") } }
+        else { rules_3(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_3(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "series_kind" { if one_of(v, ["commanded", "simulated", "estimated", "measured"]) { fine }
+                else { bad(s, r + "must say what the values are: \"commanded\", \"simulated\", \"estimated\" or \"measured\"") } }
+        else if kind == "runlog" { if types.is_dom(at, "RunLog") { fine } else { bad(s, r + "must be from record.load(...), found " + n) } }
+        else if kind == "sensor_streams" { if is_array(at) && types.is_dom(elem(at), "SensorStream") { fine } else { bad(s, r + "must be a list of streams from sensor.recording(...)") } }
+        else if kind == "motion_model" { if one_of(v, ["constant", "constant_velocity"]) { fine } else { bad(s, r + "must be \"constant\" or \"constant_velocity\"") } }
+        else if kind == "estimate" { if types.is_dom(at, "Estimate") { fine } else { bad(s, r + "must be from est.kalman(...), found " + n) } }
+        else if kind == "matrix" { if is_array(at) && is_array(elem(at)) && plain(elem(elem(at))) { fine } else { bad(s, r + "must be a matrix of plain numbers, e.g. [[1, 0], [0, 1]]") } }
+        else if kind == "camera" { if types.is_dom(at, "Camera") { fine } else { bad(s, r + "must be from vision.camera(...), found " + n) } }
+        else if kind == "pixel" || kind == "pixels4" {
+                if plain(if kind == "pixel" { elem(at) } else { elem(elem(at)) }) { fine } else { bad(s, r + "must be pixel coordinates (plain numbers), e.g. " + (if kind == "pixel" { "[400, 260]" } else { "[[u, v], [u, v], [u, v], [u, v]]" })) } }
+        else if kind == "score_meaning" { if one_of(v, ["detector score", "calibrated probability"]) { fine } else { bad(s, r + "must be \"detector score\" or \"calibrated probability\"") } }
+        else if kind == "clock" { if match at { types.Type.clock_ref => true, _ => false } { fine } else { bad(s, r + "must be a clock name declared with `clock name;`") } }
+        else { rules_4(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_4(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "range2" {
+                if !(is_array(at) && is_q(elem(at))) { bad(s, r + "must be [low, high], e.g. [-90 deg, 90 deg]") }
+                else if count_items(v) >= 0 && count_items(v) != 2 { bad(s, r + "needs exactly [low, high]") }
+                else { fine } }
+        else if kind == "sensor" { if types.is_dom(at, "Sensor") { fine } else { bad(s, r + "must be from sensor.define(...), found " + n) } }
+        else if kind == "sensor_stream" { if types.is_dom(at, "SensorStream") { fine } else { bad(s, r + "must be from sensor.recording(...), found " + n) } }
+        else if kind == "timestamp" { if match at { types.Type.timestamp => true, _ => false } { fine } else { bad(s, r + "must be a Timestamp, e.g. timestamp(1.5 s, clock: board)") } }
+        else if kind == "ports" { if list_of_opaque(at, "BoardPort") { fine } else { bad(s, r + "must be a list from pcb.port(...)") } }
+        else if kind == "board_view" { if opaque_is(at, "BoardView") { fine } else { bad(s, r + "must be from pcb.electrical_view(...), found " + n) } }
+        else if kind == "check_policy" { if one_of(v, ["required", "exploratory"]) { fine } else { bad(s, r + "must be \"required\" or \"exploratory\"") } }
+        else if kind == "facing" { if one_of(v, ["+x", "-x", "+y", "-y"]) { fine }
+                else { bad(s, r + "must be \"+x\", \"-x\", \"+y\" or \"-y\" in the board frame (a connector's mating direction is authored, never guessed)") } }
+        else if kind == "snapshot" { if types.is_dom(at, "Snapshot") { fine } else { bad(s, r + "must be a board snapshot from pcb.load_snapshot(...), found " + n) } }
+        else if kind == "gender" { if one_of(v, ["plug", "receptacle"]) { fine } else { bad(s, r + "must be \"plug\" or \"receptacle\"") } }
+        else { rules_5(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_5(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "connector" || kind == "contact" {
+                if opaque_is(at, if kind == "connector" { "Connector" } else { "Contact" }) { fine } else { bad(s, r + "must be a " + kind + " from elec." + kind + "(...), found " + n) } }
+        else if kind == "mates" || kind == "cables" {
+                if list_of_opaque(at, if kind == "mates" { "Mate" } else { "Cable" }) { fine } else { bad(s, r + "must be a list from elec." + (if kind == "mates" { "mate" } else { "cable" }) + "(...)") } }
+        else if kind == "contactmap" {
+                if !(is_array(at) && is_array(elem(at)) && types.is_int(elem(elem(at)))) { bad(s, r + "must be pairs of contact numbers, e.g. [[1, 1], [2, 3]]") }
+                else if len(wrong_inner(v, 2)) > 0 {
+                    bad(ast.span_of(wrong_inner(v, 2)[0]), ref + ": each pair is [contact at the 'from' end, contact at the 'to' end], found " + text(count_items(wrong_inner(v, 2)[0])) + " numbers") }
+                else { fine } }
+        else if kind == "phases" { if list_of_opaque(at, "PowerPhase") { fine } else { bad(s, r + "must be a list of phases from elec.phase(...)") } }
+        else if kind == "plane_name" || kind == "face_name" {
+                if one_of(v, if kind == "plane_name" { catalog.planes } else { catalog.faces }) { fine }
+                else { bad(s, r + "must be one of " + quoted(if kind == "plane_name" { catalog.planes } else { catalog.faces })) } }
+        else if kind == "segments" || kind == "sketches" {
+                if list_of_opaque(at, if kind == "segments" { "Segment" } else { "Sketch" }) { fine }
+                else { bad(s, r + "must be a list of " + (if kind == "segments" { "segments, e.g. [cad.line([40 mm, 0 mm]), cad.tangent([40 mm, 20 mm])]" }
+                                                          else { "sketches, e.g. [cad.circle(20 mm), cad.on(cad.circle(10 mm), plane: \"xy\", at: 30 mm)]" })) } }
+        else if kind == "vec3" {
+                if !(is_array(at) && plain(elem(at))) { bad(s, r + "must be three numbers, e.g. [0, 1, 0]") }
+                else if count_items(v) >= 0 && count_items(v) != 3 { bad(s, r + "needs exactly 3 numbers (x, y, z), found " + text(count_items(v))) }
+                else { fine } }
+        else if kind == "assemblies" { if types.is_dom(elem(at), "Assembly") { fine } else { bad(s, r + "must be a list of assemblies") } }
+        else if kind == "asm_joints" { if types.is_opaque(elem(at), "AsmJoint") { fine } else { bad(s, r + "must be a list of asm.joint(...)") } }
+        else if kind == "parts" { if is_array(at) && types.is_dom(elem(at), "Part") { fine } else { bad(s, r + "must be a list of parts") } }
+        else { rules_6(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_6(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "laser_sheet" || kind == "laser_cutter" {
+                if opaque_is(at, if kind == "laser_sheet" { "LaserSheet" } else { "LaserCutter" }) { fine }
+                else { bad(s, r + "must be from laser." + (if kind == "laser_sheet" { "sheet" } else { "cutter" }) + "(...), found " + n) } }
+        else if kind == "print_material" { if one_of(v, catalog.print_materials) { fine } else { bad_noted("TYPE_MISMATCH", s, r + "must be one of " + join(catalog.print_materials, ", "), "", ["each material sets the slicer's temperatures and filament density"]) } }
+        else if kind == "printer" || kind == "print_settings" {
+                if opaque_is(at, if kind == "printer" { "Printer" } else { "PrintSettings" }) { fine }
+                else { bad(s, r + "must be from p3." + (if kind == "printer" { "printer" } else { "settings" }) + "(...), found " + n) } }
+        else if kind == "dialect" { if one_of(v, ["generic", "linuxcnc"]) { fine } else { bad(s, r + "must be \"generic\" or \"linuxcnc\"") } }
+        else if kind == "calibration" { if opaque_is(at, "Calibration") { fine } else { bad(s, r + "must be a calibration from meas.fit_offsets(...)") } }
+        else if kind == "decision_rule" { if one_of(v, ["guard_band", "simple"]) { fine } else { bad_noted("TYPE_MISMATCH", s, r + "must be \"guard_band\" or \"simple\"", "", ["results near a tolerance limit need an explicit decision rule (spec 9.8)"]) } }
+        else if kind == "distribution" { if types.is_dom(at, "Distribution") { fine } else { bad(s, r + "must be a distribution, e.g. scn.uniform(0 g, 200 g)") } }
+        else if kind == "text_literal" { if is_literal(v) { fine } else { bad_noted("TYPE_MISMATCH", s, r + "must be written as text in the source, not computed", "",
+                                                                                    ["it is known before anything runs: a file the build tracks, a name the checker matches, or a choice from a fixed set"]) } }
+        else if kind == "support" { if one_of(v, ["cantilever", "simply_supported"]) { fine } else { bad(s, r + "must be \"cantilever\" or \"simply_supported\"") } }
+        else if kind == "failure" {
+                if opaque_is(at, "TaskStep") || one_of(v, ["abort", "retry"]) { fine } else { bad(s, r + "must be \"abort\", \"retry\" or a recovery step") } }
+        else { rules_7(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_7(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "testresult" { if opaque_is(at, "TestResult") { fine } else { bad(s, r + "must be a check result (pass/fail/unknown), e.g. motion.collision_check(...)") } }
+        else if kind == "steps_list" { if list_of_opaque(at, "TaskStep") { fine } else { bad(s, r + "must be a list of steps from task.step(...)") } }
+        else if kind == "task" { if opaque_is(at, "Task") { fine } else { bad(s, r + "must be a task from task.sequence(...)") } }
+        else if kind == "part_or_instance" { if types.is_dom(at, "Part") || types.is_dom(at, "Instance") { fine } else { part_kind(r, s, at, n) } }
+        else if kind == "part_or_measured" {
+                if types.is_dom(at, "Part") || match at { types.Type.dom(cls, kind: k) => cls == "View" && k == "measured", _ => false } { fine } else { part_kind(r, s, at, n) } }
+        else if kind == "part" { part_kind(r, s, at, n) }
+        else if kind == "name" {
+                if is_literal(v) && identifier(literal(v)) { fine }
+                else { bad_noted("FEATURE_NAME_INVALID", s, r + "must be a text literal that is a valid name, e.g. \"elbow\"", "",
+                                ["names are checked before anything runs, so they must be written directly in the source"]) } }
+        else if kind == "axis" { if one_of(v, ["x", "y", "z"]) { fine } else { bad_code("AXIS_INVALID", s, r + "must be \"x\", \"y\" or \"z\"") } }
+        else if kind == "angles" {
+                if types.is_dom(at, "JointVector") || (is_array(at) && is_q(elem(at)) && kind_of(elem(at)) == "angle") { fine }
+                else { bad(s, r + "must be a list of joint angles, e.g. [0 deg, 30 deg, 45 deg]") } }
+        else if kind == "stiffnesses" {
+                if (is_q(at) && types.same_dim(dim_of(at), d(2, 1, -2, 0))) || (is_array(at) && is_q(elem(at)) && types.same_dim(dim_of(elem(at)), d(2, 1, -2, 0))) { fine }
+                else { bad(s, r + "must be a stiffness, e.g. 40 [N*m/rad], or a list with one per joint") } }
+        else { rules_8(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_8(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "torques" {
+                if is_array(at) && is_q(elem(at)) && types.same_dim(dim_of(elem(at)), d(2, 1, -2, 0)) { fine }
+                else { bad(s, r + "must be a list of torques, one per joint, e.g. [0.5 [N*m], ...]") } }
+        else if kind == "zone" { if types.is_dom(at, "KeepOut") { fine } else { bad(s, r + "must be a keep-out zone from motion.keepout(...), found " + n) } }
+        else if kind == "zones" { if is_array(at) && types.is_dom(elem(at), "KeepOut") { fine } else { bad(s, r + "must be a list of keep-out zones") } }
+        else if kind == "trajectory" { if types.is_dom(at, "Trajectory") { fine } else { bad(s, r + "must be a trajectory from motion.joint_path(...), found " + n) } }
+        else if kind == "text" { if match at { types.Type.text => true, _ => false } { fine } else { bad(s, r + "must be text, e.g. \"6061 aluminum\"") } }
+        else if kind == "count" { if types.is_int(at) { fine } else { bad_noted("TYPE_MISMATCH", s, r + "must be a whole number (Int), found " + n, "write it without a decimal point, e.g. " + pname + ": 2", []) } }
+        else if kind == "quantity" { if is_q(at) { fine } else { bad(s, r + "must be a number or quantity, found " + n) } }
+        else if kind == "scalar" { if plain_no_tol(at) { fine } else { bad(s, r + "must be a plain number, found " + n) } }
+        else if kind == "feature" { if types.is_dom(at, "Feature") { fine } else { bad(s, r + "must be a named feature of a part, e.g. forearm.features.elbow_bore") } }
+        else if kind == "tool" || kind == "stock" || kind == "machine" || kind == "job" {
+                if opaque_is(at, upper(kind)) { fine }
+                else { bad(s, r + "must be a " + kind + " from cnc." + (if kind == "tool" { "end_mill or cnc.drill_bit" } else { kind }) + "(...), found " + n) } }
+        else { rules_9(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_9(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "steps" { if list_of_opaque(at, "Step") { fine } else { bad(s, r + "must be a list of machining steps") } }
+        else if kind == "direction" {
+                if match at { types.Type.framed(geo) => geo == "Direction", _ => false } { fine } else { bad(s, r + "must be a Direction, e.g. direction(0, 0, -1, frame: base)") } }
+        else if kind == "pinname" {
+                if is_literal(v) && identifier(literal(v)) { fine }
+                else { bad_code("ELEC_PIN_INVALID", s, ref + ": a pin name must be a text literal that is a valid name, e.g. \"signal\" or \"vplus\"") } }
+        else if kind == "pinkind" {
+                if one_of(v, catalog.pin_kinds) { fine } else { bad_code("ELEC_PIN_INVALID", s, ref + ": kind must be one of " + join(catalog.pin_kinds, ", ") + " (as text)") } }
+        else if kind == "pinref" { if types.is_dom(at, "Pin") { fine } else { bad(s, r + "must be a pin, e.g. servo.pins.signal") } }
+        else if kind == "pindefs" || kind == "elecparts" || kind == "wires" {
+                if is_array(at) && (if kind == "elecparts" { types.is_dom(elem(at), "ElecPart") }
+                                    else { types.is_opaque(elem(at), if kind == "pindefs" { "PinDef" } else { "Wire" }) }) { fine }
+                else { bad(s, r + "must be a list of " + (if kind == "pindefs" { "elec.pin(...) entries" } else if kind == "elecparts" { "electrical parts" } else { "elec.wire(...) entries" })) } }
+        else if kind == "circuit" { if opaque_is(at, "Circuit") { fine } else { bad(s, r + "must be a circuit from elec.circuit(...)") } }
+        else if kind == "point" { if match at { types.Type.framed(geo) => geo == "Point", _ => false } { fine } else { bad(s, r + "must be a Point, found " + n) } }
+        else if kind == "rotation" { if match at { types.Type.rotation => true, _ => false } { fine }
+                else { bad(s, r + "must be a Rotation, e.g. rot_y(180 deg) or rot_z(90 deg).then(rot_x(30 deg))") } }
+        else if kind == "bool" { if match at { types.Type.boolean => true, _ => false } { fine } else { bad(s, r + "must be true or false, found " + n) } }
+        else { rules_10(ref, pname, kind, v, s, r, n, at) };
+
+    fn rules_10(ref: Text, pname: Text, kind: Text, v: ast.Expr, s: ast.Span, r: Text, n: Text, at: types.Type) -> Verdict =
+        if kind == "textlist" { if is_array(at) && match elem(at) { types.Type.text => true, _ => false } { fine }
+                else { bad(s, r + "must be a list of names in quotes, e.g. [\"pedestal\"]") } }
+        else { fine };
+
+    fn lengths(r: Text, s: ast.Span, v: ast.Expr, at: types.Type, k: Int) -> Verdict =
+        if !(is_array(at) && is_len(elem(at))) {
+            bad(s, r + "must be " + (if k == 3 { "three lengths, e.g. [120 mm, 40 mm, 8 mm]" } else { "two lengths, e.g. [300 mm, 200 mm]" })) }
+        else if count_items(v) >= 0 && count_items(v) != k {
+            bad(s, r + "needs exactly " + text(k) + " lengths (" + (if k == 3 { "x, y, z" } else { "x, y" }) + "), found " + text(count_items(v))) }
+        else { fine };
+
+    fn points(ref: Text, r: Text, s: ast.Span, v: ast.Expr, at: types.Type, k: Int) -> Verdict =
+        if !(is_array(at) && is_array(elem(at)) && is_len(elem(elem(at)))) {
+            bad(s, r + "must be a list of " + (if k == 2 { "[x, y] points, e.g. [[0 mm, 0 mm], [40 mm, 0 mm], [0 mm, 30 mm]]" }
+                                               else { "[x, y, z] points, e.g. [[0 mm, 0 mm, 0 mm], [0 mm, 20 mm, 40 mm]]" })) }
+        else if len(wrong_inner(v, k)) > 0 {
+            bad(ast.span_of(wrong_inner(v, k)[0]), ref + ": each point needs exactly " + text(k) + " lengths (" + (if k == 2 { "x, y" } else { "x, y, z" })
+                + "), found " + text(count_items(wrong_inner(v, k)[0]))) }
+        else { fine };
+
+    fn device_kind(kind: Text) -> Text =
+        if kind == "controller" { "Controller" } else if kind == "deploy_bundle" { "DeployBundle" } else if kind == "deploy_target" { "DeployTarget" }
+        else if kind == "actuator" { "Actuator" } else if kind == "fault_policy" { "FaultPolicy" } else { "DeviceSystem" };
+
+    fn device_what(kind: Text) -> Text =
+        if kind == "controller" { "a controller from control.controller() in a @control module" } else if kind == "deploy_bundle" { "deploy.bundle(...)" }
+        else if kind == "deploy_target" { "deploy.target(...)" } else if kind == "actuator" { "an actuator from drv.pwm_servo/bus_servo/stepper(...)" }
+        else if kind == "fault_policy" { "device.fault_policy(...)" } else { "device.system(...)" };
+
+    fn rate_of(at: types.Type) -> Text = match at { types.Type.dom(cls, kind: k) => if cls == "Signal" { k } else { "?" }, _ => "?" };
+
+    fn upper(k: Text) -> Text = if len(k) == 0 { k } else { (if code(k[0]) >= 97 && code(k[0]) <= 122 { char(code(k[0]) - 32) } else { k[0] }) + slice(k, 1, len(k)) };
+
+    fn part_kind(r: Text, s: ast.Span, at: types.Type, n: Text) -> Verdict = match at {
+        types.Type.dom(cls, kind) => if cls == "View" { bad_noted("TYPE_MISMATCH", s, r + "needs the design part, but this is a " + kind + " view of it", "pass the part the view was made from",
+                                                                    ["a derived view never stands in for design geometry used for manufacturing or mass (spec 7.4)"]) }
+            else if cls == "Part" { fine }
+            else { bad(s, r + "must be a Part, found " + n) },
+        _ => bad(s, r + "must be a Part, found " + n),
+    };
+}

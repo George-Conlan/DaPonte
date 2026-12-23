@@ -8,8 +8,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.std_arm import _seg_dist
-from veyra.std_mechanics import fk_frame
+from daponte.std_arm import _seg_dist
+from daponte.std_mechanics import fk_frame
 
 SEVEN = """frame base;
 @mechanics module m {
@@ -69,8 +69,8 @@ class Gearboxes(unittest.TestCase):
     def test_sag_and_backlash_by_hand(self):
         v = values(wrap(self.LINK.replace("BODY", "export const d = arm.deflection(boom, [0 deg], payload: 1 kg);")))
         torque = (2 * 0.5 + 1 * 0.5) * 9.80665  # about the joint, horizontal
-        self.assertAlmostEqual(v["m.d"].veyra_member("compliance").n, 0.5 * torque / 10000, places=8)
-        self.assertAlmostEqual(v["m.d"].veyra_member("backlash").n, 0.5 * math.radians(2 / 60) / 2, places=9)
+        self.assertAlmostEqual(v["m.d"].daponte_member("compliance").n, 0.5 * torque / 10000, places=8)
+        self.assertAlmostEqual(v["m.d"].daponte_member("backlash").n, 0.5 * math.radians(2 / 60) / 2, places=9)
 
     def test_rating_check(self):
         v = values(wrap(self.LINK.replace("BODY", "export const light = arm.gearbox_check(boom, [0 deg], payload: 1 kg);\n"
@@ -86,7 +86,7 @@ class Gearboxes(unittest.TestCase):
 
     def test_defaults_and_refusals(self):
         v = values(seven("export const w = arm.harmonic(ratio: 100, rated: 12 [N*m]);"))
-        self.assertIn("typical efficiency, stiffness, backlash", v["m.w"].veyra_fmt())
+        self.assertIn("typical efficiency, stiffness, backlash", v["m.w"].daponte_fmt())
         self.assertIn("ARM_INVALID", codes(seven("export const w = arm.harmonic(ratio: 100, rated: 12 [N*m], "
                                                  "peak: 5 [N*m]);")))
 

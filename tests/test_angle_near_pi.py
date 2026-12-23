@@ -8,15 +8,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra import native
-from veyra.cli import main as cli_main
-from veyra.driver import check_text
+from daponte import native
+from daponte.cli import main as cli_main
+from daponte.driver import check_text
 
 CODE = "ANGLE_NEAR_PI"
 
 
 def codes(body: str) -> list[str]:
-    return check_text("module t {\n" + body + "\n}\n", "t.vey").diags.codes()
+    return check_text("module t {\n" + body + "\n}\n", "t.dp").diags.codes()
 
 
 REPORTED = ("const a = 3.1416 rad;", "const a = -3.1416 rad;", "const a = 1.5708 rad;", "const a = 3.14 rad;",
@@ -39,7 +39,7 @@ class AngleNearPi(unittest.TestCase):
                 self.assertNotIn(CODE, codes(body))
 
     def test_message_names_the_multiple_and_the_fix(self):
-        r = check_text("module t {\n    const a = 1.5708 rad;\n}\n", "t.vey")
+        r = check_text("module t {\n    const a = 1.5708 rad;\n}\n", "t.dp")
         self.assertTrue(r.ok)   # a warning
         d = [d for d in r.diags if d.code == CODE][0]
         self.assertIn("`1.5708 rad` is close to pi/2", d.message)
@@ -52,7 +52,7 @@ class BothCompilers(unittest.TestCase):
         native.compiler()
         with tempfile.TemporaryDirectory() as d:
             for k, body in enumerate(REPORTED + NOT_REPORTED):
-                f = Path(d) / f"a{k}.vey"
+                f = Path(d) / f"a{k}.dp"
                 f.write_text("module t {\n    " + body + "\n}\n", encoding="utf-8")
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

@@ -1,7 +1,7 @@
 """Chip place and route (roadmap item 131): a counter through OpenROAD on the Nangate45 open cell library: routed
 with no design-rule violations, timing met after routing at 1 GHz and failing at an impossible clock, and wire that
 exists. Needs OpenROAD and the Nangate45 files (in WSL: ~/eda/env and ~/eda/nangate45). std.chip is written in
-Veyra (item 178i): the core site, routing layers and clock buffer it reads from the LEF and Liberty files are what
+Da Ponte (item 178i): the core site, routing layers and clock buffer it reads from the LEF and Liberty files are what
 OpenROAD is given, so a wrong one fails the run."""
 
 import subprocess
@@ -12,8 +12,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (puts src on the path)
 
-from veyra.driver import check_file, evaluate
-from veyra.std_tool import found, run
+from daponte.driver import check_file, evaluate
+from daponte.std_tool import found, run
 
 FILES = ("NangateOpenCellLibrary_typical.lib", "NangateOpenCellLibrary.tech.lef", "NangateOpenCellLibrary.macro.mod.lef")
 COUNTER = """module counter (input clk, input rst, input en, output reg [7:0] q);
@@ -54,7 +54,7 @@ class Layout(unittest.TestCase):
             if not fetch_pdk(pdk):
                 self.skipTest("the Nangate45 files are not in ~/eda/nangate45")
             (d / "counter.v").write_text(COUNTER, encoding="utf-8")
-            src = d / "m.vey"
+            src = d / "m.dp"
             lib = f"pdk/{FILES[0]}"
             lefs = f'["pdk/{FILES[1]}", "pdk/{FILES[2]}"]'
             src.write_text(f"""module m {{

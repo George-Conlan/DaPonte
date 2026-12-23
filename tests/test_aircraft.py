@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import vlm
+from daponte import vlm
 
 FLAT = vlm.naca("0012")
 

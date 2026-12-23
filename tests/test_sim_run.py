@@ -8,8 +8,8 @@ from pathlib import Path
 
 from helpers import check_text, values, wrap
 
-from veyra import std_sim
-from veyra.cli import main
+from daponte import std_sim
+from daponte.cli import main
 
 
 def model(sim_body: str) -> str:
@@ -74,12 +74,12 @@ class SimRun(unittest.TestCase):
 
     def test_build_writes_the_trace(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "run.vey"
+            f = Path(tmp) / "run.dp"
             f.write_text(model("export const r = sim.run(mo.sweep, kp: 200 [N*m/rad]);"), encoding="utf-8")
             out = Path(tmp) / "out"
             self.assertEqual(main(["build", str(f), "--out", str(out)]), 0)
             text = (out / "s_r.trace.csv").read_text(encoding="utf-8")
-            self.assertIn("# veyra simulation trace; engine: MuJoCo", text)
+            self.assertIn("# daponte simulation trace; engine: MuJoCo", text)
             self.assertIn("# assumption: no contacts", text)
             self.assertIn("t_s,q_shoulder_rad,q_elbow_rad,tool_x_m", text)
             self.assertGreater(len(text.splitlines()), 100)

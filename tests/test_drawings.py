@@ -14,7 +14,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_CQ = False
 
-from veyra import std_drawing as D
+from daponte import std_drawing as D
 
 PART = """
     import std.cad as cad;

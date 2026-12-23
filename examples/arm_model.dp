@@ -1,0 +1,55 @@
+// A two-link slice of the arm described with records and enums.
+// Synthetic numbers (spec 2.1): replace them with measured values from the real arm.
+//
+//   python -m daponte eval examples/arm_model.dp
+//   python -m daponte impact examples/arm_model.dp parts.forearm_length --to "220 mm ± 0.15 mm"
+
+module arm_model {
+
+    export module parts {
+        export enum Source { synthetic, catalog, measured }
+
+        export record Link {
+            length: Length;
+            mass: Mass;
+            data: Source;
+        }
+
+        export record Servo {
+            stall_torque: Torque;
+            max_speed: AngularVelocity;
+            data: Source;
+        }
+
+        export const forearm_length = 180 mm ± 0.15 mm;
+
+        export const upper_arm = Link(length: 160 mm ± 0.10 mm, mass: 0.120 kg, data: Source.synthetic);
+        export const forearm   = Link(length: forearm_length,   mass: 0.084 kg, data: Source.synthetic);
+        export const payload   = 0.050 kg;
+
+        export const shoulder_servo = Servo(
+            stall_torque: torque(0.48 [N*m]),
+            max_speed: 300 [deg/s],
+            data: Source.synthetic
+        );
+    }
+
+    export module statics {
+        const g0 = 9.81 [m/s^2];
+
+        // Worst case for the shoulder: arm held straight out, payload at the tip.
+        fn shoulder_load(upper: parts.Link, fore: parts.Link, payload: Mass) -> Torque {
+            const upper_moment = upper.mass * upper.length / 2;
+            const fore_moment  = fore.mass * (upper.length + fore.length / 2);
+            const load_moment  = payload * (upper.length + fore.length);
+            return torque(g0 * (upper_moment + fore_moment + load_moment));
+        }
+
+        export const shoulder_torque = shoulder_load(parts.upper_arm, parts.forearm, parts.payload);
+        export const margin   = parts.shoulder_servo.stall_torque - upper(shoulder_torque);
+        export const servo_ok = margin > 0 [N*m];
+
+        // Honest bookkeeping: these numbers are placeholders until measured.
+        export const forearm_is_measured = parts.forearm.data == parts.Source.measured;
+    }
+}

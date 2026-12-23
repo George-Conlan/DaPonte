@@ -1,0 +1,641 @@
+/// std.fleet worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_fleet.py works it out: fleets of
+/// mobile robots sharing docks. Travel is the A* route (nav.dp) driven at top speed; energy is drive power while
+/// moving and idle power while stopped; charging is constant power to 80 %, then an exponential approach. Units act in
+/// time order and share chargers first come, first served; jobs go to units greedily or, for up to seven jobs, by
+/// trying every assignment and order.
+module fleet {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.nav as nav;
+
+    const knee = 0.8;
+    const exact_limit = 7;
+    const time_dim = val.dm(0, 0, 1, 0, 0);
+
+    record Robot { base: nav.Base; cap: Scalar; drive: Scalar; idle: Scalar; charge: Scalar; reserve: Scalar; charge_to: Scalar; }
+    record Place { name: Text; x: Scalar; y: Scalar; dock: Bool; chargers: Int; }
+    record Job { name: Text; a: Text; b: Text; ready: Scalar; due: Scalar; has_due: Bool; handling: Scalar; }
+    record Unit { name: Text; robot: Robot; at: Text; charge: Scalar; }
+
+    /// one stretch of a unit's day: a drive (to `at`), a stop, or a charge at `at`
+    record Ev { kind: Text; at: Text; start: Scalar; end: Scalar; energy: Scalar; job: Text; }
+
+    /// where a unit is, when, with how much energy (J)
+    record St { at: Text; t: Scalar; e: Scalar; }
+
+    record World { places: Array<Place>; d: Map<Text, Scalar>; ok: Bool; why: Text; }
+
+    record Step { tl: Array<Ev>; s: St; }
+
+    record Charged { ok: Bool; tl: Array<Ev>; s: St; busy: Map<Text, Array<Scalar>>; }
+
+    record Run { ok: Bool; why: Text; tls: Array<Array<Ev>>; }
+
+    record Score { late: Scalar; last: Scalar; }
+
+    // ---------------------------------------------------------------- numbers and words
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn mins(t: Scalar) -> Text = if t >= 120.0 { val.fixed_text(t / 60.0, 1) + " min" } else { val.fixed_text(t, 0) + " s" };
+
+    fn percent(x: Scalar) -> Text = val.fixed_text(x * 100.0, 0) + "%";
+
+    /// Python's round(x, 9)
+    fn round9(x: Scalar) -> Scalar = match parse_number(text(x, digits: 9)) { some(y) => y, none => x };
+
+    fn set_scalar(xs: Array<Scalar>, k: Int, x: Scalar) -> Array<Scalar> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+    fn set_int(xs: Array<Int>, k: Int, x: Int) -> Array<Int> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+    fn set_flag(xs: Array<Bool>, k: Int, x: Bool) -> Array<Bool> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+    fn set_st(xs: Array<St>, k: Int, x: St) -> Array<St> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+    fn set_ev(xs: Array<Ev>, k: Int, x: Ev) -> Array<Ev> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+    fn set_tl(xs: Array<Array<Ev>>, k: Int, x: Array<Ev>) -> Array<Array<Ev>> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+    fn set_seq(xs: Array<Array<Text>>, k: Int, x: Array<Text>) -> Array<Array<Text>> = [if n == k { x } else { xs[n] } for n in 0..len(xs)];
+
+    fn no_evs() -> Array<Ev> {
+        const nothing: Array<Ev> = [];
+        return nothing;
+    }
+
+    fn no_names() -> Array<Text> {
+        const nothing: Array<Text> = [];
+        return nothing;
+    }
+
+    fn no_ints() -> Array<Int> {
+        const nothing: Array<Int> = [];
+        return nothing;
+    }
+
+    /// Python's order of texts: by code point
+    fn name_before(a: Text, b: Text) -> Bool {
+        var decided = false;
+        var less = false;
+        for i in 0..min(len(a), len(b)) { if !decided && a[i] != b[i] { decided = true; less = code(a[i]) < code(b[i]); } }
+        return if decided { less } else { len(a) < len(b) };
+    }
+
+    fn biggest(xs: Array<Scalar>) -> Scalar {
+        var m = 0.0;
+        var first = true;
+        for x in xs { if first || x > m { m = x; first = false; } }
+        return m;
+    }
+
+    // ---------------------------------------------------------------- values
+
+    fn robot_report(r: Robot) -> Text =
+        "FleetRobot(" + r.base.name + ": " + val.g_text(r.cap / 3600.0) + " Wh, " + val.g_text(r.drive) + " W driving, " + val.g_text(r.idle) + " W stopped, charges at "
+        + val.g_text(r.charge) + " W; reserve " + percent(r.reserve) + ")";
+
+    fn robot_value(r: Robot) -> val.Value =
+        val.Value.thing(cls: "FleetRobot", shown: robot_report(r), names: ["report", "@base", "@cap", "@drive", "@idle", "@charge", "@reserve", "@charge_to"],
+                        fields: [words(robot_report(r)), nav.base_value(r.base), num(r.cap), num(r.drive), num(r.idle), num(r.charge), num(r.reserve), num(r.charge_to)]);
+
+    fn robot_of(v: val.Value) -> Robot =
+        Robot(base: nav.base_of(val.member_of(v, "@base")), cap: n_of(v, "@cap"), drive: n_of(v, "@drive"), idle: n_of(v, "@idle"), charge: n_of(v, "@charge"),
+              reserve: n_of(v, "@reserve"), charge_to: n_of(v, "@charge_to"));
+
+    fn place_report(p: Place) -> Text =
+        "FleetPlace(" + p.name + ": " + (if p.dock { "dock, " + text(p.chargers) + " charger" + (if p.chargers > 1 { "s" } else { "" }) } else { "station" })
+        + " at (" + val.g_text(p.x) + ", " + val.g_text(p.y) + ") m)";
+
+    fn place_value(p: Place) -> val.Value =
+        val.Value.thing(cls: "FleetPlace", shown: place_report(p), names: ["report", "@name", "@x", "@y", "@dock", "@chargers"],
+                        fields: [words(place_report(p)), words(p.name), num(p.x), num(p.y), val.Value.flag(b: p.dock), val.number(val.int_q(p.chargers))]);
+
+    fn place_of(v: val.Value) -> Place =
+        Place(name: t_of(v, "@name"), x: n_of(v, "@x"), y: n_of(v, "@y"), dock: val.bool_of(val.member_of(v, "@dock")), chargers: val.q_of(val.member_of(v, "@chargers")).i);
+
+    fn job_report(j: Job) -> Text = "FleetJob(" + j.name + ": " + j.a + " to " + j.b + (if j.has_due && j.due != 0.0 { ", due " + mins(j.due) + ")" } else { ")" });
+
+    fn job_value(j: Job) -> val.Value =
+        val.Value.thing(cls: "FleetJob", shown: job_report(j), names: ["report", "@name", "@a", "@b", "@ready", "@due", "@has_due", "@handling"],
+                        fields: [words(job_report(j)), words(j.name), words(j.a), words(j.b), num(j.ready), num(j.due), val.Value.flag(b: j.has_due), num(j.handling)]);
+
+    fn job_of(v: val.Value) -> Job =
+        Job(name: t_of(v, "@name"), a: t_of(v, "@a"), b: t_of(v, "@b"), ready: n_of(v, "@ready"), due: n_of(v, "@due"), has_due: val.bool_of(val.member_of(v, "@has_due")),
+            handling: n_of(v, "@handling"));
+
+    fn unit_report(u: Unit) -> Text = "FleetUnit(" + u.name + " at " + u.at + ", " + percent(u.charge) + " charged)";
+
+    fn unit_value(u: Unit) -> val.Value =
+        val.Value.thing(cls: "FleetUnit", shown: unit_report(u), names: ["report", "@name", "@robot", "@at", "@charge"],
+                        fields: [words(unit_report(u)), words(u.name), robot_value(u.robot), words(u.at), num(u.charge)]);
+
+    fn unit_of(v: val.Value) -> Unit = Unit(name: t_of(v, "@name"), robot: robot_of(val.member_of(v, "@robot")), at: t_of(v, "@at"), charge: n_of(v, "@charge"));
+
+    // ---------------------------------------------------------------- the world
+
+    fn dkey(base: Text, a: Text, b: Text) -> Text = base + "\t" + a + "\t" + b;
+
+    fn world(g: nav.Grid, places: Array<Place>, bases: Array<nav.Base>) -> World {
+        var d: Map<Text, Scalar> = [:];
+        var why = "";
+        for base in bases {
+            for i in 0..len(places) {
+                for j in i + 1..len(places) {
+                    if why == "" {
+                        const a = places[i];
+                        const b = places[j];
+                        const p = nav.plan(g, base, [a.x, a.y], [b.x, b.y]);
+                        if !p.found { why = base.name + " cannot drive from " + a.name + " to " + b.name + ": " + p.why; }
+                        else { d = put(put(d, dkey(base.name, a.name, b.name), p.route.length), dkey(base.name, b.name, a.name), p.route.length); }
+                    }
+                }
+            }
+            for p in places { d = put(d, dkey(base.name, p.name, p.name), 0.0); }
+        }
+        return World(places: places, d: d, ok: why == "", why: why);
+    }
+
+    fn dist(w: World, r: Robot, a: Text, b: Text) -> Scalar = match get(w.d, dkey(r.base.name, a, b)) { some(x) => x, none => 0.0 };
+
+    fn drive_t(w: World, r: Robot, a: Text, b: Text) -> Scalar = dist(w, r, a, b) / r.base.max_speed;
+
+    fn drive_e(w: World, r: Robot, a: Text, b: Text) -> Scalar = drive_t(w, r, a, b) * r.drive;
+
+    fn docks(w: World) -> Array<Place> = [p for p in w.places if p.dock];
+
+    fn is_dock(w: World, name: Text) -> Bool = any([p.dock for p in w.places if p.name == name]);
+
+    /// Seconds to charge from fraction s0 to s1 (constant power to 80 %, then an exponential approach).
+    fn charge_time(r: Robot, s0: Scalar, s1: Scalar) -> Scalar {
+        var t = 0.0;
+        var from = s0;
+        if s0 < knee { t = t + (min(s1, knee) - s0) * r.cap / r.charge; from = knee; }
+        if s1 > knee { t = t + (1.0 - knee) * r.cap / r.charge * ln((1.0 - from) / (1.0 - s1)); }
+        return if s1 <= s0 { 0.0 } else { t };
+    }
+
+    // ---------------------------------------------------------------- the simulator
+
+    fn leg(w: World, tl: Array<Ev>, s: St, r: Robot, to: Text, kind: Text, job: Text) -> Step {
+        const t = drive_t(w, r, s.at, to);
+        const e = t * r.drive;
+        return Step(tl: if t > 0.0 { tl + [Ev(kind: kind, at: to, start: s.t, end: s.t + t, energy: e, job: job)] } else { tl },
+                    s: St(at: to, t: s.t + t, e: s.e - e));
+    }
+
+    fn stop(tl: Array<Ev>, s: St, r: Robot, secs: Scalar, kind: Text, job: Text) -> Step =
+        if secs > 0.0 { Step(tl: tl + [Ev(kind: kind, at: s.at, start: s.t, end: s.t + secs, energy: secs * r.idle, job: job)],
+                             s: St(at: s.at, t: s.t + secs, e: s.e - secs * r.idle)) }
+        else { Step(tl: tl, s: s) };
+
+    /// Joules the job takes, plus the drive from its end to the nearest dock.
+    fn need(w: World, s: St, r: Robot, j: Job) -> Scalar {
+        const t1 = drive_t(w, r, s.at, j.a);
+        const e1 = t1 * r.drive;
+        const e2 = drive_e(w, r, j.a, j.b);
+        const wait = max(0.0, j.ready - (s.t + t1));
+        var back = 0.0;
+        var first = true;
+        for d in docks(w) {
+            const e = drive_e(w, r, j.b, d.name);
+            if first || e < back { back = e; first = false; }
+        }
+        return e1 + e2 + (wait + 2.0 * j.handling) * r.idle + back;
+    }
+
+    fn can_do(w: World, s: St, r: Robot, j: Job) -> Bool = s.e - need(w, s, r, j) >= r.reserve * r.cap - 1e-9;
+
+    fn charger_free(busy: Map<Text, Array<Scalar>>, dock: Text) -> Array<Scalar> = match get(busy, dock) { some(xs) => xs, none => [] };
+
+    fn charge(w: World, tl: Array<Ev>, s: St, r: Robot, busy: Map<Text, Array<Scalar>>) -> Charged {
+        var found = false;
+        var best_end = 0.0;
+        var best_dock = "";
+        var best_k = 0;
+        var best_start = 0.0;
+        var best_wait = 0.0;
+        for d in docks(w) {
+            const t = drive_t(w, r, s.at, d.name);
+            const e = t * r.drive;
+            const free = charger_free(busy, d.name);
+            var k = 0;
+            for n in 1..len(free) { if free[n] < free[k] { k = n; } }
+            const arrive = s.t + t;
+            const start = max(arrive, free[k]);
+            const wait = start - arrive;
+            const e_at = s.e - e - wait * r.idle;
+            if s.e - e >= -1e-9 && e_at >= -1e-9 {
+                const end = start + charge_time(r, e_at / r.cap, r.charge_to);
+                if !found || end < best_end { found = true; best_end = end; best_dock = d.name; best_k = k; best_start = start; best_wait = wait; }
+            }
+        }
+        return if !found { Charged(ok: false, tl: tl, s: s, busy: busy) } else { charge_at(w, tl, s, r, busy, best_dock, best_k, best_start, best_end, best_wait) };
+    }
+
+    fn charge_at(w: World, tl: Array<Ev>, s: St, r: Robot, busy: Map<Text, Array<Scalar>>, best_dock: Text, best_k: Int, best_start: Scalar, best_end: Scalar,
+                 best_wait: Scalar) -> Charged {
+            const to = leg(w, tl, s, r, best_dock, "to dock", "");
+            const q = stop(to.tl, to.s, r, best_wait, "queue", "");
+            const full = r.charge_to * r.cap;
+            const gained = max(0.0, full - q.s.e);
+            return Charged(ok: true, tl: q.tl + [Ev(kind: "charge", at: best_dock, start: best_start, end: best_end, energy: 0.0 - gained, job: "")],
+                    s: St(at: q.s.at, t: best_end, e: max(q.s.e, full)), busy: put(busy, best_dock, set_scalar(charger_free(busy, best_dock), best_k, best_end)));
+    }
+
+    fn do_job(w: World, tl: Array<Ev>, s: St, r: Robot, j: Job) -> Step {
+        const a = leg(w, tl, s, r, j.a, "to pickup", j.name);
+        const b = stop(a.tl, a.s, r, max(0.0, j.ready - a.s.t), "wait", j.name);
+        const c = stop(b.tl, b.s, r, j.handling, "load", j.name);
+        const d = leg(w, c.tl, c.s, r, j.b, "carry", j.name);
+        const e = stop(d.tl, d.s, r, j.handling, "unload", j.name);
+        const n = len(e.tl);
+        const last = e.tl[n - 1];
+        return if j.handling > 0.0 { Step(tl: set_ev(e.tl, n - 1, Ev(kind: "deliver", at: last.at, start: last.start, end: last.end, energy: last.energy, job: last.job)), s: e.s) }
+            else { Step(tl: e.tl + [Ev(kind: "deliver", at: j.b, start: e.s.t, end: e.s.t, energy: 0.0, job: j.name)], s: e.s) };
+    }
+
+    fn job_named(jobs: Array<Job>, name: Text) -> Job = match first([j for j in jobs if j.name == name]) { some(j) => j, none => jobs[0] };
+
+    fn run(w: World, jobs: Array<Job>, ret: Bool, us: Array<Unit>, seqs: Array<Array<Text>>) -> Run {
+        var st = [St(at: u.at, t: 0.0, e: u.charge * u.robot.cap) for u in us];
+        var busy: Map<Text, Array<Scalar>> = [:];
+        for d in docks(w) { busy = put(busy, d.name, [0.0 for k in 0..d.chargers]); }
+        var tls: Array<Array<Ev>> = [no_evs() for u in us];
+        var next = [0 for u in us];
+        var returned = [false for u in us];
+        var going = true;
+        var why = "";
+        for step in 0..len(jobs) + len(us) + 2 {
+            if going && why == "" {
+                var pick = -1;
+                for n in 0..len(us) {
+                    if next[n] < len(seqs[n]) || (ret && !returned[n]) {
+                        if pick < 0 || st[n].t < st[pick].t || (st[n].t == st[pick].t && name_before(us[n].name, us[pick].name)) { pick = n; }
+                    }
+                }
+                if pick < 0 { going = false; }
+                else {
+                    const u = us[pick];
+                    const r = u.robot;
+                    const s = st[pick];
+                    if next[pick] >= len(seqs[pick]) {
+                        returned = set_flag(returned, pick, true);
+                        if s.e < r.charge_to * r.cap - 1e-6 {
+                            const c = charge(w, tls[pick], s, r, busy);
+                            tls = set_tl(tls, pick, c.tl);
+                            st = set_st(st, pick, c.s);
+                            busy = c.busy;
+                        } else if !is_dock(w, s.at) {
+                            var near = "";
+                            var near_d = 0.0;
+                            for d in docks(w) {
+                                const x = dist(w, r, s.at, d.name);
+                                if near == "" || x < near_d { near = d.name; near_d = x; }
+                            }
+                            const back = leg(w, tls[pick], s, r, near, "return", "");
+                            tls = set_tl(tls, pick, back.tl);
+                            st = set_st(st, pick, back.s);
+                        }
+                    } else {
+                        const j = job_named(jobs, seqs[pick][next[pick]]);
+                        var tl = tls[pick];
+                        var now = s;
+                        if !can_do(w, now, r, j) {
+                            const c = charge(w, tl, now, r, busy);
+                            if !c.ok { why = u.name + " cannot reach a dock above its reserve before job " + j.name; }
+                            else {
+                                tl = c.tl;
+                                now = c.s;
+                                busy = c.busy;
+                                if !can_do(w, now, r, j) { why = "job " + j.name + " needs more than " + u.name + "'s battery holds above its reserve"; }
+                            }
+                        }
+                        if why == "" {
+                            const done = do_job(w, tl, now, r, j);
+                            tls = set_tl(tls, pick, done.tl);
+                            st = set_st(st, pick, done.s);
+                            next = set_int(next, pick, next[pick] + 1);
+                        }
+                    }
+                }
+            }
+        }
+        return Run(ok: why == "", why: why, tls: tls);
+    }
+
+    record Fin { jobs: Array<Text>; ends: Array<Scalar>; }
+
+    fn finish(tls: Array<Array<Ev>>) -> Fin {
+        var names: Array<Text> = [];
+        var ends: Array<Scalar> = [];
+        for tl in tls { for e in tl { if e.kind == "deliver" { names = names + [e.job]; ends = ends + [e.end]; } } }
+        return Fin(jobs: names, ends: ends);
+    }
+
+    fn delivered(f: Fin, job: Text) -> Bool = any([x == job for x in f.jobs]);
+
+    /// when the job was delivered (the last delivery of it, as a dict keeps the last)
+    fn when(f: Fin, job: Text) -> Scalar {
+        var at = 0.0;
+        for n in 0..len(f.jobs) { if f.jobs[n] == job { at = f.ends[n]; } }
+        return at;
+    }
+
+    fn lateness(jobs: Array<Job>, f: Fin) -> Scalar =
+        nav.py_sum([max(0.0, when(f, j.name) - j.due) for j in jobs if j.has_due && delivered(f, j.name)]);
+
+    fn score(jobs: Array<Job>, tls: Array<Array<Ev>>) -> Score {
+        const f = finish(tls);
+        return Score(late: round9(lateness(jobs, f)), last: round9(biggest(f.ends)));
+    }
+
+    fn score_before(a: Score, b: Score) -> Bool = a.late < b.late || (a.late == b.late && a.last < b.last);
+
+    fn due_key(j: Job) -> Scalar = if j.has_due { j.due } else { exp(1000.0) };
+
+    fn job_before(a: Job, b: Job) -> Bool =
+        due_key(a) < due_key(b) || (due_key(a) == due_key(b) && (a.ready < b.ready || (a.ready == b.ready && name_before(a.name, b.name))));
+
+    /// sorted, keeping the order of equals
+    fn in_due_order(jobs: Array<Job>) -> Array<Job> {
+        var out: Array<Job> = [];
+        for j in jobs {
+            const at = len([x for x in out if !job_before(j, x)]);
+            out = [out[k] for k in 0..at] + [j] + [out[k] for k in at..len(out)];
+        }
+        return out;
+    }
+
+    record Pick { ok: Bool; why: Text; seqs: Array<Array<Text>>; }
+
+    fn greedy(w: World, jobs: Array<Job>, ret: Bool, us: Array<Unit>) -> Pick {
+        var seqs: Array<Array<Text>> = [no_names() for u in us];
+        var why = "";
+        for j in in_due_order(jobs) {
+            if why == "" {
+                var found = false;
+                var best_fin = 0.0;
+                var best_score = Score(late: 0.0, last: 0.0);
+                var best_u = 0;
+                for n in 0..len(us) {
+                    const trial = set_seq(seqs, n, seqs[n] + [j.name]);
+                    const tried = run(w, jobs, ret, us, trial);
+                    if tried.ok {
+                        const fin = biggest([e.end for e in tried.tls[n] if e.job == j.name]);
+                        const sc = score(jobs, tried.tls);
+                        if !found || fin < best_fin || (fin == best_fin && score_before(sc, best_score)) {
+                            found = true; best_fin = fin; best_score = sc; best_u = n;
+                        }
+                    }
+                }
+                if !found { why = "no unit can do job " + j.name + " within its battery"; }
+                else { seqs = set_seq(seqs, best_u, seqs[best_u] + [j.name]); }
+            }
+        }
+        return Pick(ok: why == "", why: why, seqs: seqs);
+    }
+
+    /// every order of the names (itertools.permutations)
+    fn orders(names: Array<Text>) -> Array<Array<Text>> {
+        var out: Array<Array<Text>> = [];
+        for k in 0..len(names) {
+            for rest in orders([names[n] for n in 0..len(names) if n != k]) { out = out + [[names[k]] + rest]; }
+        }
+        return if len(names) == 0 { [no_names()] } else { out };
+    }
+
+    /// every non-decreasing choice of m numbers from lo..top (itertools.combinations_with_replacement)
+    fn cuts(lo: Int, top: Int, m: Int) -> Array<Array<Int>> {
+        var out: Array<Array<Int>> = [];
+        if m > 0 { for c in lo..top { for rest in cuts(c, top, m - 1) { out = out + [[c] + rest]; } } }
+        return if m == 0 { [no_ints()] } else { out };
+    }
+
+    fn exact(w: World, jobs: Array<Job>, ret: Bool, us: Array<Unit>) -> Pick {
+        const m = len(us);
+        const all_cuts = cuts(0, len(jobs) + 1, m - 1);
+        var found = false;
+        var best = Score(late: 0.0, last: 0.0);
+        var best_seqs: Array<Array<Text>> = [];
+        for perm in orders([j.name for j in jobs]) {
+            for c in all_cuts {
+                const bounds = [0] + c + [len(perm)];
+                const seqs = [[perm[n] for n in bounds[k]..bounds[k + 1]] for k in 0..m];
+                const tried = run(w, jobs, ret, us, seqs);
+                if tried.ok {
+                    const sc = score(jobs, tried.tls);
+                    if !found || score_before(sc, best) { found = true; best = sc; best_seqs = seqs; }
+                }
+            }
+        }
+        return Pick(ok: found, why: if found { "" } else { "no assignment of the jobs keeps every unit above its reserve" }, seqs: best_seqs);
+    }
+
+    // ---------------------------------------------------------------- the plan
+
+    fn ev_value(e: Ev) -> val.Value = val.Value.seq(items: [words(e.kind), words(e.at), num(e.start), num(e.end), num(e.energy), words(e.job)]);
+
+    fn ev_of(v: val.Value) -> Ev {
+        const xs = val.items_of(v);
+        return Ev(kind: val.text_value(xs[0]), at: val.text_value(xs[1]), start: val.q_of(xs[2]).n, end: val.q_of(xs[3]).n, energy: val.q_of(xs[4]).n,
+                  job: val.text_value(xs[5]));
+    }
+
+    fn plan_value(method: Text, jobs: Array<Job>, us: Array<Unit>, places: Array<Place>, tls: Array<Array<Ev>>) -> val.Value {
+        const f = finish(tls);
+        const makespan = biggest(f.ends);
+        const late = lateness(jobs, f);
+        var charges = 0;
+        for tl in tls { charges = charges + len([e for e in tl if e.kind == "charge"]); }
+        const shown = "FleetPlan(" + text(len(jobs)) + " jobs on " + text(len(us)) + " units (" + method + "): delivered in " + mins(makespan) + ", " + text(charges)
+            + " charging stops, total lateness " + mins(late) + ")";
+        return val.Value.thing(cls: "FleetPlan", shown: shown, names: ["makespan", "lateness", "charges", "report", "@method", "@jobs", "@units", "@places", "@tls"],
+            fields: [val.number(val.Q(val.scalar(makespan), dim: time_dim)), val.number(val.Q(val.scalar(late), dim: time_dim)), num(0.0 + charges), words(shown),
+                     words(method), val.Value.seq(items: [job_value(j) for j in jobs]), val.Value.seq(items: [unit_value(u) for u in us]),
+                     val.Value.seq(items: [place_value(p) for p in places]), val.Value.seq(items: [val.Value.seq(items: [ev_value(e) for e in tl]) for tl in tls])]);
+    }
+
+    fn twice(names: Array<Text>) -> Bool {
+        var seen: Map<Text, Bool> = [:];
+        var again = false;
+        for n in names { if has(seen, n) { again = true; } seen = put(seen, n, true); }
+        return again;
+    }
+
+    fn bases_of(us: Array<Unit>) -> Array<nav.Base> {
+        var seen: Map<Text, Bool> = [:];
+        var out: Array<nav.Base> = [];
+        for u in us { if !has(seen, u.robot.base.name) { out = out + [u.robot.base]; seen = put(seen, u.robot.base.name, true); } }
+        return out;
+    }
+
+    fn plan(a: Map<Text, val.Value>) -> mech.Out {
+        const places = [place_of(v) for v in val.items_of(mech.arg(a, "places"))];
+        const us = [unit_of(v) for v in val.items_of(mech.arg(a, "units"))];
+        const jobs = [job_of(v) for v in val.items_of(mech.arg(a, "jobs"))];
+        const names = [p.name for p in places];
+        const lost_unit = [u for u in us if !any([n == u.at for n in names])];
+        var lost_job: Array<Text> = [];
+        for j in jobs { for x in [j.a, j.b] { if !any([n == x for n in names]) { lost_job = lost_job + [j.name + " goes to " + x]; } } }
+        const asked = mech.text_arg(a, "method", "auto");
+        const method = if asked == "auto" { if len(jobs) <= exact_limit && len(us) <= 3 { "exact" } else { "greedy" } } else { asked };
+        return if twice(names) { invalid("each place has its own name") }
+            else if twice([u.name for u in us]) { invalid("each unit has its own name") }
+            else if twice([j.name for j in jobs]) { invalid("each job has its own name") }
+            else if !any([p.dock for p in places]) { invalid("a fleet needs at least one dock to charge at") }
+            else if len(lost_unit) > 0 { invalid("unit " + lost_unit[0].name + " starts at " + lost_unit[0].at + ", which is not one of the places") }
+            else if len(lost_job) > 0 { invalid("job " + lost_job[0] + ", which is not one of the places") }
+            else { planned(nav.grid_of(mech.arg(a, "map")), places, us, jobs, method, if mech.given(a, "return_to_dock") { val.bool_of(mech.arg(a, "return_to_dock")) } else { true }) };
+    }
+
+    fn planned(g: nav.Grid, places: Array<Place>, us: Array<Unit>, jobs: Array<Job>, method: Text, ret: Bool) -> mech.Out {
+        const w = world(g, places, bases_of(us));
+        return if !w.ok { invalid(w.why) }
+            else if method == "exact" && len(jobs) > exact_limit {
+                invalid("exact planning tries every assignment and order, so it takes at most " + text(exact_limit) + " jobs; this plan has " + text(len(jobs)) + mech.help_mark + "use method: \"greedy\"")
+            } else { chosen(w, places, us, jobs, method, ret) };
+    }
+
+    fn chosen(w: World, places: Array<Place>, us: Array<Unit>, jobs: Array<Job>, method: Text, ret: Bool) -> mech.Out {
+        const p = if method == "exact" { exact(w, jobs, ret, us) } else { greedy(w, jobs, ret, us) };
+        const r = run(w, jobs, ret, us, p.seqs);
+        return if !p.ok { invalid(p.why) } else if !r.ok { invalid(r.why) } else { mech.gave(plan_value(method, jobs, us, places, r.tls)) };
+    }
+
+    fn invalid(why: Text) -> mech.Out = mech.fail("FLEET_INVALID", why);
+
+    fn check(p: val.Value) -> mech.Out {
+        const method = t_of(p, "@method");
+        const jobs = [job_of(v) for v in val.items_of(val.member_of(p, "@jobs"))];
+        const us = [unit_of(v) for v in val.items_of(val.member_of(p, "@units"))];
+        const places = [place_of(v) for v in val.items_of(val.member_of(p, "@places"))];
+        const tls = [[ev_of(e) for e in val.items_of(tl)] for tl in val.items_of(val.member_of(p, "@tls"))];
+        const f = finish(tls);
+        var lines: Array<Text> = [];
+        var ok = true;
+        for j in jobs {
+            const t = when(f, j.name);
+            if !delivered(f, j.name) { ok = false; lines = lines + ["✗ " + j.name + " is not done"]; }
+            else if j.has_due && t > j.due + 1e-9 { ok = false; lines = lines + ["✗ " + j.name + " delivered at " + mins(t) + ", due " + mins(j.due)]; }
+        }
+        const late = [j for j in jobs if j.has_due && delivered(f, j.name) && when(f, j.name) > j.due + 1e-9];
+        if len(late) == 0 && all([delivered(f, j.name) for j in jobs]) {
+            lines = lines + ["✓ all " + text(len(jobs)) + " jobs delivered" + (if any([j.has_due && j.due != 0.0 for j in jobs]) { " on time" } else { "" })];
+        }
+        for n in 0..len(us) {
+            const r = us[n].robot;
+            var e = us[n].charge * r.cap;
+            var low = e;
+            for ev in tls[n] { e = e - ev.energy; low = min(low, e); }
+            const good = low >= r.reserve * r.cap - 1e-6;
+            ok = ok && good;
+            lines = lines + [(if good { "✓" } else { "✗" }) + " " + us[n].name + ": lowest charge " + percent(low / r.cap) + " (reserve " + percent(r.reserve) + "), ends at "
+                             + percent(e / r.cap)];
+        }
+        for d in places {
+            if d.dock {
+                var spans: Array<Ev> = [];
+                for tl in tls { spans = spans + [e for e in tl if e.kind == "charge" && e.at == d.name]; }
+                var most = 0;
+                for s in spans {
+                    const here = len([x for x in spans if x.start <= s.start && s.start < x.end]);
+                    if here > most { most = here; }
+                }
+                const good = most <= d.chargers;
+                ok = ok && good;
+                if len(spans) > 0 { lines = lines + [(if good { "✓" } else { "✗" }) + " " + d.name + ": at most " + text(most) + " of " + text(d.chargers) + " chargers in use"]; }
+            }
+        }
+        const st = if ok { "pass" } else { "fail" };
+        return mech.gave(val.Value.verdict(status: st, message: join(["fleet plan: " + st + " (" + method + "; travel at top speed, no acceleration, so leave a margin)"]
+                                                                     + ["  " + x for x in lines], "\n")));
+    }
+
+    // ---------------------------------------------------------------- sizing
+
+    fn size(a: Map<Text, val.Value>) -> mech.Out {
+        const r = robot_of(mech.arg(a, "robot"));
+        const dock = place_of(mech.arg(a, "dock"));
+        const from = place_of(mech.arg(a, "from"));
+        const to = place_of(mech.arg(a, "to"));
+        const rate = val.q_of(mech.arg(a, "rate")).n;
+        const handling = if mech.given(a, "handling") { val.q_of(mech.arg(a, "handling")).n } else { 30.0 };
+        const w = world(nav.grid_of(mech.arg(a, "map")), [dock, from, to], [r.base]);
+        return if !w.ok { invalid(w.why) } else { sized(w, r, dock.name, from.name, to.name, rate, handling) };
+    }
+
+    fn sized(w: World, r: Robot, dock: Text, a: Text, b: Text, rate: Scalar, handling: Scalar) -> mech.Out {
+        const t_ab = drive_t(w, r, a, b);
+        const e_ab = t_ab * r.drive;
+        const cycle = 2.0 * t_ab + 2.0 * handling;
+        const e_cycle = 2.0 * e_ab + 2.0 * handling * r.idle;
+        const usable = (r.charge_to - r.reserve) * r.cap - drive_e(w, r, b, dock);
+        const detour = (dist(w, r, b, dock) + dist(w, r, dock, a) - dist(w, r, b, a)) / r.base.max_speed;
+        const t_charge = charge_time(r, r.reserve, r.charge_to) + detour;
+        var n = 0;
+        var busy = 0.0;
+        var period = 0.0;
+        for k in 1..1000 {
+            if n == 0 {
+                const p = (0.0 + k) / rate;
+                if p >= cycle {
+                    const energy = e_cycle + r.idle * (p - cycle);
+                    const b2 = cycle + t_charge * energy / usable;
+                    if b2 <= p { n = k; busy = b2; period = p; }
+                }
+            }
+        }
+        const lines = ["a round trip " + a + " to " + b + " takes " + mins(cycle) + " and " + val.g_sig(e_cycle / 3600.0, 3) + " Wh",
+                       "a charge gives " + val.g_sig(usable / 3600.0, 3) + " Wh in " + mins(t_charge) + " (with the detour through the dock)",
+                       text(n) + " unit" + (if n > 1 { "s" } else { "" }) + " at " + val.g_text(rate * 3600.0) + " jobs an hour: each busy " + percent(busy / period) + " of the time"];
+        const shown = "FleetSize(" + text(n) + " units: " + join(lines, "; ") + ")";
+        return if usable <= e_cycle { invalid("one " + a + " to " + b + " round trip takes more than the battery holds above its reserve") }
+            else if n == 0 { invalid("more than a thousand units would be needed") }
+            else { mech.gave(val.Value.thing(cls: "FleetSize", shown: shown, names: ["units", "cycle", "utilization", "report"],
+                                             fields: [num(0.0 + n), val.number(val.Q(val.scalar(cycle), dim: time_dim)), num(busy / period), words(shown)])) };
+    }
+
+    // ---------------------------------------------------------------- the operations
+
+    fn q_or(a: Map<Text, val.Value>, name: Text, otherwise: Scalar) -> Scalar = if mech.given(a, name) { val.q_of(mech.arg(a, name)).n } else { otherwise };
+
+    fn robot_op(a: Map<Text, val.Value>) -> mech.Out {
+        const r = Robot(base: nav.base_of(mech.arg(a, "base")), cap: q_or(a, "battery", 0.0), drive: q_or(a, "drive_power", 0.0), idle: q_or(a, "idle_power", 0.0),
+                        charge: q_or(a, "charge_power", 0.0), reserve: q_or(a, "reserve", 0.2), charge_to: q_or(a, "charge_to", 0.9));
+        return if r.cap <= 0.0 || r.drive <= 0.0 || r.charge <= 0.0 || r.idle < 0.0 || !(0.0 <= r.reserve && r.reserve < r.charge_to && r.charge_to <= 1.0) {
+                invalid("battery, drive and charge power must be positive, and 0 <= reserve < charge_to <= 1") }
+            else { mech.gave(robot_value(r)) };
+    }
+
+    fn place_op(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const k = q_or(a, "chargers", 1.0);
+        const xy = val.vec_of(mech.arg(a, "at"));
+        return if op == "dock" && ((0.0 + floor(k)) != k || k < 1.0) { invalid("a dock has at least one charger") }
+            else { mech.gave(place_value(Place(name: mech.text_arg(a, "name", ""), x: xy[0].n, y: xy[1].n, dock: op == "dock", chargers: if op == "dock" { floor(k) } else { 0 }))) };
+    }
+
+    fn job_op(a: Map<Text, val.Value>) -> mech.Out {
+        const j = Job(name: mech.text_arg(a, "name", ""), a: mech.text_arg(a, "from", ""), b: mech.text_arg(a, "to", ""), ready: q_or(a, "ready", 0.0),
+                      due: q_or(a, "due", 0.0), has_due: mech.given(a, "due"), handling: q_or(a, "handling", 30.0));
+        return if j.handling < 0.0 || j.ready < 0.0 || (j.has_due && j.due <= j.ready) {
+                invalid("job " + j.name + ": handling and ready cannot be negative, and it is due after it is ready") }
+            else { mech.gave(job_value(j)) };
+    }
+
+    fn unit_op(a: Map<Text, val.Value>) -> mech.Out {
+        const c = q_or(a, "charge", 1.0);
+        return if !(0.0 <= c && c <= 1.0) { invalid("a unit's charge is a fraction from 0 to 1") }
+            else { mech.gave(unit_value(Unit(name: mech.text_arg(a, "name", ""), robot: robot_of(mech.arg(a, "robot")), at: mech.text_arg(a, "at", ""), charge: c))) };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "robot" { robot_op(a) }
+        else if op == "dock" || op == "station" { place_op(op, a) }
+        else if op == "job" { job_op(a) }
+        else if op == "unit" { unit_op(a) }
+        else if op == "plan" { plan(a) }
+        else if op == "check" { check(mech.arg(a, "plan")) }
+        else if op == "size" { size(a) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.fleet." + op + " is not worked out by the evaluator in Da Ponte yet") };
+}

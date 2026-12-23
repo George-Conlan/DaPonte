@@ -8,7 +8,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 
 def cad(body: str) -> str:
@@ -61,7 +61,7 @@ class Convexity(unittest.TestCase):
     def counts(self, part_src: str) -> tuple:
         import cadquery as cq
 
-        from veyra.cad_shapes import convexity
+        from daponte.cad_shapes import convexity
 
         v = values(cad(part_src))
         solid = v["p.block"].shape.val()

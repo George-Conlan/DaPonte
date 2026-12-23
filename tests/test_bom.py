@@ -5,7 +5,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 BOM = """module shop {
     import std.bom as bom;
@@ -79,7 +79,7 @@ module shop {
 
 
 class Drivable(unittest.TestCase):
-    """bom.drivable (roadmap item 139): does every part run on code Veyra generates?"""
+    """bom.drivable (roadmap item 139): does every part run on code Da Ponte generates?"""
 
     def status(self, servo_driver: str, screws: str = ', driver: "none"') -> str:
         src = wrap('module shop {\n    import std.bom as bom;\n'
@@ -87,8 +87,8 @@ class Drivable(unittest.TestCase):
                    f'        bom.item("servo", count: 3, each: 15{servo_driver}),\n'
                    '        bom.item("board", count: 1, each: 15, driver: "esp32-s3-devkitc-1"),\n'
                    f'        bom.item("screws", count: 1, each: 6{screws})]);\n'
-                   '    export const in_veyra = bom.drivable(parts);\n}')
-        return values(src)["shop.in_veyra"].status
+                   '    export const in_daponte = bom.drivable(parts);\n}')
+        return values(src)["shop.in_daponte"].status
 
     def test_every_part_has_a_driver_here(self):
         self.assertEqual(self.status(', driver: "feetech_sts"'), "pass")

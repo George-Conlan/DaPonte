@@ -83,7 +83,7 @@ class Shapes(unittest.TestCase):
         self.assertGreater(vol(v["s"]), math.pi * 4 * 50)  # longer than its straight-line span
 
     def test_airfoils_blades_and_intersect(self):
-        from veyra import cad_shapes
+        from daponte import cad_shapes
 
         v, codes, _ = build('''
  export const slab = cad.extrude(cad.airfoil(naca: "0012", chord: 50 mm), 10 mm);
@@ -109,7 +109,7 @@ class Shapes(unittest.TestCase):
         self.assertAlmostEqual(bbox(v["trimmed"])[2], 10.0, places=3)  # z from 0 (the extrude) to 10 mm (the cylinder)
 
     def test_spline_volumes_measured_three_ways(self):
-        from veyra.std_cad import volume_props
+        from daponte.std_cad import volume_props
 
         # a thin ellipse-like spline outline: Open CASCADE's whole-curve rule is ~16 % low and its adaptive rule ~93 %
         # high; the outline's area by the adaptive rule (for a plane face it is right) times the height is the truth
@@ -191,7 +191,7 @@ class Shapes(unittest.TestCase):
         x, y, z = bbox(v["g"])
         self.assertAlmostEqual(max(x, y), 2 * (20 + 2), delta=0.05)  # the tip circle, m (z + 2)
         self.assertEqual(z, 10.0)
-        from veyra.cad_shapes import gear_profile
+        from daponte.cad_shapes import gear_profile
 
         pts = gear_profile(2.0, 20)
         rs = [math.hypot(*p) for p in pts]

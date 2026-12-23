@@ -116,21 +116,21 @@ def lobe(p):
 
 
 def build(source: Path, out: Path) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     text = io.StringIO()
-    with mock.patch.dict(os.environ, {"VEYRA_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+    with mock.patch.dict(os.environ, {"DAPONTE_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         code = main(["build", "--python", str(source), "--out", str(out), "--clean"])
     assert code == 0, text.getvalue()[-3000:]
     return text.getvalue()
 
 
 def evaluated(source: str) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     d = Path(tempfile.mkdtemp())
     try:
-        f = d / "t.vey"
+        f = d / "t.dp"
         f.write_text(source, encoding="utf-8")
         text = io.StringIO()
         with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
@@ -145,13 +145,13 @@ class RotaryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp())
-        src = cls.dir / "hexbar.vey"
+        src = cls.dir / "hexbar.dp"
         src.write_text(SOURCE, encoding="utf-8")
         build(src, cls.dir / "out")
         cls.nc = (cls.dir / "out" / "make_job.nc").read_text(encoding="utf-8")
         cls.sheet = (cls.dir / "out" / "make_job.setup.md").read_text(encoding="utf-8")
         cls.replay = check(cls.nc, hexbar, BLOCK, bar=True)
-        src = cls.dir / "cam.vey"
+        src = cls.dir / "cam.dp"
         src.write_text(CAM, encoding="utf-8")
         build(src, cls.dir / "cam")
         cls.cam = (cls.dir / "cam" / "make_job.nc").read_text(encoding="utf-8")

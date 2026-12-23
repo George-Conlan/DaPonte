@@ -1,0 +1,941 @@
+/// std.cfd worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_cfd.py and cfd_enclosure.py
+/// work it out: component blocks, and the airflow through an enclosure run by OpenFOAM (inside WSL on Windows).
+/// The case is the one Python writes, file for file, written by a shell script inside OpenFOAM's own system and
+/// run there; the pressures over the inlet and outlet are read back and worked into the drop, the system
+/// resistance and whether the run settled. Nozzles likewise (cfd_nozzle.py): the planar half-nozzle meshed and run
+/// by shockFluid, its last two writes read back column by column and compared with the 1D theory of std.jet. Flow
+/// past a part likewise (cfd.external): the part triangulated as CadQuery triangulates it, its frontal area
+/// rasterised, snappyHexMesh round it in a free-stream box, and the force coefficients read back for each mesh.
+module cfd {
+    import std.io as io;
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.nav as nav;
+    import self.jet as jet;
+    import self.cad as cad;
+
+    const nu_air = 1.516e-5;
+    const rho_air = 1.204;
+
+    fn bad(message: Text) -> mech.Out = mech.fail("CFD_SOLVER_FAILED", message);
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+    fn nums(xs: Array<Scalar>) -> val.Value = val.Value.seq(items: [num(x) for x in xs]);
+    fn nums_of(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+    fn g9(x: Scalar) -> Text = val.g_sig(x, 9);
+    fn g4(x: Scalar) -> Text = val.g_sig(x, 4);
+
+    // ---------------------------------------------------------------- blocks
+
+    /// round(x, 3) as Python writes it in a tuple.
+    fn r3(x: Scalar) -> Text = nav.py_float((0.0 + nav.py_round(x * 1000.0)) / 1000.0);
+
+    fn block(a: Map<Text, val.Value>) -> mech.Out {
+        const c = nums_of(mech.arg(a, "center"));
+        const s = nums_of(mech.arg(a, "size"));
+        const shown = "Block(at (" + join([r3(x * 1000.0) for x in c], ", ") + ") mm, (" + join([r3(x * 1000.0) for x in s], ", ") + ") mm)";
+        return if min(s[0], min(s[1], s[2])) <= 0.0 { bad("a block has a positive size") }
+            else { mech.gave(val.Value.thing(cls: "CfdBlock", shown: shown, names: ["@c", "@s"], fields: [nums(c), nums(s)])) };
+    }
+
+    // ---------------------------------------------------------------- the enclosure
+
+    record Box { c: Array<Scalar>; s: Array<Scalar>; }
+    record Enclosure { size: Array<Scalar>; blocks: Array<Box>; flow: Scalar; cell: Scalar; iterations: Int; }
+
+    fn area(e: Enclosure) -> Scalar = e.size[1] * e.size[2];
+    fn hydraulic(e: Enclosure) -> Scalar = 4.0 * e.size[1] * e.size[2] / (2.0 * (e.size[1] + e.size[2]));
+    fn reynolds(e: Enclosure) -> Scalar = e.flow / area(e) * hydraulic(e) / nu_air;
+
+    fn foam_file(cls: Text, obj: Text, body: Text) -> Text =
+        "FoamFile\n{\n    format ascii;\n    class " + cls + ";\n    object " + obj + ";\n}\n" + body;
+
+    fn vertex(p: Array<Scalar>) -> Text = "(" + g9(p[0]) + " " + g9(p[1]) + " " + g9(p[2]) + ")";
+
+    fn cells_along(e: Enclosure) -> Array<Int> = [max(2, nav.py_round(v / e.cell)) for v in e.size];
+
+    record File { name: Text; body: Text; }
+
+    /// The case's files, as cfd_enclosure.write_case writes them.
+    fn case_files(e: Enclosure) -> Array<File> {
+        const lx = e.size[0];
+        const ly = e.size[1];
+        const lz = e.size[2];
+        const n = cells_along(e);
+        const turbulent = reynolds(e) >= 2000.0;
+        const u = e.flow / area(e);
+        const vs = [[0.0, 0.0, 0.0], [lx, 0.0, 0.0], [lx, ly, 0.0], [0.0, ly, 0.0], [0.0, 0.0, lz], [lx, 0.0, lz], [lx, ly, lz], [0.0, ly, lz]];
+        var files = [File(name: "system/blockMeshDict", body: foam_file("dictionary", "blockMeshDict", "\nvertices ( " + join([vertex(v) for v in vs], " ") + " );\n"
+            + "blocks ( hex (0 1 2 3 4 5 6 7) (" + text(n[0]) + " " + text(n[1]) + " " + text(n[2]) + ") simpleGrading (1 1 1) );\n"
+            + "boundary\n(\n    inlet { type patch; faces ((0 4 7 3)); }\n    outlet { type patch; faces ((2 6 5 1)); }\n"
+            + "    sides { type wall; faces ((3 7 6 2) (1 5 4 0)); }\n    walls { type wall; faces ((0 3 2 1) (4 5 6 7)); }\n"
+            + "    blocks { type wall; faces (); }\n);\n"))];
+        var actions: Array<Text> = [];
+        for k in 0..len(e.blocks) {
+            const b = e.blocks[k];
+            const lo = [b.c[i] - b.s[i] / 2.0 for i in 0..3];
+            const hi = [b.c[i] + b.s[i] / 2.0 for i in 0..3];
+            actions = actions + ["    { name solid; type cellSet; action " + (if k == 0 { "new" } else { "add" }) + "; source boxToCell; box " + vertex(lo) + " " + vertex(hi) + "; }"];
+        }
+        if len(actions) > 0 {
+            actions = actions + ["    { name fluid; type cellSet; action new; source cellToCell; set solid; }", "    { name fluid; type cellSet; action invert; }"];
+            files = files + [File(name: "system/topoSetDict", body: foam_file("dictionary", "topoSetDict", "actions\n(\n" + join(actions, "\n") + "\n);\n"))];
+        }
+        const its = text(e.iterations);
+        files = files + [File(name: "system/controlDict", body: foam_file("dictionary", "controlDict", "\nsolver incompressibleFluid;\n"
+            + "startFrom startTime; startTime 0; stopAt endTime; endTime " + its + "; deltaT 1;\n"
+            + "writeControl timeStep; writeInterval " + its + "; purgeWrite 0; writeFormat ascii; writePrecision 8;\n"
+            + "writeCompression off; timeFormat general; timePrecision 6; runTimeModifiable false;\n"
+            + "functions\n{\n"
+            + "    pin { type surfaceFieldValue; libs (\"libfieldFunctionObjects.so\"); writeControl timeStep; writeInterval 1;\n"
+            + "           log no; writeFields no; select patch; patch inlet; operation areaAverage; fields (p); }\n"
+            + "    pout { type surfaceFieldValue; libs (\"libfieldFunctionObjects.so\"); writeControl timeStep; writeInterval 1;\n"
+            + "            log no; writeFields no; select patch; patch outlet; operation areaAverage; fields (p); }\n"
+            + "}\n"))];
+        files = files + [File(name: "system/fvSchemes", body: foam_file("dictionary", "fvSchemes", "\nddtSchemes { default steadyState; }\n"
+            + "gradSchemes { default Gauss linear; }\n"
+            + "divSchemes\n{\n    default none;\n    div(phi,U) bounded Gauss linearUpwind grad(U);\n    div(phi,k) bounded Gauss upwind;\n"
+            + "    div(phi,omega) bounded Gauss upwind;\n    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n"
+            + "laplacianSchemes { default Gauss linear corrected; }\ninterpolationSchemes { default linear; }\n"
+            + "snGradSchemes { default corrected; }\nwallDist { method meshWave; }\n"))];
+        files = files + [File(name: "system/fvSolution", body: foam_file("dictionary", "fvSolution", "\nsolvers\n{\n"
+            + "    p { solver GAMG; smoother GaussSeidel; tolerance 1e-8; relTol 0.01; }\n"
+            + "    \"(U|k|omega)\" { solver smoothSolver; smoother GaussSeidel; tolerance 1e-9; relTol 0.1; nSweeps 1; }\n}\n"
+            + "SIMPLE { nNonOrthogonalCorrectors 0; consistent yes; }\n"
+            + "relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } fields { p 0.5; } }\n"))];
+        files = files + [File(name: "constant/momentumTransport", body: foam_file("dictionary", "momentumTransport",
+            if turbulent { "simulationType RAS;\nRAS { model kOmegaSST; turbulence on; }\n" } else { "simulationType laminar;\n" }))];
+        files = files + [File(name: "constant/physicalProperties", body: foam_file("dictionary", "physicalProperties", "viscosityModel constant;\nnu " + g9(nu_air) + ";\n"))];
+        const walls_u = "walls { type noSlip; }\n    blocks { type noSlip; }";
+        files = files + [field("U", "volVectorField", "[velocity]", "uniform (" + g9(u) + " 0 0)",
+                               "inlet { type fixedValue; value uniform (" + g9(u) + " 0 0); }\n    outlet { type zeroGradient; }\n    sides { type noSlip; }\n    " + walls_u)];
+        files = files + [field("p", "volScalarField", "[kinematicPressure]", "uniform 0",
+                               "inlet { type zeroGradient; }\n    outlet { type fixedValue; value uniform 0; }\n"
+                               + "    sides { type zeroGradient; }\n    walls { type zeroGradient; }\n    blocks { type zeroGradient; }")];
+        if turbulent {
+            const k = 1.5 * (0.05 * u) ^ 2;
+            const om = sqrt(k) / (0.09 ^ 0.25 * 0.07 * hydraulic(e));
+            const wall_k = "{ type kqRWallFunction; value $internalField; }";
+            const wall_o = "{ type omegaWallFunction; value $internalField; }";
+            const nut_w = "{ type nutkWallFunction; value uniform 0; }";
+            files = files + [field("k", "volScalarField", "[turbulentKineticEnergy]", "uniform " + g9(k),
+                                   "inlet { type fixedValue; value $internalField; }\n    outlet { type zeroGradient; }\n"
+                                   + "    sides " + wall_k + "\n    walls " + wall_k + "\n    blocks " + wall_k)];
+            files = files + [field("omega", "volScalarField", "[turbulentOmega]", "uniform " + g9(om),
+                                   "inlet { type fixedValue; value $internalField; }\n    outlet { type zeroGradient; }\n"
+                                   + "    sides " + wall_o + "\n    walls " + wall_o + "\n    blocks " + wall_o)];
+            files = files + [field("nut", "volScalarField", "[turbulentViscosity]", "uniform 0",
+                                   "inlet { type calculated; value uniform 0; }\n    outlet { type calculated; value uniform 0; }\n"
+                                   + "    sides " + nut_w + "\n    walls " + nut_w + "\n    blocks " + nut_w)];
+        }
+        return files;
+    }
+
+    fn field(name: Text, cls: Text, dims: Text, internal: Text, bcs: Text) -> File =
+        File(name: "0/" + name, body: foam_file(cls, name, "\ndimensions " + dims + ";\ninternalField " + internal + ";\nboundaryField\n{\n    " + bcs + "\n}\n"));
+
+    // ---------------------------------------------------------------- running OpenFOAM
+
+    record Foam { program: Text; lead: Array<Text>; bashrc: Text; }
+
+    const probe = "ls -d /opt/openfoam*/etc/bashrc 2>/dev/null | sort -V | tail -1";
+
+    /// Where OpenFOAM is: inside WSL on Windows, else on this system's own bash; bashrc "" when it is not found.
+    fn foam() -> Foam = match io.run("wsl", args: ["--", "bash", "-c", probe], limit: 60 s) {
+        ok(r) => Foam(program: "wsl", lead: ["--exec", "bash", "-c"], bashrc: if r.status == 0 { trim(r.output) } else { "" }),
+        err(_) => match io.run("bash", args: ["-c", probe], limit: 60 s) {
+            ok(r) => Foam(program: "bash", lead: ["-c"], bashrc: if r.status == 0 { trim(r.output) } else { "" }),
+            err(_) => Foam(program: "", lead: [], bashrc: ""),
+        },
+    };
+
+    /// The script run in a folder of its own: it writes the case, runs the steps, and prints what is read back.
+    fn case_script(e: Enclosure, bashrc: Text) -> Text {
+        const files = case_files(e);
+        const steps = ["blockMesh > log.blockMesh 2>&1"]
+            + (if len(e.blocks) > 0 { ["topoSet > log.topoSet 2>&1", "subsetMesh -cellSet fluid -patch blocks > log.subsetMesh 2>&1"] } else { [] })
+            + ["foamRun > log.foamRun 2>&1"];
+        return "mkdir -p 0 constant system\n" + join(["cat > '" + f.name + "' <<'DAPONTE_END'\n" + f.body + "DAPONTE_END\n" for f in files], "")
+            + "source " + bashrc + " >/dev/null 2>&1\nstatus=0\n(" + join(steps, " && ") + ") || status=1\n"
+            + "if [ $status -ne 0 ]; then echo '@@daponte-log'; f=$(ls -t log.* 2>/dev/null | head -1); if [ -n \"$f\" ]; then cat \"$f\"; fi; exit 1; fi\n"
+            + "echo '@@daponte-pin'; cat postProcessing/pin/*/surfaceFieldValue.dat\n"
+            + "echo '@@daponte-pout'; cat postProcessing/pout/*/surfaceFieldValue.dat\n"
+            + "echo '@@daponte-subset'; cat log.subsetMesh 2>/dev/null\nexit 0\n";
+    }
+
+    const driver = "d=$(mktemp -d /tmp/daponte-enc-XXXXXX) && cat > \"$d/case.sh\" && cd \"$d\" && { bash case.sh; s=$?; cd /; rm -rf \"$d\"; exit $s; }";
+
+    /// The text between a mark and the next mark (or the end).
+    fn section(out: Text, mark: Text) -> Text {
+        const at = find(out, mark + "\n");
+        const from = match at { some(k) => k + len(mark) + 1, none => len(out) };
+        const rest = slice(out, from, len(out));
+        const to = match find(rest, "\n@@daponte-") { some(k) => k + 1, none => len(rest) };
+        return slice(rest, 0, to);
+    }
+
+    fn spaced(t: Text) -> Text = join(split(join(split(t, "\t"), " "), char(13)), " ");
+
+    /// The last number on each line that is not a comment (cfd_enclosure._series).
+    fn series(t: Text) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for ln in split(t, "\n") {
+            const ws = [w for w in split(spaced(ln), " ") if w != ""];
+            if !starts_with(ln, "#") && len(ws) > 0 {
+                out = out + (match parse_number(ws[len(ws) - 1]) { some(x) => [x], none => [] });
+            }
+        }
+        return out;
+    }
+
+    fn is_digit(c: Text) -> Bool = len(c) == 1 && code(c) >= 48 && code(c) <= 57;
+    fn is_space(c: Text) -> Bool = c == " " || c == "\t" || c == "\n" || c == char(13) || c == char(11) || c == char(12);
+
+    /// The digits right after "nCells:" and any white space, at its first place that has them (the regex
+    /// nCells:\s*(\d+)); -1 when none has.
+    fn n_cells(log: Text) -> Int {
+        const pieces = split(log, "nCells:");
+        var found = -1;
+        for k in 1..len(pieces) {
+            const p = pieces[k];
+            var j = 0;
+            var spaces = true;
+            for m in 0..len(p) {
+                if spaces && is_space(slice(p, m, m + 1)) { j = m + 1; } else { spaces = false; }
+            }
+            var d = j;
+            var digits = true;
+            for m in j..len(p) {
+                if digits && is_digit(slice(p, m, m + 1)) { d = m + 1; } else { digits = false; }
+            }
+            if found < 0 && d > j { found = floor(match parse_number(slice(p, j, d)) { some(x) => x, none => -1.0 }); }
+        }
+        return found;
+    }
+
+    /// OpenFOAM's error: from "FOAM FATAL" on (12 lines), else the last 12 lines; at most 600 characters.
+    fn failed_text(log: Text) -> Text {
+        const at = find(log, "FOAM FATAL");
+        const k = match at { some(x) => x, none => 0 };
+        const head = split(slice(log, k, min(len(log), k + 1200)), "\n");
+        const all_lines = split(trim(log), "\n");
+        const lines = if val.is_found(at) { [head[j] for j in 0..min(12, len(head))] } else { [all_lines[j] for j in max(0, len(all_lines) - 12)..len(all_lines)] };
+        const joined = join([trim(x) for x in lines if trim(x) != ""], " | ");
+        return slice(joined, max(0, len(joined) - 600), len(joined));
+    }
+
+    record Run { drop: Scalar; history: Array<Scalar>; cells: Int; version: Text; }
+
+    fn pressure_q(x: Scalar) -> val.Q = val.Q(val.scalar(x), dim: val.dm(-1, 1, -2, 0, 0), unit: units.lookup("Pa"));
+
+    fn converged(r: Run) -> Bool {
+        const from = floor(0.0 + len(r.history) * 0.8);
+        const tail = [r.history[j] for j in from..len(r.history)];
+        var lo = 0.0;
+        var hi = 0.0;
+        for j in 0..len(tail) {
+            if j == 0 || tail[j] < lo { lo = tail[j]; }
+            if j == 0 || tail[j] > hi { hi = tail[j]; }
+        }
+        return len(tail) > 0 && hi - lo <= 0.01 * abs(r.drop);
+    }
+
+    fn report(e: Enclosure, r: Run) -> Text {
+        const model = if reynolds(e) >= 2000.0 { "k-omega SST with wall functions" } else { "laminar" };
+        return g4(e.flow * 1000.0) + " L/s through a " + join([val.g_text(v * 1000.0) for v in e.size], "x") + " mm enclosure with " + text(len(e.blocks))
+            + " component blocks: pressure drop " + g4(r.drop) + " Pa, system resistance " + g4(r.drop / e.flow ^ 2) + " Pa s^2/m^6, duct Reynolds number "
+            + g4(reynolds(e)) + " (" + model + "); " + text(r.cells) + " cells, " + (if converged(r) { "converged" } else { "NOT converged" }) + "; "
+            + r.version + " incompressibleFluid, steady, isothermal (heat transfer not solved)";
+    }
+
+    fn enclosure_value(e: Enclosure, r: Run) -> val.Value {
+        const said = report(e, r);
+        return val.Value.thing(cls: "CfdEnclosure", shown: "CfdEnclosure(" + said + ")", names: ["pressure_drop", "resistance", "reynolds", "converged", "report"],
+                               fields: [val.number(pressure_q(r.drop)), val.number(val.Q(val.scalar(r.drop / e.flow ^ 2), dim: val.dm(-7, 1, 0, 0, 0))),
+                                        num(reynolds(e)), val.Value.flag(b: converged(r)), val.Value.words(t: said)]);
+    }
+
+    fn run(e: Enclosure) -> mech.Out {
+        const f = foam();
+        const parts = split(f.bashrc, "/");
+        return if f.bashrc == "" { mech.fail("BACKEND_MISSING", "OpenFOAM was not found") }
+            else { match io.run(f.program, args: f.lead + [driver], input: case_script(e, f.bashrc), limit: 1800 s) {
+                ok(r) => ran(e, r.status, r.output, r.errors, if len(parts) > 2 { parts[2] } else { "" }),
+                err(_) => bad("OpenFOAM did not finish within 30 minutes"),
+            } };
+    }
+
+    fn ran(e: Enclosure, status: Int, out: Text, errors: Text, version: Text) -> mech.Out {
+        const log = if val.is_found(find(out, "@@daponte-log\n")) { section(out, "@@daponte-log") } else { out + errors };
+        const a = series(section(out, "@@daponte-pin"));
+        const b = series(section(out, "@@daponte-pout"));
+        const hist = [(a[j] - b[j]) * rho_air for j in 0..min(len(a), len(b))];
+        const n = cells_along(e);
+        const counted = if len(e.blocks) > 0 { n_cells(section(out, "@@daponte-subset")) } else { -1 };
+        return if status != 0 { bad("OpenFOAM failed: " + failed_text(log)) }
+            else if len(hist) == 0 { bad("OpenFOAM failed: " + failed_text(out + errors)) }
+            else { mech.gave(enclosure_value(e, Run(drop: hist[len(hist) - 1], history: hist, cells: if counted >= 0 { counted } else { n[0] * n[1] * n[2] }, version: version))) };
+    }
+
+    fn enclosure(a: Map<Text, val.Value>) -> mech.Out {
+        const size = nums_of(mech.arg(a, "size"));
+        const blocks = [Box(c: nums_of(val.member_of(b, "@c")), s: nums_of(val.member_of(b, "@s"))) for b in val.items_of(mech.arg(a, "blocks"))];
+        const cell = val.q_of(mech.arg(a, "mesh")).n;
+        const its = if mech.given(a, "iterations") { nav.trunc(val.q_of(mech.arg(a, "iterations")).n) } else { 600 };
+        const flow = val.q_of(mech.arg(a, "flow")).n;
+        const out_of = [b for b in blocks if any([b.c[i] - b.s[i] / 2.0 < 0.0 || b.c[i] + b.s[i] / 2.0 > size[i] for i in 0..3])];
+        return if min(size[0], min(size[1], size[2])) <= 0.0 || flow <= 0.0 || cell <= 0.0 || its < 50 { bad("positive enclosure size, flow and mesh; at least 50 iterations") }
+            else if any([v / cell > 400.0 for v in size]) || (size[0] / cell) * (size[1] / cell) * (size[2] / cell) > 3.0e6 { bad("the mesh is too fine for this enclosure (over 3 million cells)") }
+            else if len(out_of) > 0 { bad("a block sticks out of the enclosure (coordinates run from its -x, -y, -z corner)") }
+            else { run(Enclosure(size: size, blocks: blocks, flow: flow, cell: cell, iterations: its)) };
+    }
+
+    // ---------------------------------------------------------------- the nozzle (cfd_nozzle.py)
+
+    const pi = 3.141592653589793;
+    const gam = 1.4;
+    const r_air = 287.0;
+
+    /// Half-heights and lengths, m.
+    record Geo { hi: Scalar; ht: Scalar; he: Scalar; lc: Scalar; ld: Scalar; }
+
+    fn wall(g: Geo, x: Scalar) -> Scalar {
+        const s = min(1.0, (x - g.lc) / g.ld);
+        return if x <= g.lc { g.ht + (g.hi - g.ht) * 0.5 * (1.0 + val.r_cos(pi * x / g.lc)) } else { g.ht + (g.he - g.ht) * 0.5 * (1.0 - val.r_cos(pi * s)) };
+    }
+
+    /// Where in the divergent part the half-height is h.
+    fn x_of_height(g: Geo, h: Scalar) -> Scalar {
+        var lo = g.lc;
+        var hi = g.lc + g.ld;
+        for k in 0..100 {
+            const mid = 0.5 * (lo + hi);
+            if wall(g, mid) < h { lo = mid; } else { hi = mid; }
+        }
+        return 0.5 * (lo + hi);
+    }
+
+    fn nozzle_file(cls: Text, obj: Text, body: Text) -> Text =
+        "FoamFile\n{\n    format      ascii;\n    class       " + cls + ";\n    object      " + obj + ";\n}\n" + body;
+
+    fn g6(x: Scalar) -> Text = val.g_sig(x, 6);
+
+    record Mesh { nxc: Int; nxd: Int; ny: Int; }
+
+    fn nozzle_files(g: Geo, p0: Scalar, t0: Scalar, pb: Scalar, m: Mesh, end: Scalar, supersonic: Bool) -> Array<File> {
+        const length = g.lc + g.ld;
+        const dz = 0.1 * g.ht;
+        const verts = [[0.0, 0.0], [g.lc, 0.0], [length, 0.0], [length, g.he], [g.lc, g.ht], [0.0, g.hi]];
+        var vlines: Array<Text> = [];
+        for z in [0.0, dz] {
+            for v in verts { vlines = vlines + ["    (" + g9(v[0]) + " " + g9(v[1]) + " " + g9(z) + ")"]; }
+        }
+        var edges: Array<Text> = [];
+        for seg in [[5.0, 4.0, 0.0, g.lc], [4.0, 3.0, g.lc, length]] {
+            for side in [[0.0, 0.0], [6.0, dz]] {
+                const x0 = seg[2];
+                const x1 = seg[3];
+                const pts = [ "(" + g9(x0 + (x1 - x0) * (0.0 + k) / 40.0) + " " + g9(wall(g, x0 + (x1 - x0) * (0.0 + k) / 40.0)) + " " + g9(side[1]) + ")" for k in 1..40];
+                edges = edges + ["    polyLine " + text(floor(seg[0] + side[0])) + " " + text(floor(seg[1] + side[0])) + " (" + join(pts, " ") + ")"];
+            }
+        }
+        const bm = "convertToMeters 1;\nvertices\n(\n" + join(vlines, "\n") + "\n);\nblocks\n(\n"
+            + "    hex (0 1 4 5 6 7 10 11) (" + text(m.nxc) + " " + text(m.ny) + " 1) simpleGrading (1 1 1)\n"
+            + "    hex (1 2 3 4 7 8 9 10) (" + text(m.nxd) + " " + text(m.ny) + " 1) simpleGrading (1 1 1)\n);\nedges\n(\n" + join(edges, "\n") + "\n);\n"
+            + "boundary\n(\n    inlet { type patch; faces ((0 6 11 5)); }\n    outlet { type patch; faces ((2 3 9 8)); }\n"
+            + "    axis { type symmetryPlane; faces ((0 1 7 6) (1 2 8 7)); }\n    walls { type wall; faces ((5 11 10 4) (4 10 9 3)); }\n"
+            + "    frontAndBack { type empty; faces ((0 5 4 1) (1 4 3 2) (6 7 10 11) (7 8 9 10)); }\n);\n";
+        const sides_zero = "    axis { type symmetryPlane; }\n    walls { type zeroGradient; }\n    frontAndBack { type empty; }\n";
+        const sides_slip = "    axis { type symmetryPlane; }\n    walls { type slip; }\n    frontAndBack { type empty; }\n";
+        const out_p = if supersonic { "    outlet { type zeroGradient; }\n" } else { "    outlet { type fixedValue; value uniform " + g9(pb) + "; }\n" };
+        return [File(name: "system/blockMeshDict", body: nozzle_file("dictionary", "blockMeshDict", bm)),
+                File(name: "system/controlDict", body: nozzle_file("dictionary", "controlDict", "solver shockFluid;\n"
+                    + "startFrom startTime; startTime 0; stopAt endTime; endTime " + g6(end) + "; deltaT 1e-9;\n"
+                    + "writeControl adjustableRunTime; writeInterval " + g6(end / 4.0) + "; purgeWrite 2; writeFormat ascii; writePrecision 8;\n"
+                    + "writeCompression off; timeFormat general; timePrecision 8; runTimeModifiable false;\n"
+                    + "adjustTimeStep yes; maxCo 0.4; maxDeltaT 1;\n")),
+                File(name: "system/fvSchemes", body: nozzle_file("dictionary", "fvSchemes", "fluxScheme Kurganov;\nddtSchemes { default Euler; }\n"
+                    + "gradSchemes { default Gauss linear; }\ndivSchemes { default none; }\nlaplacianSchemes { default Gauss linear corrected; }\n"
+                    + "interpolationSchemes { default linear; reconstruct(rho) vanLeer; reconstruct(U) vanLeerV; reconstruct(T) vanLeer; }\n"
+                    + "snGradSchemes { default corrected; }\n")),
+                File(name: "system/fvSolution", body: nozzle_file("dictionary", "fvSolution", "solvers\n{\n    \"(rho|rhoU|rhoE).*\" { solver diagonal; }\n"
+                    + "    \"U.*\" { solver smoothSolver; smoother GaussSeidel; nSweeps 2; tolerance 1e-09; relTol 0.01; }\n"
+                    + "    \"e.*\" { $U; tolerance 1e-10; relTol 0; }\n}\nPIMPLE {}\n")),
+                File(name: "constant/physicalProperties", body: nozzle_file("dictionary", "physicalProperties", "thermoType\n"
+                    + "{ type hePsiThermo; mixture pureMixture; transport const; thermo hConst; equationOfState perfectGas;\n"
+                    + "  specie specie; energy sensibleInternalEnergy; }\nmixture\n{ specie { molWeight " + g6(8314.47 / r_air) + "; } thermodynamics { Cp "
+                    + g6(gam * r_air / (gam - 1.0)) + "; hf 0; }\n  transport { mu 0; Pr 0.71; } }\n")),
+                File(name: "constant/momentumTransport", body: nozzle_file("dictionary", "momentumTransport", "simulationType laminar;\n")),
+                File(name: "0/p", body: nozzle_file("volScalarField", "p", "dimensions [pressure];\ninternalField uniform " + g9(min(pb, 0.99 * p0)) + ";\nboundaryField\n{\n"
+                    + "    inlet { type totalPressure; psi psi; gamma 1.4; p0 uniform " + g9(p0) + "; value uniform " + g9(p0) + "; }\n" + out_p + sides_zero + "}\n")),
+                File(name: "0/T", body: nozzle_file("volScalarField", "T", "dimensions [temperature];\ninternalField uniform " + g9(t0) + ";\nboundaryField\n{\n"
+                    + "    inlet { type totalTemperature; gamma 1.4; T0 uniform " + g9(t0) + "; value uniform " + g9(t0) + "; }\n"
+                    + "    outlet { type inletOutlet; inletValue uniform " + g9(t0) + "; value uniform " + g9(t0) + "; }\n" + sides_zero + "}\n")),
+                File(name: "0/U", body: nozzle_file("volVectorField", "U", "dimensions [velocity];\ninternalField uniform (0 0 0);\nboundaryField\n{\n"
+                    + "    inlet { type pressureInletOutletVelocity; value uniform (0 0 0); }\n    outlet { type zeroGradient; }\n" + sides_slip + "}\n"))];
+    }
+
+    fn nozzle_script(files: Array<File>, bashrc: Text) -> Text =
+        "mkdir -p 0 constant system\n" + join(["cat > '" + f.name + "' <<'DAPONTE_END'\n" + f.body + "DAPONTE_END\n" for f in files], "")
+        + "source " + bashrc + " >/dev/null 2>&1\nstatus=0\n"
+        + "(blockMesh > log.blockMesh 2>&1 && foamRun > log.foamRun 2>&1 && foamPostProcess -func writeCellCentres > log.post 2>&1 && "
+        + "foamPostProcess -func writeCellVolumes >> log.post 2>&1) || status=1\n"
+        + "if [ $status -ne 0 ]; then echo '@@daponte-log'; f=$(ls -t log.* 2>/dev/null | head -1); if [ -n \"$f\" ]; then cat \"$f\"; fi; exit 1; fi\n"
+        + "for d in $(ls -d [0-9]* | sort -g | tail -2); do for f in p U T C Vc; do echo \"@@daponte-field $d $f\"; cat \"$d/$f\" 2>/dev/null; done; done\n"
+        + "echo '@@daponte-end'\nexit 0\n";
+
+    /// One field's text from the output: the part after its mark, up to the next mark.
+    fn field_text(out: Text, time: Text, name: Text) -> Text = section(out, "@@daponte-field " + time + " " + name);
+
+    /// An ascii field's internal values (cfd_nozzle.read_field): scalars as [x], vectors as [x, y, z].
+    fn read_field(t: Text) -> Array<Array<Scalar>> {
+        const i = match find(t, "internalField") { some(k) => k, none => 0 };
+        const rest = slice(t, i, len(t));
+        const seg = slice(rest, 0, match find(rest, "boundaryField") { some(k) => k, none => len(rest) });
+        const open = match find(seg, "\n(") { some(k) => k, none => 0 };
+        const head = split(trim(slice(seg, 0, open)), "\n");
+        const n = floor(match parse_number(trim(head[len(head) - 1])) { some(x) => x, none => 0.0 });
+        const body = slice(seg, open + 2, len(seg));
+        const vectors = starts_with(trim(body), "(");
+        const pieces = split(body, "(");
+        const scalars = [w for w in split(spaced(join(split(slice(body, 0, match find(body, ")") { some(k) => k, none => len(body) }), "\n"), " ")), " ") if w != ""];
+        return if vectors { [numbers(slice(pieces[k], 0, match find(pieces[k], ")") { some(j) => j, none => len(pieces[k]) })) for k in 1..min(n + 1, len(pieces))] }
+            else { [[match parse_number(scalars[k]) { some(x) => x, none => 0.0 }] for k in 0..min(n, len(scalars))] };
+    }
+
+    fn numbers(t: Text) -> Array<Scalar> = [match parse_number(w) { some(x) => x, none => 0.0 } for w in split(spaced(t), " ") if w != ""];
+
+    record Snap { x: Array<Scalar>; mach: Array<Scalar>; p: Array<Scalar>; }
+
+    fn columns(out: Text, time: Text, m: Mesh) -> Snap {
+        const p = read_field(field_text(out, time, "p"));
+        const u = read_field(field_text(out, time, "U"));
+        const t = read_field(field_text(out, time, "T"));
+        const c = read_field(field_text(out, time, "C"));
+        const v = read_field(field_text(out, time, "Vc"));
+        var xs: Array<Scalar> = [];
+        var ms: Array<Scalar> = [];
+        var ps: Array<Scalar> = [];
+        for part in [[0, m.nxc], [m.nxc * m.ny, m.nxd]] {
+            const off = part[0];
+            const nx = part[1];
+            for i in 0..nx {
+                const ids = [off + j * nx + i for j in 0..m.ny];
+                const vol = nav.py_sum([v[k][0] for k in ids]);
+                xs = xs + [nav.py_sum([c[k][0] * v[k][0] for k in ids]) / vol];
+                ps = ps + [nav.py_sum([p[k][0] * v[k][0] for k in ids]) / vol];
+                ms = ms + [nav.py_sum([nav.py_hypot(u[k][0], u[k][1]) / sqrt(gam * r_air * t[k][0]) * v[k][0] for k in ids]) / vol];
+            }
+        }
+        return Snap(x: xs, mach: ms, p: ps);
+    }
+
+    /// Where the column-averaged Mach number falls through 1 downstream of the throat, interpolated; none if nowhere.
+    fn shock_of(s: Snap, lc: Scalar) -> Array<Scalar> {
+        var found: Array<Scalar> = [];
+        for k in 1..len(s.x) {
+            if len(found) == 0 && s.x[k] > lc && s.mach[k - 1] > 1.0 && 1.0 > s.mach[k] {
+                const m0 = s.mach[k - 1];
+                const m1 = s.mach[k];
+                found = [s.x[k - 1] + (s.x[k] - s.x[k - 1]) * (m0 - 1.0) / (m0 - m1)];
+            }
+        }
+        return found;
+    }
+
+    record Noz { geo: Geo; p0: Scalar; pb: Scalar; flow: jet.Flow1d; final: Snap; before: Snap; ideal: Array<Array<Scalar>>; cells: Array<Int>; version: Text; }
+
+    fn theory_shock(n: Noz) -> Array<Scalar> = [x_of_height(n.geo, a) for a in n.flow.shock];
+
+    fn cell_of(n: Noz) -> Scalar = (n.geo.lc + n.geo.ld) / (0.0 + len(n.final.x));
+
+    fn mach_error(n: Noz) -> Scalar {
+        const skip = shock_of(n.final, n.geo.lc) + theory_shock(n);
+        var err = 0.0;
+        for k in 0..min(len(n.final.x), len(n.ideal)) {
+            const near = any([abs(n.final.x[k] - s) < 2.5 * cell_of(n) for s in skip]);
+            if !near { err = max(err, abs(n.final.mach[k] - n.ideal[k][0])); }
+        }
+        return err;
+    }
+
+    fn nozzle_converged(n: Noz) -> Bool {
+        const s0 = shock_of(n.before, n.geo.lc);
+        const s1 = shock_of(n.final, n.geo.lc);
+        const moved = if len(s0) == 0 || len(s1) == 0 { 0.0 } else { abs(s1[0] - s0[0]) };
+        const drift = nav.py_sum([abs(n.before.mach[k] - n.final.mach[k]) for k in 0..min(len(n.before.mach), len(n.final.mach))]) / (0.0 + len(n.final.mach));
+        return len(s0) == len(s1) && moved <= cell_of(n) && drift <= 0.02;
+    }
+
+    fn nozzle_report(n: Noz) -> Text {
+        const s = shock_of(n.final, n.geo.lc);
+        const st = theory_shock(n);
+        const shock = if len(s) == 0 { "no normal shock inside" } else { "normal shock at " + g4(s[0] * 1000.0) + " mm from the inlet" };
+        const thy = if len(st) == 0 { "theory: none" } else { "theory: " + g4(st[0] * 1000.0) + " mm" };
+        const notes = if nozzle_converged(n) { "" } else { "; NOT settled: the shock moved more than a cell, or Mach numbers more than 0.02 on average, between the last two writes; run longer (`flow_times:`)" };
+        return n.flow.regime + " (1D theory, back pressure " + g4(n.pb / 1.0e5) + " bar of " + g4(n.p0 / 1.0e5) + " bar); " + shock + " (" + thy + "); exit Mach "
+            + val.py_fixed(n.final.mach[len(n.final.mach) - 1], 3) + " (theory " + val.py_fixed(n.flow.exit_mach, 3) + "); largest Mach difference from 1D theory away from the shock "
+            + val.py_fixed(mach_error(n), 3) + "; " + text(n.cells[0]) + " x " + text(n.cells[1]) + " cells, " + n.version
+            + " shockFluid, inviscid (slip walls: no boundary layer or shock-induced separation), planar 2D" + notes;
+    }
+
+    fn mm_opt(xs: Array<Scalar>) -> val.Value =
+        if len(xs) == 0 { val.none_value } else { val.some_value(val.number(val.Q(val.scalar(xs[0]), dim: val.dm(1, 0, 0, 0, 0), unit: units.lookup("mm")))) };
+
+    fn nozzle_value(n: Noz) -> val.Value {
+        const said = nozzle_report(n);
+        return val.Value.thing(cls: "CfdNozzle", shown: "CfdNozzle(" + said + ")",
+                               names: ["shock_at", "theory_shock_at", "exit_mach", "theory_exit_mach", "mach_error", "regime", "converged", "report"],
+                               fields: [mm_opt(shock_of(n.final, n.geo.lc)), mm_opt(theory_shock(n)), num(n.final.mach[len(n.final.mach) - 1]), num(n.flow.exit_mach),
+                                        num(mach_error(n)), val.Value.words(t: n.flow.regime), val.Value.flag(b: nozzle_converged(n)), val.Value.words(t: said)]);
+    }
+
+    /// The times written, in order, as the output lists them.
+    fn times_of(out: Text) -> Array<Text> {
+        var ts: Array<Text> = [];
+        for ln in split(out, "\n") {
+            if starts_with(ln, "@@daponte-field ") {
+                const ws = [w for w in split(trim(ln), " ") if w != ""];
+                if len(ws) >= 2 && !any([t == ws[1] for t in ts]) { ts = ts + [ws[1]]; }
+            }
+        }
+        return ts;
+    }
+
+    fn nozzle(a: Map<Text, val.Value>) -> mech.Out {
+        const hi = val.q_of(mech.arg(a, "inlet")).n / 2.0;
+        const ht = val.q_of(mech.arg(a, "throat")).n / 2.0;
+        const he = val.q_of(mech.arg(a, "exit")).n / 2.0;
+        const lc = val.q_of(mech.arg(a, "converging")).n;
+        const ld = val.q_of(mech.arg(a, "diverging")).n;
+        const cells = if mech.given(a, "cells") { nav.trunc(val.q_of(mech.arg(a, "cells")).n) } else { 150 };
+        const times = if mech.given(a, "flow_times") { val.q_of(mech.arg(a, "flow_times")).n } else { 15.0 };
+        const p0 = val.q_of(mech.arg(a, "supply")).n;
+        const t0 = val.q_of(mech.arg(a, "supply_temp")).n;
+        const pb = val.q_of(mech.arg(a, "back")).n;
+        return if !(hi > ht && ht > 0.0 && he >= ht && lc > 0.0 && ld > 0.0) { bad("a nozzle narrows to its throat: inlet > throat > 0, exit >= throat, and positive lengths") }
+            else if cells < 40 || times < 3.0 { bad("use at least 40 cells along the nozzle and 3 flow times") }
+            else { run_nozzle(Geo(hi: hi, ht: ht, he: he, lc: lc, ld: ld), p0, t0, pb, cells, times) };
+    }
+
+    fn run_nozzle(g: Geo, p0: Scalar, t0: Scalar, pb: Scalar, nx: Int, flow_times: Scalar) -> mech.Out {
+        const f = foam();
+        const length = g.lc + g.ld;
+        const ny = max(8, nav.py_round(0.0 + nx * max(g.hi, g.he) / length * 2.0));
+        const nxc = max(4, nav.py_round((0.0 + nx) * g.lc / length));
+        const m = Mesh(nxc: nxc, nxd: max(4, nx - nxc), ny: ny);
+        const end = flow_times * length / sqrt(gam * r_air * t0);
+        return if f.bashrc == "" { mech.fail("BACKEND_MISSING", "OpenFOAM was not found") }
+            else if !(p0 > 0.0 && t0 > 0.0 && 0.0 < pb && g.ht > 0.0 && g.he >= g.ht) { bad("pressures, temperature and areas must be positive, and the exit no smaller than the throat") }
+            else if pb >= p0 { bad("the back pressure is not below the supply pressure: nothing flows out") }
+            else { ran_nozzle(g, p0, t0, pb, m, end, f) };
+    }
+
+    fn ran_nozzle(g: Geo, p0: Scalar, t0: Scalar, pb: Scalar, m: Mesh, end: Scalar, f: Foam) -> mech.Out {
+        const flow = jet.flow_1d(p0, t0, pb, g.ht, g.he);
+        const supersonic = flow.regime == "over-expanded" || flow.regime == "design" || flow.regime == "under-expanded";
+        const parts = split(f.bashrc, "/");
+        const script = nozzle_script(nozzle_files(g, p0, t0, pb, m, end, supersonic), f.bashrc);
+        return match io.run(f.program, args: f.lead + [driver], input: script, limit: 1800 s) {
+            ok(r) => read_nozzle(g, p0, pb, m, flow, r.status, r.output, r.errors, if len(parts) > 2 { parts[2] } else { "" }),
+            err(_) => bad("OpenFOAM did not finish within 30 minutes"),
+        };
+    }
+
+    fn read_nozzle(g: Geo, p0: Scalar, pb: Scalar, m: Mesh, flow: jet.Flow1d, status: Int, out: Text, errors: Text, version: Text) -> mech.Out {
+        const log = if val.is_found(find(out, "@@daponte-log\n")) { section(out, "@@daponte-log") } else { out + errors };
+        const ts = times_of(out);
+        const final = if status == 0 && len(ts) >= 2 { columns(out, ts[len(ts) - 1], m) } else { Snap(x: [], mach: [], p: []) };
+        const before = if status == 0 && len(ts) >= 2 { columns(out, ts[len(ts) - 2], m) } else { Snap(x: [], mach: [], p: []) };
+        const ideal = jet.profile(flow, [wall(g, x) for x in final.x], [x < g.lc for x in final.x]);
+        return if status != 0 { bad("OpenFOAM failed: " + failed_text(log)) }
+            else if len(ts) < 2 { bad("OpenFOAM wrote fewer than two times; nothing to compare") }
+            else { mech.gave(nozzle_value(Noz(geo: g, p0: p0, pb: pb, flow: flow, final: final, before: before, ideal: ideal, cells: [m.nxc + m.nxd, m.ny], version: version))) };
+    }
+
+    // ---------------------------------------------------------------- flow past a part (std_cfd.external)
+
+    fn r_atan2(y: Scalar, x: Scalar) -> Scalar = radians(atan2(y, x));
+
+    /// Python's format(x, ".<d>e").
+    fn e_text(x: Scalar, d: Int) -> Text {
+        const neg = x < 0.0 || (x == 0.0 && r_atan2(x, -1.0) < 0.0);
+        const sign = if neg { "-" } else { "" };
+        const ax = abs(x);
+        const g = val.sig_text(ax, d + 1);
+        const at = find(g, "e");
+        const mant = match at { some(k) => slice(g, 0, k), none => g };
+        const ex = match at { some(k) => floor(match parse_number(slice(g, k + 1, len(g))) { some(v) => v, none => 0.0 }), none => 0 };
+        const dot = find(mant, ".");
+        const whole = match dot { some(k) => slice(mant, 0, k), none => mant };
+        const frac = match dot { some(k) => slice(mant, k + 1, len(mant)), none => "" };
+        const all_digits = whole + frac;
+        var first = -1;
+        for k in 0..len(all_digits) { if first < 0 && slice(all_digits, k, k + 1) != "0" { first = k; } }
+        const sig = if first < 0 { "0" } else { slice(all_digits, first, len(all_digits)) };
+        const padded = sig + join(["0" for k in len(sig)..(d + 1)], "");
+        const e10 = if first < 0 { 0 } else { len(whole) - 1 - first + ex };
+        const e_abs = if e10 < 0 { 0 - e10 } else { e10 };
+        return sign + slice(padded, 0, 1) + (if d > 0 { "." + slice(padded, 1, d + 1) } else { "" }) + "e" + (if e10 < 0 { "-" } else { "+" })
+            + (if e_abs < 10 { "0" } else { "" }) + text(e_abs);
+    }
+
+    fn stl_text(verts: Array<Array<Scalar>>, tris: Array<Array<Int>>) -> Text {
+        const facets = [facet(verts[t[0]], verts[t[1]], verts[t[2]]) for t in tris];
+        return "solid body\n" + join(facets, "") + "endsolid body\n";
+    }
+
+    fn facet(p: Array<Scalar>, q: Array<Scalar>, r: Array<Scalar>) -> Text {
+        const u = [q[i] - p[i] for i in 0..3];
+        const w = [r[i] - p[i] for i in 0..3];
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const l0 = sqrt(nav.py_sum([x * x for x in n]));
+        const ln = if l0 == 0.0 { 1.0 } else { l0 };
+        return "facet normal " + e_text(n[0] / ln, 6) + " " + e_text(n[1] / ln, 6) + " " + e_text(n[2] / ln, 6) + "\nouter loop\n"
+            + join(["vertex " + e_text(v[0], 9) + " " + e_text(v[1], 9) + " " + e_text(v[2], 9) + "\n" for v in [p, q, r]], "") + "endloop\nendfacet\n";
+    }
+
+    /// A triangle seen along x: its corners (y, z), determinant and the raster cells its box covers.
+    record Flat { a: Array<Scalar>; b: Array<Scalar>; c: Array<Scalar>; det: Scalar; i0: Int; i1: Int; j0: Int; j1: Int; }
+
+    fn covers(t: Flat, y: Scalar, z: Scalar) -> Bool {
+        const l1 = ((t.b[0] - y) * (t.c[1] - z) - (t.c[0] - y) * (t.b[1] - z)) / t.det;
+        const l2 = ((t.c[0] - y) * (t.a[1] - z) - (t.a[0] - y) * (t.c[1] - z)) / t.det;
+        return l1 >= -1.0e-12 && l2 >= -1.0e-12 && l1 + l2 <= 1.0 + 1.0e-12;
+    }
+
+    /// The silhouette's area seen along x (m^2), its triangles rasterised on n x n cells (std_cfd.frontal_area).
+    fn frontal_area(verts: Array<Array<Scalar>>, tris: Array<Array<Int>>) -> Scalar {
+        const n = 600;
+        const ys = [v[1] for v in verts];
+        const zs = [v[2] for v in verts];
+        const y0 = min_of(ys);
+        const y1 = max_of(ys);
+        const z0 = min_of(zs);
+        const z1 = max_of(zs);
+        const dy = (y1 - y0) / (0.0 + n);
+        const dz = (z1 - z0) / (0.0 + n);
+        var flats: Array<Flat> = [];
+        for t in tris {
+            const pa = [verts[t[0]][1], verts[t[0]][2]];
+            const pb = [verts[t[1]][1], verts[t[1]][2]];
+            const pc = [verts[t[2]][1], verts[t[2]][2]];
+            const det = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pc[0] - pa[0]) * (pb[1] - pa[1]);
+            if abs(det) >= 1.0e-30 && y1 > y0 && z1 > z0 {
+                flats = flats + [Flat(a: pa, b: pb, c: pc, det: det,
+                                      i0: max(0, nav.trunc((min(pa[0], min(pb[0], pc[0])) - y0) / dy)), i1: min(n - 1, nav.trunc((max(pa[0], max(pb[0], pc[0])) - y0) / dy)),
+                                      j0: max(0, nav.trunc((min(pa[1], min(pb[1], pc[1])) - z0) / dz)), j1: min(n - 1, nav.trunc((max(pa[1], max(pb[1], pc[1])) - z0) / dz)))];
+            }
+        }
+        var count = 0;
+        for i in 0..n {
+            const row = [f for f in flats if f.i0 <= i && i <= f.i1];
+            const y = y0 + (0.0 + i + 0.5) * dy;
+            if len(row) > 0 {
+                count = count + len([j for j in 0..n if any([f.j0 <= j && j <= f.j1 && covers(f, y, z0 + (0.0 + j + 0.5) * dz) for f in row])]);
+            }
+        }
+        return if y1 <= y0 || z1 <= z0 { 0.0 } else { (0.0 + count) * dy * dz };
+    }
+
+    record Ext { bbox: Array<Scalar>; size: Scalar; cell: Scalar; speed: Scalar; nu: Scalar; rho: Scalar; area: Scalar; iterations: Int; procs: Int; }
+
+    fn ext_files(e: Ext, n: Array<Int>, stl: Text) -> Array<File> {
+        const b = e.bbox;
+        const size = e.size;
+        const lo = [b[0] - 3.0 * size, b[1] - 3.0 * size, b[2] - 3.0 * size];
+        const hi = [b[3] + 8.0 * size, b[4] + 3.0 * size, b[5] + 3.0 * size];
+        const bg = e.cell * 8.0;
+        const vs = [[lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]],
+                    [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]]];
+        const wake_lo = [b[0] - 0.5 * size, b[1] - 0.6 * size, b[2] - 0.6 * size];
+        const wake_hi = [b[3] + 3.0 * size, b[4] + 0.6 * size, b[5] + 0.6 * size];
+        const inside = [lo[0] + 0.37 * bg, lo[1] + 0.41 * bg, lo[2] + 0.43 * bg];
+        const centre = [(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, (b[2] + b[5]) / 2.0];
+        const k = 1.5 * (0.01 * e.speed) ^ 2;
+        const omega = sqrt(k) / (0.09 ^ 0.25 * (0.1 * size));
+        const common = "inlet { type fixedValue; value $internalField; }\n    outlet { type inletOutlet; inletValue $internalField; value $internalField; }\n    sides { type slip; }";
+        return [File(name: "system/blockMeshDict", body: nozzle_file("dictionary", "blockMeshDict", "\nvertices ( " + join([vertex(v) for v in vs], " ") + " );\n"
+                    + "blocks ( hex (0 1 2 3 4 5 6 7) (" + text(n[0]) + " " + text(n[1]) + " " + text(n[2]) + ") simpleGrading (1 1 1) );\n"
+                    + "boundary\n(\n    inlet { type patch; faces ((0 4 7 3)); }\n    outlet { type patch; faces ((2 6 5 1)); }\n"
+                    + "    sides { type patch; faces ((3 7 6 2) (1 5 4 0) (0 3 2 1) (4 5 6 7)); }\n);\n")),
+                File(name: "system/surfaceFeaturesDict", body: nozzle_file("dictionary", "surfaceFeaturesDict",
+                    "\nsurfaces (\"body.stl\");\nincludedAngle 150;\nsubsetFeatures { nonManifoldEdges no; openEdges yes; }\n")),
+                File(name: "system/snappyHexMeshDict", body: nozzle_file("dictionary", "snappyHexMeshDict", "\ncastellatedMesh true;\nsnap true;\naddLayers false;\n"
+                    + "geometry\n{\n    body { type triSurface; file \"body.stl\"; }\n    wake { type box; min " + vertex(wake_lo) + "; max " + vertex(wake_hi) + "; }\n};\n"
+                    + "castellatedMeshControls\n{\n    maxLocalCells 2000000; maxGlobalCells 8000000; minRefinementCells 10; maxLoadUnbalance 0.10;\n"
+                    + "    nCellsBetweenLevels 3;\n    features ( { file \"body.eMesh\"; level 3; } );\n"
+                    + "    refinementSurfaces { body { level (3 3); patchInfo { type wall; } } }\n    resolveFeatureAngle 30;\n"
+                    + "    refinementRegions { wake { mode inside; level 2; } }\n    insidePoint " + vertex(inside) + ";\n    allowFreeStandingZoneFaces true;\n}\n"
+                    + "snapControls\n{\n    nSmoothPatch 3; tolerance 2.0; nSolveIter 30; nRelaxIter 5;\n"
+                    + "    nFeatureSnapIter 10; implicitFeatureSnap false; explicitFeatureSnap true; multiRegionFeatureSnap false;\n}\n"
+                    + "addLayersControls\n{\n    relativeSizes true; layers { }; expansionRatio 1.0; finalLayerThickness 0.3; minThickness 0.1;\n"
+                    + "    nGrow 0; featureAngle 60; nRelaxIter 3; nSmoothSurfaceNormals 1; nSmoothNormals 3; nSmoothThickness 10;\n"
+                    + "    maxFaceThicknessRatio 0.5; maxThicknessToMedialRatio 0.3; minMedianAxisAngle 90; nBufferCellsNoExtrude 0;\n    nLayerIter 50;\n}\n"
+                    + "meshQualityControls { #includeEtc \"caseDicts/mesh/generation/meshQualityDict\" }\nmergeTolerance 1e-6;\n")),
+                File(name: "system/decomposeParDict", body: nozzle_file("dictionary", "decomposeParDict", "\nnumberOfSubdomains " + text(e.procs) + ";\ndecomposer scotch;\ndistributor ptscotch;\n")),
+                File(name: "system/controlDict", body: nozzle_file("dictionary", "controlDict", "\nsolver incompressibleFluid;\n"
+                    + "startFrom startTime; startTime 0; stopAt endTime; endTime " + text(e.iterations) + "; deltaT 1;\n"
+                    + "writeControl timeStep; writeInterval " + text(e.iterations) + "; purgeWrite 0; writeFormat ascii; writePrecision 8;\n"
+                    + "writeCompression off; timeFormat general; timePrecision 6; runTimeModifiable false;\nfunctions\n{\n    coeffs\n    {\n"
+                    + "        type forceCoeffs; libs (\"libforces.so\"); writeControl timeStep; writeInterval 1; log no;\n"
+                    + "        patches (body); rho rhoInf; rhoInf " + g9(e.rho) + ";\n        liftDir (0 0 1); dragDir (1 0 0); pitchAxis (0 1 0);\n"
+                    + "        CofR " + vertex(centre) + ";\n        magUInf " + g9(e.speed) + "; lRef " + g9(size) + "; Aref " + g9(e.area) + ";\n    }\n"
+                    + "    yPlus { type yPlus; libs (\"libfieldFunctionObjects.so\"); writeControl writeTime; }\n"
+                    + "    residuals { type residuals; libs (\"libutilityFunctionObjects.so\"); fields (p U); writeControl timeStep; writeInterval 1; }\n}\n")),
+                File(name: "system/fvSchemes", body: nozzle_file("dictionary", "fvSchemes", "\nddtSchemes { default steadyState; }\n"
+                    + "gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; }\n"
+                    + "divSchemes\n{\n    default none;\n    div(phi,U) bounded Gauss linearUpwindV grad(U);\n    div(phi,k) bounded Gauss upwind;\n"
+                    + "    div(phi,omega) bounded Gauss upwind;\n    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n"
+                    + "laplacianSchemes { default Gauss linear limited corrected 0.33; }\ninterpolationSchemes { default linear; }\n"
+                    + "snGradSchemes { default limited corrected 0.33; }\nwallDist { method meshWave; }\n")),
+                File(name: "system/fvSolution", body: nozzle_file("dictionary", "fvSolution", "\nsolvers\n{\n"
+                    + "    p { solver GAMG; smoother GaussSeidel; tolerance 1e-7; relTol 0.01; }\n"
+                    + "    \"(U|k|omega)\" { solver smoothSolver; smoother GaussSeidel; tolerance 1e-8; relTol 0.1; nSweeps 1; }\n}\n"
+                    + "SIMPLE { nNonOrthogonalCorrectors 1; consistent yes; }\nrelaxationFactors { equations { U 0.7; k 0.5; omega 0.5; } fields { p 0.3; } }\n")),
+                File(name: "constant/momentumTransport", body: nozzle_file("dictionary", "momentumTransport", "\nsimulationType RAS;\nRAS { model kOmegaSST; turbulence on; }\n")),
+                File(name: "constant/physicalProperties", body: nozzle_file("dictionary", "physicalProperties", "\nviscosityModel constant;\nnu " + g9(e.nu) + ";\n")),
+                ext_field("U", "volVectorField", "[velocity]", "uniform (" + g9(e.speed) + " 0 0)",
+                          "inlet { type fixedValue; value $internalField; }\n    outlet { type inletOutlet; inletValue uniform (0 0 0); value $internalField; }\n    sides { type slip; }\n    body { type noSlip; }"),
+                ext_field("p", "volScalarField", "[kinematicPressure]", "uniform 0",
+                          "inlet { type zeroGradient; }\n    outlet { type fixedValue; value $internalField; }\n    sides { type slip; }\n    body { type zeroGradient; }"),
+                ext_field("k", "volScalarField", "[turbulentKineticEnergy]", "uniform " + g9(k), common + "\n    body { type kqRWallFunction; value $internalField; }"),
+                ext_field("omega", "volScalarField", "[turbulentOmega]", "uniform " + g9(omega), common + "\n    body { type omegaWallFunction; value $internalField; }"),
+                ext_field("nut", "volScalarField", "[turbulentViscosity]", "uniform 0",
+                          "inlet { type calculated; value uniform 0; }\n    outlet { type calculated; value uniform 0; }\n    sides { type calculated; value uniform 0; }\n    body { type nutkWallFunction; value uniform 0; }"),
+                File(name: "constant/geometry/body.stl", body: stl)];
+    }
+
+    fn ext_field(name: Text, cls: Text, dims: Text, internal: Text, bcs: Text) -> File =
+        File(name: "0/" + name, body: nozzle_file(cls, name, "\ndimensions " + dims + ";\ninternalField " + internal + ";\nboundaryField\n{\n    #includeEtc \"caseDicts/setConstraintTypes\"\n    " + bcs + "\n}\n"));
+
+    record Step { name: Text; cmd: Text; }
+
+    fn ext_steps(procs: Int) -> Array<Step> =
+        if procs > 1 { [Step(name: "surfaceFeatures", cmd: "surfaceFeatures"), Step(name: "blockMesh", cmd: "blockMesh"), Step(name: "decomposePar", cmd: "decomposePar -force -copyZero"),
+                        Step(name: "snappyHexMesh", cmd: "mpirun -np " + text(procs) + " snappyHexMesh -parallel -overwrite"),
+                        Step(name: "foamRun", cmd: "mpirun -np " + text(procs) + " foamRun -parallel")] }
+        else { [Step(name: "surfaceFeatures", cmd: "surfaceFeatures"), Step(name: "blockMesh", cmd: "blockMesh"), Step(name: "snappyHexMesh", cmd: "snappyHexMesh -overwrite"),
+                Step(name: "foamRun", cmd: "foamRun")] };
+
+    fn ext_script(files: Array<File>, steps: Array<Step>, bashrc: Text) -> Text =
+        "mkdir -p 0 constant/geometry system\n" + join(["cat > '" + f.name + "' <<'DAPONTE_END'\n" + f.body + "DAPONTE_END\n" for f in files], "")
+        + "source " + bashrc + " >/dev/null 2>&1\nstatus=0\n" + join([x.cmd + " > log." + x.name + " 2>&1" for x in steps], " && ") + " || status=1\n"
+        + "if [ $status -ne 0 ]; then last=''; for s in " + join([x.name for x in steps], " ") + "; do if [ -f log.$s ]; then last=$s; fi; done; "
+        + "echo \"@@daponte-failed $last\"; if [ -n \"$last\" ]; then cat log.$last; fi; exit 1; fi\n"
+        + "c=$(ls postProcessing/coeffs/*/*.dat 2>/dev/null | LC_ALL=C sort | tail -1)\n"
+        + "y=$(ls postProcessing/yPlus/*/yPlus.dat 2>/dev/null | LC_ALL=C sort | tail -1)\n"
+        + "echo '@@daponte-coeffs'; if [ -n \"$c\" ]; then cat \"$c\"; fi\n"
+        + "echo '@@daponte-yplus'; if [ -n \"$y\" ]; then cat \"$y\"; fi\n"
+        + "echo '@@daponte-snappy'; cat log.snappyHexMesh 2>/dev/null\necho '@@daponte-end'\nexit 0\n";
+
+    record Level { cell: Scalar; cells: Int; cd: Scalar; cl: Scalar; drift: Scalar; yplus: Array<Scalar>; }
+    record Got { level: Level; code: Text; message: Text; }
+
+    fn got_fail(code: Text, message: Text) -> Got = Got(level: Level(cell: 0.0, cells: 0, cd: 0.0, cl: 0.0, drift: 0.0, yplus: []), code: code, message: message);
+
+    fn words_in(t: Text) -> Array<Text> = [w for w in split(spaced(t), " ") if w != ""];
+
+    fn lowered(t: Text) -> Text = join([if code(slice(t, k, k + 1)) >= 65 && code(slice(t, k, k + 1)) <= 90 { char(code(slice(t, k, k + 1)) + 32) } else { slice(t, k, k + 1) } for k in 0..len(t)], "");
+
+    fn unbracketed(ln: Text) -> Text = join(split(join(split(ln, "("), " "), ")"), " ");
+
+    fn is_number(w: Text) -> Bool = match parse_number(w) { some(x) => true, none => false };
+
+    /// A force-coefficient table's rows of numbers (std_cfd._read_table): a line that is not all numbers is passed over.
+    fn table_rows(t: Text) -> Array<Array<Scalar>> =
+        [[match parse_number(w) { some(x) => x, none => 0.0 } for w in words_in(unbracketed(ln))] for ln in split(t, "\n")
+         if ln != "" && !starts_with(ln, "#") && all([is_number(w) for w in words_in(unbracketed(ln))])];
+
+    fn table_head(t: Text) -> Array<Text> {
+        var head: Array<Text> = [];
+        for ln in split(t, "\n") {
+            if starts_with(ln, "#") {
+                const parts = words_in(slice(ln, 1, len(ln)));
+                if len(parts) > 0 && lowered(parts[0]) == "time" { head = parts; }
+            }
+        }
+        return head;
+    }
+
+    fn column(head: Array<Text>, name: Text, otherwise: Int) -> Int {
+        var at = otherwise;
+        for k in 0..len(head) { if lowered(head[k]) == name { at = k; } }
+        return at;
+    }
+
+    /// The number after the last "cells:" that has digits right after it (snappyHexMesh's final count), else 0.
+    fn mesh_cells(log: Text) -> Int {
+        const pieces = split(log, "cells:");
+        var found = 0;
+        for k in 1..len(pieces) {
+            const p = pieces[k];
+            var d = 0;
+            var digits = true;
+            for m in 0..len(p) {
+                if digits && is_digit(slice(p, m, m + 1)) { d = m + 1; } else { digits = false; }
+            }
+            if d > 0 { found = floor(match parse_number(slice(p, 0, d)) { some(x) => x, none => 0.0 }); }
+        }
+        return found;
+    }
+
+    fn level_of(e: Ext, cell_mm: Scalar, f: Foam, stl: Text) -> Got {
+        const size = e.size;
+        const b = e.bbox;
+        const lo = [b[0] - 3.0 * size, b[1] - 3.0 * size, b[2] - 3.0 * size];
+        const hi = [b[3] + 8.0 * size, b[4] + 3.0 * size, b[5] + 3.0 * size];
+        const bg = e.cell * 8.0;
+        const n = [max(4, nav.py_round((hi[i] - lo[i]) / bg)) for i in 0..3];
+        const procs = max(1, min(e.procs, floor((0.0 + n[0] * n[1] * n[2]) / 400.0)));
+        const used = Ext(e, procs: procs);
+        const steps = ext_steps(procs);
+        return match io.run(f.program, args: f.lead + [driver], input: ext_script(ext_files(used, n, stl), steps, f.bashrc), limit: 3600 s) {
+            ok(r) => read_level(r.status, r.output, r.errors, cell_mm),
+            err(_) => got_fail("CFD_SOLVER_FAILED", "OpenFOAM did not finish within 60 minutes"),
+        };
+    }
+
+    fn read_level(status: Int, out: Text, errors: Text, cell_mm: Scalar) -> Got {
+        const failed_at = find(out, "@@daponte-failed ");
+        const fk = match failed_at { some(k) => k + 15, none => 0 };
+        const after = slice(out, fk, len(out));
+        const fline = slice(after, 0, match find(after, "\n") { some(k) => k, none => len(after) });
+        const step = trim(fline);
+        const log = if val.is_found(failed_at) && step != "" { slice(after, min(len(after), len(fline) + 1), len(after)) } else { out + errors };
+        const coeffs = section(out, "@@daponte-coeffs");
+        const head = table_head(coeffs);
+        const rows = table_rows(coeffs);
+        const icd = column(head, "cd", 2);
+        const icl = column(head, "cl", 3);
+        const take = max(5, floor((0.0 + len(rows)) / 5.0));
+        const tail = [rows[k] for k in max(0, len(rows) - take)..len(rows)];
+        const cds = [r[icd] for r in tail];
+        const cd = if len(tail) > 0 { nav.py_sum(cds) / (0.0 + len(tail)) } else { 0.0 };
+        const cl = if len(tail) > 0 { nav.py_sum([r[icl] for r in tail]) / (0.0 + len(tail)) } else { 0.0 };
+        const spread = if len(cds) > 0 { max_of(cds) - min_of(cds) } else { 0.0 };
+        const yrows = [words_in(ln) for ln in split(section(out, "@@daponte-yplus"), "\n") if trim(ln) != "" && !starts_with(ln, "#")];
+        const last_y = if len(yrows) > 0 { yrows[len(yrows) - 1] } else { [] };
+        const yp = if len(last_y) >= 5 { [match parse_number(last_y[k]) { some(x) => x, none => 0.0 } for k in (len(last_y) - 3)..len(last_y)] } else { [0.0, 0.0, 0.0] };
+        return if status != 0 { got_fail("CFD_SOLVER_FAILED", "OpenFOAM failed in " + (if step != "" { step } else { "setup" }) + ": " + failed_text(log)) }
+            else if len(rows) == 0 { got_fail("CFD_SOLVER_FAILED", "OpenFOAM wrote no force coefficients") }
+            else { Got(level: Level(cell: cell_mm, cells: mesh_cells(section(out, "@@daponte-snappy")), cd: cd, cl: cl, drift: spread / max(abs(cd), 1.0e-12), yplus: yp), code: "", message: "") };
+    }
+
+    /// How many processors this computer has (os.cpu_count).
+    fn cpu_count() -> Int {
+        const win = match io.run("cmd", args: ["/c", "echo %NUMBER_OF_PROCESSORS%"], limit: 30 s) { ok(r) => if r.status == 0 { trim(r.output) } else { "" }, err(_) => "" };
+        const nix = if win == "" { match io.run("nproc", args: ["--all"], limit: 30 s) { ok(r) => trim(r.output), err(_) => "" } } else { win };
+        return match parse_number(nix) { some(x) => floor(x), none => 2 };
+    }
+
+    fn pct(x: Scalar) -> Text = val.fixed_text(x * 100.0, 0) + "%";
+
+    record Flow { speed: Scalar; rho: Scalar; nu: Scalar; area: Scalar; length: Scalar; levels: Array<Level>; converged: Bool; tolerance: Scalar; notes: Array<Text>; tools: Text; }
+
+    fn q_area(f: Flow) -> Scalar = 0.5 * f.rho * f.speed ^ 2 * f.area;
+
+    fn flow_report(f: Flow) -> Text {
+        const fine = f.levels[len(f.levels) - 1];
+        const meshes = join([val.g_sig(lv.cell, 3) + " mm (" + text(lv.cells) + " cells, Cd " + g4(lv.cd) + ")" for lv in f.levels], ", ");
+        return "external flow at " + val.g_text(f.speed) + " m/s (Re " + val.g_sig(f.speed * f.length / f.nu, 3) + " on " + g4(f.length * 1000.0) + " mm): Cd " + g4(fine.cd)
+            + ", Cl " + g4(fine.cl) + " on " + g4(f.area * 1.0e4) + " cm^2, drag " + g4(fine.cd * q_area(f)) + " N; y+ " + val.g_sig(fine.yplus[0], 3) + ".."
+            + val.g_sig(fine.yplus[1], 3) + " (mean " + val.g_sig(fine.yplus[2], 3) + "); meshes " + meshes + ": " + (if f.converged { "converged" } else { "NOT converged" })
+            + " (tolerance " + pct(f.tolerance) + ")" + (if len(f.notes) > 0 { "; " + join(f.notes, "; ") } else { "" })
+            + "; steady RANS k-omega SST with wall functions, an engineering estimate; " + f.tools;
+    }
+
+    fn unit_q(x: Scalar, dim: units.Dim, unit: Text) -> val.Value = val.number(val.Q(val.scalar(x), dim: dim, unit: units.parse(unit)));
+
+    fn flow_value(f: Flow) -> val.Value {
+        const fine = f.levels[len(f.levels) - 1];
+        const said = flow_report(f);
+        const force = val.dm(1, 1, -2, 0, 0);
+        return val.Value.thing(cls: "CfdExternal", shown: "ExternalFlow(" + said + ")", names: ["drag", "lift", "cd", "cl", "area", "reynolds", "converged", "report"],
+                               fields: [unit_q(fine.cd * q_area(f), force, "N"), unit_q(fine.cl * q_area(f), force, "N"), num(fine.cd), num(fine.cl),
+                                        unit_q(f.area, val.dm(2, 0, 0, 0, 0), "cm^2"), num(f.speed * f.length / f.nu), val.Value.flag(b: f.converged), val.Value.words(t: said)]);
+    }
+
+    fn external(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const levels = if mech.given(a, "levels") { nav.trunc(val.q_of(mech.arg(a, "levels")).n) } else { 2 };
+        const refine = if mech.given(a, "refine") { val.q_of(mech.arg(a, "refine")).n } else { 1.5 };
+        const tol = if mech.given(a, "tolerance") { val.q_of(mech.arg(a, "tolerance")).n } else { 0.05 };
+        const iters = if mech.given(a, "iterations") { nav.trunc(val.q_of(mech.arg(a, "iterations")).n) } else { 400 };
+        const speed = val.q_of(mech.arg(a, "speed")).n;
+        const mesh = val.q_of(mech.arg(a, "mesh")).n;
+        const fluid = if mech.given(a, "fluid") { val.text_value(mech.arg(a, "fluid")) } else { "air" };
+        return if levels < 1 || refine <= 1.0 || !(0.0 < tol && tol < 1.0) || iters < 20 || speed <= 0.0 || mesh <= 0.0 {
+                bad("need levels >= 1, refine > 1, 0 < tolerance < 1, iterations >= 20, and a positive speed and mesh size") }
+            else { flow_past(a, levels, refine, tol, iters, speed, mesh * 1000.0, if fluid == "water" { [998.2, 1.004e-6] } else { [1.204, 1.516e-5] }, worker, mesher, folder) };
+    }
+
+    fn flow_past(a: Map<Text, val.Value>, levels: Int, refine: Scalar, tol: Scalar, iters: Int, speed: Scalar, cell_mm: Scalar, fluid: Array<Scalar>,
+                 worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const f = foam();
+        const tess = if f.bashrc == "" { cad.Tess(code: "", message: "", nodes: [], tris: []) } else { cad.tessellated(cad.part_of(mech.arg(a, "part")), max(cell_mm / 10.0, 0.05), 0.2, worker, mesher, folder) };
+        const verts = [[v[0] / 1000.0, v[1] / 1000.0, v[2] / 1000.0] for v in tess.nodes];
+        const area = if f.bashrc == "" || tess.code != "" || len(verts) == 0 { 0.0 } else if mech.given(a, "area") { val.q_of(mech.arg(a, "area")).n } else { frontal_area(verts, tess.tris) };
+        return if f.bashrc == "" { mech.fail("BACKEND_MISSING", "CFD needs its tools: OpenFOAM was not found (openfoam.org packages; on Windows install them inside WSL)") }
+            else if tess.code != "" { mech.fail(tess.code, tess.message) }
+            else if area <= 0.0 { bad("the part has no frontal area seen along x") }
+            else { run_levels(verts, tess.tris, area, levels, refine, tol, iters, speed, cell_mm, fluid, f) };
+    }
+
+    fn run_levels(verts: Array<Array<Scalar>>, tris: Array<Array<Int>>, area: Scalar, levels: Int, refine: Scalar, tol: Scalar, iters: Int, speed: Scalar,
+                  cell_mm: Scalar, fluid: Array<Scalar>, f: Foam) -> mech.Out {
+        const bbox = [min_of([v[0] for v in verts]), min_of([v[1] for v in verts]), min_of([v[2] for v in verts]),
+                      max_of([v[0] for v in verts]), max_of([v[1] for v in verts]), max_of([v[2] for v in verts])];
+        const size = max(bbox[3] - bbox[0], max(bbox[4] - bbox[1], bbox[5] - bbox[2]));
+        const stl = stl_text(verts, tris);
+        const procs = max(1, min(8, floor((0.0 + cpu_count()) / 2.0)));
+        var got: Array<Level> = [];
+        var code = "";
+        var message = "";
+        for k in 0..levels {
+            if code == "" {
+                const cell = cell_mm / refine ^ (0.0 + k);
+                const g = level_of(Ext(bbox: bbox, size: size, cell: cell / 1000.0, speed: speed, nu: fluid[1], rho: fluid[0], area: area, iterations: iters, procs: procs), cell, f, stl);
+                if g.code != "" { code = g.code; message = g.message; } else { got = got + [g.level]; }
+            }
+        }
+        const parts = split(f.bashrc, "/");
+        return if code != "" { mech.fail(code, message) } else { mech.gave(flow_value(judged(got, tol, speed, fluid, area, size, if len(parts) > 2 { parts[2] } else { "OpenFOAM" }))) };
+    }
+
+    fn min_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x < m { m = x; } }
+        return m;
+    }
+
+    fn max_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x > m { m = x; } }
+        return m;
+    }
+
+    fn judged(levels: Array<Level>, tol: Scalar, speed: Scalar, fluid: Array<Scalar>, area: Scalar, size: Scalar, tools: Text) -> Flow {
+        const last = levels[len(levels) - 1];
+        var notes: Array<Text> = [];
+        var converged = last.drift < tol;
+        if !converged { notes = notes + ["Cd still varies by " + pct(last.drift) + " over the last fifth of the iterations"]; }
+        if len(levels) >= 2 {
+            const a1 = levels[len(levels) - 2].cd;
+            const change = abs(last.cd - a1) / max(abs(last.cd), 1.0e-12);
+            if change >= tol { converged = false; notes = notes + ["Cd changed " + pct(change) + " on the last mesh refinement"]; }
+        } else {
+            converged = false;
+            notes = notes + ["one mesh only: mesh convergence was not studied"];
+        }
+        const yp = last.yplus[2];
+        if yp != 0.0 && !(30.0 <= yp && yp <= 300.0) { notes = notes + ["mean y+ " + val.g_sig(yp, 3) + " is outside 30..300, where wall functions are meant to be used"]; }
+        return Flow(speed: speed, rho: fluid[0], nu: fluid[1], area: area, length: size, levels: levels, converged: converged, tolerance: tol, notes: notes, tools: tools);
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out =
+        if op == "block" { block(a) }
+        else if op == "enclosure" { enclosure(a) }
+        else if op == "nozzle" { nozzle(a) }
+        else if op == "external" { external(a, worker, mesher, folder) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.cfd." + op + " is not worked out by the evaluator in Da Ponte yet") };
+}

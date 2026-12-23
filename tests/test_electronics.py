@@ -8,7 +8,7 @@ from pathlib import Path
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import electronics as E
+from daponte import electronics as E
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,13 +56,13 @@ class Board(unittest.TestCase):
 
 class Reference(unittest.TestCase):
     def test_single_board_computer(self):
-        v = values((ROOT / "examples" / "sbc_enclosure.vey").read_text(encoding="utf-8"))
+        v = values((ROOT / "examples" / "sbc_enclosure.dp").read_text(encoding="utf-8"))
         for k in ("board.ddr_impedance", "board.byte_lane"):
             self.assertEqual(v[k].status, "pass", v[k].message)
         self.assertTrue(v["board.core_rail"].ok, v["board.core_rail"].report())
         self.assertFalse(v["board.first_try"].ok)  # two bulk capacitors leave a resonance above target
         cool = v["enclosure.cooling"]
-        self.assertTrue(cool.veyra_member("ok"), cool.report())
+        self.assertTrue(cool.daponte_member("ok"), cool.report())
         # energy balance: the outlet air carries all the heat
         total = sum(c.power for c in cool.comps)
         self.assertAlmostEqual(cool.outlet - cool.inlet, total / (1.16 * 1007 * cool.q), places=9)

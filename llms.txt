@@ -1,12 +1,12 @@
-# Veyra
+# Da Ponte
 
-> Veyra is a typed, unit-checked programming language for engineering. One source describes a machine across CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and electronics, with tolerances, provenance and revision impact carried throughout. Reference implementation in Python 3.11+.
+> Da Ponte is a typed, unit-checked programming language for engineering. One source describes a machine across CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and electronics, with tolerances, provenance and revision impact carried throughout. Reference implementation in Python 3.11+.
 
 ## Docs
 
-- [Writing correct Veyra (for AI models)](docs/VEYRA_FOR_AI.md): file rules, units, reserved words, checks, a minimal file
+- [Writing correct Da Ponte (for AI models)](docs/DAPONTE_FOR_AI.md): file rules, units, reserved words, checks, a minimal file
 - [README](README.md): what it does, install, reference projects, commands
-- [Specification, revision 1.0](Veyra_Unified_Robotics_Specification.md): the full language contract
+- [Specification, revision 1.0](DaPonte_Unified_Robotics_Specification.md): the full language contract
 
 ## Examples
 

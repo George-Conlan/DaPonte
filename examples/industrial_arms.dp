@@ -1,0 +1,97 @@
+// Industrial arms (roadmap item 153): a seven-axis arm on strain-wave and cycloidal gearboxes, and two arms sharing
+// a bench.
+//
+//   python -m daponte eval examples/industrial_arms.dp
+//
+// Gearbox and motor numbers are synthetic placeholders: replace them with catalog(...) values from datasheets.
+
+module industrial_arms {
+    frame base;
+    frame bench;
+
+    /// Seven joints: shoulder (2), upper-arm twist, elbow, forearm twist, wrist (2). One more than position and
+    /// orientation need, so the elbow can swing while the tool stays put.
+    export @mechanics module seven {
+        import std.mechanics as mech;
+        import std.arm as arm;
+
+        const motor = mech.motor(continuous: synthetic(0.64 [N*m]), peak: synthetic(1.9 [N*m]),
+                                 max_speed: synthetic(4000 rpm));
+        /// The two heavily loaded joints: cycloidal (stiff, shock-tolerant); the rest: strain-wave (no backlash).
+        const big = arm.cycloidal(ratio: 120, rated: synthetic(60 [N*m]), peak: synthetic(150 [N*m]),
+                                  stiffness: synthetic(60000 [N*m/rad]), backlash: synthetic(1 arcmin));
+        const mid = arm.harmonic(ratio: 100, rated: synthetic(34 [N*m]), peak: synthetic(70 [N*m]),
+                                 stiffness: synthetic(25000 [N*m/rad]));
+        const small = arm.harmonic(ratio: 100, rated: synthetic(11 [N*m]), peak: synthetic(25 [N*m]));
+
+        export const robot = mech.chain(base: base, joints: [
+            mech.revolute("a1", axis: "z", offset: [0 mm, 0 mm, 340 mm], lower: -170 deg, upper: 170 deg,
+                          mass: synthetic(4 kg), motor: motor, transmission: mid),
+            mech.revolute("a2", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg,
+                          mass: synthetic(4 kg), com: [0 mm, 0 mm, 200 mm], motor: motor, transmission: big),
+            mech.revolute("a3", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg,
+                          motor: motor, transmission: big),
+            mech.revolute("a4", axis: "y", offset: [0 mm, 0 mm, 400 mm], lower: -120 deg, upper: 120 deg,
+                          mass: synthetic(3 kg), com: [0 mm, 0 mm, 200 mm], motor: motor, transmission: big),
+            mech.revolute("a5", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -170 deg, upper: 170 deg,
+                          motor: motor, transmission: small),
+            mech.revolute("a6", axis: "y", offset: [0 mm, 0 mm, 400 mm], lower: -120 deg, upper: 120 deg,
+                          mass: synthetic(1.5 kg), com: [0 mm, 0 mm, 60 mm], motor: motor, transmission: small),
+            mech.revolute("a7", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -175 deg, upper: 175 deg,
+                          motor: motor, transmission: small)
+        ], tool: [0 mm, 0 mm, 126 mm]);
+
+        /// Reaching down onto a part, tool pointing at the floor; the spare joint keeps every joint off its limits.
+        export const pick = arm.ik(robot, target: point(500 mm, 100 mm, 300 mm, frame: base),
+                                   orientation: rot_y(180 deg));
+        /// Holding that pose, how far the elbow can swing (to clear an obstacle) without moving the tool.
+        export const swing = arm.self_motion(robot, pick.q, step: 2 deg, max_steps: 90);
+
+        /// Arm stretched out horizontally with 2 kg: the worst case for the shoulder.
+        const out = [0 deg, 90 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg];
+        export const gearboxes_hold = arm.gearbox_check(robot, out, payload: 2 kg);
+        export const motors_hold = mech.torque_check(robot, out, payload: 2 kg);
+        /// How far the tool sags there from gearbox stiffness, and how far it can wander in backlash.
+        export const sag = arm.deflection(robot, out, payload: 2 kg);
+        export const sag_mm = sag.total;
+
+        /// A pick-and-place cycle, 2 kg, 5 s: above the part, down, up, over to the drop-off, back. Every drive is
+        /// checked along the move (inertia included): gearbox peak and rated life for 20,000 hours of this cycle,
+        /// and each motor's RMS torque, peak torque and speed. (At 3 s the wrist motors overspeed and a3's
+        /// strain-wave gearbox lasts 14,000 h; at 4 s a6 still overspeeds: hence 5 s, and a cycloidal at a3.)
+        const above = [0 deg, 30 deg, 0 deg, -60 deg, 0 deg, 60 deg, 0 deg];
+        const drop = [90 deg, 30 deg, 0 deg, -60 deg, 0 deg, 60 deg, 0 deg];
+        export const cycle = arm.move_loads(robot, poses: [above, pick.q, above, drop, above], time: 5 s,
+                                            payload: 2 kg);
+        export const drives_last = arm.drive_check(cycle, hours: 20000 h);
+    }
+
+    /// Two four-joint arms facing each other across a bench, 600 mm apart.
+    export @mechanics module cell {
+        import std.mechanics as mech;
+        import std.kinematics as kin;
+        import std.arm as arm;
+
+        fn side(name: Text, x: Length, turn: Angle) -> Branch = kin.branch(name, mount: [x, 0 mm, 0 mm],
+            rotate: rot_z(turn), tool: [0 mm, 0 mm, 80 mm], joints: [
+                mech.revolute("base", axis: "z", offset: [0 mm, 0 mm, 100 mm], lower: -150 deg, upper: 150 deg,
+                              radius: 45 mm),
+                mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -100 deg, upper: 100 deg,
+                              radius: 40 mm),
+                mech.revolute("elbow", axis: "y", offset: [0 mm, 0 mm, 250 mm], lower: -140 deg, upper: 140 deg,
+                              radius: 35 mm),
+                mech.revolute("wrist", axis: "y", offset: [0 mm, 0 mm, 220 mm], lower: -120 deg, upper: 120 deg,
+                              radius: 30 mm)]);
+        export const pair = kin.tree(base: bench, branches: [side("left", -300 mm, 0 deg),
+                                                             side("right", 300 mm, 180 deg)]);
+
+        /// A hand-over: both lean toward the middle. Checked at each pose of the move (leaning 45 deg, the
+        /// forearms would cross: the check fails, naming the links).
+        const home = [0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg, 0 deg];
+        const halfway = [0 deg, 8 deg, 8 deg, 5 deg, 0 deg, 8 deg, 8 deg, 5 deg];
+        const handover = [0 deg, 15 deg, 15 deg, 10 deg, 0 deg, 15 deg, 15 deg, 10 deg];
+        export const gap_at_handover = arm.clearance(pair, handover, a: "left", b: "right");
+        export const keeps_apart = arm.clearance_check(pair, poses: [home, halfway, handover], a: "left",
+                                                       b: "right", min: 20 mm);
+    }
+}

@@ -1,16 +1,16 @@
 ---
 name: Bug report
-about: Veyra accepted something wrong, refused something right, crashed or gave a wrong number
+about: Da Ponte accepted something wrong, refused something right, crashed or gave a wrong number
 labels: bug
 ---
 
 **The smallest file that shows it**
 
-```veyra
+```daponte
 
 ```
 
-**The command and what Veyra printed**
+**The command and what Da Ponte printed**
 
 ```
 
@@ -19,5 +19,5 @@ labels: bug
 **What you expected**
 
 
-**`veyra --version` and operating system**
+**`daponte --version` and operating system**
 

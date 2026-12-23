@@ -1,6 +1,6 @@
 """The bugs the whole-language audit of 2026-11-30 found (roadmap item 179), each with the input that showed it.
 
-Each case is run by both compilers, the one written in Veyra and Python's (--python): where one crashed with a
+Each case is run by both compilers, the one written in Da Ponte and Python's (--python): where one crashed with a
 traceback, both now give the same diagnostic, with the same exit code."""
 
 import contextlib
@@ -12,8 +12,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import native
-from veyra.cli import main as cli_main
+from daponte import native
+from daponte.cli import main as cli_main
 
 
 def module(expr: str) -> str:
@@ -68,11 +68,11 @@ WRONG = {
     "below_absolute_zero": (module("-1 K"), "a temperature below absolute zero (0 K)"),
     "below_absolute_zero_degC": (module("-300 degC"), "a temperature below absolute zero (0 K)"),
     "cold_but_possible": (module("-200 degC"), "x = -200 degC"),
-    "hex_number": (module("0x10"), "Veyra has no 0x numbers"),
+    "hex_number": (module("0x10"), "Da Ponte has no 0x numbers"),
     "exponent_without_digits": (module("1e"), "an exponent needs digits after the e"),
     "signed_exponent_without_digits": (module("1e+ 2"), "an exponent needs digits after the e"),
     "trailing_point": (module("1."), "a number cannot end with a point"),
-    "byte_order_mark": ("\ufeffmodule t { export const x = 1 mm + 1 s; }\n", "byte_order_mark.vey:1:29"),
+    "byte_order_mark": ("\ufeffmodule t { export const x = 1 mm + 1 s; }\n", "byte_order_mark.dp:1:29"),
     "norm_of_huge": ("module t {\n    frame f;\n    export const x = norm(vector(1e200 mm, 1e200 mm, 0 mm, frame: f));\n}\n",
                      "x = 1.41421e200 mm"),
     "norm_of_tiny": ("module t {\n    frame f;\n    export const x = norm(vector(1e-200 mm, 1e-200 mm, 0 mm, frame: f));\n}\n",
@@ -114,7 +114,7 @@ class Crashes(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def both(self, argv: list) -> tuple:
-        """What Python says, and what the compiler written in Veyra says (None when it is not here)."""
+        """What Python says, and what the compiler written in Da Ponte says (None when it is not here)."""
         py = run(argv + ["--python"])
         try:
             native.compiler()
@@ -125,7 +125,7 @@ class Crashes(unittest.TestCase):
     def test_each_crash_is_a_diagnostic_in_both_compilers(self):
         for name, (source, said) in (CRASHES | LEXED | WRONG).items():
             with self.subTest(name):
-                f = self.dir / (name + ".vey")
+                f = self.dir / (name + ".dp")
                 f.write_text(source, encoding="utf-8")
                 py, ours = self.both(["eval", str(f)])
                 self.assertIn(said, py[1] + py[2])
@@ -134,20 +134,20 @@ class Crashes(unittest.TestCase):
                     self.assertEqual(ours, py)
 
     def test_an_unknown_code_is_named_as_one(self):
-        """179h-5: `veyra explain NOPE` said the package declares no entry."""
+        """179h-5: `daponte explain NOPE` said the package declares no entry."""
         py, ours = self.both(["explain", "NOPE"])
         self.assertEqual(py[0], 1)
-        self.assertIn("NOPE is not a Veyra diagnostic code", py[2])
+        self.assertIn("NOPE is not a Da Ponte diagnostic code", py[2])
         if ours is not None:
             self.assertEqual(ours, py)
 
     def test_a_source_that_cannot_be_read_is_named(self):
         (self.dir / "folder").mkdir()
-        (self.dir / "utf16.vey").write_bytes("module t {}".encode("utf-16"))
-        cases = [(["eval", str(self.dir / "missing.vey")], "missing.vey: no such file or folder"),
-                 (["check", str(self.dir / "folder")], "folder has no veyra.toml to name an entry; give a .vey file"),
-                 (["impact", str(self.dir / "folder"), "x"], "folder is a folder; give a .vey file"),
-                 (["eval", str(self.dir / "utf16.vey")], "utf16.vey is not UTF-8 text (byte 0)")]
+        (self.dir / "utf16.dp").write_bytes("module t {}".encode("utf-16"))
+        cases = [(["eval", str(self.dir / "missing.dp")], "missing.dp: no such file or folder"),
+                 (["check", str(self.dir / "folder")], "folder has no daponte.toml to name an entry; give a .dp file"),
+                 (["impact", str(self.dir / "folder"), "x"], "folder is a folder; give a .dp file"),
+                 (["eval", str(self.dir / "utf16.dp")], "utf16.dp is not UTF-8 text (byte 0)")]
         for argv, said in cases:
             with self.subTest(argv[0]):
                 py, ours = self.both(argv)

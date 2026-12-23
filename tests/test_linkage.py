@@ -1,4 +1,4 @@
-"""std.linkage (roadmap item 145; written in Veyra since item 168): four-bars and slider-cranks. Checked against what
+"""std.linkage (roadmap item 145; written in Da Ponte since item 168): four-bars and slider-cranks. Checked against what
 must hold whatever the code: the loop closes (every link keeps its length) on both branches, Grashof's rule picks
 what can turn, the slider's position has a closed form, and virtual work balances (input torque x input speed =
 output torque x output speed)."""
@@ -99,13 +99,13 @@ class SliderCrank(unittest.TestCase):
         self.assertAlmostEqual(v["m.t"].n, -2.5, places=6)   # at 90 deg the slider moves at the crank's radius
 
 
-class WrittenInVeyra(unittest.TestCase):
+class WrittenInDaPonte(unittest.TestCase):
     def test_no_python_module(self):
-        from veyra import domains
-        from veyra.loader import STDLIB
+        from daponte import domains
+        from daponte.loader import STDLIB
 
         self.assertNotIn("std.linkage", domains.REGISTRY)
-        self.assertTrue((STDLIB / "linkage.vey").is_file())
+        self.assertTrue((STDLIB / "linkage.dp").is_file())
 
 
 if __name__ == "__main__":

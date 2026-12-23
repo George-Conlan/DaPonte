@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 
 def codes(src: str, evaluate_too: bool = False) -> list[str]:

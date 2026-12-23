@@ -16,7 +16,7 @@ def run(body: str) -> dict:
 
 def plain(v):
     """A value as Python sees it: numbers, text, lists, Options as (present, value)."""
-    from veyra.evaluator import OptVal, Q
+    from daponte.evaluator import OptVal, Q
 
     if isinstance(v, Q):
         return v.n
@@ -37,7 +37,7 @@ def run_failure(body: str) -> list[str]:
 class Characters(unittest.TestCase):
     def test_index_code_and_char(self):
         v = run('''
-    export const word = "Veyra ±";
+    export const word = "Da Ponte ±";
     export const first = word[0];
     export const last = word[6];
     export const n = code("A");
@@ -142,7 +142,7 @@ class Numbers(unittest.TestCase):
 
 class HostOnly(unittest.TestCase):
     def test_left_out_of_device_code(self):
-        from veyra import ir
+        from daponte import ir
 
         r = check_text('module t { export fn n(i: Int) -> Int = code(char(i)); '
                        'export fn twice(i: Int) -> Int = i * 2; }')

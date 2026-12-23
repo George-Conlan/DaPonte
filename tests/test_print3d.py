@@ -9,8 +9,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import buildcache, std_cad, std_print3d
-from veyra.cli import main
+from daponte import buildcache, std_cad, std_print3d
+from daponte.cli import main
 
 PARTS = """export @cad module parts {
     import std.cad as cad;
@@ -82,7 +82,7 @@ class Printability(unittest.TestCase):
 class Slicing(unittest.TestCase):
     def test_build_slices_with_the_pinned_slicer(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "print.vey"
+            f = Path(tmp) / "print.dp"
             f.write_text(model("p3.job(part: parts.block, printer: mk4, settings: s)"), encoding="utf-8")
             out = Path(tmp) / "out"
             text = io.StringIO()

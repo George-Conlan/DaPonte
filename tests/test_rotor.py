@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap, needs_cad
 
-from veyra import rotor as R
+from daponte import rotor as R
 
 E, RHO = 205e9, 7870.0  # steel 1018 in the material table
 RIGID = "1e13 [N/m]"
@@ -34,7 +34,7 @@ class Rotor(unittest.TestCase):
         f1 = (math.pi / 1.0) ** 2 * math.sqrt(E * inertia / (RHO * area)) / (2 * math.pi)
         self.assertAlmostEqual(v["m.f"].n, f1, delta=1e-4 * f1)
         # without discs nothing splits: the critical speeds are the natural frequencies (1x)
-        crit = [w.n / (2 * math.pi) for w in v["m.c"].veyra_member("criticals")]
+        crit = [w.n / (2 * math.pi) for w in v["m.c"].daponte_member("criticals")]
         self.assertAlmostEqual(crit[0], f1, delta=1e-3 * f1)
         self.assertAlmostEqual(crit[1], 4 * f1, delta=4e-3 * f1)
 

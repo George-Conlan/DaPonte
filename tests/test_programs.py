@@ -1,4 +1,4 @@
-"""Programs (roadmap item 178c): `std.io` for files and the console, `veyra run prog.vey args` calling main, calls
+"""Programs (roadmap item 178c): `std.io` for files and the console, `daponte run prog.dp args` calling main, calls
 made as statements, maps that grow with put and remove, and lists and maps grown in place when nothing else holds
 them, without changing what any value means."""
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 from helpers import check_text, codes, evaluate
 
-from veyra.cli import main
+from daponte.cli import main
 
 
 def run(body: str) -> dict:
@@ -25,7 +25,7 @@ def run(body: str) -> dict:
 
 def run_program(src: str, *args: str, cwd: str | None = None) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory() as tmp:
-        f = Path(tmp) / "prog.vey"
+        f = Path(tmp) / "prog.dp"
         f.write_text(src, encoding="utf-8")
         out, err = io.StringIO(), io.StringIO()
         here = os.getcwd()
@@ -55,8 +55,8 @@ class Programs(unittest.TestCase):
         self.assertEqual(rc, 2)
 
     @unittest.skipUnless(__import__("shutil").which("g++"), "needs g++")
-    def test_veyra_run_builds_the_program_natively(self):
-        """By default `veyra run` builds the program with the native compiler (item 178m), once per version of its
+    def test_daponte_run_builds_the_program_natively(self):
+        """By default `daponte run` builds the program with the native compiler (item 178m), once per version of its
         sources, and runs it; --python runs it in the Python evaluator. Both print the same and give the same code."""
         import subprocess
         import sys
@@ -68,14 +68,14 @@ class Programs(unittest.TestCase):
         return len(args) + 40;
     }
 }'''
-        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env = {k: v for k, v in os.environ.items() if k != "DAPONTE_RUN"}
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "prog.vey"
+            f = Path(tmp) / "prog.dp"
             f.write_text(src, encoding="utf-8")
             got = []
             for extra in ([], ["--python"]):
-                p = subprocess.run([sys.executable, "-m", "veyra", "run", *extra, str(f), "one", "two words"],
+                p = subprocess.run([sys.executable, "-m", "daponte", "run", *extra, str(f), "one", "two words"],
                                    capture_output=True, text=True, env=env)
                 got.append((p.returncode, p.stdout.replace("\r\n", "\n")))
         self.assertEqual(got[0], (42, "arg: one\narg: two words\n"))
@@ -95,13 +95,13 @@ class Programs(unittest.TestCase):
         return 0;
     }
 }'''
-        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env = {k: v for k, v in os.environ.items() if k != "DAPONTE_RUN"}
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "clock.vey"
+            f = Path(tmp) / "clock.dp"
             f.write_text(src, encoding="utf-8")
             for extra in ([], ["--python"]):
-                p = subprocess.run([sys.executable, "-m", "veyra", "run", *extra, str(f)], capture_output=True, text=True, env=env)
+                p = subprocess.run([sys.executable, "-m", "daponte", "run", *extra, str(f)], capture_output=True, text=True, env=env)
                 said = p.stdout.strip()
                 self.assertRegex(said, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$", extra)
                 when = datetime.datetime.fromisoformat(said)
@@ -121,13 +121,13 @@ class Programs(unittest.TestCase):
         return 0;
     }
 }'''
-        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env = {k: v for k, v in os.environ.items() if k != "DAPONTE_RUN"}
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "here.vey"
+            f = Path(tmp) / "here.dp"
             f.write_text(src, encoding="utf-8")
             for extra in ([], ["--python"]):
-                p = subprocess.run([sys.executable, "-m", "veyra", "run", *extra, "here.vey"], capture_output=True,
+                p = subprocess.run([sys.executable, "-m", "daponte", "run", *extra, "here.dp"], capture_output=True,
                                    text=True, env=env, cwd=tmp)
                 self.assertEqual(Path(p.stdout.strip()).resolve(), Path(tmp).resolve(), (extra, p.stderr))
 
@@ -145,15 +145,15 @@ class Programs(unittest.TestCase):
         return 0;
     }
 }'''
-        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env = {k: v for k, v in os.environ.items() if k != "DAPONTE_RUN"}
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
-            f = Path(tmp) / "where.vey"
+            f = Path(tmp) / "where.dp"
             f.write_text(src, encoding="utf-8")
-            p = subprocess.run([sys.executable, "-m", "veyra", "run", "--python", str(f)], capture_output=True,
+            p = subprocess.run([sys.executable, "-m", "daponte", "run", "--python", str(f)], capture_output=True,
                                text=True, env=env, cwd=elsewhere)
             self.assertEqual(Path(p.stdout.strip()).resolve(), Path(tmp).resolve(), p.stderr)
-            p = subprocess.run([sys.executable, "-m", "veyra", "run", str(f)], capture_output=True, text=True, env=env,
+            p = subprocess.run([sys.executable, "-m", "daponte", "run", str(f)], capture_output=True, text=True, env=env,
                                cwd=elsewhere)
             folder = Path(p.stdout.strip())
             self.assertTrue(folder.is_absolute(), p.stdout + p.stderr)
@@ -179,13 +179,13 @@ class Programs(unittest.TestCase):
 }'''
         body = "é→ok".encode("utf-8")
         data = b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-        env = {k: v for k, v in os.environ.items() if k != "VEYRA_RUN"}
+        env = {k: v for k, v in os.environ.items() if k != "DAPONTE_RUN"}
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "stream.vey"
+            f = Path(tmp) / "stream.dp"
             f.write_text(src, encoding="utf-8")
             for extra in ([], ["--python"]):
-                p = subprocess.run([sys.executable, "-m", "veyra", "run", *extra, str(f)], input=data, capture_output=True, env=env)
+                p = subprocess.run([sys.executable, "-m", "daponte", "run", *extra, str(f)], input=data, capture_output=True, env=env)
                 self.assertEqual(p.stdout, "got 4 é→ok\r\nthe end of the input||".encode("utf-8"), (extra, p.stderr))
         self.assertEqual(codes('module t { import std.io as io; export const t = io.read_line(); }'), ["IO_OUTSIDE_PROGRAM"])
 

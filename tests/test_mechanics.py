@@ -6,8 +6,8 @@ from pathlib import Path
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra import tolerance as tol
+from daponte import std_cad
+from daponte import tolerance as tol
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,7 +122,7 @@ export const want = rot_z(15 deg).then(rot_y(35 deg)).then(rot_z(25 deg)).then(r
 """
 
     def test_six_joint_arm_reaches_position_and_orientation(self):
-        from veyra.std_mechanics import fk_frame, rotation_angle
+        from daponte.std_mechanics import fk_frame, rotation_angle
         v = values(mech(self.SIX + "export const q = mech.ik(six, target, orientation: want);"))
         robot, q = v["m.six"], [a.n for a in v["m.q"]]
         tip, R = fk_frame(robot, q)
@@ -197,9 +197,9 @@ const q = mech.ik(arm5, point(300 mm, 0 mm, 150 mm, frame: base), orientation: r
 
     @unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
     def test_B04_forearm_revision_propagates_from_cad_to_robot(self):
-        from veyra.driver import check_file
-        from veyra.impact import impact
-        r = check_file(ROOT / "examples/forearm/src/arm.vey")
+        from daponte.driver import check_file
+        from daponte.impact import impact
+        r = check_file(ROOT / "examples/forearm/src/arm.dp")
         self.assertEqual(r.diags.codes(), [])
         rep = impact(r, "forearm.length", "220 mm ± 0.15 mm")
         for name in ("forearm.parts.forearm", "forearm.parts.mass", "robot.arm", "robot.tool_at_pose",
@@ -207,7 +207,7 @@ const q = mech.ik(arm5, point(300 mm, 0 mm, 150 mm, frame: base), orientation: r
             self.assertIn(name, rep.changed)
         self.assertIn("shoulder_ok", rep.checks["newly failing"])
         self.assertIn("forearm.fits_printer", rep.checks["newly failing"])
-        from veyra import std_sim
+        from daponte import std_sim
         if std_sim.available():  # the MuJoCo hold test agrees with the static torque check
             self.assertIn("trials.holds_pose", rep.checks["newly failing"])
             self.assertIn("trials.export_ok", rep.checks["still passing"])

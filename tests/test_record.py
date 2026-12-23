@@ -10,9 +10,9 @@ from pathlib import Path
 
 from helpers import evaluate
 
-from veyra import runlog, std_sim
-from veyra.cli import main
-from veyra.driver import check_file
+from daponte import runlog, std_sim
+from daponte.cli import main
+from daponte.driver import check_file
 
 HEADER = {"run_id": "bench-7", "revisions": {"model": "arm-4f2c", "controller": "pid-91ab", "device": "esp32-fw-12",
                                              "calibration": "cal-2026-11-20"},
@@ -48,7 +48,7 @@ class Record(unittest.TestCase):
                 f.write(tail)
 
     def run_src(self, body: str):
-        f = self.dir / "r.vey"
+        f = self.dir / "r.dp"
         f.write_text(f"""module robot {{
 frame base;
 @mechanics module m {{
@@ -129,7 +129,7 @@ frame base;
 
     @unittest.skipUnless(std_sim.available(), "MuJoCo is not installed")
     def test_simulation_runs_are_written_as_logs(self):
-        f = self.dir / "sim.vey"
+        f = self.dir / "sim.dp"
         f.write_text("""module robot {
 frame base;
 @mechanics module m {

@@ -178,21 +178,21 @@ def nearest_on_triangles(p, a, b, c):
 
 
 def build(source: Path, out: Path) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     text = io.StringIO()
-    with mock.patch.dict(os.environ, {"VEYRA_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+    with mock.patch.dict(os.environ, {"DAPONTE_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         code = main(["build", "--python", str(source), "--out", str(out), "--clean"])
     assert code == 0, text.getvalue()[-3000:]
     return text.getvalue()
 
 
 def evaluated(source: str) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     d = Path(tempfile.mkdtemp())
     try:
-        f = d / "t.vey"
+        f = d / "t.dp"
         f.write_text(source, encoding="utf-8")
         text = io.StringIO()
         with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
@@ -207,7 +207,7 @@ class BladesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp())
-        src = cls.dir / "blisk.vey"
+        src = cls.dir / "blisk.dp"
         src.write_text(SOURCE, encoding="utf-8")
         build(src, cls.dir / "out")
         cls.nc = (cls.dir / "out" / "make_job.nc").read_text(encoding="utf-8")

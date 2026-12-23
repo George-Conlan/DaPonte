@@ -11,10 +11,10 @@ from pathlib import Path
 import helpers  # noqa: F401
 
 import pcb_fixture
-from veyra import std_cad
-from veyra.cli import main
-from veyra.pcb_refresh import parse, refresh
-from veyra.std_pcb import PcbError
+from daponte import std_cad
+from daponte.cli import main
+from daponte.pcb_refresh import parse, refresh
+from daponte.std_pcb import PcbError
 
 
 def tree(root: Path) -> dict:
@@ -46,7 +46,7 @@ class Refresh(unittest.TestCase):
         self.assertEqual([p["net"] for p in comps["J1"]["pads"]], ["VBUS", "TX", "GND"])
         self.assertEqual(m["cutouts"], [[[10.0, -10.0], [20.0, -10.0], [20.0, -20.0], [10.0, -20.0]]])
         self.assertIn("y -> -y (KiCad's Y points down)", m["derivation"]["conversions"])
-        from veyra.pcb_refresh import kicad_cli
+        from daponte.pcb_refresh import kicad_cli
         drc = m["checks"][0]
         if kicad_cli() is None:
             self.assertEqual(drc["outcome"], "not_run")
@@ -97,7 +97,7 @@ export @cad module case {
 """
 
     def build(self, out: str, *extra) -> int:
-        f = self.root / "robot.vey"
+        f = self.root / "robot.dp"
         f.write_text(self.PROGRAM, encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return main(["build", str(f), "--out", str(self.root / out), "--format", "step", *extra])
@@ -106,8 +106,8 @@ export @cad module case {
         self.assertEqual(self.run_cli(), 0)
         self.assertEqual(self.build("inc"), 0)
         self.src.write_text(self.src.read_text(encoding="utf-8").replace("(at 75 5)", "(at 70 8)"), encoding="utf-8")
-        f = self.root / "robot.vey"
-        from veyra.driver import check_file
+        f = self.root / "robot.dp"
+        from daponte.driver import check_file
         r = check_file(str(f))
         self.assertEqual(r.diags.codes(), [])  # the manifest still names H2: the check passes ...
         from helpers import evaluate

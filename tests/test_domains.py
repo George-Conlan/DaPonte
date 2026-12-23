@@ -6,9 +6,9 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import domains
+from daponte import domains
 
-SRC = Path(__file__).resolve().parents[1] / "src" / "veyra"
+SRC = Path(__file__).resolve().parents[1] / "src" / "daponte"
 
 
 class Registry(unittest.TestCase):

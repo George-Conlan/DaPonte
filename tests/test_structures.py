@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import composite as C
+from daponte import composite as C
 
 PLANE = """    import std.aircraft as ac;
     export const wing = ac.surface(name: "wing", airfoil: ac.naca("2412"), span: 10 m, root_chord: 1.3 m,

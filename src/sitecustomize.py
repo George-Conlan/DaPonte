@@ -1,17 +1,17 @@
-"""Records what a test job reads, for tests/run_all.py's skip cache. Inert unless VEYRA_TRACE_DIR is set.
+"""Records what a test job reads, for tests/run_all.py's skip cache. Inert unless DAPONTE_TRACE_DIR is set.
 
 Python loads this module at start-up when src/ is on PYTHONPATH (as every test and its child processes have it).
-With VEYRA_TRACE_DIR set, each process writes one line per thing it depends on, to <dir>/<pid>.txt:
+With DAPONTE_TRACE_DIR set, each process writes one line per thing it depends on, to <dir>/<pid>.txt:
 
     f <path>      a file it opened for reading (a cached .pyc counts as its .py)
     d <path>      a folder it listed (a glob over examples/ sees a new example)
-    n <path>      a .vey program it handed to the native compiler, and every module that program imports
+    n <path>      a .dp program it handed to the native compiler, and every module that program imports
     x <reason>    something it cannot vouch for (a child process started without this tracer): never cache
 """
 import os
 import sys
 
-_DIR = os.environ.get("VEYRA_TRACE_DIR")
+_DIR = os.environ.get("DAPONTE_TRACE_DIR")
 
 if _DIR:
     import re
@@ -20,7 +20,7 @@ if _DIR:
     _busy = [False]
     _out = open(os.path.join(_DIR, f"{os.getpid()}.txt"), "a", encoding="utf-8", buffering=1)
     _IMPORT = re.compile(r"^\s*import\s+(std|self)\.([A-Za-z0-9_.]+)", re.M)
-    _STD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "veyra", "stdlib")
+    _STD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daponte", "stdlib")
 
     def _note(kind: str, path: str) -> None:
         key = kind + " " + path
@@ -29,7 +29,7 @@ if _DIR:
             _out.write(key + "\n")
 
     def _native_program(path: str) -> None:
-        """A .vey file the native compiler will read, with the modules it imports (read natively, unseen here)."""
+        """A .dp file the native compiler will read, with the modules it imports (read natively, unseen here)."""
         todo = [os.path.abspath(path)]
         while todo:
             p = todo.pop()
@@ -46,11 +46,11 @@ if _DIR:
                 rel = name.split(".")
                 if root == "std":
                     base = os.path.join(_STD, *rel)
-                    todo += [base + ".vey", os.path.join(base, "mod.vey")]
+                    todo += [base + ".dp", os.path.join(base, "mod.dp")]
                 else:
-                    todo += [os.path.join(here, *rel) + ".vey"]
-            for f in os.listdir(here):  # a package's other files (veyra.toml, siblings) are read by the package loader
-                if f.endswith((".vey", ".toml")):
+                    todo += [os.path.join(here, *rel) + ".dp"]
+            for f in os.listdir(here):  # a package's other files (daponte.toml, siblings) are read by the package loader
+                if f.endswith((".dp", ".toml")):
                     _note("f", os.path.join(here, f))
 
     def _hook(event: str, args) -> None:
@@ -92,11 +92,11 @@ if _DIR:
                 if exe.startswith("python"):
                     src = os.path.dirname(os.path.abspath(__file__))
                     paths = [os.path.abspath(p) for p in (env or {}).get("PYTHONPATH", "").split(os.pathsep) if p]
-                    if (env is not None and ("VEYRA_TRACE_DIR" not in env or src not in paths)) or "-I" in parts:
+                    if (env is not None and ("DAPONTE_TRACE_DIR" not in env or src not in paths)) or "-I" in parts:
                         _note("x", "python child without the tracer: " + " ".join(parts[:4]))
                 else:
                     for a in parts:
-                        if a.endswith(".vey"):
+                        if a.endswith(".dp"):
                             _native_program(os.path.join(_cwd or os.getcwd(), a) if not os.path.isabs(a) else a)
             except Exception as e:  # never break the program being traced
                 _note("x", f"tracer: {e!r}")

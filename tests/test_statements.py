@@ -4,7 +4,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import tolerance as tol
+from daponte import tolerance as tol
 
 
 def run_errors(src):

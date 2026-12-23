@@ -1,4 +1,4 @@
-"""What a Veyra source needs that a computer may not have: the optional backends (@cad, @sim) and the outside tools
+"""What a Da Ponte source needs that a computer may not have: the optional backends (@cad, @sim) and the outside tools
 some standard libraries run (PrusaSlicer for std.print3d, MuJoCo for kin.walk, Gmsh and CalculiX for std.fea, OpenFOAM for std.cfd, the chip
 tools for std.chip, KiCad's libraries for std.schematic). The test runner skips an example that needs one this computer lacks, and the
 tests skip such a source, saying which."""
@@ -9,25 +9,25 @@ import re
 
 
 def _fea() -> bool:
-    from veyra import std_fea
+    from daponte import std_fea
 
     return std_fea.available()[0]
 
 
 def _cfd() -> bool:
-    from veyra import std_cfd
+    from daponte import std_cfd
 
     return std_cfd.available()[0]
 
 
 def _chip() -> bool:
-    from veyra.std_tool import found
+    from daponte.std_tool import found
 
     return all(found(t, True) for t in ("yosys", "iverilog", "vvp", "sta", "verilator"))
 
 
 def _kicad() -> bool:
-    from veyra import kicad_lib
+    from daponte import kicad_lib
 
     return kicad_lib.kicad_share() is not None
 
@@ -35,8 +35,8 @@ def _kicad() -> bool:
 def _board_symbols_missing(text: str) -> list[str]:
     """The boards a wiring schematic (sch.robot) of this source may draw whose KiCad symbol is not installed (some,
     such as the Pico's, are in vendor libraries)."""
-    from veyra import kicad_lib
-    from veyra.schematic_robot import BOARDS
+    from daponte import kicad_lib
+    from daponte.schematic_robot import BOARDS
 
     libs = kicad_lib.Libraries()
     out = []
@@ -50,7 +50,7 @@ def _board_symbols_missing(text: str) -> list[str]:
 
 
 def _slicer() -> bool:
-    from veyra import std_print3d
+    from daponte import std_print3d
 
     return std_print3d.slicer_path() is not None
 
@@ -60,7 +60,7 @@ LIBRARIES = {"std.print3d": _slicer, "std.fea": _fea, "std.cfd": _cfd, "std.chip
 
 def missing(text: str) -> list[str]:
     """What this source (all its files' text) needs that is not here: "cad", "sim" or a library's name."""
-    from veyra.annotations import NEEDS_BACKEND, is_supported
+    from daponte.annotations import NEEDS_BACKEND, is_supported
 
     used = set(re.findall(r"@(\w+)", text))
     out = sorted(name for name in NEEDS_BACKEND if name in used and not is_supported(name))

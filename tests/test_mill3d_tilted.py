@@ -89,21 +89,21 @@ def mushroom(p):
 
 
 def build(source: Path, out: Path) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     text = io.StringIO()
-    with mock.patch.dict(os.environ, {"VEYRA_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+    with mock.patch.dict(os.environ, {"DAPONTE_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         code = main(["build", "--python", str(source), "--out", str(out), "--clean"])
     assert code == 0, text.getvalue()[-3000:]
     return text.getvalue()
 
 
 def evaluated(source: str) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     d = Path(tempfile.mkdtemp())
     try:
-        f = d / "t.vey"
+        f = d / "t.dp"
         f.write_text(source, encoding="utf-8")
         text = io.StringIO()
         with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
@@ -120,7 +120,7 @@ class TiltedTest(unittest.TestCase):
         cls.dir = Path(tempfile.mkdtemp())
         cls.nc, cls.sheet = {}, {}
         for name, text in (("tilted", SOURCE), ("top", FROM_TOP)):
-            src = cls.dir / f"{name}.vey"
+            src = cls.dir / f"{name}.dp"
             src.write_text(text, encoding="utf-8")
             build(src, cls.dir / name)
             cls.nc[name] = (cls.dir / name / "make_job.nc").read_text(encoding="utf-8")

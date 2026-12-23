@@ -1,0 +1,51 @@
+// Cartesian machines (roadmap item 155): a desktop CNC router on ball screws, and a fast belt-driven plotter.
+//
+//   python -m daponte eval examples/gantry_machines.dp
+//
+// Motor, screw and belt values are synthetic placeholders: take them from the datasheets (a ball screw's dynamic
+// load rating, a belt's allowable tension and stiffness per unit strain).
+
+module gantry_machines {
+    export @mechanics module router {
+        import std.mechanics as mech;
+        import std.gantry as gan;
+
+        const nema23 = mech.motor(continuous: synthetic(1.2 [N*m]), peak: synthetic(1.9 [N*m]),
+                                  max_speed: synthetic(1200 rpm));
+        /// X: 600 mm of travel on a 16 mm, 10 mm-lead screw held fixed at one end and supported at the other.
+        export const x = gan.screw_axis(travel: 600 mm, lead: 10 mm, diameter: 16 mm, root: 12.9 mm, length: 720 mm,
+                                        supports: "fixed_supported", moving_mass: synthetic(12 kg), motor: nema23,
+                                        rating: synthetic(9300 N), steps_per_rev: 200, microsteps: 8);
+        /// Z: the spindle carriage, lifted against gravity.
+        export const z = gan.screw_axis(travel: 120 mm, lead: 5 mm, diameter: 12 mm, root: 9.8 mm, length: 220 mm,
+                                        supports: "fixed_supported", moving_mass: synthetic(4 kg), motor: nema23,
+                                        rating: synthetic(4500 N), vertical: true, steps_per_rev: 200, microsteps: 8);
+        export const x_step = x.resolution;
+        export const x_whirls_at = x.critical_speed;
+
+        /// Rapids at 120 mm/s; cutting aluminium with 150 N of cutting force at 20 mm/s, for 8,000 hours.
+        export const x_rapids = gan.axis_check(x, speed: 120 [mm/s], accel: 1 [m/s^2]);
+        export const x_cutting = gan.axis_check(x, speed: 20 [mm/s], accel: 0.5 [m/s^2], force: 150 N, hours: 8000 h);
+        export const z_plunge = gan.axis_check(z, speed: 10 [mm/s], accel: 0.5 [m/s^2], force: 100 N, hours: 8000 h);
+
+        /// The bridge: an 800 mm aluminium tube, 40 x 100 mm, 3 mm wall, carrying the Z carriage at mid-span. (An
+        /// 80 mm deep tube sags 55 µm under the cut: too much for 50 µm.)
+        export const bridge = gan.beam(length: 800 mm, width: 40 mm, height: 100 mm, wall: 3 mm, material: "aluminium");
+        export const bridge_stiff = gan.beam_check(bridge, load: 4 kg * 9.81 [m/s^2] + 150 N,
+                                                   max_deflection: 0.05 mm);
+    }
+
+    export @mechanics module plotter {
+        import std.mechanics as mech;
+        import std.gantry as gan;
+
+        const nema17 = mech.motor(continuous: synthetic(0.4 [N*m]), peak: synthetic(0.45 [N*m]),
+                                  max_speed: synthetic(1500 rpm));
+        /// A 6 mm GT2 belt on a 20-tooth pulley: 40 mm per turn.
+        export const x = gan.belt_axis(travel: 600 mm, pulley_teeth: 20, pitch: 2 mm, moving_mass: synthetic(0.6 kg),
+                                       motor: nema17, tension: synthetic(110 N), stiffness: synthetic(60000 N),
+                                       steps_per_rev: 200, microsteps: 16);
+        export const x_rings_at = x.natural_frequency;
+        export const fast_moves = gan.axis_check(x, speed: 500 [mm/s], accel: 10 [m/s^2], force: 2 N);
+    }
+}

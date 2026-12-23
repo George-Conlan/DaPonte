@@ -1,7 +1,7 @@
 """Text on boards (roadmap item 172): in device code a Text is the number of a message, the same text always the same
 number, so a controller can report "joint jammed" while the board holds only 1; the header lists the numbers and
-their words in comments, `veyra compile` writes them as <name>.messages.json for the host, and the compiled code
-computes the same answers as Veyra (a text comparison included). Joining texts stays on the host, by name."""
+their words in comments, `daponte compile` writes them as <name>.messages.json for the host, and the compiled code
+computes the same answers as Da Ponte (a text comparison included). Joining texts stays on the host, by name."""
 
 import contextlib
 import io
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
+from daponte.cli import main
 
 HAVE_CXX = shutil.which("g++") or shutil.which("clang++")
 
@@ -31,7 +31,7 @@ SRC = """module p {
 
 def compile_(src: str, check: bool):
     with tempfile.TemporaryDirectory() as tmp:
-        f = Path(tmp) / "prog.vey"
+        f = Path(tmp) / "prog.dp"
         f.write_text(src, encoding="utf-8")
         out = io.StringIO()
         args = ["compile", str(f), "--out", str(Path(tmp) / "build")] + (["--check"] if check else [])
@@ -57,7 +57,7 @@ class Messages(unittest.TestCase):
     def test_same_answers(self):
         rc, text, _, _ = compile_(SRC, check=True)
         self.assertEqual(rc, 0, text)
-        self.assertIn("values match Veyra", text)
+        self.assertIn("values match Da Ponte", text)
 
 
 if __name__ == "__main__":

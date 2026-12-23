@@ -59,7 +59,7 @@ def bull_floor(tris: np.ndarray, x: float, y: float, R: float, c: float, n: int 
 
 class DropTest(unittest.TestCase):
     def test_the_bull_nose_drop_against_brute_force(self):
-        from veyra.cad_drop import heights
+        from daponte.cad_drop import heights
 
         rng = np.random.default_rng(20261217)
         worst_under, worst_over = 0.0, 0.0
@@ -77,7 +77,7 @@ class DropTest(unittest.TestCase):
 
     def test_the_brute_force_catches_a_tool_too_low(self):
         # a bigger corner sits lower: taken for a corner of 1 mm, it would gouge, and the check must say so
-        from veyra.cad_drop import heights
+        from daponte.cad_drop import heights
 
         rng = np.random.default_rng(20261217)
         worst = 0.0
@@ -91,7 +91,7 @@ class DropTest(unittest.TestCase):
         self.assertGreater(worst, 0.05)
 
     def test_the_limits_are_the_ball_and_the_flat(self):
-        from veyra.cad_drop import heights
+        from daponte.cad_drop import heights
 
         rng = np.random.default_rng(7)
         tris = rng.uniform([-4, -4, -2], [4, 4, 2], size=(12, 3, 3))
@@ -107,7 +107,7 @@ class RoughTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp())
-        src = cls.dir / "bull.vey"
+        src = cls.dir / "bull.dp"
         src.write_text(SOURCE, encoding="utf-8")
         build(src, cls.dir / "out")
         cls.nc = (cls.dir / "out" / "make_job.nc").read_text(encoding="utf-8")
@@ -145,11 +145,11 @@ class RoughTest(unittest.TestCase):
         self.assertGreater(flat[1]["gouge"], 0.05)  # the same path with a sharp corner cuts the part
 
     def test_a_corner_as_big_as_the_radius_is_refused(self):
-        from veyra.cli import main
+        from daponte.cli import main
         import contextlib
         import io
 
-        src = self.dir / "bad.vey"
+        src = self.dir / "bad.dp"
         src.write_text(SOURCE.replace("corner: 1 mm", "corner: 3 mm"), encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):

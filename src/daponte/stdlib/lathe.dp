@@ -1,0 +1,1298 @@
+/// std.lathe: turning a round part on a CNC lathe, written in Da Ponte (roadmap item 183). A part made round about
+/// its Z axis (cad.revolve, cylinders, bores and fillets on the axis) is turned from a bar: its free end is its
+/// top (largest Z), held by its bottom in the chuck. The plan reads as a machinist would write it:
+///
+///     import std.lathe as lathe;
+///     const mill = lathe.machine(name: "2-axis lathe", max_spindle: 4000 rpm, max_feed: 5000 [mm/min], power: 7.5 kW);
+///     const bar = lathe.bar(diameter: 32 mm, length: 90 mm, material: "6061-t6");
+///     const rougher = lathe.turning_tool(number: 1, insert: "C", nose_radius: 0.8 mm);
+///     const finisher = lathe.turning_tool(number: 2, insert: "V", nose_radius: 0.4 mm);
+///     const parter = lathe.parting_tool(number: 3, width: 3 mm);
+///     export const job = lathe.job(part: shaft, stock: bar, machine: mill, steps: [
+///         lathe.face(tool: rougher), lathe.rough(tool: rougher), lathe.finish(tool: finisher), lathe.part_off(tool: parter)]);
+///
+/// `daponte build` writes the job's G-code (.nc) and setup sheet (.setup.md), as for std.cnc. The program is in
+/// millimetres with X a diameter, X0 on the spindle axis and Z0 on the faced end; feeds are per revolution and
+/// turning runs at constant surface speed under the machine's spindle limit. Two dialects: "fanuc" (G-code as a
+/// Fanuc or Haas control reads it: T0101, G50, G96, G99, G32) and "linuxcnc" (G7, G96 D, G95, G33, T1 M6).
+///
+/// How it is worked out. The part is cut through its axis (cad.section) and the half-section gives the outside
+/// profile and the bore: the part is checked to be round (the sections at 0 and 90 degrees agree, and the volume
+/// is the section turned about the axis, Pappus). Every path follows the tool's nose centre: a tool's nose is a
+/// circle of its nose radius rolled along the profile, so the paths need no nose-radius compensation (G41/G42),
+/// and the program point is the insert's imaginary tip. A tool reaches only what its insert's back clearance lets
+/// it: going toward the chuck it can descend at most 2 degrees with an 80 degree (C) insert, 24 with a 60 (T), 29
+/// with a 55 (D) and 49 with a 35 (V) (the angle between the insert and a 95 or 93 degree holder, less 3 degrees of
+/// clearance); what it cannot reach is left, and the setup sheet says where (lathe.groove plunges into it).
+/// Roughing is level passes (as a G71 cycle cuts) leaving an allowance, then one pass along the profile; the
+/// finishing pass follows the profile. The run time, the peak cutting power (specific cutting force kc times the
+/// chip's area times the surface speed) and the finish the feed leaves (Ra = f^2 / (32 r)) are on the setup sheet.
+/// Cutting data: speeds and specific cutting forces for coated carbide in each material std.material knows
+/// (typical catalogue figures: check them against your insert maker's).
+@fabricate(process: cnc) module lathe {
+    import std.cnc as cnc;
+
+    /// What the lathe asks of the part's geometry (std.cad is used in an @cad module).
+    @cad module shape {
+        import std.cad as cad;
+
+        /// The part cut through its axis (in the plane y = 0), turned `turn` about Z first: each cut face's rings of
+        /// [x, z] points in mm.
+        export fn rings(part: Part, turn: Angle) -> Array<Array<Array<Scalar>>> =
+            [[[pt[0] / 1 mm, pt[1] / 1 mm] for pt in ring] for ring in cad.section(if turn == 0 deg { part } else { cad.rotate(part, axis: "z", angle: turn) })];
+
+        /// The part's volume in mm^3.
+        export fn volume(part: Part) -> Scalar = cad.volume(part) / 1 [mm^3];
+    }
+
+    // ------------------------------------------------------------------------------------------ cutting data
+
+    /// Per material: turning surface speed (m/min, coated carbide), specific cutting force kc (N/mm^2), and 1 for a
+    /// material that is hard on tools (feeds and depths are cut back by default).
+    const cutting_data: Map<Text, Array<Scalar>> = [
+        "6061-t6": [350.0, 800.0, 0.0], "7075-t6": [330.0, 850.0, 0.0], "c360": [250.0, 780.0, 0.0],
+        "1018": [220.0, 1900.0, 0.0], "304": [150.0, 2300.0, 1.0], "ti-6al-4v": [60.0, 1600.0, 1.0],
+        "inconel-718": [40.0, 3300.0, 1.0], "pom": [300.0, 300.0, 0.0], "pa12": [250.0, 300.0, 0.0],
+        "hdpe": [300.0, 150.0, 0.0], "abs": [250.0, 250.0, 0.0], "petg": [200.0, 250.0, 0.0], "pla": [200.0, 250.0, 0.0]];
+
+    fn data(material: Text) -> Array<Scalar> = match get(cutting_data, material) { some(d) => d, none => [200.0, 1000.0, 0.0] };
+
+    fn hard(material: Text) -> Bool = data(material)[2] > 0.5;
+
+    /// Inserts by their shape letter: the angle of the corner (deg), how steeply a tool with it can descend toward
+    /// the chuck (deg), and the deepest cut it takes (mm).
+    const inserts: Map<Text, Array<Scalar>> = ["C": [80.0, 2.0, 4.0], "T": [60.0, 24.0, 3.0], "D": [55.0, 29.0, 3.0], "V": [35.0, 49.0, 2.0]];
+
+    fn insert_of(letter: Text) -> Array<Scalar> = match get(inserts, letter) { some(d) => d, none => [80.0, 2.0, 4.0] };
+
+
+    // ------------------------------------------------------------------------------------------ the machine and the bar
+
+    /// A CNC lathe: its spindle's top speed, its fastest axis feed (also its rapid rate here), its spindle power
+    /// (0 W: not checked) and its swing (the largest diameter it turns; 0 mm: not checked).
+    export record Machine { name: Text; max_rpm: Scalar; max_feed: Scalar; power: Scalar; swing: Scalar; dialect: Text; }
+
+    export fn machine(name: Text, max_spindle: AngularVelocity, max_feed: LinearSpeed, power: Power = 0 W, swing: Length = 0 mm,
+                      dialect: Text = "fanuc") -> Machine {
+        require(max_spindle > 0 rpm, "a lathe's top spindle speed must be positive", code: "MACHINING_SETUP_INVALID");
+        require(max_feed > 0 [mm/min], "a lathe's top feed must be positive", code: "MACHINING_SETUP_INVALID");
+        require(power >= 0 W && swing >= 0 mm, "a lathe's power and swing cannot be negative", code: "MACHINING_SETUP_INVALID");
+        require(dialect == "fanuc" || dialect == "linuxcnc", "a lathe's dialect is \"fanuc\" or \"linuxcnc\", not '" + dialect + "'", code: "MACHINING_SETUP_INVALID");
+        return Machine(name: name, max_rpm: max_spindle / 1 rpm, max_feed: max_feed / 1 [mm/min], power: power / 1 kW, swing: swing / 1 mm, dialect: dialect);
+    }
+
+    /// Round bar stock. `face` is how far past the part's end the bar is set, to be faced off.
+    export record Bar { diameter: Scalar; length: Scalar; material: Text; face: Scalar; }
+
+    export fn bar(diameter: Length, length: Length, material: Text, face: Length = 1 mm) -> Bar {
+        require(diameter > 0 mm && length > 0 mm, "a bar's diameter and length must be positive", code: "MACHINING_SETUP_INVALID");
+        require(face >= 0 mm, "the stock to face off a bar's end cannot be negative", code: "MACHINING_SETUP_INVALID");
+        require(has(cutting_data, material), "the lathe has no cutting data for '" + material + "': it knows " + join(keys(cutting_data), ", "), code: "MACHINING_SETUP_INVALID");
+        return Bar(diameter: diameter / 1 mm, length: length / 1 mm, material: material, face: face / 1 mm);
+    }
+
+    // ------------------------------------------------------------------------------------------ tools
+
+    /// A lathe tool: "turning" (an insert in an outside holder), "boring" (an insert on a bar), "grooving",
+    /// "parting", "threading" (a 60 degree full-form insert) or "drill" (on the spindle axis).
+    export record Tool { kind: Text; number: Int; insert: Text; nose: Scalar; width: Scalar; diameter: Scalar; min_bore: Scalar; }
+
+    fn numbered(number: Int) -> Bool = number >= 1 && number <= 99;
+
+    fn tool(kind: Text, number: Int) -> Tool = Tool(kind: kind, number: number, insert: "", nose: 0.0, width: 0.0, diameter: 0.0, min_bore: 0.0);
+
+    export fn turning_tool(number: Int, insert: Text = "C", nose_radius: Length = 0.8 mm) -> Tool {
+        require(numbered(number), "a lathe tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        require(has(inserts, insert), "an insert is \"C\" (80 degrees), \"T\" (60), \"D\" (55) or \"V\" (35), not '" + insert + "'", code: "MACHINING_TOOL_INVALID");
+        require(nose_radius > 0 mm && nose_radius <= 2.4 mm, "an insert's nose radius is between 0 and 2.4 mm, not " + text(nose_radius, unit: "mm"), code: "MACHINING_TOOL_INVALID");
+        return Tool(tool("turning", number), insert: insert, nose: nose_radius / 1 mm);
+    }
+
+    export fn boring_bar(number: Int, min_bore: Length, insert: Text = "D", nose_radius: Length = 0.4 mm) -> Tool {
+        require(numbered(number), "a lathe tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        require(has(inserts, insert), "an insert is \"C\" (80 degrees), \"T\" (60), \"D\" (55) or \"V\" (35), not '" + insert + "'", code: "MACHINING_TOOL_INVALID");
+        require(nose_radius > 0 mm && nose_radius <= 1.2 mm, "a boring insert's nose radius is between 0 and 1.2 mm, not " + text(nose_radius, unit: "mm"), code: "MACHINING_TOOL_INVALID");
+        require(min_bore > 2 * nose_radius, "a boring bar's smallest bore must be more than twice its nose radius", code: "MACHINING_TOOL_INVALID");
+        return Tool(tool("boring", number), insert: insert, nose: nose_radius / 1 mm, min_bore: min_bore / 1 mm);
+    }
+
+    export fn grooving_tool(number: Int, width: Length) -> Tool {
+        require(numbered(number), "a lathe tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        require(width >= 0.5 mm && width <= 10 mm, "a grooving insert is 0.5 to 10 mm wide, not " + text(width, unit: "mm"), code: "MACHINING_TOOL_INVALID");
+        return Tool(tool("grooving", number), width: width / 1 mm);
+    }
+
+    export fn parting_tool(number: Int, width: Length) -> Tool {
+        require(numbered(number), "a lathe tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        require(width >= 1 mm && width <= 8 mm, "a parting blade is 1 to 8 mm wide, not " + text(width, unit: "mm"), code: "MACHINING_TOOL_INVALID");
+        return Tool(tool("parting", number), width: width / 1 mm);
+    }
+
+    export fn threading_tool(number: Int) -> Tool {
+        require(numbered(number), "a lathe tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        return tool("threading", number);
+    }
+
+    export fn drill_bit(number: Int, diameter: Length) -> Tool {
+        require(numbered(number), "a lathe tool's number runs from 1 to 99, not " + text(number), code: "MACHINING_TOOL_INVALID");
+        require(diameter >= 1 mm && diameter <= 50 mm, "a drill on the lathe is 1 to 50 mm across, not " + text(diameter, unit: "mm"), code: "MACHINING_TOOL_INVALID");
+        return Tool(tool("drill", number), diameter: diameter / 1 mm);
+    }
+
+    fn named(t: Tool) -> Text =
+        if t.kind == "turning" { "turning tool, " + t.insert + " " + f3(insert_of(t.insert)[0]) + "° insert, nose radius " + f3(t.nose) + " mm" }
+        else if t.kind == "boring" { "boring bar, " + t.insert + " " + f3(insert_of(t.insert)[0]) + "° insert, nose radius " + f3(t.nose) + " mm, bores from ⌀" + f3(t.min_bore) + " mm" }
+        else if t.kind == "grooving" { "grooving tool, " + f3(t.width) + " mm wide" }
+        else if t.kind == "parting" { "parting blade, " + f3(t.width) + " mm wide" }
+        else if t.kind == "threading" { "threading tool, 60° full-form insert" }
+        else { "drill ⌀" + f3(t.diameter) + " mm" };
+
+    // ------------------------------------------------------------------------------------------ steps
+
+    /// One step of the plan: what it does, with which tool, and its speed (m/min), feed (mm/rev) and sizes (mm),
+    /// each 0 for the default.
+    export record Step { op: Text; tool: Tool; speed: Scalar; feed: Scalar; depth: Scalar; allowance: Scalar; pitch: Scalar;
+                         diameter: Scalar; length: Scalar; start: Scalar; peck: Scalar; }
+
+    fn step(op: Text, t: Tool, speed: LinearSpeed, feed: Length) -> Step {
+        require(speed >= 0 [m/min] && feed >= 0 mm, "a step's speed and feed cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return Step(op: op, tool: t, speed: speed / 1 [m/min], feed: feed / 1 mm, depth: 0.0, allowance: 0.0, pitch: 0.0, diameter: 0.0,
+                    length: 0.0, start: 0.0, peck: 0.0);
+    }
+
+    fn needs(op: Text, t: Tool, kind: Text) -> Bool {
+        require(t.kind == kind, "lathe." + op + " needs a " + kind + " tool, but T" + text(t.number) + " is a " + named(t), code: "MACHINING_TOOL_INVALID");
+        return true;
+    }
+
+    /// Face the bar's end to Z0, `depth` a pass (the insert's default when 0).
+    export fn face(tool: Tool, depth: Length = 0 mm, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("face", tool, "turning");
+        require(depth >= 0 mm, "a facing pass's depth cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return Step(step("face", tool, speed, feed), depth: depth / 1 mm);
+    }
+
+    /// Rough the outside in level passes `depth` deep, then one pass along the profile, leaving `allowance`.
+    export fn rough(tool: Tool, depth: Length = 0 mm, allowance: Length = 0.2 mm, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("rough", tool, "turning");
+        require(depth >= 0 mm && allowance >= 0 mm, "a roughing depth and allowance cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return Step(step("rough", tool, speed, feed), depth: depth / 1 mm, allowance: allowance / 1 mm);
+    }
+
+    /// One pass along the outside profile, to size.
+    export fn finish(tool: Tool, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("finish", tool, "turning");
+        return step("finish", tool, speed, feed);
+    }
+
+    /// Plunge into what the turning tools could not reach (undercuts, narrow grooves), then turn along its floor.
+    export fn groove(tool: Tool, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("groove", tool, "grooving");
+        return step("groove", tool, speed, feed);
+    }
+
+    /// Drill on the axis, through or to the bore's floor, pecking `peck` at a time (the drill's diameter if 0).
+    export fn drill(tool: Tool, peck: Length = 0 mm, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("drill", tool, "drill");
+        require(peck >= 0 mm, "a peck cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return Step(step("drill", tool, speed, feed), peck: peck / 1 mm);
+    }
+
+    /// Bore the inside to size: level passes `depth` deep leaving `allowance`, a pass along the bore, then one to size.
+    export fn bore(tool: Tool, depth: Length = 0 mm, allowance: Length = 0.1 mm, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("bore", tool, "boring");
+        require(depth >= 0 mm && allowance >= 0 mm, "a boring depth and allowance cannot be negative", code: "MACHINING_SETUP_INVALID");
+        return Step(step("bore", tool, speed, feed), depth: depth / 1 mm, allowance: allowance / 1 mm);
+    }
+
+    /// Cut an ISO metric thread (60 degrees, depth 0.6134 P) on the outside: `diameter` its major diameter, `length`
+    /// long, starting `start` from the free end; flank infeed at 29.5 degrees, passes of equal chip area.
+    export fn thread(tool: Tool, diameter: Length, pitch: Length, length: Length, start: Length = 0 mm, speed: LinearSpeed = 0 [m/min]) -> Step {
+        const ok = needs("thread", tool, "threading");
+        require(diameter > 0 mm && pitch > 0 mm && length > 0 mm, "a thread's diameter, pitch and length must be positive", code: "MACHINING_SETUP_INVALID");
+        require(start >= 0 mm, "a thread starts at or behind the part's free end (start >= 0 mm)", code: "MACHINING_SETUP_INVALID");
+        require(pitch <= diameter / 4, "a " + text(pitch, unit: "mm") + " pitch is too coarse for a ⌀" + text(diameter, unit: "mm") + " thread", code: "MACHINING_SETUP_INVALID");
+        return Step(step("thread", tool, speed, 0 mm), pitch: pitch / 1 mm, diameter: diameter / 1 mm, length: length / 1 mm, start: start / 1 mm);
+    }
+
+    /// Cut the part off the bar at its back face.
+    export fn part_off(tool: Tool, speed: LinearSpeed = 0 [m/min], feed: Length = 0 mm) -> Step {
+        const ok = needs("part_off", tool, "parting");
+        return step("part_off", tool, speed, feed);
+    }
+
+    // ------------------------------------------------------------------------------------------ numbers
+
+    /// A number as the G-code writes it: three decimals, trailing zeros dropped, never "-0".
+    fn f3(x: Scalar) -> Text {
+        var s = text(x, digits: 3);
+        const pointed = match find(s, ".") { some(_) => true, none => false };
+        for _ in 0..3 { if pointed && ends_with(s, "0") { s = slice(s, 0, len(s) - 1); } }
+        if ends_with(s, ".") { s = slice(s, 0, len(s) - 1); }
+        return if s == "-0" { "0" } else { s };
+    }
+
+    fn clampf(x: Scalar, lo: Scalar, hi: Scalar) -> Scalar = if x < lo { lo } else if x > hi { hi } else { x };
+
+    const pi = 3.141592653589793;
+
+    /// How many halvings a binary search of n items takes.
+    fn halvings(n: Int) -> Int = ceil(ln(1.0 * max(n, 2)) / 0.6931471805599453) + 1;
+    const far = 1.0e9;
+
+    // ------------------------------------------------------------------------------------------ lines
+
+    /// A profile or a path in the half-plane: points (z, r) with z never increasing (from the free end toward the
+    /// chuck), two points at one z where it steps.
+    export record Line { z: Array<Scalar>; r: Array<Scalar>; }
+
+    fn count(l: Line) -> Int = len(l.z);
+
+    /// The line's value at z (held level past its ends); where it steps, the greater (top) or the lesser.
+    fn value(l: Line, z: Scalar, top: Bool) -> Scalar {
+        const n = len(l.z);
+        var v = if top { -far } else { far };
+        if n > 0 && z >= l.z[0] {
+            v = l.r[0];
+            for k in 1..min(n, 8) { if l.z[k] >= z { v = if top { max(v, l.r[k]) } else { min(v, l.r[k]) }; } }
+        } else if n > 0 && z <= l.z[n - 1] {
+            v = l.r[n - 1];
+            for q in 1..min(n, 8) { if l.z[n - 1 - q] <= z { v = if top { max(v, l.r[n - 1 - q]) } else { min(v, l.r[n - 1 - q]) }; } }
+        } else if n > 0 {
+            var lo = 0;
+            var hi = n - 1;
+            for _ in 0..halvings(n) {
+                if hi - lo > 1 {
+                    const mid = floor((lo + hi) / 2);
+                    if l.z[mid] >= z { lo = mid; } else { hi = mid; }
+                }
+            }
+            v = l.r[lo] + (l.r[hi] - l.r[lo]) * (l.z[lo] - z) / (l.z[lo] - l.z[hi]);
+            for q in 0..8 {
+                const k = lo - q;
+                if k >= 0 && l.z[k] == z { v = if top { max(v, l.r[k]) } else { min(v, l.r[k]) }; }
+            }
+        }
+        return v;
+    }
+
+    /// The first index whose z is at or below z (binary search; n when there is none).
+    fn first_below(l: Line, z: Scalar) -> Int {
+        const n = len(l.z);
+        var out = 0;
+        if n > 0 && l.z[0] > z {
+            if l.z[n - 1] > z { out = n; } else {
+                var lo = 0;
+                var hi = n - 1;
+                for _ in 0..halvings(n) {
+                    if hi - lo > 1 {
+                        const mid = floor((lo + hi) / 2);
+                        if l.z[mid] > z { lo = mid; } else { hi = mid; }
+                    }
+                }
+                out = hi;
+            }
+        }
+        return out;
+    }
+
+    /// Where a circle of radius rho centred at z can sit on top of the line (its centre's height: the highest it is
+    /// pushed by any point or side of the line), or -far when nothing within rho pushes it.
+    fn roll_at(l: Line, rho: Scalar, z: Scalar) -> Scalar {
+        const n = len(l.z);
+        const i0 = max(first_below(l, z + rho) - 1, 0);
+        const i1 = min(first_below(l, z - rho), n - 1);
+        var c = -far;
+        for i in i0..(i1 + 1) {
+            const dz = z - l.z[i];
+            if abs(dz) <= rho { c = max(c, l.r[i] + sqrt(max(rho * rho - dz * dz, 0.0))); }
+            if i + 1 < n {
+                const sz = l.z[i + 1] - l.z[i];
+                const sr = l.r[i + 1] - l.r[i];
+                const sl = sqrt(sz * sz + sr * sr);
+                if sz < -1.0e-12 && sl > 0.0 {
+                    const nz = sr / sl;
+                    const nr = -sz / sl;
+                    const t = (z - rho * nz - l.z[i]) / sz;
+                    if t >= 0.0 && t <= 1.0 { c = max(c, l.r[i] + t * sr + rho * nr); }
+                }
+            }
+        }
+        return c;
+    }
+
+    /// Two descending lists of z merged into one, each z once (within 1e-9 mm).
+    fn merged(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        var i = 0;
+        var j = 0;
+        for _ in 0..(len(a) + len(b)) {
+            const take_a = j >= len(b) || (i < len(a) && a[i] >= b[j]);
+            if i < len(a) || j < len(b) {
+                const z = if take_a { a[i] } else { b[j] };
+                if take_a { i = i + 1; } else { j = j + 1; }
+                if len(out) == 0 || out[len(out) - 1] - z > 1.0e-9 { out = out + [z]; }
+            }
+        }
+        return out;
+    }
+
+    /// The path of a circle of radius rho rolled along the top of the line, from z_hi down to z_lo, never below
+    /// `floor_r`: sampled at the line's corners and halved between samples until straight to within 0.3 um.
+    fn rolled(l: Line, rho: Scalar, z_hi: Scalar, z_lo: Scalar, floor_r: Scalar) -> Line {
+        const inside = [z for z in l.z if z < z_hi && z > z_lo];
+        var zs = merged(merged([z_hi] + inside + [z_lo], [z + rho for z in inside if z + rho < z_hi]), [z - rho for z in inside if z - rho > z_lo]);
+        var cs = [max(roll_at(l, rho, z), floor_r) for z in zs];
+        var done = [zs[i - 1] - zs[i] <= 0.002 for i in 1..len(zs)];
+        var settled = false;
+        for _ in 0..16 {
+            if !settled {
+                var nz: Array<Scalar> = [zs[0]];
+                var nc: Array<Scalar> = [cs[0]];
+                var nd: Array<Bool> = [];
+                var added = 0;
+                for i in 1..len(zs) {
+                    if !done[i - 1] {
+                        const m = (zs[i - 1] + zs[i]) / 2.0;
+                        const cm = max(roll_at(l, rho, m), floor_r);
+                        if abs(cm - (cs[i - 1] + cs[i]) / 2.0) > 0.0003 {
+                            nz = nz + [m];
+                            nc = nc + [cm];
+                            nd = nd + [zs[i - 1] - m <= 0.002];
+                            added = added + 1;
+                            nd = nd + [m - zs[i] <= 0.002];
+                        } else { nd = nd + [true]; }
+                    } else { nd = nd + [true]; }
+                    nz = nz + [zs[i]];
+                    nc = nc + [cs[i]];
+                }
+                zs = nz;
+                cs = nc;
+                done = nd;
+                settled = added == 0;
+            }
+        }
+        return simplified(Line(z: zs, r: cs));
+    }
+
+    /// The line with the points dropped that lie within 0.2 um of the straight line through their neighbours kept.
+    fn simplified(l: Line) -> Line {
+        const n = len(l.z);
+        var z: Array<Scalar> = [l.z[0]];
+        var r: Array<Scalar> = [l.r[0]];
+        for i in 1..max(n - 1, 1) {
+            const az = z[len(z) - 1];
+            const ar = r[len(r) - 1];
+            const dz = l.z[i + 1] - az;
+            const dr = l.r[i + 1] - ar;
+            const d = sqrt(dz * dz + dr * dr);
+            const off = if d > 1.0e-12 { abs((l.z[i] - az) * dr - (l.r[i] - ar) * dz) / d } else { abs(l.r[i] - ar) + abs(l.z[i] - az) };
+            const between = (l.z[i] - az) * dz + (l.r[i] - ar) * dr >= 0.0 && (l.z[i] - l.z[i + 1]) * dz + (l.r[i] - l.r[i + 1]) * dr <= 0.0;
+            if off > 0.0002 || !between { z = z + [l.z[i]]; r = r + [l.r[i]]; }
+        }
+        return if n < 3 { l } else { Line(z: z + [l.z[n - 1]], r: r + [l.r[n - 1]]) };
+    }
+
+    /// The line limited by how steeply a tool can follow it down toward the chuck (tan of that angle): where the line
+    /// drops faster, the tool's path runs at the steepest it can and leaves the rest.
+    fn reachable(l: Line, slope: Scalar) -> Line {
+        const n = len(l.z);
+        var z: Array<Scalar> = [l.z[0]];
+        var r: Array<Scalar> = [l.r[0]];
+        var free = true;
+        for i in 1..n {
+            const pz = z[len(z) - 1];
+            const pr = r[len(r) - 1];
+            const cap = pr - slope * (pz - l.z[i]);
+            if l.r[i] >= cap - 1.0e-12 {
+                if !free && l.z[i - 1] - l.z[i] > 1.0e-12 {
+                    // the line climbs back over the capped path between its points: where they cross
+                    const a = l.r[i - 1] - pr;
+                    const b = l.r[i] - cap;
+                    const t = if a - b != 0.0 { a / (a - b) } else { 0.0 };
+                    const zc = l.z[i - 1] + t * (l.z[i] - l.z[i - 1]);
+                    if t > 1.0e-9 && t < 1.0 - 1.0e-9 { z = z + [zc]; r = r + [pr - slope * (pz - zc)]; }
+                }
+                z = z + [l.z[i]];
+                r = r + [l.r[i]];
+                free = true;
+            } else {
+                z = z + [l.z[i]];
+                r = r + [cap];
+                free = false;
+            }
+        }
+        return Line(z: z, r: r);
+    }
+
+    /// The z intervals [za, zb] where the line is below the level, from the free end toward the chuck.
+    fn below(l: Line, level: Scalar) -> Array<Array<Scalar>> {
+        const n = len(l.z);
+        var out: Array<Array<Scalar>> = [];
+        var inside = l.r[0] < level;
+        var start = l.z[0];
+        for i in 1..n {
+            const now = l.r[i] < level;
+            if now != inside {
+                const t = (level - l.r[i - 1]) / (l.r[i] - l.r[i - 1]);
+                const zc = l.z[i - 1] + t * (l.z[i] - l.z[i - 1]);
+                if now { start = zc; } else if start - zc > 0.01 { out = out + [[zc, start]]; }
+                inside = now;
+            }
+        }
+        if inside && start - l.z[n - 1] > 0.01 { out = out + [[l.z[n - 1], start]]; }
+        return out;
+    }
+
+    /// The line from z_hi down to z_lo (cut at those z).
+    fn window(l: Line, z_hi: Scalar, z_lo: Scalar) -> Line {
+        const inner = [i for i in 0..len(l.z) if l.z[i] < z_hi && l.z[i] > z_lo];
+        return Line(z: [z_hi] + [l.z[i] for i in inner] + [z_lo], r: [value(l, z_hi, true)] + [l.r[i] for i in inner] + [value(l, z_lo, true)]);
+    }
+
+    /// The lower of two lines at every z (with the points where they cross).
+    fn lower(a: Line, b: Line) -> Line {
+        const zs = merged(a.z, b.z);
+        var z: Array<Scalar> = [];
+        var r: Array<Scalar> = [];
+        for i in 0..len(zs) {
+            const va = value(a, zs[i], false);
+            const vb = value(b, zs[i], false);
+            if i > 0 {
+                const pa = value(a, zs[i - 1], false);
+                const pb = value(b, zs[i - 1], false);
+                if (pa - pb) * (va - vb) < 0.0 {
+                    const t = (pa - pb) / ((pa - pb) - (va - vb));
+                    const zc = zs[i - 1] + t * (zs[i] - zs[i - 1]);
+                    z = z + [zc];
+                    r = r + [pa + t * (va - pa)];
+                }
+            }
+            z = z + [zs[i]];
+            r = r + [min(va, vb)];
+        }
+        return Line(z: z, r: r);
+    }
+
+    fn negated(l: Line) -> Line = Line(z: l.z, r: [-x for x in l.r]);
+
+    /// How thick the stock between two surfaces is, from z_hi down to z_lo: the farthest a point of the old surface
+    /// lies from the new one (the depth a pass cuts, measured square to what it leaves), and where.
+    fn thickness(old: Line, new: Line, z_hi: Scalar, z_lo: Scalar) -> Array<Scalar> {
+        var most = 0.0;
+        var at = z_hi;
+        const steps = max(ceil((z_hi - z_lo) / 0.1), 1);
+        const zs = merged([z_hi - (z_hi - z_lo) * i / steps for i in 0..(steps + 1)], [z for z in old.z if z < z_hi && z > z_lo]);
+        for z in zs {
+            const p = value(old, z, false);
+            const radial = p - value(new, z, false);
+            if radial > most {
+                var d = radial;
+                for i in first_below(new, z + radial)..min(first_below(new, z - radial) + 1, len(new.z)) {
+                    d = min(d, sqrt((new.z[i] - z) * (new.z[i] - z) + (new.r[i] - p) * (new.r[i] - p)));
+                    if i + 1 < len(new.z) {
+                        const sz = new.z[i + 1] - new.z[i];
+                        const sr = new.r[i + 1] - new.r[i];
+                        const l2 = sz * sz + sr * sr;
+                        if l2 > 1.0e-18 {
+                            const u = clampf(((z - new.z[i]) * sz + (p - new.r[i]) * sr) / l2, 0.0, 1.0);
+                            const qz = new.z[i] + u * sz - z;
+                            const qr = new.r[i] + u * sr - p;
+                            d = min(d, sqrt(qz * qz + qr * qr));
+                        }
+                    }
+                }
+                if d > most { most = d; at = z; }
+            }
+        }
+        return [most, at];
+    }
+
+    fn lowest(l: Line) -> Scalar = min(l.r);
+
+    /// The line's highest point from z_hi down to z_lo.
+    fn highest_in(l: Line, z_hi: Scalar, z_lo: Scalar) -> Scalar {
+        var h = max(value(l, z_hi, true), value(l, z_lo, true));
+        for i in first_below(l, z_hi)..first_below(l, z_lo) { if l.z[i] <= z_hi && l.z[i] >= z_lo { h = max(h, l.r[i]); } }
+        return h;
+    }
+
+    fn highest(l: Line) -> Scalar = max(l.r);
+
+    // ------------------------------------------------------------------------------------------ the part's profile
+
+    /// The part as the lathe sees it (mm, z = 0 at its free end and negative toward the chuck): its outside
+    /// profile, its bore (no points if it has none) and whether the bore goes through.
+    record Turned { od: Line; id: Line; length: Scalar; through: Bool; floor: Scalar; area: Scalar; moment: Scalar; }
+
+    fn clipped(ring: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        const n = len(ring);
+        for i in 0..n {
+            const a = ring[i];
+            const b = ring[(i + 1) % n];
+            const ain = a[0] >= -1.0e-9;
+            const bin = b[0] >= -1.0e-9;
+            if ain { out = out + [[max(a[0], 0.0), a[1]]]; }
+            if ain != bin {
+                const t = a[0] / (a[0] - b[0]);
+                out = out + [[0.0, a[1] + t * (b[1] - a[1])]];
+            }
+        }
+        return out;
+    }
+
+    record Edge { z0: Scalar; r0: Scalar; z1: Scalar; r1: Scalar; }
+
+    fn edge_r(e: Edge, z: Scalar) -> Scalar = e.r0 + (e.r1 - e.r0) * (z - e.z0) / (e.z1 - e.z0);
+
+    /// The half-section's outside and bore from its rings (x the radius, z along the axis, in mm).
+    fn profile_of(rings: Array<Array<Array<Scalar>>>, part_volume: Scalar) -> Turned {
+        const halves = [clipped(r) for r in rings];
+        var edges: Array<Edge> = [];
+        var area = 0.0;
+        var moment = 0.0;
+        var zs: Array<Scalar> = [];
+        for h in halves {
+            const n = len(h);
+            for i in 0..n {
+                const a = h[i];
+                const b = h[(i + 1) % n];
+                const cross = a[0] * b[1] - b[0] * a[1];
+                area = area + cross / 2.0;
+                moment = moment + (a[0] + b[0]) * cross / 6.0;
+                if abs(a[1] - b[1]) > 1.0e-9 { edges = edges + [Edge(z0: a[1], r0: a[0], z1: b[1], r1: b[0])]; }
+                zs = zs + [a[1]];
+            }
+        }
+        require(len(edges) > 0, "the part has no material on the lathe's axis side: is it centred on its Z axis?", code: "MACHINING_SETUP_INVALID");
+        const top = max(zs);
+        const bottom = min(zs);
+        // every z where the outline turns, from the top down
+        var levels: Array<Scalar> = [];
+        for i in order_down(zs, [i for i in 0..len(zs)]) { if len(levels) == 0 || levels[len(levels) - 1] - zs[i] > 1.0e-6 { levels = levels + [zs[i]]; } }
+        // the edges by their top, largest first: each level takes on those that start above it and drops those that end
+        const tops = [max(e.z0, e.z1) for e in edges];
+        const by_top = order_down(tops, [i for i in 0..len(edges)]);
+        const sorted_tops = [tops[i] for i in by_top];
+        var active: Array<Int> = [];
+        var next = 0;
+        var oz: Array<Scalar> = [];
+        var orr: Array<Scalar> = [];
+        var iz: Array<Scalar> = [];
+        var ir: Array<Scalar> = [];
+        var bore_open = true;
+        var bore_ended = false;
+        var floor_z = bottom;
+        for k in 0..(len(levels) - 1) {
+            const zh = levels[k];
+            const zl = levels[k + 1];
+            const mid = (zh + zl) / 2.0;
+            const upto = first_under(sorted_tops, mid);
+            active = [e for e in active if min(edges[e].z0, edges[e].z1) <= mid] + [by_top[q] for q in next..max(upto, next) if min(edges[by_top[q]].z0, edges[by_top[q]].z1) <= mid];
+            next = max(upto, next);
+            const crossing = [edges[e] for e in active];
+            const xs = [edge_r(e, mid) for e in crossing];
+            require(len(xs) > 0, "the part is in pieces along its axis (nothing between Z" + f3(zh - top) + " and Z" + f3(zl - top) + " mm)", code: "MACHINING_SETUP_INVALID");
+            require(len(xs) <= 2, "the part has two separate rings of material at Z" + f3(mid - top) + " mm (a groove in an end face, or a closed cavity), "
+                    + "which a lathe's side tools cannot reach", code: "MACHINING_SETUP_INVALID");
+            var out_i = 0;
+            var in_i = 0;
+            for i in 0..len(xs) {
+                if xs[i] > xs[out_i] { out_i = i; }
+                if xs[i] < xs[in_i] { in_i = i; }
+            }
+            oz = oz + [zh - top, zl - top];
+            orr = orr + [edge_r(crossing[out_i], zh), edge_r(crossing[out_i], zl)];
+            const hollow = len(xs) == 2 && xs[in_i] > 1.0e-6;
+            if hollow {
+                require(bore_open && !bore_ended, "the part's bore does not open at its free end (Z" + f3(zh - top) + " mm): a bore from the back needs "
+                        + "the part turned round in a second setup", code: "MACHINING_SETUP_INVALID");
+                iz = iz + [zh - top, zl - top];
+                ir = ir + [edge_r(crossing[in_i], zh), edge_r(crossing[in_i], zl)];
+            } else {
+                if len(iz) > 0 && !bore_ended { bore_ended = true; floor_z = zh - top; }
+                bore_open = false;
+            }
+        }
+        const through = len(iz) > 0 && !bore_ended;
+        const volume = 2.0 * pi * abs(moment);
+        require(abs(volume - part_volume) <= 0.002 * part_volume + 0.05,
+                "the part is not round about its Z axis: turned, its section makes " + f3(volume / 1000.0) + " cm^3 but the part is "
+                + f3(part_volume / 1000.0) + " cm^3. The lathe makes what is round: turn the round body (the part before its flats, "
+                + "keyways and cross holes) and machine those with std.cnc", code: "MACHINING_SETUP_INVALID");
+        return Turned(od: dedup(Line(z: oz, r: orr)), id: dedup(Line(z: iz, r: ir)), length: top - bottom, through: through,
+                       floor: if through { bottom - top } else { floor_z }, area: abs(area), moment: abs(moment));
+    }
+
+    /// The points of a line with repeats dropped.
+    fn dedup(l: Line) -> Line {
+        var z: Array<Scalar> = [];
+        var r: Array<Scalar> = [];
+        for i in 0..len(l.z) {
+            if len(z) == 0 || abs(z[len(z) - 1] - l.z[i]) > 1.0e-9 || abs(r[len(r) - 1] - l.r[i]) > 1.0e-9 { z = z + [l.z[i]]; r = r + [l.r[i]]; }
+        }
+        return Line(z: z, r: r);
+    }
+
+    /// The indices of the keys, largest key first (a merge sort).
+    fn order_down(keys: Array<Scalar>, idx: Array<Int>) -> Array<Int> =
+        if len(idx) < 2 { idx } else { merge_down(keys, order_down(keys, [idx[i] for i in 0..floor(len(idx) / 2)]), order_down(keys, [idx[i] for i in floor(len(idx) / 2)..len(idx)])) };
+
+    fn merge_down(keys: Array<Scalar>, a: Array<Int>, b: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        var i = 0;
+        var k = 0;
+        for _ in 0..(len(a) + len(b)) {
+            if i < len(a) && (k >= len(b) || keys[a[i]] >= keys[b[k]]) { out = out + [a[i]]; i = i + 1; }
+            else if k < len(b) { out = out + [b[k]]; k = k + 1; }
+        }
+        return out;
+    }
+
+    /// In a list largest first, the first index whose value is below x (len when there is none).
+    fn first_under(xs: Array<Scalar>, x: Scalar) -> Int {
+        const n = len(xs);
+        var out = 0;
+        if n > 0 && xs[0] >= x {
+            if xs[n - 1] >= x { out = n; } else {
+                var lo = 0;
+                var hi = n - 1;
+                for _ in 0..halvings(n) {
+                    if hi - lo > 1 {
+                        const mid = floor((lo + hi) / 2);
+                        if xs[mid] >= x { lo = mid; } else { hi = mid; }
+                    }
+                }
+                out = hi;
+            }
+        }
+        return out;
+    }
+
+    /// The part's section, checked to be round: its sections at 0 and 90 degrees agree, and turned they make its volume.
+    fn turned(part: Part) -> Turned {
+        const mm3 = shape.volume(part);
+        const p = profile_of(shape.rings(part, 0 deg), mm3);
+        const q = profile_of(shape.rings(part, 90 deg), mm3);
+        require(abs(p.area - q.area) <= 1.0e-4 * p.area + 0.01 && abs(p.moment - q.moment) <= 1.0e-4 * p.moment + 0.01,
+                "the part is not round about its Z axis: its sections through the axis at 0 and 90 degrees differ (a flat, a keyway "
+                + "or a cross hole). The lathe makes what is round: turn the round body and machine the rest with std.cnc", code: "MACHINING_SETUP_INVALID");
+        return p;
+    }
+
+    /// A part as the lathe turns it, in program coordinates (Z0 on the free end, Z negative toward the chuck, X a
+    /// diameter): its outside and its bore as [Z, X] points from the free end, how long it is, whether the bore goes
+    /// through, and the volume its section makes turned.
+    export record Profile { outside: Array<Array<Length>>; bore: Array<Array<Length>>; length: Length; through: Bool; volume: Volume; }
+
+    /// The line with only its corners: a point on the straight between its neighbours is dropped.
+    fn corners(l: Line) -> Line {
+        const n = count(l);
+        var z: Array<Scalar> = if n > 0 { [l.z[0]] } else { [] };
+        var r: Array<Scalar> = if n > 0 { [l.r[0]] } else { [] };
+        for i in 1..n {
+            const last = len(z) - 1;
+            const straight = i + 1 < n && abs((l.z[i] - z[last]) * (l.r[i + 1] - r[last]) - (l.r[i] - r[last]) * (l.z[i + 1] - z[last])) <= 1.0e-9;
+            if !straight { z = z + [l.z[i]]; r = r + [l.r[i]]; }
+        }
+        return Line(z: z, r: r);
+    }
+
+    /// The part's turned profile, checked to be round about its Z axis (std.cnc machines what is not).
+    export fn profile(part: Part) -> Profile {
+        const p = turned(part);
+        const od = corners(p.od);
+        const id = corners(p.id);
+        return Profile(outside: [[od.z[i] * 1 mm, 2.0 * od.r[i] * 1 mm] for i in 0..count(od)],
+                       bore: [[id.z[i] * 1 mm, 2.0 * id.r[i] * 1 mm] for i in 0..count(id)],
+                       length: p.length * 1 mm, through: p.through, volume: 2.0 * pi * p.moment * 1 [mm^3]);
+    }
+
+    // ------------------------------------------------------------------------------------------ the plan
+
+    /// The planner's state: the program so far, where the tool is, what is loaded, the time, and the stock left
+    /// (its outside and its bore as lines, the bore negated so both are cut from above).
+    record St { lines: Array<Text>; cut_min: Scalar; rapid: Scalar; x: Scalar; z: Scalar; tool: Int; css: Bool; vc: Scalar; rpm: Scalar;
+                notes: Array<Text>; od: Line; id: Line; end: Scalar; parted: Bool; peak_kw: Scalar; peak_step: Int; rows: Array<Text>;
+                finishes: Array<Text>; feed: Scalar; nose: Scalar; }
+
+    /// What every step needs to know about the job.
+    record Plan { part: Turned; bar: Bar; m: Machine; tc_x: Scalar; tc_z: Scalar; extra: Scalar; r_bar: Scalar; }
+
+    fn line(s: St, t: Text) -> St = St(s, lines: s.lines + [t]);
+
+    /// The spindle speed (rpm) at a diameter: constant surface speed held under the machine's limit, or fixed.
+    fn rpm_at(j: Plan, s: St, x: Scalar) -> Scalar =
+        if s.css { min(1000.0 * s.vc / (pi * max(abs(x), 1.0)), j.m.max_rpm) } else { s.rpm };
+
+    /// A rapid move to (X diameter, Z).
+    fn rapid(j: Plan, s: St, x: Scalar, z: Scalar, comment: Text) -> St {
+        const d = sqrt((x - s.x) * (x - s.x) / 4.0 + (z - s.z) * (z - s.z));
+        const words = "G0" + (if abs(x - s.x) > 1.0e-6 { " X" + f3(x) } else { "" }) + (if abs(z - s.z) > 1.0e-6 { " Z" + f3(z) } else { "" });
+        return if d < 1.0e-6 { s } else { St(s, lines: s.lines + [words + (if comment != "" { "  (" + comment + ")" } else { "" })], rapid: s.rapid + d, x: x, z: z) };
+    }
+
+    /// A cutting move at f mm a revolution.
+    fn cut(j: Plan, s: St, x: Scalar, z: Scalar, f: Scalar, comment: Text) -> St {
+        const d = sqrt((x - s.x) * (x - s.x) / 4.0 + (z - s.z) * (z - s.z));
+        const n = rpm_at(j, s, (x + s.x) / 2.0);
+        const words = "G1" + (if abs(x - s.x) > 1.0e-6 { " X" + f3(x) } else { "" }) + (if abs(z - s.z) > 1.0e-6 { " Z" + f3(z) } else { "" })
+                      + (if abs(f - s.feed) > 1.0e-9 { " F" + f3(f) } else { "" });
+        return if d < 1.0e-6 { s } else { St(s, lines: s.lines + [words + (if comment != "" { "  (" + comment + ")" } else { "" })], cut_min: s.cut_min + d / (f * n), x: x, z: z, feed: f) };
+    }
+
+    fn tool_code(j: Plan, t: Tool) -> Text =
+        if j.m.dialect == "linuxcnc" { "T" + text(t.number) + " M6 G43" } else { "T" + two(t.number) + two(t.number) };
+
+    fn two(n: Int) -> Text = if n < 10 { "0" + text(n) } else { text(n) };
+
+    /// Load a tool at the tool change position and start the spindle: at a constant surface speed vc (m/min), or at
+    /// a fixed speed (rpm) when vc is 0.
+    fn load(j: Plan, s0: St, t: Tool, vc: Scalar, rpm: Scalar) -> St {
+        var s = rapid(j, s0, j.tc_x, j.tc_z, "tool change position");
+        s = line(s, "(" + "T" + text(t.number) + ": " + named(t) + ")");
+        s = line(s, tool_code(j, t));
+        if vc > 0.0 {
+            s = line(s, if j.m.dialect == "linuxcnc" { "G96 D" + f3(round(j.m.max_rpm)) + " S" + f3(round(vc)) + " M3  (constant surface speed " + f3(round(vc)) + " m/min, at most " + f3(round(j.m.max_rpm)) + " rpm)" }
+                        else { "G96 S" + f3(round(vc)) + " M3  (constant surface speed " + f3(round(vc)) + " m/min)" });
+        } else {
+            s = line(s, "G97 S" + f3(round(rpm)) + " M3  (spindle " + f3(round(rpm)) + " rpm)");
+        }
+        s = line(s, "M8  (coolant on)");
+        return St(s, tool: t.number, css: vc > 0.0, vc: vc, rpm: round(rpm), feed: -1.0, nose: if t.kind == "turning" || t.kind == "boring" { t.nose } else { 0.0 });
+    }
+
+    fn unload(s: St) -> St = line(s, "M9  (coolant off)");
+
+    /// Cutting power (kW) for a cut ap deep at f mm/rev and vc m/min in the material.
+    fn power_kw(j: Plan, ap: Scalar, f: Scalar, vc: Scalar) -> Scalar = data(j.bar.material)[1] * ap * f * vc / 60000.0;
+
+    fn checked_power(j: Plan, s: St, k: Int, ap: Scalar, f: Scalar, vc: Scalar) -> St {
+        const kw = power_kw(j, ap, f, vc);
+        require(j.m.power <= 0.0 || kw <= 0.8 * j.m.power, "step " + text(k) + " needs about " + f3(kw) + " kW to cut " + f3(ap) + " mm deep at "
+                + f3(f) + " mm/rev and " + f3(vc) + " m/min, and " + j.m.name + " has " + f3(j.m.power) + " kW (80% is the limit kept): take at most "
+                + f3(ap * 0.8 * j.m.power / kw) + " mm a pass", code: "MACHINING_SETUP_INVALID");
+        return if kw > s.peak_kw { St(s, peak_kw: kw, peak_step: k) } else { s };
+    }
+
+    // ---------------------------------------------------------------- cutting along a target
+
+    /// A tool's path as nose-centre points (z, c) turned into program points: an outside tool's imaginary tip is
+    /// below and toward the chuck from its nose centre; a boring bar's (cutting in negated radius) is the same.
+    fn px(c: Scalar, rho: Scalar, inside: Bool) -> Scalar = if inside { -2.0 * (c - rho) } else { 2.0 * (c - rho) };
+
+    fn pz(z: Scalar, rho: Scalar) -> Scalar = z - rho;
+
+    /// Level passes down to the target (negated for a bore), each from the free end toward the chuck: into a pocket
+    /// down a ramp no steeper than the insert follows, out of each cut 45 degrees up, back over the stock at `safe`.
+    fn levels(j: Plan, s0: St, target: Line, top: Scalar, ap: Scalar, rho: Scalar, slope: Scalar, f: Scalar, z_start: Scalar, safe: Scalar, inside: Bool) -> St {
+        var s = s0;
+        const bottom = lowest(target);
+        const n = max(ceil((top - bottom) / ap), 0);
+        for k in 1..(n + 1) {
+            const lv = top - ap * k;
+            const prev = lv + ap;
+            for iv in below(target, lv) {
+                const za = iv[0];
+                const zb = min(iv[1], z_start);
+                if zb - za > 0.01 {
+                    if zb >= z_start - 1.0e-9 {
+                        s = rapid(j, s, px(safe, rho, inside), pz(z_start, rho), "");
+                        s = rapid(j, s, px(lv, rho, inside), pz(z_start, rho), "");
+                    } else {
+                        const zr = min(zb + ap / max(slope, 0.03), z_start);
+                        s = rapid(j, s, px(safe, rho, inside), pz(zr, rho), "");
+                        s = rapid(j, s, px(min(prev, safe), rho, inside), pz(zr, rho), "");
+                        s = cut(j, s, px(lv, rho, inside), pz(zb, rho), f, "ramp in");
+                    }
+                    s = cut(j, s, px(lv, rho, inside), pz(za, rho), f, "");
+                    const d = min(0.5, ap / 2.0);
+                    s = cut(j, s, px(lv + d, rho, inside), pz(za + d, rho), f, "");
+                    s = rapid(j, s, px(safe, rho, inside), s.z, "");
+                }
+            }
+        }
+        return s;
+    }
+
+    /// One pass along the target from the free end until it rises out of the stock (above `stop`), then away to `safe`.
+    fn contour(j: Plan, s0: St, target: Line, rho: Scalar, f: Scalar, z_start: Scalar, safe: Scalar, stop: Scalar, inside: Bool) -> St {
+        var s = rapid(j, s0, px(safe, rho, inside), pz(z_start, rho), "");
+        s = rapid(j, s, px(value(target, z_start, true), rho, inside), pz(z_start, rho), "");
+        var going = true;
+        for i in 0..len(target.z) {
+            if going && target.z[i] < z_start {
+                const c = min(target.r[i], stop);
+                s = cut(j, s, px(c, rho, inside), pz(target.z[i], rho), f, "");
+                if target.r[i] >= stop { going = false; }
+            }
+        }
+        const c_now = if inside { -s.x / 2.0 + rho } else { s.x / 2.0 + rho };
+        return rapid(j, s, px(if inside { max(safe, c_now) } else { safe }, rho, inside), s.z, "");
+    }
+
+    /// What a circle of radius rho leaves below itself rolled along a path (the surface the cut leaves).
+    fn left_by(path: Line, rho: Scalar, z_hi: Scalar, z_lo: Scalar) -> Line = negated(rolled(negated(path), rho, z_hi, z_lo, -far));
+
+    // ---------------------------------------------------------------- the outside
+
+    /// The outside profile a tool must not cut into, extended level past the free end and, past the back face, at its
+    /// last diameter into the parting zone and then up a wall (the bar beyond).
+    fn od_guard(j: Plan) -> Line {
+        const p = j.part.od;
+        const n = count(p);
+        // above the free end there is nothing to cut: the guard runs up and in at 45 degrees, so a tool rolls round
+        // the end's corner (and straight on up a 45 degree chamfer) instead of meeting a corner that is not there
+        const h = min(max(p.r[0], 1.0), 20.0);
+        return Line(z: [h] + p.z + [-j.part.length - j.extra, -j.part.length - j.extra],
+                    r: [p.r[0] - h] + p.r + [p.r[n - 1], j.r_bar + 10.0]);
+    }
+
+    /// The bore a boring bar must not cut into (negated), extended past the free end, past the back face through
+    /// the parting zone when it goes through, and down to the axis at its floor.
+    fn id_guard(j: Plan) -> Line {
+        const p = j.part.id;
+        const n = count(p);
+        const back = -j.part.length - j.extra;
+        const tail_z = if j.part.through { [back, back, back - 20.0] } else { [p.z[n - 1], p.z[n - 1] - 20.0] };
+        const tail_r = if j.part.through { [p.r[n - 1], 0.0, 0.0] } else { [0.0, 0.0] };
+        return negated(Line(z: [j.bar.face + 20.0] + p.z + tail_z, r: [p.r[0]] + p.r + tail_r));
+    }
+
+    fn speeds(j: Plan, st: Step, factor: Scalar, f_default: Scalar) -> Array<Scalar> =
+        [if st.speed > 0.0 { st.speed } else { data(j.bar.material)[0] * factor }, if st.feed > 0.0 { st.feed } else { f_default }];
+
+    fn defaults(st: Step, sp: Array<Scalar>, extra: Array<Text>) -> Text {
+        const said = (if st.speed > 0.0 { [] } else { ["speed " + f3(round(sp[0])) + " m/min"] }) + (if st.feed > 0.0 || sp[1] <= 0.0 { [] } else { ["feed " + f3(sp[1]) + " mm/rev"] }) + extra;
+        return if len(said) == 0 { "none" } else { join(said, "; ") };
+    }
+
+    fn row(s: St, k: Int, what: Text, t: Tool, sp: Array<Scalar>, used: Text) -> St =
+        St(s, rows: s.rows + ["| " + text(k) + " | " + what + " | T" + text(t.number) + " | " + (if sp[0] > 0.0 { f3(round(sp[0])) + " m/min" } else { f3(sp[2]) + " rpm" })
+                              + " | " + (if sp[1] > 0.0 { f3(sp[1]) + " mm/rev" } else { "—" }) + " | " + used + " |"]);
+
+    fn rough_feed(j: Plan, rho: Scalar) -> Scalar = round(clampf(0.4 * rho, 0.05, 0.35) * (if hard(j.bar.material) { 0.7 } else { 1.0 }) * 100.0) / 100.0;
+
+    fn rough_depth(j: Plan, t: Tool) -> Scalar = min(round(2.5 * t.nose * (if hard(j.bar.material) { 0.6 } else { 1.0 }) * 10.0) / 10.0, insert_of(t.insert)[2]);
+
+    /// A finishing feed for Ra 1.6 um with the nose radius (Ra = f^2 / 32 r).
+    fn finish_feed(rho: Scalar) -> Scalar = min(floor(sqrt(32.0 * rho * 0.0016) * 100.0) / 100.0, 0.25);
+
+    fn ra_um(f: Scalar, rho: Scalar) -> Scalar = f * f / (32.0 * rho) * 1000.0;
+
+    fn plan_face(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const sp = speeds(j, st, 1.0, rough_feed(j, t.nose));
+        const ap = if st.depth > 0.0 { st.depth } else { rough_depth(j, t) };
+        require(ap <= insert_of(t.insert)[2], "step " + text(k) + ": a " + t.insert + " insert cuts at most " + f3(insert_of(t.insert)[2]) + " mm deep, not " + f3(ap), code: "MACHINING_SETUP_INVALID");
+        var s = St(load(j, line(line(s0, ""), "(STEP " + text(k) + ": face the end to Z0 with T" + text(t.number) + ")"), t, sp[0], 0.0), tool: t.number);
+        if s.end <= 1.0e-9 {
+            s = St(line(s, "(nothing to face: the end is already at Z0)"), notes: s.notes + ["Step " + text(k) + " faces nothing: the end is already at Z0."]);
+        } else {
+            s = checked_power(j, s, k, min(ap, s.end), sp[1], sp[0]);
+            const passes = max(ceil(s.end / ap - 1.0e-9), 1);
+            const outside = 2.0 * (highest(s.od) + 1.0);
+            for i in 1..(passes + 1) {
+                const zf = s.end - s.end * i / passes;
+                s = rapid(j, s, outside, zf + 1.0, "");
+                s = rapid(j, s, outside, zf, "");
+                s = cut(j, s, -2.0 * t.nose, zf, sp[1], "face pass " + text(i) + " of " + text(passes) + " to Z" + f3(zf));
+                s = rapid(j, s, s.x, zf + 1.0, "");
+            }
+            s = St(s, end: 0.0);
+        }
+        return row(unload(s), k, "face the end", t, sp + [0.0], defaults(st, sp, if st.depth > 0.0 { [] } else { ["depth " + f3(ap) + " mm a pass"] }));
+    }
+
+    fn turn_target(j: Plan, t: Tool, allowance: Scalar) -> Line {
+        const slope = tan(insert_of(t.insert)[1] * 1 deg);
+        return reachable(rolled(od_guard(j), t.nose + allowance, j.bar.face + t.nose + 2.0, -j.part.length - j.extra - 1.0, 0.0), slope);
+    }
+
+    fn plan_rough(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const sp = speeds(j, st, 1.0, rough_feed(j, t.nose));
+        const ap = if st.depth > 0.0 { st.depth } else { rough_depth(j, t) };
+        require(ap <= insert_of(t.insert)[2], "step " + text(k) + ": a " + t.insert + " insert cuts at most " + f3(insert_of(t.insert)[2]) + " mm deep, not " + f3(ap), code: "MACHINING_SETUP_INVALID");
+        const target = turn_target(j, t, st.allowance);
+        const z_start = s0.end + t.nose + 1.0;
+        const top = highest_in(s0.od, s0.end + 1.0, -j.part.length - j.extra) + t.nose;
+        const safe = j.r_bar + t.nose + 2.0;
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": rough the outside with T" + text(t.number) + ", " + f3(ap) + " mm a pass, leaving " + f3(st.allowance) + " mm)"), t, sp[0], 0.0);
+        s = checked_power(j, s, k, ap, sp[1], sp[0]);
+        s = levels(j, s, target, top, ap, t.nose, tan(insert_of(t.insert)[1] * 1 deg), sp[1], z_start, safe, false);
+        s = line(s, "(along the profile, leaving " + f3(st.allowance) + " mm)");
+        s = contour(j, s, target, t.nose, sp[1], z_start, safe, j.r_bar + t.nose + 0.5, false);
+        const surface = left_by(window(target, z_start, -j.part.length - j.extra), t.nose, z_start, -j.part.length - j.extra);
+        s = St(s, od: lower(s.od, surface));
+        return row(unload(s), k, "rough the outside", t, sp + [0.0], defaults(st, sp, if st.depth > 0.0 { [] } else { ["depth " + f3(ap) + " mm a pass"] }));
+    }
+
+    fn plan_finish(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const sp = speeds(j, st, 1.15, finish_feed(t.nose));
+        const target = turn_target(j, t, 0.0);
+        const z_start = s0.end + t.nose + 1.0;
+        const safe = j.r_bar + t.nose + 2.0;
+        const surface = left_by(window(target, z_start, -j.part.length - j.extra), t.nose, z_start, -j.part.length - j.extra);
+        // how deep the pass cuts: the stock it takes off, measured square to what it leaves
+        const thick = thickness(s0.od, surface, 0.0, -j.part.length);
+        const deepest = thick[0];
+        const at = thick[1];
+        require(deepest <= insert_of(t.insert)[2], "step " + text(k) + ": the finishing pass would cut " + f3(deepest) + " mm deep at Z" + f3(at)
+                + ", more than a " + t.insert + " insert takes: rough the outside first (lathe.rough)", code: "MACHINING_SETUP_INVALID");
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": finish the outside with T" + text(t.number) + ")"), t, sp[0], 0.0);
+        s = checked_power(j, s, k, max(deepest, 0.01), sp[1], sp[0]);
+        if deepest > 1.0 {
+            s = St(s, notes: s.notes + ["Step " + text(k) + "'s finishing pass cuts up to " + f3(deepest) + " mm deep (at Z" + f3(at) + "): the tool before it could not reach "
+                                        + "there. Rough it with this tool first for a better finish."]);
+        }
+        s = contour(j, s, target, t.nose, sp[1], z_start, safe, j.r_bar + t.nose + 0.5, false);
+        s = St(s, od: lower(s.od, surface), finishes: s.finishes + ["Step " + text(k) + " (finish): " + f3(sp[1]) + " mm/rev with a " + f3(t.nose) + " mm nose leaves Ra ≈ "
+                                                                  + f3(round(ra_um(sp[1], t.nose) * 100.0) / 100.0) + " µm."]);
+        return row(unload(s), k, "finish the outside", t, sp + [0.0], defaults(st, sp, []));
+    }
+
+    /// The lowest the blade can plunge with its front corner at z: the highest the part comes under it. A wall it only
+    /// touches at an edge does not hold it up.
+    fn under(g: Line, z: Scalar, w: Scalar) -> Scalar {
+        var h = max(value(g, z - 1.0e-7, true), value(g, z - w + 1.0e-7, true));
+        for i in first_below(g, z)..first_below(g, z - w) { if g.z[i] < z - 1.0e-7 && g.z[i] > z - w + 1.0e-7 { h = max(h, g.r[i]); } }
+        return h;
+    }
+
+    /// Where the blade goes for one zone of leftover stock: plunges from the zone's free-end side toward the chuck,
+    /// at most 0.8 of the width apart. A zone narrower than the blade gets one plunge, on whichever side reaches deeper.
+    fn plunges(g: Line, za: Scalar, zb: Scalar, w: Scalar) -> Array<Scalar> {
+        const span = zb - za - w;
+        var out: Array<Scalar> = [];
+        if span >= 0.0 {
+            const count_p = ceil(span / (0.8 * w) - 1.0e-9) + 1;
+            out = [if count_p == 1 { zb } else { zb - span * i / (count_p - 1) } for i in 0..count_p];
+        } else {
+            out = [if under(g, za + w, w) < under(g, zb, w) - 1.0e-9 { za + w } else { zb }];
+        }
+        return out;
+    }
+
+    /// Where the stock first stops being (or starts being) above the part, between two sampled points either side of it.
+    fn edge(s0: St, g: Line, z_hi: Scalar, z_lo: Scalar) -> Scalar {
+        const over_hi = value(s0.od, z_hi, false) - value(g, z_hi, true) > 0.005;
+        var hi = z_hi;
+        var lo = z_lo;
+        for _ in 0..40 {
+            const m = (hi + lo) / 2.0;
+            if (value(s0.od, m, false) - value(g, m, true) > 0.005) == over_hi { hi = m; } else { lo = m; }
+        }
+        return if over_hi { hi } else { lo };
+    }
+
+    fn plan_groove(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const w = t.width;
+        const sp = speeds(j, st, 0.6, if hard(j.bar.material) { 0.04 } else { 0.06 });
+        const g = od_guard(j);
+        // where the stock is still above the part, its ends found to well under a micron
+        var zones: Array<Array<Scalar>> = [];
+        var start = 0.0;
+        var inside = false;
+        const n = 400;
+        for i in 0..(n + 1) {
+            const z = -j.part.length * i / n;
+            const over = value(s0.od, z, false) - value(g, z, true) > 0.005;
+            if over && !inside { start = if i == 0 { z } else { edge(s0, g, z + j.part.length / n, z) }; inside = true; }
+            if !over && inside { zones = zones + [[edge(s0, g, z + j.part.length / n, z), start]]; inside = false; }
+        }
+        if inside { zones = zones + [[-j.part.length, start]]; }
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": groove what the turning tools left, with T" + text(t.number) + ", front corner at Z)"), t, sp[0], 0.0);
+        const outside = 2.0 * (highest(s0.od) + 1.0);
+        var spots: Array<Array<Scalar>> = [];
+        var plunged = 0;
+        for zone in zones {
+            const zs = plunges(g, zone[0], zone[1], w);
+            for zf in zs {
+                const bottom = under(g, zf, w);
+                const again = len([q for q in spots if abs(q[0] - zf) < 1.0e-6]) > 0;
+                if !again && highest_in(s0.od, zf, zf - w) > bottom + 0.005 {
+                    s = rapid(j, s, outside, zf, "");
+                    s = cut(j, s, 2.0 * bottom, zf, sp[1], "plunge");
+                    s = rapid(j, s, outside, zf, "");
+                    spots = spots + [[zf, bottom]];
+                    plunged = plunged + 1;
+                }
+            }
+            // then along the floor, between the first and last plunge
+            const zb = zs[0];
+            const span = zb - zs[len(zs) - 1];
+            if span > 0.01 && plunged > 0 {
+                s = rapid(j, s, 2.0 * under(g, zb, w), zb, "");
+                for i in 1..41 {
+                    const zf = zb - span * i / 40;
+                    const bottom = under(g, zf, w);
+                    s = cut(j, s, 2.0 * bottom, zf, sp[1], if i == 1 { "along the floor" } else { "" });
+                    spots = spots + [[zf, bottom]];
+                }
+                s = rapid(j, s, outside, s.z, "");
+            }
+        }
+        if plunged == 0 { s = St(line(s, "(nothing to groove: the stock already follows the part)"), notes: s.notes + ["Step " + text(k) + " grooves nothing: the stock already follows the part."]); }
+        // what the blade leaves: at each z, the lowest floor of a blade position over it
+        var lz: Array<Scalar> = [];
+        var lr: Array<Scalar> = [];
+        var at: Array<Scalar> = [];
+        for i in 0..(n + 1) { at = at + [-j.part.length * i / n]; }
+        for spot in spots { at = merged(at, [spot[0] - 1.0e-6, spot[0] - w + 1.0e-6]); }
+        for z in at {
+            var low = value(s0.od, z, false);
+            for spot in spots { if z <= spot[0] + 1.0e-9 && z >= spot[0] - w - 1.0e-9 { low = min(low, spot[1]); } }
+            lz = lz + [z];
+            lr = lr + [low];
+        }
+        s = St(s, od: lower(s.od, Line(z: lz, r: lr)));
+        return row(unload(s), k, "groove", t, sp + [0.0], defaults(st, sp, []));
+    }
+
+    // ---------------------------------------------------------------- on the axis and inside
+
+    fn plan_drill(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const d = t.diameter;
+        require(count(j.part.id) > 0, "step " + text(k) + " drills, but the part has no bore", code: "MACHINING_SETUP_INVALID");
+        const smallest = 2.0 * lowest(j.part.id);
+        require(d <= smallest + 1.0e-6, "step " + text(k) + ": the ⌀" + f3(d) + " mm drill is bigger than the bore's smallest diameter, ⌀" + f3(smallest) + " mm", code: "MACHINING_TOOL_INVALID");
+        const point = 0.3 * d;  // a 118 degree point
+        const tip = if j.part.through { -j.part.length - j.extra - point - 0.5 } else { j.part.floor };
+        const sp0 = speeds(j, st, 0.5, round(min(0.02 * d * (if hard(j.bar.material) { 0.6 } else { 1.0 }), 0.3) * 1000.0) / 1000.0);
+        const rpm = min(1000.0 * sp0[0] / (pi * d), j.m.max_rpm);
+        const peck = if st.peck > 0.0 { st.peck } else { d };
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": drill ⌀" + f3(d) + " mm " + (if j.part.through { "through" } else { "to the bore's floor" }) + ", pecking " + f3(peck) + " mm)"), t, 0.0, rpm);
+        s = rapid(j, s, 0.0, s0.end + 2.0, "on the axis");
+        const depth = s0.end - tip;
+        const pecks = max(ceil(depth / peck - 1.0e-9), 1);
+        for i in 1..(pecks + 1) {
+            const z = s0.end - depth * i / pecks;
+            if i > 1 { s = rapid(j, s, 0.0, z + depth / pecks + 0.5, "back down near the last depth"); }
+            s = cut(j, s, 0.0, z, sp0[1], "peck " + text(i) + " of " + text(pecks) + " to Z" + f3(z));
+            s = rapid(j, s, 0.0, s0.end + 1.0, "clear the chips");
+        }
+        const drilled = negated(Line(z: [s0.end + 20.0, tip + point, tip, tip - 20.0], r: [d / 2.0, d / 2.0, 0.0, 0.0]));
+        s = St(s, id: lower(s.id, drilled));
+        return row(unload(s), k, "drill ⌀" + f3(d) + " mm", t, [0.0, sp0[1], rpm], defaults(st, [sp0[0], sp0[1]], if st.peck > 0.0 { [] } else { ["peck " + f3(peck) + " mm"] }));
+    }
+
+    fn plan_bore(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        require(count(j.part.id) > 0, "step " + text(k) + " bores, but the part has no bore", code: "MACHINING_SETUP_INVALID");
+        const hole = -2.0 * value(s0.id, 0.0, true);
+        require(hole >= t.min_bore - 1.0e-6, "step " + text(k) + ": T" + text(t.number) + " needs a hole of at least ⌀" + f3(t.min_bore) + " mm to enter, and the hole is ⌀" + f3(max(hole, 0.0))
+                + " mm: drill first (lathe.drill)", code: "MACHINING_TOOL_INVALID");
+        const sp = speeds(j, st, 0.9, round(rough_feed(j, t.nose) * 80.0) / 100.0);
+        const ap = if st.depth > 0.0 { st.depth } else { min(round(1.5 * t.nose * 10.0) / 10.0, insert_of(t.insert)[2]) };
+        const slope = tan(insert_of(t.insert)[1] * 1 deg);
+        const lo = if j.part.through { -j.part.length - j.extra - 1.0 } else { j.part.floor - 1.0 };
+        const rough_t = reachable(rolled(id_guard(j), t.nose + st.allowance, s0.end + t.nose + 2.0, lo, -far), slope);
+        const fine_t = reachable(rolled(id_guard(j), t.nose, s0.end + t.nose + 2.0, lo, -far), slope);
+        const z_start = s0.end + t.nose + 1.0;
+        const safe = -max(hole / 2.0 - t.nose - 0.3, 0.0);
+        const top = highest_in(s0.id, s0.end + 1.0, lo) + t.nose;
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": bore with T" + text(t.number) + ", " + f3(ap) + " mm a pass, leaving " + f3(st.allowance) + " mm, then to size)"), t, sp[0], 0.0);
+        s = checked_power(j, s, k, ap, sp[1], sp[0]);
+        s = levels(j, s, rough_t, top, ap, t.nose, slope, sp[1], z_start, safe, true);
+        s = line(s, "(along the bore, leaving " + f3(st.allowance) + " mm)");
+        s = contour(j, s, rough_t, t.nose, sp[1], z_start, safe, 0.0, true);
+        const ff = if st.feed > 0.0 { st.feed } else { finish_feed(t.nose) };
+        s = line(s, "(to size)");
+        s = contour(j, s, fine_t, t.nose, ff, z_start, safe, 0.0, true);
+        s = rapid(j, s, s.x, pz(z_start, t.nose), "out of the bore");
+        const surface = left_by(window(fine_t, z_start, lo), t.nose, z_start, lo);
+        s = St(s, id: lower(s.id, surface), finishes: s.finishes + ["Step " + text(k) + " (bore): " + f3(ff) + " mm/rev with a " + f3(t.nose) + " mm nose leaves Ra ≈ "
+                                                                  + f3(round(ra_um(ff, t.nose) * 100.0) / 100.0) + " µm."]);
+        return row(unload(s), k, "bore", t, sp + [0.0], defaults(st, sp, if st.depth > 0.0 { [] } else { ["depth " + f3(ap) + " mm a pass"] }));
+    }
+
+    // ---------------------------------------------------------------- threads and parting off
+
+    fn plan_thread(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        const p = st.pitch;
+        const h = 0.6134 * p;
+        const z0 = -st.start;
+        const z1 = z0 - st.length;
+        require(z1 > -j.part.length, "step " + text(k) + ": the thread runs past the part's back face", code: "MACHINING_SETUP_INVALID");
+        const major = st.diameter / 2.0;
+        var off = 0.0;
+        var stock = 0.0;
+        for i in 0..21 {
+            const z = z0 - st.length * i / 20;
+            off = max(off, abs(value(j.part.od, z, true) - major));
+            stock = max(stock, value(s0.od, z, false) - major);
+        }
+        require(off <= 0.05, "step " + text(k) + ": the part's diameter where the thread goes is not its major diameter ⌀" + f3(st.diameter)
+                + " mm: draw the threaded length at the thread's major diameter", code: "MACHINING_SETUP_INVALID");
+        require(stock <= 0.05, "step " + text(k) + ": the stock is still " + f3(stock) + " mm above the thread's diameter: turn it to size first (lathe.finish)", code: "MACHINING_SETUP_INVALID");
+        // what lies just past the thread's end: a shoulder within half a pitch stops the tool
+        var shoulder = 0.0;
+        for i in 0..11 { shoulder = max(shoulder, value(j.part.od, z1 - 0.5 * p * i / 10, true)); }
+        require(shoulder <= major + 0.01, "step " + text(k) + ": the thread runs into a shoulder at Z" + f3(z1) + ": cut a relief groove at least "
+                + f3(1.5 * p) + " mm long (1.5 pitches, to below ⌀" + f3(2.0 * (major - h)) + " mm) or end the thread sooner", code: "MACHINING_SETUP_INVALID");
+        var relief = 1.0e9;
+        for i in 1..11 { relief = min(relief, major - value(j.part.od, z1 - 1.5 * p * i / 10, true)); }
+        const vc = if st.speed > 0.0 { st.speed } else { 0.5 * data(j.bar.material)[0] };
+        const rpm = floor(min(min(1000.0 * vc / (pi * st.diameter), j.m.max_rpm), 0.8 * j.m.max_feed / p));
+        const passes = if p <= 0.75 { 5 } else if p <= 1.0 { 6 } else if p <= 1.5 { 8 } else if p <= 2.0 { 10 } else if p <= 3.0 { 12 } else { 14 };
+        const flank = tan(29.5 deg);
+        const lead = 3.0 * p;
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": thread M" + f3(st.diameter) + " x " + f3(p) + ", " + f3(st.length) + " mm long, "
+                             + text(passes) + " passes and a spring pass, flank infeed 29.5 degrees)"), t, 0.0, rpm);
+        const clear = 2.0 * (major + 1.0);
+        s = rapid(j, s, clear, z0 + lead, "");
+        for i in 1..(passes + 2) {
+            const depth = if i > passes { h } else { h * sqrt((0.0 + i) / passes) };
+            const zs = z0 + lead - depth * flank;
+            const x = 2.0 * (major - depth);
+            s = rapid(j, s, clear, zs, "");
+            s = rapid(j, s, x, zs, if i > passes { "spring pass" } else { "pass " + text(i) + ": " + f3(depth) + " mm deep" });
+            const words = if j.m.dialect == "linuxcnc" { "G33 Z" + f3(z1) + " K" + f3(p) } else { "G32 Z" + f3(z1) + " F" + f3(p) };
+            s = St(line(s, words), cut_min: s.cut_min + (zs - z1) / (p * rpm), z: z1);
+            s = rapid(j, s, clear, z1, "");
+        }
+        if relief < h - 0.01 {
+            s = St(s, notes: s.notes + ["Step " + text(k) + "'s thread ends in the plain diameter, with no relief groove: the last pitch or two is "
+                                        + "incomplete where the tool pulls out."]);
+        }
+        return row(unload(s), k, "thread M" + f3(st.diameter) + " x " + f3(p), t, [0.0, 0.0, rpm], if st.speed > 0.0 { "none" } else { "speed " + f3(round(vc)) + " m/min" });
+    }
+
+    fn plan_part(j: Plan, s0: St, k: Int, st: Step) -> St {
+        const t = st.tool;
+        require(abs(t.width + 1.0 - j.extra) < 1.0e-9, "step " + text(k) + " parts off with a different blade than the job planned for", code: "MACHINING_SETUP_INVALID");
+        const sp = speeds(j, st, 0.6, if hard(j.bar.material) { 0.04 } else { 0.06 });
+        const zf = -j.part.length;
+        const end_x = if j.part.through { 2.0 * value(j.part.id, zf, false) - 1.0 } else { -0.4 };
+        var s = load(j, line(line(s0, ""), "(STEP " + text(k) + ": part off with T" + text(t.number) + ", its front side at Z" + f3(zf) + ")"), t, sp[0], 0.0);
+        s = rapid(j, s, 2.0 * (highest(s0.od) + 1.0), zf, "");
+        s = cut(j, s, end_x + 4.0, zf, sp[1], "");
+        s = cut(j, s, end_x, zf, round(sp[1] * 50.0) / 100.0, "the last 2 mm at half feed: the part drops");
+        s = rapid(j, s, 2.0 * (highest(s0.od) + 1.0), zf, "");
+        s = St(s, parted: true);
+        return row(unload(s), k, "part off", t, sp + [0.0], defaults(st, sp, []));
+    }
+
+    // ---------------------------------------------------------------- the job
+
+    fn planned(j: Plan, s: St, k: Int, st: Step) -> St =
+        if st.op == "face" { plan_face(j, s, k, st) } else if st.op == "rough" { plan_rough(j, s, k, st) }
+        else if st.op == "finish" { plan_finish(j, s, k, st) } else if st.op == "groove" { plan_groove(j, s, k, st) }
+        else if st.op == "drill" { plan_drill(j, s, k, st) } else if st.op == "bore" { plan_bore(j, s, k, st) }
+        else if st.op == "thread" { plan_thread(j, s, k, st) } else { plan_part(j, s, k, st) };
+
+    /// The most stock left on the part, measured square to its surface, and where: on the outside (stock left above
+    /// it) or in the bore (stock left inside it).
+    fn worst(stock: Line, part: Line, lo: Scalar, inside: Bool) -> Array<Scalar> =
+        if inside { thickness(stock, negated(part), 0.0, lo) } else { thickness(stock, part, 0.0, lo) };
+
+    /// Turn the part from the bar on the machine, step by step: its G-code and setup sheet, as `daponte build`
+    /// writes them, with its run time.
+    export fn job(part: Part, stock: Bar, machine: Machine, steps: Array<Step>) -> Job {
+        const p = turned(part);
+        const r_part = highest(p.od);
+        require(stock.diameter >= 2.0 * r_part - 1.0e-6, "the part is ⌀" + f3(2.0 * r_part) + " mm across and the bar only ⌀" + f3(stock.diameter) + " mm", code: "MACHINING_SETUP_INVALID");
+        require(machine.swing <= 0.0 || stock.diameter <= machine.swing, "the ⌀" + f3(stock.diameter) + " mm bar is bigger than " + machine.name + "'s swing, ⌀" + f3(machine.swing) + " mm", code: "MACHINING_SETUP_INVALID");
+        require(len(steps) > 0, "a lathe job needs at least one step", code: "MACHINING_SETUP_INVALID");
+        const parting = [st for st in steps if st.op == "part_off"];
+        const extra = if len(parting) > 0 { parting[0].tool.width + 1.0 } else { 1.0 };
+        const stickout = stock.face + p.length + extra + 2.0;
+        require(stock.length - stickout >= max(15.0, 0.5 * stock.diameter), "the bar is too short: " + f3(stickout) + " mm must stick out of the chuck to make the part"
+                + (if len(parting) > 0 { " and part it off" } else { "" }) + ", leaving " + f3(stock.length - stickout) + " mm to grip; it needs at least "
+                + f3(max(15.0, 0.5 * stock.diameter)) + " mm (a " + f3(stickout + max(15.0, 0.5 * stock.diameter)) + " mm bar)", code: "MACHINING_SETUP_INVALID");
+        var by_number: Map<Int, Text> = [:];
+        for st in steps {
+            const was = match get(by_number, st.tool.number) { some(x) => x, none => "" };
+            require(was == "" || was == named(st.tool), "tool number T" + text(st.tool.number) + " is used for two different tools (" + was + " and " + named(st.tool) + ")", code: "MACHINING_TOOL_INVALID");
+            by_number = put(by_number, st.tool.number, named(st.tool));
+        }
+        const r_bar = stock.diameter / 2.0;
+        const j = Plan(part: p, bar: stock, m: machine, tc_x: 2.0 * (r_bar + 25.0), tc_z: stock.face + 25.0, extra: extra, r_bar: r_bar);
+        var s = St(lines: [], cut_min: 0.0, rapid: 0.0, x: j.tc_x, z: j.tc_z, tool: 0, css: false, vc: 0.0, rpm: 0.0, notes: [],
+                   od: Line(z: [stock.face + 50.0, -stickout - 50.0], r: [r_bar, r_bar]), id: Line(z: [stock.face + 50.0, -stickout - 50.0], r: [0.0, 0.0]),
+                   end: stock.face, parted: false, peak_kw: 0.0, peak_step: 0, rows: [], finishes: [], feed: -1.0, nose: 0.0);
+        for k in 0..len(steps) { s = planned(j, s, k + 1, steps[k]); }
+        // what is left on the part
+        const od_left = worst(s.od, p.od, -p.length, false);
+        const finishing = [st.tool.nose for st in steps if st.op == "finish"];
+        const nose = if len(finishing) > 0 { finishing[len(finishing) - 1] } else { 0.0 };
+        if od_left[0] > 0.01 && len(finishing) > 0 && od_left[0] <= nose {
+            s = St(s, notes: s.notes + ["Inside corners keep the finishing tool's " + f3(nose) + " mm nose radius (the most left, " + f3(od_left[0]) + " mm, at Z"
+                                        + f3(od_left[1]) + "): draw a fillet of at least that radius there in the part, or accept it."]);
+        } else if od_left[0] > 0.01 {
+            s = St(s, notes: s.notes + ["The outside is left up to " + f3(od_left[0]) + " mm oversize (at Z" + f3(od_left[1]) + "): "
+                                        + (if len(finishing) > 0 { "the tools cannot reach it there (an undercut, or a groove narrower than the tool): add lathe.groove, or a sharper insert." }
+                                           else { "no step finishes the outside (lathe.finish)." })]);
+        }
+        if count(p.id) > 0 {
+            const id_left = worst(s.id, p.id, if p.through { -p.length } else { p.floor }, true);
+            if id_left[0] > 0.01 {
+                s = St(s, notes: s.notes + ["The bore is left up to " + f3(id_left[0]) + " mm undersize (at Z" + f3(id_left[1]) + "): "
+                                            + (if any([st.op == "bore" for st in steps]) { "the boring bar cannot reach it there." } else { "no step bores it to size (lathe.bore)." })]);
+            }
+        }
+        if s.end > 1.0e-9 { s = St(s, notes: s.notes + ["The end is not faced: the part comes out " + f3(s.end) + " mm long (add lathe.face)."]); }
+        if !s.parted { s = St(s, notes: s.notes + ["No step parts the part off: it is still on the bar at the end."]); }
+        const changes = len(steps);
+        const minutes = s.cut_min + s.rapid / machine.max_feed + 0.1 * changes;
+        const body = gcode(j, s, stock, p, stickout);
+        return cnc.program(gcode: body, sheet: sheet(j, s, steps, stickout, minutes), minutes: minutes * 1 min, steps: len(steps));
+    }
+
+    fn gcode(j: Plan, s: St, stock: Bar, p: Turned, stickout: Scalar) -> Text {
+        const head = ["(Bar: ⌀" + f3(stock.diameter) + " x " + f3(stock.length) + " mm " + stock.material + ", " + f3(stickout) + " mm out of the jaws)",
+                      "(Part: ⌀" + f3(2.0 * highest(p.od)) + " x " + f3(p.length) + " mm" + (if count(p.id) > 0 { ", bored" } else { "" }) + ")",
+                      "(Machine: " + j.m.name + ")",
+                      "(Origin: X0 on the spindle axis, Z0 on the faced end; X is a diameter)",
+                      "(Tool paths follow each insert's nose: no nose radius compensation; set each tool's tip at its imaginary point)",
+                      "(Units: millimetres, feeds in mm per revolution. Generated from Da Ponte source; edit the .dp file, not this file.)", ""];
+        const setup = if j.m.dialect == "linuxcnc" {
+                ["G7  (diameter mode)", "G18  (ZX plane)", "G21  (units: millimetres)", "G40  (nose radius compensation off)", "G90  (absolute positioning)",
+                 "G95  (feed per revolution)", "G64 P0.005  (blend corners within 0.005 mm)"] }
+            else { ["G18  (ZX plane)", "G21  (units: millimetres)", "G40  (nose radius compensation off)", "G99  (feed per revolution)",
+                    "G50 S" + f3(round(j.m.max_rpm)) + "  (spindle limit " + f3(round(j.m.max_rpm)) + " rpm under constant surface speed)"] };
+        const tail = ["", "(END)", "M5  (spindle off)", "G0 X" + f3(j.tc_x) + " Z" + f3(j.tc_z) + "  (tool change position)", "M30  (end of program)", "%"];
+        return join(head + setup + s.lines + tail, "\n") + "\n";
+    }
+
+    fn sheet(j: Plan, s: St, steps: Array<Step>, stickout: Scalar, minutes: Scalar) -> Text {
+        var tools: Map<Int, Tool> = [:];
+        for st in steps { tools = put(tools, st.tool.number, st.tool); }
+        const nums = sort_ints(keys(tools));
+        var lines = ["", "Generated by Da Ponte from the source plan. Check every item before running the machine.", "",
+                     "## Bar and workholding",
+                     "- Bar: ⌀" + f3(j.bar.diameter) + " × " + f3(j.bar.length) + " mm, " + j.bar.material,
+                     "- Hold it in the chuck with **" + f3(stickout) + " mm** sticking out of the jaws, leaving " + f3(j.bar.length - stickout) + " mm gripped",
+                     "- Work origin: **X0 on the spindle axis, Z0 on the faced end** (" + f3(j.bar.face) + " mm in from the bar's end); X is a diameter",
+                     "- Machine: " + j.m.name + " (" + j.m.dialect + " G-code, spindle up to " + f3(round(j.m.max_rpm)) + " rpm)",
+                     "- Tool change position: X" + f3(j.tc_x) + " Z" + f3(j.tc_z) + ": check the turret clears the chuck and tailstock there",
+                     "- Each tool's tip is set at its imaginary point (turning and boring), its front corner (grooving and parting: the side toward the free end) or its point (threading, drills)"];
+        if stickout > 4.0 * j.bar.diameter {
+            lines = lines + ["- The part sticks out " + f3(stickout / j.bar.diameter) + " times the bar's diameter: support it with the tailstock (not programmed) or expect chatter"];
+        }
+        lines = lines + ["", "## Tools", "| Tool | Type |", "|---|---|"] + ["| T" + text(n) + " | " + named(match get(tools, n) { some(t) => t, none => tool("drill", n) }) + " |" for n in nums];
+        lines = lines + ["", "## Steps", "| # | What | Tool | Speed | Feed | Defaults used |", "|---|---|---|---|---|---|"] + s.rows;
+        lines = lines + ["", "Estimated run time: about " + text(ceil(minutes)) + " min (cutting at each pass's spindle speed, rapids at the machine's top feed, "
+                         + "6 s a tool change).", ""];
+        var checks = ["- Peak cutting power: " + f3(round(s.peak_kw * 100.0) / 100.0) + " kW" + (if s.peak_step > 0 { " (step " + text(s.peak_step) + ")" } else { "" })
+                      + (if j.m.power > 0.0 { "; " + j.m.name + " has " + f3(j.m.power) + " kW" } else { "; the machine's power was not given, so it is not checked" })];
+        checks = checks + ["- " + x for x in s.finishes];
+        lines = lines + ["## Checks"] + checks + [""];
+        if len(s.notes) > 0 { lines = lines + ["## Notes"] + ["- " + n for n in s.notes] + [""]; }
+        lines = lines + ["## Not checked", "- Chuck jaw, tailstock and holder collisions, chatter and the part bending under the cut are not modelled.",
+                         "- Cutting data are typical figures for coated carbide: check them against your insert maker's.", ""];
+        return join(lines, "\n");
+    }
+
+    fn sort_ints(xs: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for x in xs { out = [y for y in out if y < x] + [x] + [y for y in out if y >= x]; }
+        return out;
+    }
+}

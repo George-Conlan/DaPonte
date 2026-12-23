@@ -6,7 +6,7 @@ import unittest
 
 from helpers import values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 OK = std_cad.available()
 

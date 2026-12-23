@@ -1,4 +1,4 @@
-"""`choose`, `veyra resolve` and veyra.choices (spec 9.11; N11, N12)."""
+"""`choose`, `daponte resolve` and daponte.choices (spec 9.11; N11, N12)."""
 
 import contextlib
 import io
@@ -9,8 +9,8 @@ from pathlib import Path
 
 from helpers import codes, wrap
 
-from veyra.cli import main
-from veyra.driver import check_file, evaluate
+from daponte.cli import main
+from daponte.driver import check_file, evaluate
 
 ARM = """module arm {
     const payload = 0.3 kg;
@@ -30,12 +30,12 @@ ARM = """module arm {
 
 
 class Project:
-    """A throwaway project directory with arm.vey."""
+    """A throwaway project directory with arm.dp."""
 
     def __init__(self, reach: str = "330 mm"):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        self.file = self.dir / "arm.vey"
+        self.file = self.dir / "arm.dp"
         self.write(reach)
 
     def write(self, reach: str) -> None:
@@ -48,7 +48,7 @@ class Project:
         return rc, out.getvalue()
 
     def choices(self) -> dict:
-        return json.loads((self.dir / "veyra.choices").read_text(encoding="utf-8"))["choices"]
+        return json.loads((self.dir / "daponte.choices").read_text(encoding="utf-8"))["choices"]
 
     def close(self) -> None:
         self.tmp.cleanup()
@@ -64,7 +64,7 @@ class Resolve(unittest.TestCase):
     def test_unresolved_until_resolved(self):
         r = check_file(self.p.file)
         self.assertEqual(sorted(set(r.diags.codes())), ["CHOICE_UNRESOLVED"])
-        self.assertIn("veyra resolve", r.diags.items[0].help)
+        self.assertIn("daponte resolve", r.diags.items[0].help)
         rc, text = self.p.run("resolve")
         self.assertEqual(rc, 0, text)
         self.assertIn("forearm = 170 mm", text)  # the shortest forearm that still reaches 330 mm
@@ -124,12 +124,12 @@ class Resolve(unittest.TestCase):
 
 
 class Impact(unittest.TestCase):
-    """`veyra impact` follows a change into the `choose` it reaches and re-searches it in memory (spec 16.6, 9.11)."""
+    """`daponte impact` follows a change into the `choose` it reaches and re-searches it in memory (spec 16.6, 9.11)."""
 
     def setUp(self):
         self.p = Project()
         self.assertEqual(self.p.run("resolve")[0], 0)  # forearm 170 mm, servo 1.5 N·m
-        self.before = (self.p.dir / "veyra.choices").read_text(encoding="utf-8")
+        self.before = (self.p.dir / "daponte.choices").read_text(encoding="utf-8")
 
     def tearDown(self):
         self.p.close()
@@ -151,8 +151,8 @@ class Impact(unittest.TestCase):
         self.assertRegex(text, r"forearm\s+170 mm → 200 mm")
         self.assertRegex(text, r"servo\s+1\.5 \[N\*m\] → 2\.5 \[N\*m\]")
         self.assertRegex(text, r"total\s+330 mm → 360 mm")
-        self.assertIn("run `veyra resolve` to record the new picks", text)
-        self.assertEqual((self.p.dir / "veyra.choices").read_text(encoding="utf-8"), self.before)  # not written
+        self.assertIn("run `daponte resolve` to record the new picks", text)
+        self.assertEqual((self.p.dir / "daponte.choices").read_text(encoding="utf-8"), self.before)  # not written
 
     def test_a_pick_that_no_longer_fits_is_reported_and_later_choices_keep_it(self):
         text = self.impact("--to", "600 mm")
@@ -188,8 +188,8 @@ class Checking(unittest.TestCase):
         self.assertEqual(codes(src), ["CHOICE_UNRESOLVED"])
 
     def test_injected_choices_and_budget(self):
-        from veyra import choices as ch
-        from veyra.driver import check_text
+        from daponte import choices as ch
+        from daponte.driver import check_text
         r = check_text(wrap("const a = choose in 1 .. 100000 with (method: grid(step: 1), budget: 50);"), resolving=True)
         self.assertTrue(r.ok)
         _, outcomes = ch.resolve(r)

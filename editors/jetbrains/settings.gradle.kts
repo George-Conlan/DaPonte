@@ -1,1 +1,1 @@
-rootProject.name = "veyra-jetbrains"
+rootProject.name = "daponte-jetbrains"

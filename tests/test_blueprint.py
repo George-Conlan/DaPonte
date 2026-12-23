@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_CQ = False
 
-from veyra import blueprint as B
+from daponte import blueprint as B
 
 # 60 x 40 x 30 mm, a slot 20 mm high cut 40 mm in from the +x end: two 5 mm cheeks; a 8 mm bore through both
 # cheeks at x = 20; four 3 mm holes round a 12 mm circle in the solid end
@@ -139,8 +139,8 @@ class Blueprint(unittest.TestCase):
         self.assertEqual(self.v["s.blue"].styles, ["blue"])  # the set's style covers its pages
 
     def test_set(self):
-        self.assertEqual(self.v["s.set"].veyra_member("pages"), 1.0)
-        self.assertIn("fork_block: A4 sheet at 1:1", self.v["s.set"].veyra_member("report"))
+        self.assertEqual(self.v["s.set"].daponte_member("pages"), 1.0)
+        self.assertIn("fork_block: A4 sheet at 1:1", self.v["s.set"].daponte_member("report"))
 
 
 class Runs(unittest.TestCase):

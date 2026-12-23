@@ -1,4 +1,4 @@
-"""The turbojet's engine controller (roadmap item 193c, examples/turbojet_ecu.vey): every bench check passes; each
+"""The turbojet's engine controller (roadmap item 193c, examples/turbojet_ecu.dp): every bench check passes; each
 mistake found while writing it, planted back into a copy, is caught by a check; and the controller compiled to C++
 runs the same bench to the same numbers as the Python evaluator."""
 
@@ -12,7 +12,7 @@ from pathlib import Path
 from helpers import check_text, evaluate
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples" / "turbojet_ecu.vey"
+EXAMPLE = ROOT / "examples" / "turbojet_ecu.dp"
 
 
 def run(src: str) -> dict:
@@ -83,12 +83,12 @@ class TurbojetEcu(unittest.TestCase):
     def test_compiled_controller_runs_the_same_bench(self):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d)
-            subprocess.run(["python", "-m", "veyra", "compile", "--python", str(EXAMPLE), "--out", str(out)], cwd=ROOT,
+            subprocess.run(["python", "-m", "daponte", "compile", "--python", str(EXAMPLE), "--out", str(out)], cwd=ROOT,
                            check=True, capture_output=True, env={**__import__("os").environ, "PYTHONPATH": str(ROOT / "src")})
             fields = ("first_fault", "peak_n", "peak_egt", "peak_run_egt", "idle_at", "full_at", "fault_at", "fuel_used", "down_at")
             runs = ("flight", "pump", "no_light", "abort", "worn")
             lines = "\n".join(f'    std::printf("{r} {f} %.12g\\n", (double)bench__{r}.{f});' for r in runs for f in fields)
-            (out / "main.cpp").write_text('#include <cstdio>\n#include "turbojet_ecu.hpp"\nusing namespace veyra_gen;\n'
+            (out / "main.cpp").write_text('#include <cstdio>\n#include "turbojet_ecu.hpp"\nusing namespace daponte_gen;\n'
                                           "int main() {\n" + lines + "\n}\n", encoding="utf-8", newline="\n")
             subprocess.run(["g++", "-std=c++17", "-O1", "-o", str(out / "bench"), str(out / "main.cpp")], cwd=out, check=True)
             got = subprocess.run([str(out / "bench")], cwd=out, check=True, capture_output=True, text=True).stdout

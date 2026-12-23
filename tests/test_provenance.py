@@ -8,8 +8,8 @@ from pathlib import Path
 
 from helpers import check_text, codes, values, wrap
 
-from veyra import provenance, std_cad
-from veyra.cli import main
+from daponte import provenance, std_cad
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,7 +47,7 @@ class Provenance(unittest.TestCase):
 
     def test_eval_shows_data_line(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "p.vey"
+            f = Path(tmp) / "p.dp"
             f.write_text(wrap('export const m = synthetic(84 g);\nexport const twice = m * 2;'), encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -55,7 +55,7 @@ class Provenance(unittest.TestCase):
         self.assertIn("data: synthetic: m", out.getvalue())
 
     def test_compiles_to_plain_value(self):
-        from veyra import ir
+        from daponte import ir
         r = check_text(wrap('export const t = catalog(1.2 [N*m], source: "datasheet");'))
         p = ir.lower(r.checker, [s for s in r.checker.symbols if s.kind == "const"])
         self.assertAlmostEqual(p.constants["t"].value.value, 1.2)
@@ -66,7 +66,7 @@ class Provenance(unittest.TestCase):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err), \
                 contextlib.redirect_stdout(io.StringIO()):
-            rc = main(["build", str(ROOT / "examples/forearm/src/arm.vey"), "--release", "--out", tmp])
+            rc = main(["build", str(ROOT / "examples/forearm/src/arm.dp"), "--release", "--out", tmp])
             written = list(Path(tmp).iterdir())
         self.assertEqual(rc, 1)
         self.assertEqual(written, [])
@@ -77,7 +77,7 @@ class Provenance(unittest.TestCase):
     def test_release_build_allows_real_data(self):
         # The forearm part alone uses only authored dimensions and a catalog density.
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            rc = main(["build", str(ROOT / "examples/forearm/src/forearm.vey"), "--release", "--out", tmp,
+            rc = main(["build", str(ROOT / "examples/forearm/src/forearm.dp"), "--release", "--out", tmp,
                        "--format", "stl"])
         self.assertEqual(rc, 0)
 

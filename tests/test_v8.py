@@ -1,4 +1,4 @@
-"""The V8 reference project (roadmap item 94): one Veyra file carries an engine from geometry to a structurally
+"""The V8 reference project (roadmap item 94): one Da Ponte file carries an engine from geometry to a structurally
 checked connecting rod, using the loads its own cycle model predicts. Needs CadQuery, Gmsh and CalculiX."""
 
 import math
@@ -7,10 +7,10 @@ from pathlib import Path
 
 from helpers import values
 
-from veyra import std_fea
+from daponte import std_fea
 
 OK, WHY = std_fea.available()
-V8_FILE = Path(__file__).resolve().parents[1] / "examples" / "v8.vey"
+V8_FILE = Path(__file__).resolve().parents[1] / "examples" / "v8.dp"
 
 
 @unittest.skipUnless(OK, WHY)
@@ -24,7 +24,7 @@ class V8(unittest.TestCase):
         self.assertAlmostEqual(v["engine.v8"].displacement, 8 * math.pi / 4 * 0.1016 ** 2 * 0.0884)
         self.assertEqual([round(math.degrees(g.n)) for g in v["engine.gaps"]], [90] * 8)
         self.assertIn("primary couple", v["engine.shake"].report())
-        self.assertEqual(v["engine.shake"].veyra_member("free_force").n, 0.0)  # a cross-plane V8 has none
+        self.assertEqual(v["engine.shake"].daponte_member("free_force").n, 0.0)  # a cross-plane V8 has none
 
     def test_loads_flow_from_the_cycle_into_the_rod(self):
         v = self.v

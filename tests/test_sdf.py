@@ -1,6 +1,6 @@
 """SDFormat export (roadmap item 164b). The SDF is read back with a resolver written here from the SDFormat 1.9
-frame rules (poses relative_to named frames, a joint turning its child link about its axis), not with Veyra's
-code, and every tool point it gives must match Veyra's own forward kinematics at random joint angles: a chain with
+frame rules (poses relative_to named frames, a joint turning its child link about its axis), not with Da Ponte's
+code, and every tool point it gives must match Da Ponte's own forward kinematics at random joint angles: a chain with
 joints about x, y and z, and a tree whose branches are turned at their mounts and hung from other branches."""
 
 import math
@@ -10,8 +10,8 @@ import xml.etree.ElementTree as ET
 
 from helpers import values, wrap
 
-from veyra import sdf
-from veyra.std_mechanics import fk_pose
+from daponte import sdf
+from daponte.std_mechanics import fk_pose
 
 CHAIN = """frame base;
 @mechanics module m {
@@ -99,7 +99,7 @@ class Resolver:
 
 
 class Chain(unittest.TestCase):
-    def test_tool_matches_veyra(self):
+    def test_tool_matches_daponte(self):
         robot = values(wrap(CHAIN))["m.arm"]
         text = sdf.chain(robot, "arm")
         res = Resolver(text)
@@ -128,7 +128,7 @@ class Chain(unittest.TestCase):
 
 
 class Tree(unittest.TestCase):
-    def test_every_tip_matches_veyra(self):
+    def test_every_tip_matches_daponte(self):
         tree = values(wrap(TREE))["m.dog"]
         res = Resolver(sdf.tree(tree, "dog"))
         names = [f"{b.name}.{j.name}" for b, j in tree.movable]

@@ -6,7 +6,7 @@ from unittest import mock
 
 import helpers  # noqa: F401 - puts src on the path
 
-from veyra import std_cad
+from daponte import std_cad
 
 
 def bounds(polys):
@@ -23,7 +23,7 @@ class Guard(unittest.TestCase):
         self.solid = cq.Workplane("XY").box(40, 30, 10).faces(">Z").workplane().hole(8).val()
 
     def test_worker_matches_the_exact_algorithm(self):
-        from veyra import blueprint, hlr_worker
+        from daponte import blueprint, hlr_worker
 
         here = blueprint.project_exact(self.solid, "front")
         there = hlr_worker.project(self.solid, "front")
@@ -32,7 +32,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(bounds(there[0]), bounds(here[0]))
 
     def test_a_view_that_takes_too_long_is_drawn_from_a_mesh(self):
-        from veyra import blueprint, hlr_worker
+        from daponte import blueprint, hlr_worker
 
         self.assertIsNone(hlr_worker.project(self.solid, "top", timeout=0.0))  # gave up, worker replaced
         self.assertIsNotNone(hlr_worker.project(self.solid, "top"))           # a fresh worker answers
@@ -45,7 +45,7 @@ class Guard(unittest.TestCase):
     def test_a_drawing_with_a_slow_view_draws_the_rest_side_by_side(self):
         """An ordinary part's views follow each other in one worker; when the first is slow, the others each get a
         worker of their own, which are closed afterwards. The lines are the same either way."""
-        from veyra import blueprint, hlr_worker
+        from daponte import blueprint, hlr_worker
 
         jobs = [(self.solid, v) for v in ("front", "top", "right", "iso")]
         in_turn = blueprint.project_all(jobs)
@@ -60,7 +60,7 @@ class Guard(unittest.TestCase):
         many.assert_not_called()  # quick views: no extra workers
 
     def test_a_worker_that_fails_side_by_side_falls_back_for_its_view_only(self):
-        from veyra import blueprint, hlr_worker
+        from daponte import blueprint, hlr_worker
 
         jobs = [(self.solid, v) for v in ("front", "top", "right")]
         with mock.patch.object(blueprint, "SLOW_VIEW_S", 0.0),                 mock.patch.object(hlr_worker, "project_many", return_value=[None, hlr_worker.project(self.solid, "right")]):
@@ -69,7 +69,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(bounds(got[1][0]), bounds(exact[0]))  # drawn from the mesh: the same outline
 
     def test_polygonal_lines_lie_on_the_exact_ones(self):
-        from veyra import blueprint
+        from daponte import blueprint
 
         poly = blueprint.project_poly(self.solid, "top")[0]
         exact = blueprint.project_exact(self.solid, "top")[0]

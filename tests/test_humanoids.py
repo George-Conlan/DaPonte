@@ -8,8 +8,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap, needs_sim
 
-from veyra import std_humanoid as Hm
-from veyra.std_kinematics import mjcf
+from daponte import std_humanoid as Hm
+from daponte.std_kinematics import mjcf
 
 ZERO = ", ".join(["0 deg"] * 20)
 BODY = """frame pelvis;

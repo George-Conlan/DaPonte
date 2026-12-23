@@ -9,8 +9,8 @@ from pathlib import Path
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra.std_cnc import verify_gcode
+from daponte import std_cad
+from daponte.std_cnc import verify_gcode
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -279,18 +279,18 @@ class Cnc(unittest.TestCase):
         self.assertIn("MACHINING_SETUP_INVALID", run_errors(src))
 
     def test_forearm_example_builds_gcode_and_sheet(self):
-        from veyra.cli import main
+        from daponte.cli import main
         with tempfile.TemporaryDirectory() as out, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["build", str(ROOT / "examples/forearm/src/machining.vey"), "--out", out,
+            self.assertEqual(main(["build", str(ROOT / "examples/forearm/src/machining.dp"), "--out", out,
                                    "--format", "stl"]), 0)
             nc = (Path(out) / "milling_forearm_job.nc").read_text(encoding="utf-8")
             self.assertTrue((Path(out) / "milling_forearm_job.setup.md").is_file())
         self.assertEqual(verify_gcode(nc, (400, 400, 75)), [])
 
     def test_revision_moves_the_toolpath(self):
-        from veyra.driver import check_file
-        from veyra.impact import impact
-        r = check_file(ROOT / "examples/forearm/src/machining.vey")
+        from daponte.driver import check_file
+        from daponte.impact import impact
+        r = check_file(ROOT / "examples/forearm/src/machining.dp")
         # The example sizes its stock with cnc.stock_for, so a longer forearm gets longer stock
         # and the program regenerates with the bores and outline moved. (A fixed stock that is too
         # small is refused instead; see test_B10.)

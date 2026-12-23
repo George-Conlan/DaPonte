@@ -7,16 +7,16 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra import std_electrical as E
-from veyra import system_diagram as SD
-from veyra.evaluator import Q
-from veyra.firmware import BOARDS, ServoOut
+from daponte import std_electrical as E
+from daponte import system_diagram as SD
+from daponte.evaluator import Q
+from daponte.firmware import BOARDS, ServoOut
 
 ROOT = Path(__file__).resolve().parents[1]
 QUAD = re.sub(r"\n(    ///[^\n]*\n)*    export @electrical module wiring \{.*?\n    \}\n", "\n",
-              (ROOT / "examples" / "quadruped_pico.vey").read_text(encoding="utf-8"), flags=re.S)
+              (ROOT / "examples" / "quadruped_pico.dp").read_text(encoding="utf-8"), flags=re.S)
 DEVICE = re.search(r"export @device module (\w+)", QUAD).group(1)
-ARM = ROOT / "projects" / "arm" / "src" / "arm.vey"
+ARM = ROOT / "projects" / "arm" / "src" / "arm.dp"
 
 
 def with_system(call):
@@ -46,16 +46,16 @@ class Quadruped(unittest.TestCase):
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "quad.vey"
+            src = Path(tmp) / "quad.dp"
             src.write_text(with_system(f'sch.system({DEVICE}.pico, name: "quad_system")'), encoding="utf-8")
             run = lambda f: subprocess.run(  # noqa: E731
-                [sys.executable, "-m", "veyra", "diagram", str(f), "--no-open", "--out", str(Path(tmp) / "out")],
+                [sys.executable, "-m", "daponte", "diagram", str(f), "--no-open", "--out", str(Path(tmp) / "out")],
                 capture_output=True, text=True, encoding="utf-8", env={**__import__("os").environ,
                                                                        "PYTHONPATH": str(ROOT / "src")})
             p = run(src)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertTrue((Path(tmp) / "out" / "quad_system.svg").exists())
-            plain = Path(tmp) / "plain.vey"
+            plain = Path(tmp) / "plain.dp"
             plain.write_text(QUAD, encoding="utf-8")
             p = run(plain)
             self.assertEqual(p.returncode, 1)
@@ -75,7 +75,7 @@ def _servo(field, gpio):
 def _circuit(signal_pins):
     """A supply, a buck converter, a board and one servo per (board pin, servo name)."""
     v = lambda x, d: Q(x, d)  # noqa: E731
-    from veyra import units
+    from daponte import units
 
     V, A = units.dim(M=1, L=2, T=-3, I=-1), units.dim(I=1)
     supply = E.ElecPart("supply", {"out": E.PinDef("out", "power_out", {"voltage": v(12, V), "max_current": v(5, A)}),
@@ -105,7 +105,7 @@ class Robot:
 
 def _driven(channels, i2c=True):
     """The circuit with a PCA9685 between the board and the servos: the board's I2C to it, its channels out."""
-    from veyra import units
+    from daponte import units
 
     V = units.dim(M=1, L=2, T=-3, I=-1)
     c = _circuit([(ch, name) for ch, name in channels])
@@ -173,8 +173,8 @@ class ServoDriver(unittest.TestCase):
 @unittest.skipUnless(ARM.exists(), "the arm project is not in this copy")
 class Arm(unittest.TestCase):
     def test_the_arm_and_its_glove(self):
-        from veyra.driver import check_file
-        from veyra.evaluator import Evaluator
+        from daponte.driver import check_file
+        from daponte.evaluator import Evaluator
 
         r = check_file(ARM)
         self.assertTrue(r.ok, [d.render() for d in r.diags.items][:3])

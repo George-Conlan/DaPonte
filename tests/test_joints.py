@@ -45,7 +45,7 @@ class Joints(unittest.TestCase):
         self.assertAlmostEqual(js[0].hi, math.pi / 2)
         self.assertEqual((js[1].parent, js[1].slider, js[1].ratio), ("base", "bend", 0.5))
 
-        from veyra import viewer
+        from daponte import viewer
 
         parts = [{"name": "a"}, {"name": "b"}]
         page = viewer.joints_of(v["arm"], parts)
@@ -77,7 +77,7 @@ class Colour(unittest.TestCase):
     def test_a_materials_own_colour(self):
         v, codes, _ = run("    export const m = navy;")
         self.assertEqual(codes, [])
-        from veyra import viewer
+        from daponte import viewer
 
         colour, metal, rough, kind = viewer.look_of(v["m"])
         self.assertEqual(colour, "#08225A")
@@ -88,7 +88,7 @@ class Colour(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from veyra import std_assembly
+        from daponte import std_assembly
 
         v, _, _ = run("    export const p = parts;")
         with tempfile.TemporaryDirectory() as tmp:

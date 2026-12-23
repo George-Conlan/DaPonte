@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = ROOT / "Veyra_Unified_Robotics_Specification.md"
+SPEC = ROOT / "DaPonte_Unified_Robotics_Specification.md"
 TESTS = ROOT / "tests"
 ID = r"(?:L|P|B|N|PCB)\d+"
 

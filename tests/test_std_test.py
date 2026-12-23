@@ -1,4 +1,4 @@
-"""@test modules, std.test / std.analysis and `veyra test` (spec 9.5, 6.8)."""
+"""@test modules, std.test / std.analysis and `daponte test` (spec 9.5, 6.8)."""
 
 import contextlib
 import io
@@ -8,8 +8,8 @@ from pathlib import Path
 
 from helpers import check_text, codes, wrap
 
-from veyra import testing
-from veyra.cli import main
+from daponte import testing
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -92,7 +92,7 @@ class Command(unittest.TestCase):
         return rc, out.getvalue()
 
     def test_example_passes(self):
-        rc, text = self.run_cli("test", str(ROOT / "examples/arm_reach_tests.vey"), "-v")
+        rc, text = self.run_cli("test", str(ROOT / "examples/arm_reach_tests.dp"), "-v")
         self.assertEqual(rc, 0, text)
         self.assertIn("4 tests: 4 passed, 0 failed, 0 unknown", text)
 
@@ -101,11 +101,11 @@ class Command(unittest.TestCase):
             root = Path(tmp)
             (root / "src").mkdir()
             (root / "tests").mkdir()
-            (root / "veyra.toml").write_text('[package]\nname = "p"\nversion = "0.1.0"\nentry = "src/lib.vey"\n',
+            (root / "daponte.toml").write_text('[package]\nname = "p"\nversion = "0.1.0"\nentry = "src/lib.dp"\n',
                                              encoding="utf-8")
-            (root / "src/lib.vey").write_text("module lib {\n    export const reach = 10 mm ± 1 mm;\n}\n",
+            (root / "src/lib.dp").write_text("module lib {\n    export const reach = 10 mm ± 1 mm;\n}\n",
                                               encoding="utf-8")
-            (root / "tests/reach.vey").write_text(
+            (root / "tests/reach.dp").write_text(
                 'module reach_tests {\n    @test module c {\n        import std.test as t;\n'
                 '        import self.lib as lib;\n'
                 '        const ok = t.at_most(lib.reach, 20 mm, method: "worst_case_linear");\n'

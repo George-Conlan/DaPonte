@@ -7,8 +7,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate
 
-from veyra import fea_view
-from veyra import std_fea as F
+from daponte import fea_view
+from daponte import std_fea as F
 
 try:
     import cadquery  # noqa: F401
@@ -152,7 +152,7 @@ class Bands(unittest.TestCase):
     """The SolidWorks export's colour bands: triangles cut along the iso-lines, nothing lost."""
 
     def test_cut_along_the_levels(self):
-        from veyra import fea_solidworks as FS
+        from daponte import fea_solidworks as FS
 
         s = _Study(2.0)
         groups, top, unit = FS.bands([("a", s, fea_view.IDENTITY)], count=4)
@@ -164,7 +164,7 @@ class Bands(unittest.TestCase):
             self.assertGreaterEqual(len(tris), FS.MIN_TRIANGLES)  # SolidWorks hangs on a one-triangle mesh
 
     def test_clip(self):
-        from veyra import fea_solidworks as FS
+        from daponte import fea_solidworks as FS
 
         tri = [((0.0, 0.0, 0.0), 0.0), ((10.0, 0.0, 0.0), 10.0), ((0.0, 10.0, 0.0), 0.0)]
         above = FS._clip(tri, 5.0, True)
@@ -178,7 +178,7 @@ class Bands(unittest.TestCase):
         import struct
         import tempfile
 
-        from veyra import fea_solidworks as FS
+        from daponte import fea_solidworks as FS
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.stl"

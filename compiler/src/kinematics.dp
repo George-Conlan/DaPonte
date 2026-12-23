@@ -1,0 +1,1305 @@
+/// std.kinematics worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_kinematics.py works
+/// it out: robots that branch (legs on a body, fingers on a palm), on nominal numbers.
+///
+/// A tree is a set of named branches. Each branch is a serial chain of std.mechanics joints mounted on the base
+/// (parent "base") or on an earlier branch's tool frame, at `mount` and turned by `rotate`. A joint vector lists
+/// every movable joint, branch by branch in the order written; joints are named "<branch>.<joint>".
+module kinematics {
+    import std.io as io;
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.drive as drive;
+    import self.nav as nav;
+    import self.mobile as mobile;
+
+    const gravity = 9.80665;
+    const identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    const length_dim = units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+    const speed_dim = units.Dim(m: 1, kg: 0, s: -1, a: 0, k: 0, mol: 0, cd: 0);
+    const pi = 3.141592653589793;
+    const torque_dim = units.Dim(m: 2, kg: 1, s: -2, a: 0, k: 0, mol: 0, cd: 0);
+    const force_dim = units.Dim(m: 1, kg: 1, s: -2, a: 0, k: 0, mol: 0, cd: 0);
+
+    fn tree_of(v: val.Value) -> val.Tree = match v {
+        val.Value.tree(t) => t,
+        _ => val.Tree(base: "", base_name: "", branches: [], body_mass: 0.0, body_com: [0.0, 0.0, 0.0], body_inertia: [], foot: []),
+    };
+
+    fn branch_of(v: val.Value) -> val.Branch = match v {
+        val.Value.branch(b) => b,
+        _ => val.Branch(name: "", parent: "base", mount: [0.0, 0.0, 0.0], rotate: identity, joints: [], tool: []),
+    };
+
+    fn texts(v: val.Value) -> Array<Text> = [val.text_value(x) for x in val.items_of(v)];
+
+    fn ns(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn mm_point(t: val.Tree, p: Array<Scalar>) -> val.Value =
+        val.Value.vec(geo: "Point", frame: t.base, fname: t.base_name, xyz: [mech.shown_q(mech.length_q(c), "mm") for c in p]);
+
+    fn torque(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: torque_dim, kind: "torque", unit: units.parse("N*m")));
+
+    /// One operation of std.kinematics, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "branch" { mech.gave(val.Value.branch(b: val.Branch(name: mech.text_arg(a, "name", ""), parent: mech.text_arg(a, "parent", "base"),
+            mount: if mech.given(a, "mount") { ns(mech.arg(a, "mount")) } else { [0.0, 0.0, 0.0] },
+            rotate: match mech.arg(a, "rotate") { val.Value.rot(m) => [c.n for c in m], _ => identity },
+            joints: [mech.joint_of(v) for v in val.items_of(mech.arg(a, "joints"))], tool: mech.qs_arg(a, "tool")))) }
+        else if op == "tree" { tree(a) }
+        else if op == "joint_keepout" { keepout(a) }
+        else if op == "mobile" { mobile.define(a) } else if op == "tip_check" { mobile.tip_check(a) } else if op == "place_base" { mobile.place_base(a) }
+        else if op == "gait" { gait(a) } else if op == "zmp_walk" { zmp_walk(a) }
+        else if op == "branch" || op == "tips" || op == "tip" || op == "com" || op == "stability" || op == "stance_torques" || op == "stance_check"
+                || op == "ik" || op == "gravity_torques" || op == "grip_force" || op == "grip_check" { on_tree(op, tree_of(mech.arg(a, "robot")), ns(mech.arg(a, "q")), a) }
+        else if op == "drive" || op == "wheel_speeds" || op == "steer" || op == "drive_check" || op == "odometry" || op == "body_velocity" { drive.call(op, a) }
+        else { mech.fail("NOT_EVALUATED", "kin." + op + " is not worked out by the evaluator in Da Ponte yet") };
+
+    fn tree(a: Map<Text, val.Value>) -> mech.Out {
+        const branches = [branch_of(v) for v in val.items_of(mech.arg(a, "branches"))];
+        var seen = ["base"];
+        var problem = mech.gave(val.Value.empty);
+        for b in branches {
+            if problem.code == "" {
+                if any([s == b.name for s in seen]) || !any([s == b.parent for s in seen]) {
+                    problem = mech.fail("KIN_TREE_INVALID", "branch '" + b.name + "' is repeated or mounted on a later branch");
+                } else if any([j.kind == "prismatic" for j in b.joints]) {
+                    problem = mech.fail("TYPE_MISMATCH", "kinematic trees take revolute and fixed joints in this version");
+                }
+                seen = seen + [b.name];
+            }
+        }
+        return if problem.code != "" { problem }
+            else { mech.gave(val.Value.tree(t: val.Tree(base: mech.frame_q(mech.arg(a, "base")), base_name: mech.frame_name(mech.arg(a, "base")), branches: branches,
+                body_mass: mech.q_arg(a, "body_mass", val.zero_q).n, body_com: if mech.given(a, "body_com") { ns(mech.arg(a, "body_com")) } else { [0.0, 0.0, 0.0] }, body_inertia: [], foot: []))) };
+    }
+
+    // ---------------------------------------------------------------- where everything is
+
+    /// A movable joint and the branch it is on.
+    record Held { branch: Text; joint: val.Joint; }
+
+    fn movable(t: val.Tree) -> Array<Held> {
+        var out: Array<Held> = [];
+        for b in t.branches { out = out + [Held(branch: b.name, joint: j) for j in b.joints if j.kind != "fixed"]; }
+        return out;
+    }
+
+    /// A joint after it has moved: where it is and how its link is turned.
+    export record Step { joint: val.Joint; origin: Array<Scalar>; r: Array<Scalar>; }
+
+    /// A branch placed: its mount's origin and turn, each joint, its tool point and the last link's turn.
+    export record Placed { name: Text; mount_origin: Array<Scalar>; mount_r: Array<Scalar>; steps: Array<Step>; tip: Array<Scalar>; r: Array<Scalar>; }
+
+    /// Each branch's joint values, in the branches' order.
+    fn per_branch(t: val.Tree, q: Array<Scalar>) -> Map<Text, Array<Scalar>> {
+        var out: Map<Text, Array<Scalar>> = [:];
+        var k = 0;
+        for b in t.branches {
+            var mine: Array<Scalar> = [];
+            for j in b.joints {
+                if j.kind != "fixed" {
+                    mine = mine + [q[k]];
+                    k = k + 1;
+                }
+            }
+            out = put(out, b.name, mine);
+        }
+        return out;
+    }
+
+    export fn place_of(placed: Array<Placed>, name: Text) -> Placed = match first([p for p in placed if p.name == name]) {
+        some(p) => p,
+        none => Placed(name: name, mount_origin: [0.0, 0.0, 0.0], mount_r: identity, steps: [], tip: [0.0, 0.0, 0.0], r: identity),
+    };
+
+    export fn frames(t: val.Tree, q: Array<Scalar>) -> Array<Placed> {
+        const per = per_branch(t, q);
+        var out: Array<Placed> = [];
+        for b in t.branches {
+            const parent = place_of(out, b.parent);
+            var o = if b.parent == "base" { [0.0, 0.0, 0.0] } else { parent.tip };
+            var r = if b.parent == "base" { identity } else { parent.r };
+            o = mech.plus3(o, mech.mv(r, b.mount));
+            r = mech.mm(r, b.rotate);
+            const mo = o;
+            const mr = r;
+            const vals = match get(per, b.name) { some(vs) => vs, none => [] };
+            var k = 0;
+            var steps: Array<Step> = [];
+            for j in b.joints {
+                const v = if j.kind == "fixed" { 0.0 } else { mech.zeroed(j, vals[k]) };
+                if j.kind != "fixed" { k = k + 1; }
+                o = mech.plus3(o, mech.mv(r, [c.n for c in j.offset]));
+                if j.kind == "revolute" { r = mech.mm(r, mech.rot_n(j.axis, v)); }
+                else if j.kind == "prismatic" { o = mech.plus3(o, mech.mv(r, [c * v for c in mech.axis_n(j.axis)])); }
+                steps = steps + [Step(joint: j, origin: o, r: r)];
+            }
+            out = out + [Placed(name: b.name, mount_origin: mo, mount_r: mr, steps: steps, tip: mech.plus3(o, mech.mv(r, [c.n for c in b.tool])), r: r)];
+        }
+        return out;
+    }
+
+    fn deg4(x: Scalar) -> Text = mech.g4(mech.degrees_of(x)) + "°";
+
+    fn limits(t: val.Tree, q: Array<Scalar>) -> mech.Out {
+        const ms = movable(t);
+        const bad = [k for k in 0..min(len(ms), len(q)) if !(ms[k].joint.lower.n - 0.000000000001 <= q[k] && q[k] <= ms[k].joint.upper.n + 0.000000000001)];
+        return if len(bad) == 0 { mech.gave(val.Value.empty) }
+            else { mech.fail("JOINT_LIMIT", "joint '" + ms[bad[0]].branch + "." + ms[bad[0]].joint.name + "' at " + deg4(q[bad[0]]) + " is outside its limits ["
+                             + deg4(ms[bad[0]].joint.lower.n) + ", " + deg4(ms[bad[0]].joint.upper.n) + "]") };
+    }
+
+    /// The branches mounted on `name`, and those on them, and so on (in the order Python's search finds them).
+    fn descendants(t: val.Tree, name: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var todo = [name];
+        for round in 0..len(t.branches) + 1 {
+            if len(todo) > 0 {
+                const n = todo[len(todo) - 1];
+                todo = [todo[m] for m in 0..len(todo) - 1];
+                for b in t.branches {
+                    if b.parent == n {
+                        out = out + [b.name];
+                        todo = todo + [b.name];
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// A load: where a link's mass is, and how much (kg).
+    record Load { at: Array<Scalar>; mass: Scalar; }
+
+    fn com_point(s: Step) -> Array<Scalar> = mech.plus3(s.origin, mech.mv(s.r, [c.n for c in s.joint.com]));
+
+    /// The torque each movable joint gives to hold the pose: the links after it in its branch, and every link of
+    /// the branches mounted beyond it.
+    fn gravity_torques(t: val.Tree, q: Array<Scalar>) -> Array<Scalar> {
+        const fr = frames(t, q);
+        var loads: Map<Text, Array<Load>> = [:];
+        for p in fr { loads = put(loads, p.name, [Load(at: com_point(s), mass: s.joint.mass.n) for s in p.steps]); }
+        var out: Array<Scalar> = [];
+        for b in t.branches {
+            const p = place_of(fr, b.name);
+            var below: Array<Load> = [];
+            for d in descendants(t, b.name) { below = below + match get(loads, d) { some(ls) => ls, none => [] }; }
+            const mine = match get(loads, b.name) { some(ls) => ls, none => [] };
+            for i in 0..len(p.steps) {
+                const s = p.steps[i];
+                if s.joint.kind != "fixed" {
+                    const axis = mech.mv(s.r, mech.axis_n(s.joint.axis));
+                    var total = 0.0;
+                    for l in [mine[m] for m in i..len(mine)] + below {
+                        const r = mech.minus3(l.at, s.origin);
+                        const f = [0.0, 0.0, -l.mass * gravity];
+                        const tq = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+                        total = total + mech.sum3(axis[0] * tq[0], axis[1] * tq[1], axis[2] * tq[2]);
+                    }
+                    out = out + [-total];
+                }
+            }
+        }
+        return out;
+    }
+
+    record Com { at: Array<Scalar>; total: Scalar; }
+
+    /// The whole robot's centre of mass (m, base frame) and its mass (kg).
+    fn com(t: val.Tree, q: Array<Scalar>) -> Com {
+        const fr = frames(t, q);
+        var total = t.body_mass;
+        var acc = [c * t.body_mass for c in t.body_com];
+        for b in t.branches {
+            for s in place_of(fr, b.name).steps {
+                const p = com_point(s);
+                total = total + s.joint.mass.n;
+                acc = [acc[k] + s.joint.mass.n * p[k] for k in 0..3];
+            }
+        }
+        return Com(at: if total > 0.0 { [x / total for x in acc] } else { [0.0, 0.0, 0.0] }, total: total);
+    }
+
+    fn massless(t: val.Tree, q: Array<Scalar>) -> mech.Out =
+        if com(t, q).total <= 0.0 { mech.fail("KIN_TREE_INVALID", "the robot has no mass; give the joints' masses and the body_mass") } else { mech.gave(val.Value.empty) };
+
+    // ---------------------------------------------------------------- feet on the floor
+
+    record Feet { names: Array<Text>; forces: Array<Scalar>; code: Text; message: Text; }
+
+    fn sum_n(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    /// The vertical force (N) on each stance foot holding the robot still: the least-squares share that balances
+    /// the weight and its moment about the centre of mass.
+    fn foot_loads(t: val.Tree, q: Array<Scalar>, stance: Array<Text>) -> Feet {
+        const fr = frames(t, q);
+        const unknown = [n for n in stance if !any([p.name == n for p in fr])];
+        const c = com(t, q);
+        const w = c.total * gravity;
+        const pts = [place_of(fr, n).tip for n in stance];
+        const rows = [[1.0 for p in pts], [p[0] for p in pts], [p[1] for p in pts]];
+        const rhs = [w, w * c.at[0], w * c.at[1]];
+        const aat = [[sum_n([r1[k] * r2[k] for k in 0..len(r1)]) for r2 in rows] for r1 in rows];
+        const det = aat[0][0] * (aat[1][1] * aat[2][2] - aat[1][2] * aat[2][1])
+            - aat[0][1] * (aat[1][0] * aat[2][2] - aat[1][2] * aat[2][0])
+            + aat[0][2] * (aat[1][0] * aat[2][1] - aat[1][1] * aat[2][0]);
+        const inv = [[cofactor(aat, i, j) / (if det == 0.0 { 1.0 } else { det }) for j in 0..3] for i in 0..3];
+        const lam = [mech.sum3(inv[i][0] * rhs[0], inv[i][1] * rhs[1], inv[i][2] * rhs[2]) for i in 0..3];
+        const forces = [mech.sum3(rows[0][i] * lam[0], rows[1][i] * lam[1], rows[2][i] * lam[2]) for i in 0..len(stance)];
+        const pulling = [stance[i] for i in 0..len(stance) if forces[i] < -0.000000001];
+        return if len(unknown) > 0 { Feet(names: stance, forces: [], code: "KIN_TREE_INVALID", message: "the tree has no branch '" + unknown[0] + "'") }
+            else if len(stance) < 3 { Feet(names: stance, forces: [], code: "KIN_STANCE_INVALID", message: text(len(stance)) + " feet down cannot hold the body up without tipping" + mech.help_mark + "list at least three stance branches") }
+            else if c.total <= 0.0 { Feet(names: stance, forces: [], code: "KIN_TREE_INVALID", message: "the robot has no mass; give the joints' masses and the body_mass") }
+            else if abs(det) < 0.000000000000000001 { Feet(names: stance, forces: [], code: "KIN_STANCE_INVALID", message: "the stance feet are in a line, so they cannot balance the body") }
+            else if len(pulling) > 0 { Feet(names: stance, forces: [], code: "KIN_STANCE_INVALID", message: "to stay up the robot would need " + join(pulling, ", ")
+                                             + " to pull on the floor: its centre of mass is outside these feet" + mech.help_mark + "add stance legs or move the body") }
+            else { Feet(names: stance, forces: forces, code: "", message: "") };
+    }
+
+    /// The (i, j) entry of the inverse's numerator: the signed minor of row j, column i.
+    fn cofactor(m: Array<Array<Scalar>>, i: Int, j: Int) -> Scalar {
+        const rs = [r for r in 0..3 if r != j];
+        const ks = [k for k in 0..3 if k != i];
+        const minor = m[rs[0]][ks[0]] * m[rs[1]][ks[1]] - m[rs[0]][ks[1]] * m[rs[1]][ks[0]];
+        return if (i + j) % 2 == 0 { minor } else { -minor };
+    }
+
+    /// The torque each movable joint gives with the stance feet carrying the robot (`dynamic` scales the feet's
+    /// share up for the swings of stepping).
+    fn stance_torques(t: val.Tree, q: Array<Scalar>, feet: Feet, dynamic: Scalar) -> Array<Scalar> {
+        const hanging = gravity_torques(t, q);
+        const fr = frames(t, q);
+        var out: Array<Scalar> = [];
+        var k = 0;
+        for b in t.branches {
+            const p = place_of(fr, b.name);
+            const f_up = match first([feet.forces[i] for i in 0..len(feet.names) if feet.names[i] == b.name]) { some(f) => f, none => 0.0 } * dynamic;
+            for s in p.steps {
+                if s.joint.kind != "fixed" {
+                    const axis = mech.mv(s.r, mech.axis_n(s.joint.axis));
+                    const r = mech.minus3(p.tip, s.origin);
+                    const reaction = r[0] * f_up * axis[1] - r[1] * f_up * axis[0];
+                    out = out + [hanging[k] - reaction];
+                    k = k + 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    record Worst { name: Text; sf: Scalar; need: Scalar; have: Scalar; }
+
+    fn stance_check(t: val.Tree, q: Array<Scalar>, feet: Feet, dynamic: Scalar, duty: Text) -> val.Value {
+        const need = stance_torques(t, q, feet, dynamic);
+        const ms = movable(t);
+        var lines: Array<Text> = [];
+        var statuses: Array<Text> = [];
+        var worst: Array<Worst> = [];
+        for k in 0..len(ms) {
+            const j = ms[k].joint;
+            const name = ms[k].branch + "." + j.name;
+            const tq = need[k];
+            const motor_t = [if duty == "continuous" { [m.continuous] } else { m.peak } for m in j.motor];
+            if len(j.motor) == 0 {
+                statuses = statuses + [if abs(tq) > 0.000000001 { "unknown" } else { "pass" }];
+                lines = lines + ["? " + name + ": needs " + mech.g4(abs(tq)) + " N·m but has no motor model"];
+            } else if len(motor_t[0]) == 0 {
+                statuses = statuses + ["unknown"];
+                lines = lines + ["? " + name + ": the motor has no " + duty + " torque"];
+            } else {
+                const gear = match first(j.gear) { some(g) => g, none => mech.plain_gear() };
+                const have = motor_t[0][0].n * gear.ratio * gear.efficiency;
+                const sf = if abs(tq) > 0.000000000001 { have / abs(tq) } else { 1.0e308 * 10.0 };
+                statuses = statuses + [if sf >= 1.0 { "pass" } else { "fail" }];
+                if len(worst) == 0 || sf < worst[0].sf { worst = [Worst(name: name, sf: sf, need: abs(tq), have: have)]; }
+                if sf < 1.0 { lines = lines + ["✗ " + name + ": needs " + mech.g4(abs(tq)) + " N·m, has " + mech.g4(have) + " N·m (" + duty + "), safety factor " + val.fixed_text(sf, 2)]; }
+            }
+        }
+        const overall = if any([s == "fail" for s in statuses]) { "fail" } else if any([s == "unknown" for s in statuses]) { "unknown" } else { "pass" };
+        const head = "stance torques (" + duty + ", " + text(len(feet.names)) + " feet down, x" + val.g_text(dynamic) + " dynamic): " + overall
+            + join(["; tightest " + w.name + ": needs " + mech.g4(w.need) + " N·m of " + mech.g4(w.have) + " N·m, safety factor " + val.fixed_text(w.sf, 2) for w in worst], "")
+            + "; assumes a still pose, rigid links, the least-squares share of the weight among the feet";
+        return val.Value.verdict(status: overall, message: head + (if len(lines) > 0 { "\n" + join(lines, "\n") } else { "" }));
+    }
+
+    // ---------------------------------------------------------------- balance
+
+    fn hypot2(x: Scalar, y: Scalar) -> Scalar = sqrt(x * x + y * y);
+
+    fn seg_dist(p: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        const ab = [b[0] - a[0], b[1] - a[1]];
+        const t0 = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / max(ab[0] * ab[0] + ab[1] * ab[1], 0.000000000000000000000000000001);
+        const t = min(1.0, max(0.0, t0));
+        return hypot2(p[0] - a[0] - t * ab[0], p[1] - a[1] - t * ab[1]);
+    }
+
+    fn turn(o: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>) -> Scalar = (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+    fn before(a: Array<Scalar>, b: Array<Scalar>) -> Bool = a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]);
+
+    /// The points sorted, each once.
+    fn sorted_points(pts: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for p in pts {
+            if !any([x[0] == p[0] && x[1] == p[1] for x in out]) {
+                const k = len([x for x in out if before(x, p)]);
+                out = [out[m] for m in 0..k] + [p] + [out[m] for m in k..len(out)];
+            }
+        }
+        return out;
+    }
+
+    /// A hull chain with `p` added, after dropping the points that would not turn left on the way to it.
+    fn pushed(chain0: Array<Array<Scalar>>, p: Array<Scalar>) -> Array<Array<Scalar>> {
+        var chain = chain0;
+        for k in 0..len(chain0) {
+            if len(chain) >= 2 && turn(chain[len(chain) - 2], chain[len(chain) - 1], p) <= 0.0 { chain = [chain[m] for m in 0..len(chain) - 1]; }
+        }
+        return chain + [p];
+    }
+
+    /// The convex hull, counter-clockwise (Andrew's monotone chain).
+    fn hull(pts0: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const pts = sorted_points(pts0);
+        var lower: Array<Array<Scalar>> = [];
+        var upper: Array<Array<Scalar>> = [];
+        for p in pts { lower = pushed(lower, p); }
+        for k in 0..len(pts) { upper = pushed(upper, pts[len(pts) - 1 - k]); }
+        return if len(pts) <= 2 { pts } else { [lower[m] for m in 0..len(lower) - 1] + [upper[m] for m in 0..len(upper) - 1] };
+    }
+
+    fn stability(t: val.Tree, q: Array<Scalar>, stance: Array<Text>) -> mech.Out {
+        const fr = frames(t, q);
+        const unknown = [s for s in stance if !any([p.name == s for p in fr])];
+        const feet = [place_of(fr, s).tip for s in stance];
+        const c = com(t, q).at;
+        const zs = [f[2] for f in feet];
+        const poly = hull([[f[0], f[1]] for f in feet]);
+        const p = [c[0], c[1]];
+        const n = len(poly);
+        var nearest = 0.0;
+        for k in 0..len(feet) {
+            const d = hypot2(p[0] - feet[k][0], p[1] - feet[k][1]);
+            nearest = if k == 0 { d } else { min(nearest, d) };
+        }
+        var edge = 0.0;
+        for i in 0..n {
+            const d = seg_dist(p, poly[i], poly[(i + 1) % n]);
+            edge = if i == 0 { d } else { min(edge, d) };
+        }
+        const inside = all([(poly[(i + 1) % n][0] - poly[i][0]) * (p[1] - poly[i][1]) - (poly[(i + 1) % n][1] - poly[i][1]) * (p[0] - poly[i][0]) >= 0.0 for i in 0..n]);
+        const margin = if n == 2 { -seg_dist(p, poly[0], poly[1]) } else if n < 3 { -nearest } else if inside { edge } else { -edge };
+        var zlo = 0.0;
+        var zhi = 0.0;
+        for k in 0..len(zs) {
+            zlo = if k == 0 { zs[k] } else { min(zlo, zs[k]) };
+            zhi = if k == 0 { zs[k] } else { max(zhi, zs[k]) };
+        }
+        const spread = zhi - zlo;
+        const report = "centre of mass " + (if margin > 0.0 { "inside" } else { "outside" }) + " the support polygon of " + join(stance, ", ") + " by "
+            + val.g_sig(abs(margin) * 1000.0, 3) + " mm" + (if n >= 3 { "" } else { "; fewer than three feet make no support area" })
+            + (if spread > 0.001 { "; the stance feet are " + val.g_sig(spread * 1000.0, 3) + " mm from one level plane (uneven ground assumed)" } else { "" })
+            + "; static, body level, gravity along -z";
+        return if len(unknown) > 0 { mech.fail("KIN_TREE_INVALID", "the tree has no branch " + join(unknown, ", ")) }
+            else if massless(t, q).code != "" { massless(t, q) }
+            else { mech.gave(val.Value.stability(s: val.Stability(margin: margin, stable: margin > 0.0 && n >= 3, report: report))) };
+    }
+
+    // ---------------------------------------------------------------- the operations on a tree
+
+    fn on_tree(op: Text, t: val.Tree, q: Array<Scalar>, a: Map<Text, val.Value>) -> mech.Out {
+        const count = len(movable(t));
+        const lim = limits(t, q);
+        const dynamic = mech.q_arg(a, "dynamic", val.scalar(1.0)).n;
+        return if len(q) != count { mech.fail("JOINT_COUNT_MISMATCH", "this tree has " + text(count) + " movable joints, but " + text(len(q)) + " values were given") }
+            else if op == "tips" || op == "tip" || op == "com" || op == "stability" || op == "gravity_torques" || op == "stance_torques" || op == "stance_check" {
+                if lim.code != "" { lim } else { checked_op(op, t, q, a, dynamic) } }
+            else if op == "grip_force" { if lim.code != "" { lim } else { grip_force(t, q, a) } }
+            else if op == "grip_check" { if lim.code != "" { lim } else { grip_check(t, q, a) } }
+            else { branch_ik(t, mech.text_arg(a, "branch", ""), a, q) };
+    }
+
+    // ---------------------------------------------------------------- grips
+
+    /// The largest force a finger's tip can press along a direction, limited by each of its joints' motors
+    /// (continuous torque, through tau = J^T F with J from finite differences), and the limiting joint. A joint
+    /// without a motor model leaves the force unknown; `code` says the finger cannot press at all.
+    record Press { force: Scalar; known: Bool; lim: Text; code: Text; message: Text; }
+
+    fn finger_force(t: val.Tree, q: Array<Scalar>, name: Text, d: Array<Scalar>) -> Press {
+        var idx: Array<Int> = [];
+        var js: Array<val.Joint> = [];
+        var k = 0;
+        for b in t.branches {
+            for j in b.joints {
+                if j.kind != "fixed" {
+                    if b.name == name { idx = idx + [k]; js = js + [j]; }
+                    k = k + 1;
+                }
+            }
+        }
+        const tip0 = place_of(frames(t, q), name).tip;
+        const h = 0.000001;
+        var best = 0.0;
+        var found = false;
+        var limiter = "";
+        var unknown = "";
+        for m in 0..len(idx) {
+            if unknown == "" {
+                const qq = [if i == idx[m] { q[i] + h } else { q[i] } for i in 0..len(q)];
+                const tip = place_of(frames(t, qq), name).tip;
+                const lever = nav.py_sum([((tip[c] - tip0[c]) / h) * d[c] for c in 0..3]);
+                if abs(lever) >= 0.000000001 {
+                    if len(js[m].motor) == 0 { unknown = name + "." + js[m].name + " has no motor model"; }
+                    else {
+                        const f = js[m].motor[0].continuous.n / abs(lever);
+                        if !found || f < best { best = f; limiter = name + "." + js[m].name; found = true; }
+                    }
+                }
+            }
+        }
+        return if len(idx) == 0 { Press(force: 0.0, known: false, lim: "", code: "GRIP_INVALID", message: "finger '" + name + "' has no joint that moves") }
+            else if unknown != "" { Press(force: 0.0, known: false, lim: unknown, code: "", message: "") }
+            else if !found { Press(force: 0.0, known: false, lim: "", code: "GRIP_INVALID", message: "no joint of '" + name + "' can press its tip toward the object") }
+            else { Press(force: best, known: true, lim: limiter, code: "", message: "") };
+    }
+
+    fn newtons(x: Scalar) -> val.Value = val.number(val.Q(val.scalar(x), dim: units.Dim(m: 1, kg: 1, s: -2, a: 0, k: 0, mol: 0, cd: 0), unit: units.parse("N")));
+
+    fn grip_force(t: val.Tree, q: Array<Scalar>, a: Map<Text, val.Value>) -> mech.Out {
+        const name = mech.text_arg(a, "finger", "");
+        const tip = place_of(frames(t, q), name).tip;
+        const to = match mech.arg(a, "toward") { val.Value.vec(xyz) => [c.n for c in xyz], _ => [0.0, 0.0, 0.0] };
+        const dv = [to[c] - tip[c] for c in 0..3];
+        const n = sqrt(nav.py_sum([x * x for x in dv]));
+        return if !any([b.name == name for b in t.branches]) { mech.fail("KIN_TREE_INVALID", "the tree has no branch '" + name + "'") }
+            else if n < 0.000000000001 { mech.fail("GRIP_INVALID", "the point is at the fingertip; give a point it should press toward") }
+            else { pressed(finger_force(t, q, name, [x / n for x in dv])) };
+    }
+
+    fn pressed(p: Press) -> mech.Out =
+        if p.code != "" { mech.fail(p.code, p.message) }
+        else if !p.known { mech.fail("GRIP_INVALID", "cannot compute the force: " + p.lim) }
+        else { mech.gave(newtons(p.force)) };
+
+    fn grip_check(t: val.Tree, q: Array<Scalar>, a: Map<Text, val.Value>) -> mech.Out {
+        const fingers = texts(mech.arg(a, "fingers"));
+        const fr = frames(t, q);
+        const bad = [f for f in fingers if !any([p.name == f for p in fr])];
+        const tips = [place_of(fr, f).tip for f in fingers];
+        const nf = len(tips);
+        const centre = [if nf > 0 { nav.py_sum([p[i] for p in tips]) / (0.0 + nf) } else { 0.0 } for i in 0..3];
+        const ds = [[centre[i] - p[i] for i in 0..3] for p in tips];
+        const norms = [sqrt(nav.py_sum([x * x for x in d])) for d in ds];
+        const at_centre = [k for k in 0..nf if norms[k] < 0.000000001];
+        return if len(bad) > 0 || nf < 2 { mech.fail("GRIP_INVALID", "a grip needs two or more fingers that are branches of the tree" + (if len(bad) > 0 { " (not " + join(bad, ", ") + ")" } else { "" })) }
+            else if len(at_centre) > 0 { mech.fail("GRIP_INVALID", "finger '" + fingers[at_centre[0]] + "' is at the grasp centre") }
+            else { grip_of(t, q, a, fingers, [[x / norms[k] for x in ds[k]] for k in 0..nf]) };
+    }
+
+    fn grip_of(t: val.Tree, q: Array<Scalar>, a: Map<Text, val.Value>, fingers: Array<Text>, dirs: Array<Array<Scalar>>) -> mech.Out {
+        var presses: Array<Press> = [];
+        var stop = "";
+        var stop_msg = "";
+        for k in 0..len(fingers) {
+            if stop == "" {
+                const p = finger_force(t, q, fingers[k], dirs[k]);
+                if p.code != "" { stop = p.code; stop_msg = p.message; }
+                presses = presses + [p];
+            }
+        }
+        const friction = mech.q_arg(a, "friction", val.zero_q).n;
+        const mass = mech.q_arg(a, "mass", val.zero_q).n;
+        const accel = mech.q_arg(a, "accel", val.zero_q).n;
+        const safety = mech.q_arg(a, "safety", val.scalar(2.0)).n;
+        const known = all([p.known for p in presses]);
+        const normals = [p.force for p in presses];
+        const holding = if !known { 0.0 } else if len(normals) == 2 { friction * 2.0 * min(normals[0], normals[1]) } else { friction * nav.py_sum(normals) };
+        var worst = 0.0;
+        var first = true;
+        for i in 0..len(dirs) {
+            for k in 0..len(dirs) {
+                if i != k {
+                    const dot = nav.py_sum([dirs[i][c] * dirs[k][c] for c in 0..3]);
+                    if first || dot < worst { worst = dot; first = false; }
+                }
+            }
+        }
+        const opposed = worst < -0.5;
+        const needed = safety * mass * (gravity + accel);
+        const notes = (if opposed { [] } else { ["no two fingers push against each other, so the object is not squeezed"] })
+            + ["Coulomb friction " + val.g_text(friction) + ", rigid fingertips, continuous motor torque, safety factor " + val.g_text(safety)];
+        const parts = [if presses[k].known { fingers[k] + " squeezes " + val.g_sig(presses[k].force, 3) + " N (limited by " + presses[k].lim + ")" } else { fingers[k] + ": " + presses[k].lim }
+                       for k in 0..len(presses)];
+        const head = if known { "friction holds " + val.g_sig(holding, 3) + " N against " + val.g_sig(needed, 3) + " N needed" } else { "holding force unknown" };
+        const status = if !known { "unknown" } else if holding >= needed && opposed { "pass" } else { "fail" };
+        return if stop != "" { mech.fail(stop, stop_msg) } else { mech.gave(val.Value.verdict(status: status, message: join([head] + parts + notes, "; "))) };
+    }
+
+    fn checked_op(op: Text, t: val.Tree, q: Array<Scalar>, a: Map<Text, val.Value>, dynamic: Scalar) -> mech.Out {
+        const name = mech.text_arg(a, "branch", "");
+        const fr = frames(t, q);
+        const stance = texts(mech.arg(a, "stance"));
+        return if op == "tips" { mech.gave(val.Value.seq(items: [mm_point(t, p.tip) for p in fr])) }
+            else if op == "tip" { if any([p.name == name for p in fr]) { mech.gave(mm_point(t, place_of(fr, name).tip)) } else { mech.fail("KIN_TREE_INVALID", "the tree has no branch '" + name + "'") } }
+            else if op == "com" { if massless(t, q).code != "" { massless(t, q) } else { mech.gave(mm_point(t, com(t, q).at)) } }
+            else if op == "stability" { stability(t, q, stance) }
+            else if op == "gravity_torques" { mech.gave(val.Value.seq(items: [torque(x) for x in gravity_torques(t, q)])) }
+            else if dynamic < 1.0 { mech.fail("KIN_STANCE_INVALID", "the dynamic factor scales the static load up: 1 or more") }
+            else { stance_op(op, t, q, stance, dynamic, mech.text_arg(a, "duty", "continuous")) };
+    }
+
+    fn stance_op(op: Text, t: val.Tree, q: Array<Scalar>, stance: Array<Text>, dynamic: Scalar, duty: Text) -> mech.Out {
+        const feet = foot_loads(t, q, stance);
+        return if feet.code != "" { mech.fail(feet.code, feet.message) }
+            else if op == "stance_check" { mech.gave(stance_check(t, q, feet, dynamic, duty)) }
+            else { mech.gave(val.Value.seq(items: [torque(x) for x in stance_torques(t, q, feet, dynamic)])) };
+    }
+
+    /// One branch's joints moved so its tool reaches the target (base frame); every other joint stays at q.
+    fn branch_ik(t: val.Tree, name: Text, a: Map<Text, val.Value>, q: Array<Scalar>) -> mech.Out {
+        const target = match mech.arg(a, "target") { val.Value.vec(xyz) => [c.n for c in xyz], _ => [0.0, 0.0, 0.0] };
+        const b = match first([x for x in t.branches if x.name == name]) { some(x) => x, none => val.Branch(name: name, parent: "base", mount: [0.0, 0.0, 0.0], rotate: identity, joints: [], tool: []) };
+        const p = place_of(frames(t, q), name);
+        const local = [mech.sum3(p.mount_r[i] * (target[0] - p.mount_origin[0]), p.mount_r[3 + i] * (target[1] - p.mount_origin[1]), p.mount_r[6 + i] * (target[2] - p.mount_origin[2])) for i in 0..3];
+        const per = per_branch(t, q);
+        const robot = val.Robot(base: t.base, base_name: t.base_name, joints: b.joints, tool: b.tool, tool_axis: "z", base_radius: 0.0);
+        const s = mech.solve(robot, match get(per, name) { some(vs) => vs, none => [] }, mech.Goal(target: local, axis: [], aim: [], orient: []));
+        var out: Array<Scalar> = [];
+        for br in t.branches { out = out + if br.name == name { s.q } else { match get(per, br.name) { some(vs) => vs, none => [] } }; }
+        const lim = limits(t, out);
+        return if s.code != "" { mech.gave(val.Value.res(ok: false, inner: val.Value.words(t: s.message))) }
+            else if lim.code != "" { mech.gave(val.Value.res(ok: false, inner: val.Value.words(t: lim.message))) }
+            else { mech.gave(val.Value.res(ok: true, inner: val.Value.seq(items: [val.number(val.Q(val.scalar(x), kind: "angle", unit: units.lookup("deg"))) for x in out]))) };
+    }
+
+    // ---------------------------------------------------------------- a periodic gait
+
+    export record Reached { q: Array<Scalar>; message: Text; }
+
+    /// One branch's joints moved so its tool reaches `target` (base frame), every other joint kept: the new joint
+    /// vector, or why not.
+    fn branch_solve(t: val.Tree, name: Text, target: Array<Scalar>, q: Array<Scalar>) -> Reached = branch_reach(t, name, target, q, false);
+
+    /// branch_solve, the foot kept level with the base when flat (its frame's rotation the mount's, transposed).
+    fn branch_reach(t: val.Tree, name: Text, target: Array<Scalar>, q: Array<Scalar>, flat: Bool) -> Reached {
+        const b = match first([x for x in t.branches if x.name == name]) { some(x) => x, none => val.Branch(name: name, parent: "base", mount: [0.0, 0.0, 0.0], rotate: identity, joints: [], tool: []) };
+        const p = place_of(frames(t, q), name);
+        const local = [mech.sum3(p.mount_r[i] * (target[0] - p.mount_origin[0]), p.mount_r[3 + i] * (target[1] - p.mount_origin[1]), p.mount_r[6 + i] * (target[2] - p.mount_origin[2])) for i in 0..3];
+        const per = per_branch(t, q);
+        const robot = val.Robot(base: t.base, base_name: t.base_name, joints: b.joints, tool: b.tool, tool_axis: "z", base_radius: 0.0);
+        const s = mech.solve(robot, match get(per, name) { some(vs) => vs, none => [] }, mech.Goal(target: local, axis: [], aim: [], orient: if flat { [p.mount_r[0], p.mount_r[3], p.mount_r[6], p.mount_r[1], p.mount_r[4], p.mount_r[7], p.mount_r[2], p.mount_r[5], p.mount_r[8]] } else { none_rot }));
+        var out: Array<Scalar> = [];
+        for br in t.branches { out = out + if br.name == name { s.q } else { match get(per, br.name) { some(vs) => vs, none => [] } }; }
+        const lim = limits(t, out);
+        return if s.code != "" { Reached(q: q, message: s.message) } else if lim.code != "" { Reached(q: q, message: lim.message) } else { Reached(q: out, message: "") };
+    }
+
+    fn ends_of(t: val.Tree) -> Array<Text> = [b.name for b in t.branches if len(descendants(t, b.name)) == 0];
+
+    fn gait(a: Map<Text, val.Value>) -> mech.Out {
+        const t = tree_of(mech.arg(a, "robot"));
+        const stand = ns(mech.arg(a, "stand"));
+        const phases = [[val.text_value(x) for x in val.items_of(g)] for g in val.items_of(mech.arg(a, "phases"))];
+        const stride = mech.q_arg(a, "stride", val.zero_q).n;
+        const lift = mech.q_arg(a, "lift", val.zero_q).n;
+        const cycle = mech.q_arg(a, "cycle", val.zero_q).n;
+        const heading = mech.q_arg(a, "heading", val.zero_q).n;
+        const samples = if mech.given(a, "samples") { val.q_of(mech.arg(a, "samples")).i } else { 48 };
+        const min_margin = mech.q_arg(a, "min_margin", val.scalar(0.005)).n;
+        var names: Array<Text> = [];
+        var group_of: Array<Int> = [];
+        for i in 0..len(phases) { for n in phases[i] { names = names + [n]; group_of = group_of + [i]; } }
+        const ends = ends_of(t);
+        const bad = [n for n in names if !any([e == n for e in ends])];
+        const twice = len([k for k in 0..len(names) if any([names[j] == names[k] for j in 0..k])]) > 0;
+        const lim0 = limits(t, stand);
+        return if stride <= 0.0 || lift <= 0.0 || cycle <= 0.0 { mech.fail("GAIT_INVALID", "stride, lift and cycle must be positive") }
+            else if lim0.code != "" { lim0 }
+            else if len(bad) > 0 { mech.fail("GAIT_INVALID", "legs must be end branches of the tree, each in one phase group: not " + join(bad, ", ")) }
+            else if twice { mech.fail("GAIT_INVALID", "legs must be end branches of the tree, each in one phase group: a leg is listed twice") }
+            else if len(phases) < 2 { mech.fail("GAIT_INVALID", "a gait needs at least two phase groups (some legs stand while others swing)") }
+            else { mech.gave(walked(t, stand, phases, names, group_of, stride, lift, cycle, heading, samples, min_margin)) };
+    }
+
+    fn walked(t: val.Tree, stand: Array<Scalar>, phases: Array<Array<Text>>, names: Array<Text>, group_of: Array<Int>, stride: Scalar, lift: Scalar, cycle: Scalar,
+              heading: Scalar, samples: Int, min_margin: Scalar) -> val.Value {
+        const groups = len(phases);
+        const g = 0.0 + groups;
+        const half = stride * (1.0 - 1.0 / g) / 2.0;
+        const d = [mech.r_cos(heading), mech.r_sin(heading)];
+        const fr0 = frames(t, stand);
+        const home = [place_of(fr0, n).tip for n in names];
+        const n_samples = max(samples, 4 * groups);
+        var times: Array<Scalar> = [];
+        var qs: Array<Array<Scalar>> = [];
+        var margins: Array<Scalar> = [];
+        var problems: Array<Text> = [];
+        for k in 0..n_samples {
+            const time = (0.0 + k) * cycle / (0.0 + n_samples);
+            const phase = time / cycle;
+            var q = stand;
+            var stance: Array<Text> = [];
+            for li in 0..len(names) {
+                const leg = names[li];
+                const start = (0.0 + group_of[li]) / g;
+                const u = (phase - start) % 1.0;
+                const swing = u < 1.0 / g;
+                const s_ = if swing { u * g } else { (u - 1.0 / g) / (1.0 - 1.0 / g) };
+                const off = if swing { -half + 2.0 * half * s_ } else { half - 2.0 * half * s_ };
+                const up = if swing { lift * mech.r_sin(pi * s_) } else { 0.0 };
+                if !swing { stance = stance + [leg]; }
+                const target = [home[li][0] + off * d[0], home[li][1] + off * d[1], home[li][2] + up];
+                const r = branch_solve(t, leg, target, q);
+                if r.message != "" { problems = problems + ["t = " + val.g_sig(time, 3) + " s: " + leg + " cannot reach its foot target (" + r.message + ")"]; }
+                q = r.q;
+            }
+            times = times + [time];
+            qs = qs + [q];
+            const st = stability(t, q, stance);
+            const margin_of = match st.v { val.Value.stability(s) => [s.margin], _ => [] };
+            if len(margin_of) > 0 {
+                margins = margins + margin_of;
+                if margin_of[0] < min_margin {
+                    problems = problems + ["t = " + val.g_sig(time, 3) + " s: standing on " + join(stance, ", ") + " the margin is " + val.g_sig(margin_of[0] * 1000.0, 3)
+                                           + " mm, under " + val.g_sig(min_margin * 1000.0, 3) + " mm"];
+                }
+            } else { problems = problems + ["t = " + val.g_sig(time, 3) + " s: " + st.message]; }
+        }
+        var smallest = 0.0;
+        for k in 0..len(margins) { smallest = if k == 0 { margins[k] } else { min(smallest, margins[k]) }; }
+        const speed = stride / cycle;
+        const head = "gait " + join([join(p, ", ") for p in phases], " | ") + ": stride " + mech.g4(stride * 1000.0) + " mm per " + val.g_text(cycle) + " s cycle ("
+            + val.g_sig(speed * 1000.0, 3) + " mm/s), lift " + val.g_sig(lift * 1000.0, 3) + " mm, duty factor " + val.g_sig(1.0 - 1.0 / g, 3) + "; ";
+        const rep = if len(problems) > 0 { head + "INFEASIBLE: " + join([problems[k] for k in 0..min(3, len(problems))], "; ") + (if len(problems) > 3 { " (+" + text(len(problems) - 3) + " more)" } else { "" }) }
+            else { head + "every sample within joint limits and statically stable, smallest margin " + val.g_sig(smallest * 1000.0, 3) + " mm (needed " + val.g_sig(min_margin * 1000.0, 3) + " mm)" };
+        return val.thing("Gait", "Gait(" + rep + ")", put(put(put(put(put(put(put(put(put(put(put(put(val.no_values, "feasible", val.Value.flag(b: len(problems) == 0)),
+            "speed", val.number(val.Q(val.scalar(speed), dim: speed_dim, unit: units.parse("mm/s")))), "margin", val.number(val.Q(val.scalar(if len(margins) > 0 { smallest } else { 0.0 }), dim: length_dim, unit: units.parse("mm")))),
+            "report", val.Value.words(t: rep)), "times", val.Value.seq(items: [val.number(val.scalar(x)) for x in times])),
+            "qs", val.Value.seq(items: [val.Value.seq(items: [val.number(val.scalar(x)) for x in q]) for q in qs])), "@kind", val.Value.words(t: "gait")),
+            "@tree", val.Value.tree(t: t)), "@stride", val.number(val.scalar(stride))), "@cycle", val.number(val.scalar(cycle))),
+            "@heading", val.number(val.scalar(heading))), "@problems", val.Value.seq(items: [val.Value.words(t: p) for p in problems])));
+    }
+
+    // ---------------------------------------------------------------- a biped walk (std_biped.py: ZMP preview control)
+
+    const preview = 1.6;
+    const none_rot: Array<Scalar> = [];
+
+    /// Python's round(x) to a whole number: halves go to the even neighbour.
+    fn py_round(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - (0.0 + f);
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    fn mat_mul(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const inner = len(b);
+        const cols = if inner > 0 { len(b[0]) } else { 0 };
+        return [[sum_list([a[i][k] * b[k][j] for k in 0..inner]) for j in 0..cols] for i in 0..len(a)];
+    }
+
+    fn sum_list(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn mat_t(a: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const cols = if len(a) > 0 { len(a[0]) } else { 0 };
+        return [[a[i][j] for i in 0..len(a)] for j in 0..cols];
+    }
+
+    fn mat_add(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [[a[i][j] + b[i][j] for j in 0..len(a[i])] for i in 0..len(a)];
+
+    fn mat_sub(a: Array<Array<Scalar>>, b: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [[a[i][j] - b[i][j] for j in 0..len(a[i])] for i in 0..len(a)];
+
+    fn eye(n: Int) -> Array<Array<Scalar>> = [[if i == j { 1.0 } else { 0.0 } for j in 0..n] for i in 0..n];
+
+    fn mat_max(a: Array<Array<Scalar>>) -> Scalar {
+        var m = 0.0;
+        for row in a { for x in row { m = max(m, abs(x)); } }
+        return m;
+    }
+
+    /// The inverse of a square matrix, by Gauss-Jordan elimination with partial pivoting.
+    fn mat_inv(m: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(m);
+        const id = eye(n);
+        const wide = 2 * n;
+        var a = [m[i] + id[i] for i in 0..n];
+        for c in 0..n {
+            const best = max([abs(a[i][c]) for i in c..n]);
+            const p = [i for i in c..n if abs(a[i][c]) == best][0];
+            const swapped = [if i == c { a[p] } else if i == p { a[c] } else { a[i] } for i in 0..n];
+            const pivot = swapped[c][c];
+            const top = [x / pivot for x in swapped[c]];
+            a = [if i == c { top } else { [swapped[i][j] - swapped[i][c] * top[j] for j in 0..wide] } for i in 0..n];
+        }
+        return [[a[i][n + j] for j in 0..n] for i in 0..n];
+    }
+
+    /// The solution of the discrete algebraic Riccati equation (A, B, Q, R) by the structure-preserving doubling
+    /// algorithm: G = B R^-1 B', H = Q, doubled until H stops changing.
+    fn dare(a0: Array<Array<Scalar>>, g0: Array<Array<Scalar>>, h0: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        const n = len(a0);
+        var a = a0;
+        var g = g0;
+        var h = h0;
+        var done = false;
+        for it in 0..100 {
+            if !done {
+                const w = mat_inv(mat_add(eye(n), mat_mul(g, h)));
+                const aw = mat_mul(a, w);
+                const a1 = mat_mul(aw, a);
+                const g1 = mat_add(g, mat_mul(mat_mul(aw, g), mat_t(a)));
+                const h1 = mat_add(h, mat_mul(mat_mul(mat_t(a), h), mat_mul(w, a)));
+                done = mat_max(mat_sub(h1, h)) <= 1.0e-16 * mat_max(h1);
+                a = a1;
+                g = g1;
+                h = h1;
+            }
+        }
+        return h;
+    }
+
+    record Gains { a: Array<Array<Scalar>>; b: Array<Scalar>; c: Array<Scalar>; gi: Scalar; gx: Array<Scalar>; gd: Array<Scalar>; }
+
+    /// The cart-table preview controller: integral gain, state gains and the n preview gains (std_biped.preview_gains).
+    fn preview_gains(dt: Scalar, zc: Scalar, n: Int) -> Gains {
+        const r = 0.000001;
+        const a = [[1.0, dt, dt * dt / 2.0], [0.0, 1.0, dt], [0.0, 0.0, 1.0]];
+        const b = [dt * dt * dt / 6.0, dt * dt / 2.0, dt];
+        const c = [1.0, 0.0, -zc / gravity];
+        const ca = [sum_list([c[k] * a[k][j] for k in 0..3]) for j in 0..3];
+        const cb = sum_list([c[k] * b[k] for k in 0..3]);
+        const at = [[1.0] + ca] + [[0.0] + a[i] for i in 0..3];
+        const bt = [cb] + b;
+        const btm = [[x] for x in bt];
+        const q = [[if i == 0 && j == 0 { 1.0 } else { 0.0 } for j in 0..4] for i in 0..4];
+        const p = dare(at, [[bt[i] * bt[j] / r for j in 0..4] for i in 0..4], q);
+        const pb = [sum_list([p[i][k] * bt[k] for k in 0..4]) for i in 0..4];
+        const s = 1.0 / (r + sum_list([bt[k] * pb[k] for k in 0..4]));
+        const k = [s * x for x in mat_mul([[pb[i] for i in 0..4]], at)[0]];
+        const ac = mat_sub(at, mat_mul(btm, [k]));
+        const act = mat_t(ac);
+        const pcol = [-p[i][0] for i in 0..4];
+        var x = [sum_list([act[i][m] * pcol[m] for m in 0..4]) for i in 0..4];
+        var gd = [-k[0]];
+        for j in 1..n {
+            gd = gd + [s * sum_list([bt[m] * x[m] for m in 0..4])];
+            x = [sum_list([act[i][m] * x[m] for m in 0..4]) for i in 0..4];
+        }
+        return Gains(a: a, b: b, c: c, gi: k[0], gx: [k[1], k[2], k[3]], gd: gd);
+    }
+
+    record Tracked { com: Array<Scalar>; zmp: Array<Scalar>; }
+
+    /// The centre of mass along one axis and the ZMP it makes, for a ZMP reference sampled every dt (std_biped.track).
+    fn track(pref: Array<Scalar>, dt: Scalar, zc: Scalar) -> Tracked {
+        const n = max(2, py_round(preview / dt));
+        const g = preview_gains(dt, zc, n);
+        const last = pref[len(pref) - 1];
+        const padded = pref + [last for j in 0..n];
+        var x = [pref[0], 0.0, 0.0];
+        var err = 0.0;
+        var com_at: Array<Scalar> = [];
+        var zmp_at: Array<Scalar> = [];
+        for k in 0..len(pref) {
+            const p = g.c[0] * x[0] + g.c[1] * x[1] + g.c[2] * x[2];
+            err = err + (p - pref[k]);
+            const ahead = sum_list([g.gd[j] * padded[k + j] for j in 1..n]);
+            const u = -g.gi * err - (g.gx[0] * x[0] + g.gx[1] * x[1] + g.gx[2] * x[2]) - ahead;
+            com_at = com_at + [x[0]];
+            zmp_at = zmp_at + [p];
+            x = [sum_list([g.a[i][m] * x[m] for m in 0..3]) + g.b[i] * u for i in 0..3];
+        }
+        return Tracked(com: com_at, zmp: zmp_at);
+    }
+
+    /// A stretch of the plan: how long, the ZMP reference from a to b, the phase, and the swing (foot, from, to).
+    record Event { dur: Scalar; a: Array<Scalar>; b: Array<Scalar>; phase: Text; swing_foot: Text; from: Array<Scalar>; to: Array<Scalar>; }
+
+    fn foot_box(c: Array<Scalar>, size: Array<Scalar>) -> Array<Array<Scalar>> {
+        const l = size[0] / 2.0;
+        const w = size[1] / 2.0;
+        return [[c[0] - l, c[1] - w], [c[0] + l, c[1] - w], [c[0] + l, c[1] + w], [c[0] - l, c[1] + w]];
+    }
+
+    /// Signed distance from p to the convex hull of pts (positive inside).
+    fn zmp_margin(p: Array<Scalar>, pts: Array<Array<Scalar>>) -> Scalar {
+        const poly = hull(pts);
+        const n = len(poly);
+        const inside = all([(poly[(i + 1) % n][0] - poly[i][0]) * (p[1] - poly[i][1]) - (poly[(i + 1) % n][1] - poly[i][1]) * (p[0] - poly[i][0]) >= 0.0 for i in 0..n]);
+        var d = 0.0;
+        for i in 0..n {
+            const e = seg_dist(p, poly[i], poly[(i + 1) % n]);
+            d = if i == 0 { e } else { min(d, e) };
+        }
+        return if inside { d } else { -d };
+    }
+
+    fn mid(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+
+    fn zmp_walk(a: Map<Text, val.Value>) -> mech.Out {
+        const t = tree_of(mech.arg(a, "robot"));
+        const stand = ns(mech.arg(a, "stand"));
+        const feet = [val.text_value(x) for x in val.items_of(mech.arg(a, "feet"))];
+        const steps = val.q_of(mech.arg(a, "steps")).i;
+        const length = mech.q_arg(a, "step_length", val.zero_q).n;
+        const step_time = mech.q_arg(a, "step_time", val.zero_q).n;
+        const lift = mech.q_arg(a, "lift", val.zero_q).n;
+        const foot = ns(mech.arg(a, "foot"));
+        const ds = if mech.given(a, "double_support") { val.q_of(mech.arg(a, "double_support")).n } else { 0.2 };
+        const min_margin = mech.q_arg(a, "min_margin", val.scalar(0.005)).n;
+        const count = len(movable(t));
+        const lim = limits(t, stand);
+        const names = [b.name for b in t.branches];
+        const bad_feet = len(feet) != 2 || any([!any([n == f for n in names]) for f in feet]) || any([len(descendants(t, f)) > 0 for f in feet]);
+        return if len(stand) != count { mech.fail("JOINT_COUNT_MISMATCH", "this tree has " + text(count) + " movable joints, but " + text(len(stand)) + " values were given") }
+            else if length <= 0.0 { mech.fail("GAIT_INVALID", "step_length must be positive") }
+            else if step_time <= 0.0 { mech.fail("GAIT_INVALID", "step_time must be positive") }
+            else if lift <= 0.0 { mech.fail("GAIT_INVALID", "lift must be positive") }
+            else if !(0.0 < ds && ds < 1.0) { mech.fail("GAIT_INVALID", "double_support is the share of each step with both feet down, in (0, 1)") }
+            else if lim.code != "" { lim }
+            else if bad_feet { mech.fail("GAIT_INVALID", "a biped walk needs two end branches as feet, left then right") }
+            else { biped_plan(t, stand, feet[0], feet[1], steps, length, step_time, ds, lift, foot, min_margin) };
+    }
+
+    fn biped_plan(t: val.Tree, stand: Array<Scalar>, lf: Text, rf: Text, steps: Int, length: Scalar, step_time: Scalar, ds: Scalar, lift: Scalar,
+                  foot: Array<Scalar>, min_margin: Scalar) -> mech.Out {
+        const dt = 0.01;
+        const fr0 = frames(t, stand);
+        const pl = place_of(fr0, lf).tip;
+        const pr = place_of(fr0, rf).tip;
+        const ground = min(pl[2], pr[2]);
+        const c0 = com(t, stand).at;
+        const zc = c0[2] - ground;
+        return if zc <= 0.0 { mech.fail("GAIT_INVALID", "the centre of mass is not above the feet in the standing pose") }
+            else { mech.gave(biped_walked(t, stand, lf, rf, steps, length, step_time, ds, lift, foot, min_margin, dt, pl, pr, ground, c0, zc)) };
+    }
+
+    fn biped_walked(t: val.Tree, stand: Array<Scalar>, lf: Text, rf: Text, steps: Int, length: Scalar, step_time: Scalar, ds: Scalar, lift: Scalar,
+                    foot: Array<Scalar>, min_margin: Scalar, dt: Scalar, pl: Array<Scalar>, pr: Array<Scalar>, ground: Scalar, c0: Array<Scalar>, zc: Scalar) -> val.Value {
+        const tss = step_time * (1.0 - ds);
+        const tds = step_time * ds;
+        const mid0 = mid(pl, pr);
+        // the footsteps: each swing foot lands `length` ahead of the other foot, the last one closing the stance
+        var where_l = [pl[0], pl[1]];
+        var where_r = [pr[0], pr[1]];
+        var events = [Event(dur: preview, a: mid0, b: mid0, phase: "double", swing_foot: "", from: [], to: []),
+                      Event(dur: 0.6, a: mid0, b: where_r, phase: "double", swing_foot: "", from: [], to: [])];
+        var swing_name = "left";
+        for i in 0..steps {
+            const other_at = if swing_name == "left" { where_r } else { where_l };
+            const own_at = if swing_name == "left" { where_l } else { where_r };
+            const land = [other_at[0] + (if i < steps - 1 { length } else { 0.0 }), own_at[1]];
+            const stance = if swing_name == "left" { "right" } else { "left" };
+            events = events + [Event(dur: tss, a: other_at, b: other_at, phase: stance, swing_foot: swing_name, from: own_at, to: land)];
+            if swing_name == "left" { where_l = land; } else { where_r = land; }
+            const nxt = if i < steps - 1 { land } else { mid(where_l, where_r) };
+            const stance_at = if swing_name == "left" { where_r } else { where_l };
+            events = events + [Event(dur: tds, a: stance_at, b: nxt, phase: "double", swing_foot: "", from: [], to: [])];
+            swing_name = stance;
+        }
+        const end_mid = mid(where_l, where_r);
+        events = events + [Event(dur: 1.0, a: end_mid, b: end_mid, phase: "double", swing_foot: "", from: [], to: [])];
+        var zref: Array<Array<Scalar>> = [];
+        var phases: Array<Text> = [];
+        var swing_k: Array<Int> = [];
+        var swing_f: Array<Scalar> = [];
+        for ei in 0..len(events) {
+            const e = events[ei];
+            const n = max(1, py_round(e.dur / dt));
+            for k in 0..n {
+                const f = (0.0 + k) / (0.0 + n);
+                zref = zref + [[e.a[0] + f * (e.b[0] - e.a[0]), e.a[1] + f * (e.b[1] - e.a[1])]];
+                phases = phases + [e.phase];
+                swing_k = swing_k + [if e.swing_foot != "" { ei } else { -1 }];
+                swing_f = swing_f + [f];
+            }
+        }
+        const tx = track([z[0] for z in zref], dt, zc);
+        const ty = track([z[1] for z in zref], dt, zc);
+        var cur_l = [pl[0], pl[1]];
+        var cur_r = [pr[0], pr[1]];
+        var q = stand;
+        var qs: Array<Array<Scalar>> = [];
+        var margins: Array<Scalar> = [];
+        var problems: Array<Text> = [];
+        var times: Array<Scalar> = [];
+        for k in 0..len(zref) {
+            const body = [tx.com[k] - c0[0], ty.com[k] - c0[1]];
+            const sw = swing_k[k];
+            const f = swing_f[k];
+            var target_l = [cur_l[0] - body[0], cur_l[1] - body[1], ground];
+            var target_r = [cur_r[0] - body[0], cur_r[1] - body[1], ground];
+            if sw >= 0 {
+                const e = events[sw];
+                const moving = [e.from[0] + f * (e.to[0] - e.from[0]) - body[0], e.from[1] + f * (e.to[1] - e.from[1]) - body[1], ground + lift * mech.r_sin(pi * f)];
+                if e.swing_foot == "left" { target_l = moving; } else { target_r = moving; }
+            }
+            if sw < 0 && k > 0 && swing_k[k - 1] >= 0 {  // a step just landed
+                const e = events[swing_k[k - 1]];
+                if e.swing_foot == "left" { cur_l = e.to; target_l = [e.to[0] - body[0], e.to[1] - body[1], ground]; }
+                else { cur_r = e.to; target_r = [e.to[0] - body[0], e.to[1] - body[1], ground]; }
+            }
+            const rl = branch_reach(t, lf, target_l, q, true);
+            if rl.message != "" { problems = problems + ["t = " + val.g_sig((0.0 + k) * dt, 3) + " s: " + lf + " cannot reach its foot target (" + rl.message + ")"]; }
+            const rr = branch_reach(t, rf, target_r, rl.q, true);
+            if rr.message != "" { problems = problems + ["t = " + val.g_sig((0.0 + k) * dt, 3) + " s: " + rf + " cannot reach its foot target (" + rr.message + ")"]; }
+            q = rr.q;
+            qs = qs + [q];
+            times = times + [(0.0 + k) * dt];
+            const ph = phases[k];
+            const pts = if ph == "double" { foot_box(cur_l, foot) + foot_box(cur_r, foot) } else if ph == "left" { foot_box(cur_l, foot) } else { foot_box(cur_r, foot) };
+            const m = zmp_margin([tx.zmp[k], ty.zmp[k]], pts);
+            margins = margins + [m];
+            if m < min_margin {
+                problems = problems + ["t = " + val.g_sig((0.0 + k) * dt, 3) + " s: ZMP " + val.g_sig(abs(m) * 1000.0, 3) + " mm " + (if m >= 0.0 { "inside" } else { "outside" })
+                    + " the " + (if ph == "double" { "feet" } else { ph + " foot" }) + ", under the " + val.g_sig(min_margin * 1000.0, 3) + " mm needed"];
+            }
+        }
+        const distance = end_mid[0] - mid0[0];
+        var smallest = 0.0;
+        for k in 0..len(margins) { smallest = if k == 0 { margins[k] } else { min(smallest, margins[k]) }; }
+        const sides = len([s for s in ["left", "right"] if any([p == s for p in phases])]);
+        const duration = if len(times) > 0 { times[len(times) - 1] } else { 0.0 };
+        const head = "biped walk: " + text(sides) + " feet, " + mech.g4(distance * 1000.0) + " mm in " + val.g_sig(duration, 3) + " s, centre of mass at "
+            + mech.g4(zc * 1000.0) + " mm, foot " + val.g_text(foot[0] * 1000.0) + " x " + val.g_text(foot[1] * 1000.0) + " mm; ";
+        const model = "; model: linear inverted pendulum (centre of mass at constant height, massless legs), flat level ground, no slip";
+        const rep = if len(problems) > 0 { head + "INFEASIBLE: " + join([problems[k] for k in 0..min(3, len(problems))], "; ") + (if len(problems) > 3 { " (+" + text(len(problems) - 3) + " more)" } else { "" }) + model }
+            else { head + "ZMP inside the support polygon at every sample, smallest margin " + val.g_sig(smallest * 1000.0, 3) + " mm (needed " + val.g_sig(min_margin * 1000.0, 3) + " mm)" + model };
+        return val.thing("BipedWalk", "BipedWalk(" + rep + ")", put(put(put(put(put(put(put(put(put(put(put(put(val.no_values, "feasible", val.Value.flag(b: len(problems) == 0)),
+            "margin", val.number(val.Q(val.scalar(if len(margins) > 0 { smallest } else { 0.0 }), dim: length_dim, unit: units.parse("mm")))),
+            "distance", val.number(val.Q(val.scalar(distance), dim: length_dim, unit: units.parse("mm")))),
+            "report", val.Value.words(t: rep)), "times", val.Value.seq(items: [val.number(val.scalar(x)) for x in times])),
+            "qs", val.Value.seq(items: [val.Value.seq(items: [val.number(val.scalar(x)) for x in qq]) for qq in qs])),
+            "@dt", val.number(val.scalar(dt))), "@feet", val.Value.seq(items: [val.Value.words(t: lf), val.Value.words(t: rf)])), "@kind", val.Value.words(t: "biped")),
+            "@tree", val.Value.tree(t: t)), "@foot", val.Value.seq(items: [val.number(val.scalar(x)) for x in foot])),
+            "@problems", val.Value.seq(items: [val.Value.words(t: p) for p in problems])));
+    }
+
+    // ---------------------------------------------------------------- a gait or biped plan walked in MuJoCo (kin.walk)
+
+    fn g9(x: Scalar) -> Text = val.g_sig(x, 9);
+
+    fn v3n(c: Array<Scalar>) -> Text = join([g9(x) for x in c], " ");
+
+    fn v3q(c: Array<val.Q>) -> Text = join([g9(x.n) for x in c], " ");
+
+    /// xml.sax.saxutils.quoteattr: escaped, and quoted with whichever quote the text does not hold.
+    fn quoteattr(t0: Text) -> Text {
+        const t = join(split(join(split(join(split(t0, "&"), "&amp;"), "<"), "&lt;"), ">"), "&gt;");
+        const both = val.is_found(find(t, "\"")) && val.is_found(find(t, "'"));
+        return if both { "\"" + join(split(t, "\""), "&quot;") + "\"" } else if val.is_found(find(t, "\"")) { "'" + t + "'" } else { "\"" + t + "\"" };
+    }
+
+    fn axis_vec(a: Text) -> Text = if a == "x" { "1 0 0" } else if a == "y" { "0 1 0" } else { "0 0 1" };
+
+    fn inertia_attr(m: Array<Scalar>, fallback: Text) -> Text =
+        if len(m) == 9 { "fullinertia=\"" + join([g9(m[0]), g9(m[4]), g9(m[8]), g9(m[1]), g9(m[2]), g9(m[5])], " ") + "\"" }
+        else { "diaginertia=\"" + fallback + " " + fallback + " " + fallback + "\"" };
+
+    /// One branch's bodies, nested in its parent's tool frame, with its child branches inside (std_kinematics.mjcf).
+    fn branch_xml(t: val.Tree, b: val.Branch, ind: Text, floating: Bool, foot: Array<Scalar>) -> Array<Text> {
+        const r = b.rotate;
+        var lines = [ind + "<body name=" + quoteattr(b.name + "_mount") + " pos=\"" + v3n(b.mount) + "\" xyaxes=\""
+                     + join([g9(r[0]), g9(r[3]), g9(r[6]), g9(r[1]), g9(r[4]), g9(r[7])], " ") + "\">"];
+        var inner = ind + "  ";
+        const n = len(b.joints);
+        for i in 0..n {
+            const j = b.joints[i];
+            const nxt = if i + 1 < n { b.joints[i + 1].offset } else { b.tool };
+            lines = lines + [inner + "<body name=" + quoteattr(b.name + "." + j.name) + " pos=\"" + v3q(j.offset) + "\">"];
+            if j.kind != "fixed" {
+                lines = lines + [inner + "  <joint name=" + quoteattr(b.name + "." + j.name) + " type=\"hinge\" axis=\"" + axis_vec(j.axis) + "\" range=\""
+                                 + g9(j.lower.n) + " " + g9(j.upper.n) + "\" damping=\"0.5\" armature=\"0.002\"/>"];
+            }
+            lines = lines + [inner + "  <inertial pos=\"" + v3q(j.com) + "\" mass=\"" + g9(max(j.mass.n, 0.000001)) + "\" " + inertia_attr(j.inertia, "1e-09") + "/>"];
+            if 0.0 + nxt[0].n * nxt[0].n + nxt[1].n * nxt[1].n + nxt[2].n * nxt[2].n > 0.000000000001 {
+                lines = lines + [inner + "  <geom type=\"capsule\" fromto=\"0 0 0 " + v3q(nxt) + "\" size=\"" + g9(max(j.radius, 0.004)) + "\" contype=\"0\" conaffinity=\"0\" mass=\"0\"/>"];
+            }
+            inner = inner + "  ";
+        }
+        lines = lines + [inner + "<body name=" + quoteattr(b.name + "_tool") + " pos=\"" + v3q(b.tool) + "\">", inner + "  <site name=" + quoteattr(b.name + "_tip") + " size=\"0.004\"/>"];
+        const children = [c for c in t.branches if c.parent == b.name];
+        if floating && len(children) == 0 {
+            const shape = if len(foot) == 2 { "type=\"box\" size=\"" + g9(foot[0] / 2.0) + " " + g9(foot[1] / 2.0) + " 0.002\" pos=\"0 0 0.002\"" } else { "type=\"sphere\" size=\"0.002\"" };
+            lines = lines + [inner + "  <geom name=" + quoteattr(b.name + "_foot") + " " + shape + " contype=\"1\" conaffinity=\"1\" friction=\"1 0.005 0.0001\" mass=\"0\"/>"];
+        }
+        for c in children { lines = lines + branch_xml(t, c, inner + "  ", floating, foot); }
+        lines = lines + [inner + "</body>"];
+        for i in 0..n {
+            inner = slice(inner, 0, len(inner) - 2);
+            lines = lines + [inner + "</body>"];
+        }
+        return lines + [ind + "</body>"];
+    }
+
+    /// The moving joints' names in the order the MJCF declares them (each branch, then its children inside it).
+    fn declared(t: val.Tree, b: val.Branch) -> Array<Text> {
+        var out = [b.name + "." + j.name for j in b.joints if j.kind != "fixed"];
+        for c in t.branches { if c.parent == b.name { out = out + declared(t, c); } }
+        return out;
+    }
+
+    /// A tree as a free body above a floor, each end branch with a foot touching it (std_kinematics.mjcf, floating).
+    fn tree_mjcf(t: val.Tree, height: Scalar, kp: Scalar, foot: Array<Scalar>) -> Text {
+        var lines = ["<mujoco model=\"daponte_tree\">", "  <!-- Generated by Da Ponte. Units: SI (m, kg, s); angles in radians. -->",
+                     "  <compiler angle=\"radian\" autolimits=\"true\"/>", "  <option gravity=\"0 0 -9.80665\" timestep=\"0.001\"/>", "  <worldbody>",
+                     "    <geom name=\"floor\" type=\"plane\" size=\"5 5 0.1\" contype=\"1\" conaffinity=\"1\" friction=\"1 0.005 0.0001\"/>",
+                     "    <body name=\"base\" pos=\"0 0 " + g9(height) + "\">", "      <freejoint/>",
+                     "      <inertial pos=\"" + v3n(t.body_com) + "\" mass=\"" + g9(max(t.body_mass, 0.000001)) + "\" " + inertia_attr(t.body_inertia, "1e-06") + "/>"];
+        for b in t.branches { if b.parent == "base" { lines = lines + branch_xml(t, b, "      ", true, foot); } }
+        const servos = ["    <position name=" + quoteattr(h.branch + "." + h.joint.name + "_servo") + " joint=" + quoteattr(h.branch + "." + h.joint.name) + " kp=\"" + g9(kp) + "\"/>" for h in movable(t)];
+        return join(lines + ["    </body>", "  </worldbody>", "  <actuator>"] + servos + ["  </actuator>", "</mujoco>"], "\n") + "\n";
+    }
+
+    /// A tree on a fixed base as `daponte build` writes it (std_kinematics.mjcf with its defaults: kp 10).
+    export fn tree_model(t: val.Tree) -> Text {
+        var lines = ["<mujoco model=\"daponte_tree\">", "  <!-- Generated by Da Ponte. Units: SI (m, kg, s); angles in radians. -->",
+                     "  <compiler angle=\"radian\" autolimits=\"true\"/>", "  <option gravity=\"0 0 -9.80665\" timestep=\"0.001\"/>", "  <worldbody>"];
+        for b in t.branches { if b.parent == "base" { lines = lines + branch_xml(t, b, "    ", false, []); } }
+        const servos = ["    <position name=" + quoteattr(h.branch + "." + h.joint.name + "_servo") + " joint=" + quoteattr(h.branch + "." + h.joint.name) + " kp=\"10\"/>" for h in movable(t)];
+        return join(lines + ["  </worldbody>", "  <actuator>"] + servos + ["  </actuator>", "</mujoco>"], "\n") + "\n";
+    }
+
+    /// The joints of a gait (periodic) or a biped plan (once) at time s (GaitVal.q_at, BipedPlanVal.q_at).
+    fn plan_q_at(periodic: Bool, times: Array<Scalar>, qs: Array<Array<Scalar>>, cycle: Scalar, dt: Scalar, s: Scalar) -> Array<Scalar> {
+        const n = len(times);
+        const tc = if periodic { s % cycle } else { s };
+        const k = if periodic { floor(tc / cycle * (0.0 + n)) % n } else { min(floor(tc / dt), n - 2) };
+        const f = if periodic { (tc - times[k]) / (cycle / (0.0 + n)) } else { (tc - times[k]) / dt };
+        const a = qs[k];
+        const b = qs[if periodic { (k + 1) % n } else { k + 1 }];
+        return if !periodic && s >= times[n - 1] { qs[n - 1] } else { [a[i] + f * (b[i] - a[i]) for i in 0..len(a)] };
+    }
+
+    fn exact_text(x: Scalar) -> Text = text(x, exact: true);
+
+    fn walk(a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out {
+        const g = mech.arg(a, "gait");
+        const periodic = val.text_value(val.member_of(g, "@kind")) == "gait";
+        const t = tree_of(val.member_of(g, "@tree"));
+        const problems = [val.text_value(p) for p in val.items_of(val.member_of(g, "@problems"))];
+        const cycles = if mech.given(a, "cycles") { val.q_of(mech.arg(a, "cycles")).i } else { 1 };
+        const kp = mech.q_arg(a, "kp", val.scalar(50.0)).n;
+        return if len(problems) > 0 { mech.fail("GAIT_INVALID", "this gait fails its checks, so it is not simulated: " + join([problems[k] for k in 0..min(2, len(problems))], "; ")) }
+            else if cycles < 1 || cycles > 20 { mech.fail("GAIT_INVALID", "cycles is between 1 and 20") }
+            else if worker == "" { mech.fail("NOT_EVALUATED", "kin.walk simulates with MuJoCo: set it up for Da Ponte (daponte setup mujoco)") }
+            else { walked_sim(g, periodic, t, cycles, kp, worker, work) };
+    }
+
+    fn walked_sim(g: val.Value, periodic: Bool, t: val.Tree, cycles: Int, kp: Scalar, worker: Text, work: Text) -> mech.Out {
+        const times = ns(val.member_of(g, "times"));
+        const qs = [ns(q) for q in val.items_of(val.member_of(g, "qs"))];
+        const cycle = if periodic { val.q_of(val.member_of(g, "@cycle")).n } else { 0.0 };
+        const dt = if periodic { 0.0 } else { val.q_of(val.member_of(g, "@dt")).n };
+        const foot = if periodic { [] } else { ns(val.member_of(g, "@foot")) };
+        const heading = if periodic { val.q_of(val.member_of(g, "@heading")).n } else { 0.0 };
+        const expected = if periodic { val.q_of(val.member_of(g, "@stride")).n * (0.0 + cycles) } else { val.q_of(val.member_of(g, "distance")).n };
+        const q0 = qs[0];
+        const fr = frames(t, q0);
+        const ends = ends_of(t);
+        var low = 0.0;
+        for k in 0..len(ends) { low = if k == 0 { place_of(fr, ends[k]).tip[2] } else { min(low, place_of(fr, ends[k]).tip[2]) }; }
+        const model = tree_mjcf(t, -low + (if len(foot) == 2 { 0.001 } else { 0.002 }), kp, foot);
+        const dur = if periodic { (0.0 + cycles) * cycle } else { times[len(times) - 1] };
+        const steps = py_round(dur / 0.001);
+        const names = [h.branch + "." + h.joint.name for h in movable(t)];
+        var order: Array<Text> = [];
+        for b in t.branches { if b.parent == "base" { order = order + declared(t, b); } }
+        const adr = [7 + first_index(order, nm) for nm in names];
+        const path = work + "/walk_model.xml";
+        const wrote = io.write_text(path, model);
+        const rows = [join([exact_text(x) for x in plan_q_at(periodic, times, qs, cycle, dt, (0.0 + k) * 0.001)], " ") for k in 0..steps];
+        const request = "walk " + path + " " + text(len(names)) + " 500 " + text(steps) + " " + text(walk_every) + "\n" + join([text(x) for x in adr], " ") + "\n" + join([exact_text(x) for x in q0], " ") + "\n" + join(rows, "\n") + "\n";
+        const req_path = work + "/walk_request.txt";
+        const wrote_req = io.write_text(req_path, request);
+        const ran = io.run(worker, args: [req_path], limit: 1800 s);
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(_) => [] };
+        const got = [x for x in lines if starts_with(x, "walk ")];
+        const failed = [x for x in lines if starts_with(x, "fail ")];
+        const engine = [slice(x, 7, len(x)) for x in lines if starts_with(x, "engine ")];
+        const w = if len(got) > 0 { [match parse_number(s) { some(v) => v, none => 0.0 } for s in split(got[0], " ") if s != "walk"] } else { [0.0, 0.0, 0.0, 0.0, 1.0] };
+        const dx = w[2] - w[0];
+        const dy = w[3] - w[1];
+        const tilt = acos(max(-1.0, min(1.0, w[4]))) / 1 rad;
+        const shots = [[match parse_number(s) { some(v) => v, none => 0.0 } for s in split(x, " ") if s != "frame" && s != ""] for x in lines if starts_with(x, "frame ")];
+        const recording = walk_csv(t, shots, adr, 0.001);
+        const h = [mech.r_cos(heading), mech.r_sin(heading)];
+        const distance = dx * h[0] + dy * h[1];
+        const drift = abs(-dx * h[1] + dy * h[0]);
+        const fell = tilt > 30.0 * (pi / 180.0);
+        const ratio = if expected != 0.0 { distance / expected } else { 0.0 };
+        const rep = (if fell { "FELL OVER" } else { "walked" }) + ": " + mech.g4(distance * 1000.0) + " mm along the heading in " + val.g_text(dur) + " s ("
+            + val.py_fixed(ratio * 100.0, 0) + "% of the " + mech.g4(expected * 1000.0) + " mm the gait commands" + (if ratio < 0.95 { "; the feet slip" } else { "" })
+            + "), sideways drift " + val.g_sig(drift * 1000.0, 3) + " mm, largest tilt " + val.g_sig(tilt * (180.0 / pi), 3) + " deg; MuJoCo "
+            + (if len(engine) > 0 { engine[0] } else { "" }) + "; flat floor, friction 1, position servos";
+        const fail_words = if len(failed) > 0 { split(failed[0], " ") } else { [] };
+        return if len(failed) > 0 { mech.fail("SIM_EXPORT_INVALID", join([fail_words[k] for k in 2..len(fail_words)], " ")) }
+            else if len(got) == 0 { mech.fail("NOT_EVALUATED", "the simulation worker did not answer") }
+            else { mech.gave(val.thing("Walk", "Walk(" + rep + ")", put(put(put(put(put(val.no_values, "distance", val.number(val.Q(val.scalar(distance), dim: length_dim, unit: units.parse("mm")))),
+                "fell", val.Value.flag(b: fell)), "report", val.Value.words(t: rep)), "@recording", val.Value.words(t: recording)), "@duration", val.number(val.Q(val.scalar(dur), dim: time_dim, unit: units.parse("s")))))) };
+    }
+
+    /// Simulation steps (1 ms) between the frames of a walk's recording: 25 a second (std_kinematics.WALK_EVERY).
+    const walk_every = 40;
+
+    const time_dim = units.Dim(m: 0, kg: 0, s: 1, a: 0, k: 0, mol: 0, cd: 0);
+
+    fn quat_matrix(w: Scalar, x: Scalar, y: Scalar, z: Scalar) -> Array<Scalar> =
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+         2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+         2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)];
+
+    /// A walk's recording (std_kinematics.walk_csv): per frame (each shot is the step count, then the whole qpos) the
+    /// time, the base's position and orientation, every joint's angle, every joint's place and axis and every
+    /// branch's tool point in the world; metres, radians, seconds.
+    fn walk_csv(t: val.Tree, shots: Array<Array<Scalar>>, adr: Array<Int>, dt: Scalar) -> Text {
+        const names = [h.branch + "." + h.joint.name for h in movable(t)];
+        var head = ["t", "x", "y", "z", "qw", "qx", "qy", "qz"] + names;
+        for nm in names { head = head + [nm + ".x", nm + ".y", nm + ".z", nm + ".ax", nm + ".ay", nm + ".az"]; }
+        for b in t.branches { head = head + [b.name + ".tip.x", b.name + ".tip.y", b.name + ".tip.z"]; }
+        var rows = [join(head, ",")];
+        for s in shots {
+            const q = [s[k] for k in 1..len(s)];
+            const r = quat_matrix(q[3], q[4], q[5], q[6]);
+            const at = [q[0], q[1], q[2]];
+            const angles = [q[a] for a in adr];
+            const fr = frames(t, angles);
+            var vals = [s[0] * dt] + [q[k] for k in 0..7] + angles;
+            for p in fr {
+                for st in p.steps {
+                    if st.joint.kind != "fixed" { vals = vals + mech.plus3(at, mech.mv(r, st.origin)) + mech.mv(r, mech.mv(st.r, mech.axis_n(st.joint.axis))); }
+                }
+            }
+            for p in fr { vals = vals + mech.plus3(at, mech.mv(r, p.tip)); }
+            rows = rows + [join([val.g_sig(v, 7) for v in vals], ",")];
+        }
+        return join(rows, "\n") + "\n";
+    }
+
+    /// A walk's recording as CSV (daponte build writes it to NAME.walk.csv).
+    export fn walk_recording(v: val.Value) -> Text = val.text_value(val.member_of(v, "@recording"));
+
+    fn first_index(xs: Array<Text>, x: Text) -> Int = match first([k for k in 0..len(xs) if xs[k] == x]) { some(k) => k, none => 0 };
+
+    /// kin.walk, which runs the simulation worker (worker) with files in a work folder.
+    export fn walk_call(a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out = walk(a, worker, work);
+
+    /// kin.settle: the robot put on a floor as a free-floating body, its servos holding q, and let settle in MuJoCo
+    /// (std_kinematics.settle): how far it tilts and sinks, and each foot's contact force.
+    export fn settle_call(a: Map<Text, val.Value>, worker: Text, work: Text) -> mech.Out {
+        const t = tree_of(mech.arg(a, "robot"));
+        const q = ns(mech.arg(a, "q"));
+        const count = len(movable(t));
+        const dur = mech.q_arg(a, "duration", val.scalar(1.0)).n;
+        const lim = limits(t, q);
+        return if len(q) != count { mech.fail("JOINT_COUNT_MISMATCH", "this tree has " + text(count) + " movable joints, but " + text(len(q)) + " values were given") }
+            else if worker == "" { mech.fail("NOT_EVALUATED", "kin.settle simulates with MuJoCo: set it up for Da Ponte (daponte setup mujoco)") }
+            else if !(0.0 < dur && dur <= 30.0) { mech.fail("SIM_INVALID", "duration is between 0 and 30 s") }
+            else if lim.code != "" { lim }
+            else { settled(t, q, dur, mech.q_arg(a, "kp", val.scalar(50.0)).n, worker, work) };
+    }
+
+    fn settled(t: val.Tree, q: Array<Scalar>, dur: Scalar, kp: Scalar, worker: Text, work: Text) -> mech.Out {
+        const fr = frames(t, q);
+        const ends = ends_of(t);
+        var low = 0.0;
+        for k in 0..len(ends) { low = if k == 0 { place_of(fr, ends[k]).tip[2] } else { min(low, place_of(fr, ends[k]).tip[2]) }; }
+        const model = tree_mjcf(t, -low + 0.002, kp, []);
+        const names = [h.branch + "." + h.joint.name for h in movable(t)];
+        var order: Array<Text> = [];
+        for b in t.branches { if b.parent == "base" { order = order + declared(t, b); } }
+        const adr = [7 + first_index(order, nm) for nm in names];
+        const path = work + "/settle_model.xml";
+        const wrote = io.write_text(path, model);
+        const request = "settle " + path + " " + text(len(names)) + " " + text(py_round(dur / 0.001)) + "\n" + join([text(x) for x in adr], " ") + "\n"
+                        + join([exact_text(x) for x in q], " ") + "\n" + join(ends, " ") + "\n";
+        const req_path = work + "/settle_request.txt";
+        const wrote_req = io.write_text(req_path, request);
+        const ran = io.run(worker, args: [req_path], limit: 1800 s);
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(_) => [] };
+        const got = [x for x in lines if starts_with(x, "settle ")];
+        const failed = [x for x in lines if starts_with(x, "fail ")];
+        const engine = [slice(x, 7, len(x)) for x in lines if starts_with(x, "engine ")];
+        const w = if len(got) > 0 { [match parse_number(s) { some(v) => v, none => 0.0 } for s in split(got[0], " ") if s != "settle"] } else { [] };
+        const fail_words = if len(failed) > 0 { split(failed[0], " ") } else { [] };
+        return if len(failed) > 0 { mech.fail("SIM_EXPORT_INVALID", join([fail_words[k] for k in 2..len(fail_words)], " ")) }
+            else if len(w) < 7 + len(ends) { mech.fail("NOT_EVALUATED", "the simulation worker did not answer") }
+            else { settle_value(dur, w, ends, "MuJoCo " + (if len(engine) > 0 { engine[0] } else { "" })) };
+    }
+
+    /// The settle's result from the worker's numbers (z0, z, the quaternion, the total mass, the feet's forces).
+    fn settle_value(dur: Scalar, w: Array<Scalar>, ends: Array<Text>, engine: Text) -> mech.Out {
+        const x = w[3];
+        const y = w[4];
+        const up_z = 1.0 - 2.0 * (x * x + y * y);  // the body's z axis, its world z component
+        const tilt = acos(max(-1.0, min(1.0, up_z))) / 1 rad;
+        const drop = w[0] - w[1];
+        const weight = w[6] * 9.80665;
+        const forces = [w[7 + k] for k in 0..len(ends)];
+        const fell = tilt > 30.0 * (pi / 180.0);
+        const tipped = tilt > 5.0 * (pi / 180.0);
+        const f = join([ends[k] + " " + val.g_sig(forces[k], 3) + " N" for k in 0..len(ends)], ", ");
+        const state = if fell { "FELL OVER" } else if tipped { "TIPPED" } else { "stood" };
+        const rep = state + " after " + val.g_text(dur) + " s: tilt " + val.g_sig(tilt * (180.0 / pi), 3) + " deg, body sank " + val.g_sig(drop * 1000.0, 3)
+                    + " mm; foot forces " + (if f == "" { "none" } else { f }) + " (weight " + val.g_sig(weight, 3) + " N); " + engine
+                    + "; rigid links, position servos, flat floor with friction 1";
+        return mech.gave(val.thing("Settle", "Settle(" + rep + ")", put(put(put(put(put(val.no_values,
+            "tilt", val.number(val.Q(val.Q(val.scalar(tilt), kind: "angle"), unit: units.parse("deg")))), "fell", val.Value.flag(b: fell)),
+            "tipped", val.Value.flag(b: tipped)), "forces", val.Value.seq(items: [val.number(val.Q(val.scalar(v), dim: force_dim, unit: units.parse("N"))) for v in forces])),
+            "report", val.Value.words(t: rep))));
+    }
+
+    // ---------------------------------------------------------------- a keep-out rule between two joints of a leg
+
+    fn keepout(a: Map<Text, val.Value>) -> mech.Out {
+        const t = tree_of(mech.arg(a, "robot"));
+        const joint = mech.text_arg(a, "joint", "");
+        const other = mech.text_arg(a, "other", "");
+        const when = mech.text_arg(a, "when", "below");
+        const keep = mech.text_arg(a, "keep", "at_least");
+        const rule = [ns(row) for row in val.items_of(mech.arg(a, "rule"))];
+        const gait_v = mech.arg(a, "gait");
+        const timed = mech.given(a, "gait");
+        const qs = if timed { [ns(q) for q in val.items_of(val.member_of(gait_v, "qs"))] } else { [ns(mech.arg(a, "q"))] };
+        const times = if timed { ns(val.member_of(gait_v, "times")) } else { [0.0] };
+        const legs = [b for b in t.branches if any([j.name == joint for j in b.joints]) && any([j.name == other for j in b.joints])];
+        const names = [h.branch + "." + h.joint.name for h in movable(t)];
+        var worst: Array<Array<Scalar>> = [];
+        var worst_leg = "";
+        for si in 0..len(qs) {
+            const q = qs[si];
+            for b in legs {
+                const ka = match first([k for k in 0..len(names) if names[k] == b.name + "." + joint]) { some(k) => k, none => 0 };
+                const ko = match first([k for k in 0..len(names) if names[k] == b.name + "." + other]) { some(k) => k, none => 0 };
+                for row in rule {
+                    const applies = if when == "below" { q[ka] < row[0] } else { q[ka] > row[0] };
+                    const fine = if keep == "at_least" { q[ko] >= row[1] - 0.000000000001 } else { q[ko] <= row[1] + 0.000000000001 };
+                    const over = abs(q[ko] - row[1]);
+                    if applies && !fine && (len(worst) == 0 || over > worst[0][0]) {
+                        worst = [[over, q[ka], q[ko], row[0], row[1], times[si]]];
+                        worst_leg = b.name;
+                    }
+                }
+            }
+        }
+        const what = joint + "-" + other + " keep-out over " + text(len(qs)) + " sample(s) of " + text(len(legs)) + " leg(s)";
+        const at = if timed && len(worst) > 0 { " at t = " + val.g_sig(worst[0][5], 3) + " s" } else { "" };
+        return if len(legs) == 0 { mech.fail("KIN_TREE_INVALID", "no branch has both a '" + joint + "' and an '" + other + "' joint") }
+            else if len(worst) == 0 { mech.gave(val.Value.verdict(status: "pass", message: what + ": clear")) }
+            else { mech.gave(val.Value.verdict(status: "fail", message: what + ": " + worst_leg + at + " has " + joint + " " + mech.g4(mech.degrees_of(worst[0][1])) + " deg (" + when + " "
+                + mech.g4(mech.degrees_of(worst[0][3])) + "), so " + other + " must be " + join(split_text(keep), " ") + " " + mech.g4(mech.degrees_of(worst[0][4])) + " deg, but is "
+                + mech.g4(mech.degrees_of(worst[0][2])) + " deg")) };
+    }
+
+    fn split_text(s: Text) -> Array<Text> = split(s, "_");
+}

@@ -1,0 +1,894 @@
+/// std.motion worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_motion.py works it out:
+/// keep-out boxes, paths in joint space and straight tool lines, their timing, and the checks that a path stays
+/// clear, with the method of each check stated. Nominal numbers throughout.
+///
+/// A body of an arm is a capsule along its centre line: the pedestal (base origin to the first joint), then the
+/// link each joint moves (to the next joint, or to the tool for the last one), each as thick as its `radius`.
+module motion {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.dynamics as dyn;
+    import self.pyrandom as rnd;
+    import self.nav as nav;
+    import self.cad as cad;
+
+    const segment_sample = 0.005;
+    const default_step = 0.005;
+    const line_spacing = 0.002;
+    const pi = 3.141592653589793;
+    const branch_jump = 20.0 * 3.141592653589793 / 180.0;
+    const huge = 1.0e308 * 10.0;
+    const length_dim = units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+
+    export fn traj_of(v: val.Value) -> val.Traj = match v {
+        val.Value.traj(p) => p,
+        _ => val.Traj(robot: mech.robot_of(val.Value.empty), start: [], goal: [], duration: 1.0, waypoints: [], kind: "joint", timing: "linear", times: []),
+    };
+
+    export fn zone_of(v: val.Value) -> val.Zone = match v {
+        val.Value.zone(z) => z,
+        _ => val.Zone(frame: "", frame_name: "", center: [0.0, 0.0, 0.0], half: [0.0, 0.0, 0.0], label: "zone", ignore: []),
+    };
+
+    fn ns(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn shown(x: Scalar, unit: Text, dim: units.Dim, kind: Text) -> val.Value = val.number(val.Q(val.scalar(x), dim: dim, kind: kind, unit: units.parse(unit)));
+
+    fn mm_q(x: Scalar) -> val.Value = shown(x, "mm", length_dim, "");
+
+    fn g3(x: Scalar) -> Text = val.g_sig(x, 3);
+
+    fn ceil_n(x: Scalar) -> Int = if x > 9.0e18 { 9000000000000000000 } else { ceil(x) };
+
+    /// One operation of std.motion, its arguments by name; `owner` is the declaration it is in (it labels zones).
+    /// Work a check cannot finish (item 179b): a path sampled more than a million times, or a robot reaching more
+    /// than 100 m whose bodies are sampled every 5 mm against keep-out zones.
+    fn budget(op: Text, a: Map<Text, val.Value>, step: Scalar) -> Text {
+        const paths = if op == "conflict" { [traj_of(p) for p in val.items_of(mech.arg(a, "paths"))] }
+            else if op == "collision_check" || op == "min_clearance" || op == "clear_of" || op == "verify" { [traj_of(mech.arg(a, "path"))] } else { [] };
+        const zoned = op == "min_clearance" || op == "clear_of" || op == "keepout_reach"
+            || ((op == "plan" || op == "collision_check" || op == "verify") && len(val.items_of(mech.arg(a, "zones"))) > 0);
+        const robots = if op == "plan" || op == "keepout_reach" { [mech.robot_of(mech.arg(a, "robot"))] } else { [p.robot for p in paths] };
+        return if any([p.duration / step > 1e6 for p in paths]) { "this path would be sampled more than 1000000 times (its duration over the step); give a larger step:" }
+            else if zoned && any([mech.max_reach(r) > 100.0 for r in robots]) { "this robot reaches more than 100 m, and its bodies are sampled every 5 mm against the keep-out zones: too many points to check" }
+            else { "" };
+    }
+
+    export fn call(op: Text, a: Map<Text, val.Value>, owner: Text, worker: Text) -> mech.Out {
+        const step = mech.q_arg(a, "step", val.scalar(default_step)).n;
+        const over = budget(op, a, step);
+        return if over != "" { mech.fail("EVAL_BUDGET_EXCEEDED", over) }
+            else if op == "keepout" { keepout(a, owner) } else if op == "keepout_of" { keepout_of(a, owner, worker) }
+            else if op == "joint_path" { joint_path(mech.robot_of(mech.arg(a, "robot")), mech.qs_arg(a, "start"), mech.qs_arg(a, "goal"), mech.q_arg(a, "duration", val.zero_q).n, a) }
+            else if op == "joint_waypoints" { waypoints(mech.robot_of(mech.arg(a, "robot")), a) }
+            else if op == "line" { line(mech.robot_of(mech.arg(a, "robot")), ns(mech.arg(a, "start")), match mech.arg(a, "to") { val.Value.vec(xyz) => [c.n for c in xyz], _ => [0.0, 0.0, 0.0] },
+                                        mech.q_arg(a, "duration", val.zero_q).n, mech.q_arg(a, "spacing", val.scalar(line_spacing)).n,
+                                        [val.q_of(mech.arg(a, "max_speed")).n for k in 0..1 if mech.given(a, "max_speed")], match mech.arg(a, "keep_axis") { val.Value.flag(b) => b, _ => false }) }
+            else if op == "plan" { plan(mech.robot_of(mech.arg(a, "robot")), ns(mech.arg(a, "start")), ns(mech.arg(a, "goal")), mech.q_arg(a, "duration", val.zero_q).n,
+                                        [zone_of(z) for z in val.items_of(mech.arg(a, "zones"))], match mech.arg(a, "self_collision") { val.Value.flag(b) => b, _ => true },
+                                        if mech.given(a, "seed") { val.q_of(mech.arg(a, "seed")).i } else { 1 },
+                                        max(1, min(if mech.given(a, "budget") { val.q_of(mech.arg(a, "budget")).i } else { 3000 }, 50000))) }
+            else if op == "keepout_reach" { reach(mech.robot_of(mech.arg(a, "robot")), zone_of(mech.arg(a, "zone")),
+                                                  if mech.given(a, "samples") { val.q_of(mech.arg(a, "samples")).i } else { 2000 }, if mech.given(a, "seed") { val.q_of(mech.arg(a, "seed")).i } else { 1 }) }
+            else if op == "tool_at" { tool_at(traj_of(mech.arg(a, "path")), mech.q_arg(a, "t", val.zero_q).n) }
+            else if op == "min_clearance" || op == "clear_of" { clearance(op, traj_of(mech.arg(a, "path")), zone_of(mech.arg(a, "zone")), step) }
+            else if op == "verify" { verify(traj_of(mech.arg(a, "path")), [zone_of(z) for z in val.items_of(mech.arg(a, "zones"))], step) }
+            else if op == "collision_check" { collision_check(traj_of(mech.arg(a, "path")), [zone_of(z) for z in val.items_of(mech.arg(a, "zones"))],
+                                                              match mech.arg(a, "self_collision") { val.Value.flag(b) => b, _ => true }, step) }
+            else if op == "retime" { retime(traj_of(mech.arg(a, "path")), mech.q_arg(a, "max_speed", val.zero_q).n, mech.q_arg(a, "max_accel", val.zero_q).n,
+                                            [val.q_of(mech.arg(a, "max_jerk")).n for k in 0..1 if mech.given(a, "max_jerk")]) }
+            else if op == "peak_speed" || op == "peak_accel" { peak(op, traj_of(mech.arg(a, "path"))) }
+            else if op == "straightness" { mech.gave(mm_q(straightness(traj_of(mech.arg(a, "path")), max(1, min(if mech.given(a, "samples") { val.q_of(mech.arg(a, "samples")).i } else { 200 }, 20000))))) }
+            else if op == "dynamic_check" { dynamic_check(traj_of(mech.arg(a, "path")), mech.q_arg(a, "payload", val.zero_q).n, mech.text_arg(a, "duty", "continuous"),
+                                                          max(1, min(if mech.given(a, "samples") { val.q_of(mech.arg(a, "samples")).i } else { 200 }, 20000))) }
+            else if op == "at" { at(a) } else if op == "conflict" { conflict(a, step) }
+            else { mech.fail("NOT_EVALUATED", "motion." + op + " is not worked out by the evaluator in Da Ponte yet") };
+    }
+
+    /// Inverse dynamics along the path against each joint's motor: pass, fail or unknown.
+    fn dynamic_check(p: val.Traj, payload: Scalar, duty0: Text, samples: Int) -> mech.Out {
+        const duty = if duty0 == "" { "continuous" } else { duty0 };
+        const ms = mech.movable(p.robot);
+        var worst = [0.0 for j in ms];
+        var when = [0.0 for j in ms];
+        if p.timing != "linear" && !any([j.kind != "revolute" for j in ms]) {
+            for k in 0..samples + 1 {
+                const t = p.duration * (0.0 + k) / (0.0 + samples);
+                const r = rates(p, t);
+                const taus = dyn.rnea(p.robot, q_at(p, t), r.v, r.a, payload, true);
+                for i in 0..len(ms) {
+                    if abs(taus[i]) > abs(worst[i]) {
+                        worst = [if x == i { taus[i] } else { worst[x] } for x in 0..len(ms)];
+                        when = [if x == i { t } else { when[x] } for x in 0..len(ms)];
+                    }
+                }
+            }
+        }
+        var lines: Array<Text> = [];
+        var statuses: Array<Text> = [];
+        for i in 0..len(ms) {
+            const j = ms[i];
+            const need = worst[i];
+            if len(j.motor) == 0 {
+                const status = if abs(need) < 0.000000000001 { "pass" } else { "unknown" };
+                lines = lines + [(if status == "pass" { "✓" } else { "?" }) + " " + j.name + ": needs up to " + mech.g4(abs(need)) + " N·m" + (if status == "pass" { "" } else { " but has no motor model" })];
+                statuses = statuses + [status];
+            } else {
+                const m = j.motor[0];
+                const motor_t = if duty == "continuous" { [m.continuous] } else { m.peak };
+                if len(motor_t) == 0 {
+                    statuses = statuses + ["unknown"];
+                    lines = lines + ["? " + j.name + ": the motor has no peak torque value"];
+                } else {
+                    const ratio = match first(j.gear) { some(g) => g.ratio, none => 1.0 };
+                    const eff = match first(j.gear) { some(g) => g.efficiency, none => 1.0 };
+                    const have = motor_t[0].n * ratio * eff;
+                    const ok = abs(need) <= have;
+                    statuses = statuses + [if ok { "pass" } else { "fail" }];
+                    lines = lines + [(if ok { "✓" } else { "✗" }) + " " + j.name + ": needs up to " + mech.g4(abs(need)) + " N·m (at " + val.g_sig(when[i], 3) + " s), has " + mech.g4(have) + " N·m"];
+                }
+            }
+        }
+        const overall = if any([s == "fail" for s in statuses]) { "fail" } else if any([s == "unknown" for s in statuses]) { "unknown" } else { "pass" };
+        const head = "dynamic check (" + duty + " duty, " + text(samples + 1) + " samples over " + mech.g4(p.duration) + " s): " + overall + "; rigid links, nominal values, no friction";
+        return if p.timing == "linear" { mech.gave(val.Value.verdict(status: "unknown", message: "this path has linear timing: it starts and stops instantly, so its accelerations are unbounded; give it a timing with motion.retime(...) first")) }
+            else if any([j.kind != "revolute" for j in ms]) { mech.gave(val.Value.verdict(status: "unknown", message: "dynamic checks cover revolute joints only in this version")) }
+            else { mech.gave(val.Value.verdict(status: overall, message: join([head] + ["  " + x for x in lines], "\n"))) };
+    }
+
+    fn keepout(a: Map<Text, val.Value>, owner: Text) -> mech.Out {
+        const margin = mech.q_arg(a, "margin", val.zero_q).n;
+        const c = mech.arg(a, "center");
+        return mech.gave(val.Value.zone(z: val.Zone(frame: match c { val.Value.vec(frame) => frame, _ => "" }, frame_name: match c { val.Value.vec(fname) => fname, _ => "" },
+            center: match c { val.Value.vec(xyz) => [x.n for x in xyz], _ => [0.0, 0.0, 0.0] }, half: [s / 2.0 + margin for s in ns(mech.arg(a, "size"))],
+            label: if owner == "" { "zone" } else { owner }, ignore: [val.text_value(x) for x in val.items_of(mech.arg(a, "ignore"))])));
+    }
+
+    /// A keep-out zone around a part: the box containing it, grown by the margin (std_motion.zone_of).
+    fn keepout_of(a: Map<Text, val.Value>, owner: Text, worker: Text) -> mech.Out {
+        const margin = mech.q_arg(a, "margin", val.zero_q).n;
+        const f = mech.arg(a, "frame");
+        const part = mech.arg(a, "part");
+        const instance = match part { val.Value.thing(cls) => cls == "PartInstance", _ => false };
+        // an assembly's placed part: the box of its shape where it stands, measured by the CAD worker
+        const measured = if instance { cad.ask(worker, ["measure " + val.text_value(val.member_of(val.member_of(part, "@placed"), "@shape"))]) } else { cad.Asked(lines: [], code: "", message: "") };
+        const said = if instance && measured.code == "" && len(measured.lines) > 0 { cad.words(measured.lines[0]) } else { [] };
+        const box = if instance { [cad.num(said[k]) for k in 2..8 if len(said) == 8 && said[0] == "measure"] } else { [val.q_of(x).n for x in val.items_of(val.member_of(part, "@box"))] };
+        return if instance && measured.code != "" { mech.fail(measured.code, measured.message) }
+            else if instance && len(said) > 1 && said[0] == "fail" { mech.fail(said[1], join([said[k] for k in 2..len(said)], " ")) }
+            else if len(box) != 6 { mech.fail("CAD_OPERATION_FAILED", "the CAD worker did not measure the placed part") }
+            else { mech.gave(val.Value.zone(z: val.Zone(frame: match f { val.Value.frame(q) => q, _ => "" }, frame_name: match f { val.Value.frame(name) => name, _ => "" },
+                center: [(box[k] + box[3 + k]) / 2.0 / 1000.0 for k in 0..3], half: [(box[3 + k] - box[k]) / 2000.0 + margin for k in 0..3],
+                label: (if owner == "" { "zone" } else { owner }) + " (box containing the part)", ignore: [val.text_value(x) for x in val.items_of(mech.arg(a, "ignore"))]))) };
+    }
+
+    // ---------------------------------------------------------------- paths
+
+    fn deg4(x: Scalar) -> Text = mech.g4(mech.degrees_of(x));
+
+    fn joint_path(robot: val.Robot, start: Array<val.Q>, goal: Array<val.Q>, duration: Scalar, a: Map<Text, val.Value>) -> mech.Out {
+        const l1 = mech.limits(robot, start);
+        const l2 = mech.limits(robot, goal);
+        const ms = mech.movable(robot);
+        const max_speed = [val.q_of(mech.arg(a, "max_speed")).n for k in 0..1 if mech.given(a, "max_speed")];
+        const max_linear = [val.q_of(mech.arg(a, "max_linear_speed")).n for k in 0..1 if mech.given(a, "max_linear_speed")];
+        var problem = mech.gave(val.Value.empty);
+        for k in 0..min(len(ms), min(len(start), len(goal))) {
+            const d = abs(goal[k].n - start[k].n);
+            const speed = if duration > 0.0 { d / duration } else { 0.0 };
+            if problem.code == "" && ms[k].kind == "prismatic" && len(max_linear) > 0 && speed > max_linear[0] + 0.000000000001 {
+                problem = mech.fail("MOTION_LIMIT", "joint '" + ms[k].name + "' would slide at " + mech.g4(speed * 1000.0) + " mm/s, above the limit of " + mech.g4(max_linear[0] * 1000.0) + " mm/s" + mech.help_mark + "use a duration of at least " + val.g_sig(d / max_linear[0], 3) + " s");
+            }
+            if problem.code == "" && ms[k].kind != "prismatic" && len(max_speed) > 0 && speed > max_speed[0] + 0.000000000001 {
+                problem = mech.fail("MOTION_LIMIT", "joint '" + ms[k].name + "' would move at " + deg4(speed) + "°/s, above the limit of " + deg4(max_speed[0]) + "°/s" + mech.help_mark + "use a duration of at least " + val.g_sig(d / max_speed[0], 3) + " s");
+            }
+        }
+        return if l1.code != "" { l1 } else if l2.code != "" { l2 }
+            else if duration <= 0.0 { mech.fail("MOTION_INVALID", "a trajectory needs a positive duration") }
+            else if problem.code != "" { problem }
+            else { mech.gave(val.Value.traj(p: val.Traj(robot: robot, start: [x.n for x in start], goal: [x.n for x in goal], duration: duration, waypoints: [], kind: "joint", timing: "linear", times: []))) };
+    }
+
+    fn waypoints(robot: val.Robot, a: Map<Text, val.Value>) -> mech.Out {
+        const wps = [ns(w) for w in val.items_of(mech.arg(a, "waypoints"))];
+        const ts = ns(mech.arg(a, "times"));
+        const ms = mech.movable(robot);
+        const n = len(ms);
+        const shaped = len(wps) == len(ts) && len(wps) >= 2 && all([len(w) == n for w in wps]);
+        const rising = shaped && all([ts[k + 1] > ts[k] for k in 0..len(ts) - 1]);
+        const outside = [k for k in 0..len(wps) if shaped && any([!(ms[j].lower.n - 0.000000001 <= wps[k][j] && wps[k][j] <= ms[j].upper.n + 0.000000001) for j in 0..n])];
+        const joint_out = if len(outside) > 0 { [ms[j].name for j in 0..n if !(ms[j].lower.n - 0.000000001 <= wps[outside[0]][j] && wps[outside[0]][j] <= ms[j].upper.n + 0.000000001)] } else { [] };
+        const rel = [t - ts[0] for t in ts];
+        return if !shaped { mech.fail("MOTION_WAYPOINTS_INVALID", "need two or more waypoints of " + text(n) + " joint values, one time each (got " + text(len(wps)) + " waypoints, " + text(len(ts)) + " times)") }
+            else if !rising { mech.fail("MOTION_WAYPOINTS_INVALID", "waypoint times must increase") }
+            else if len(outside) > 0 { mech.fail("JOINT_LIMIT", "waypoint " + text(outside[0] + 1) + ": " + joint_out[0] + " is outside its limits") }
+            else { mech.gave(val.Value.traj(p: val.Traj(robot: robot, start: wps[0], goal: wps[len(wps) - 1], duration: rel[len(rel) - 1], waypoints: wps, kind: "replay", timing: "recorded", times: rel))) };
+    }
+
+    fn line(robot: val.Robot, start: Array<Scalar>, target: Array<Scalar>, duration: Scalar, spacing: Scalar, max_speed: Array<Scalar>, keep_axis: Bool) -> mech.Out {
+        const p0 = mech.pose(robot, start);
+        const length = mech.distance_n(p0.tip, target);
+        const n = if spacing > 0.0 { max(1, ceil_n(length / spacing)) } else { 1 };
+        var qs = [start];
+        var problem = mech.gave(val.Value.empty);
+        if duration > 0.0 && spacing > 0.0 && n <= 5000 {
+            for k in 1..n + 1 {
+                if problem.code == "" {
+                    const s = (0.0 + k) / (0.0 + n);
+                    const p = [p0.tip[c] + (target[c] - p0.tip[c]) * s for c in 0..3];
+                    const where = val.fixed_text(s * 100.0, 0) + "% along the line, at (" + join([mech.g4(c * 1000.0) for c in p], ", ") + ") mm";
+                    const last = qs[len(qs) - 1];
+                    const solved = mech.solve(robot, last, mech.Goal(target: p, axis: if keep_axis { p0.axis } else { [] }, aim: [], orient: []));
+                    if solved.code != "" { problem = mech.fail(solved.code, solved.message + " (" + where + ")" + mech.ik_said(solved.code)); }
+                    else {
+                        var jump = 0.0;
+                        for j in 0..len(last) { jump = max(jump, abs(solved.q[j] - last[j])); }
+                        if jump > branch_jump {
+                            problem = mech.fail("PATH_DISCONTINUOUS", "the joints jump " + g3(mech.degrees_of(jump)) + "° between neighbouring points " + where
+                                                + ": inverse kinematics switched to another arm configuration" + mech.help_mark + "the straight line passes a singularity or a joint limit; split the move, or use a joint-space path");
+                        } else { qs = qs + [solved.q]; }
+                    }
+                }
+            }
+        }
+        const dt = duration / (0.0 + n);
+        const ms = mech.movable(robot);
+        if problem.code == "" && len(max_speed) > 0 && duration > 0.0 {
+            for k in 0..len(qs) - 1 {
+                for j in 0..len(ms) {
+                    const rate = abs(qs[k + 1][j] - qs[k][j]) / dt;
+                    if problem.code == "" && ms[j].kind == "revolute" && rate > max_speed[0] + 0.000000000001 {
+                        problem = mech.fail("MOTION_LIMIT", "joint '" + ms[j].name + "' would move at " + deg4(rate) + "°/s on this line, above the limit of " + deg4(max_speed[0]) + "°/s" + mech.help_mark + "give the line a longer duration");
+                    }
+                }
+            }
+        }
+        return if duration <= 0.0 || spacing <= 0.0 { mech.fail("MOTION_INVALID", "a line needs a positive duration and spacing") }
+            else if n > 5000 { mech.fail("EVAL_BUDGET_EXCEEDED", "a " + mech.g4(length * 1000.0) + " mm line at " + val.g_text(spacing * 1000.0) + " mm spacing needs " + text(n) + " IK solves (limit 5000)" + mech.help_mark + "use a larger spacing:") }
+            else if problem.code != "" { problem }
+            else { mech.gave(val.Value.traj(p: val.Traj(robot: robot, start: qs[0], goal: qs[len(qs) - 1], duration: duration, waypoints: qs, kind: "cartesian", timing: "linear", times: []))) };
+    }
+
+    // ---------------------------------------------------------------- where a path is at a time
+
+    /// The index where x would go after every equal element (Python's bisect_right).
+    fn bisect_right(xs: Array<Scalar>, x: Scalar) -> Int = len([v for v in xs if v <= x]);
+
+    fn s_at(p: val.Traj, t0: Scalar) -> Scalar {
+        const n = len(p.times);
+        const t = if n > 0 { min(max(t0, 0.0), p.times[n - 1]) } else { t0 };
+        const i = if n > 1 { max(0, min(n - 2, bisect_right(p.times, t) - 1)) } else { 0 };
+        const tau = if p.duration <= 0.0 { 0.0 } else { min(max(t0 / p.duration, 0.0), 1.0) };
+        return if p.timing == "recorded" && n > 1 && len(p.waypoints) > 0 { ((0.0 + i) + (t - p.times[i]) / (p.times[i + 1] - p.times[i])) / (0.0 + len(p.waypoints) - 1) }
+            else if p.timing == "minjerk" { tau ^ 3.0 * (10.0 - 15.0 * tau + 6.0 * tau * tau) }
+            else { tau };
+    }
+
+    fn q_of_s(p: val.Traj, s: Scalar) -> Array<Scalar> {
+        const n = len(p.waypoints);
+        const x = s * (0.0 + n - 1);
+        const i = if n > 0 { min(whole(x), n - 2) } else { 0 };
+        const f = x - i;
+        return if n > 0 { [p.waypoints[i][k] + (p.waypoints[i + 1][k] - p.waypoints[i][k]) * f for k in 0..len(p.waypoints[i])] }
+            else { [p.start[k] + (p.goal[k] - p.start[k]) * s for k in 0..len(p.start)] };
+    }
+
+    /// Python's int(x): toward zero.
+    fn whole(x: Scalar) -> Int = if x >= 0.0 { floor(x) } else { ceil(x) };
+
+    export fn q_at(p: val.Traj, t: Scalar) -> Array<Scalar> = q_of_s(p, s_at(p, t));
+
+    fn tool_at(p: val.Traj, t: Scalar) -> mech.Out =
+        mech.gave(val.Value.vec(geo: "Point", frame: p.robot.base, fname: p.robot.base_name, xyz: [mech.shown_q(mech.length_q(x), "mm") for x in mech.pose(p.robot, q_at(p, t)).tip]));
+
+    // ---------------------------------------------------------------- the bodies and how close they come
+
+    fn body_names(robot: val.Robot) -> Array<Text> = ["pedestal"] + [j.name for j in robot.joints];
+
+    /// The arm's joint points: the base origin, each joint after it has moved, the tool.
+    fn nodes(robot: val.Robot, q: Array<Scalar>) -> Array<Array<Scalar>> {
+        var origin = [0.0, 0.0, 0.0];
+        var r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        var out = [origin];
+        const vs = mech.expand_n(robot, q);
+        for k in 0..len(robot.joints) {
+            const j = robot.joints[k];
+            origin = mech.plus3(origin, mech.mv(r, [c.n for c in j.offset]));
+            const v = mech.zeroed(j, vs[k]);
+            if j.kind == "revolute" { r = mech.mm(r, mech.rot_n(j.axis, v)); }
+            else if j.kind == "prismatic" { origin = mech.plus3(origin, mech.mv(r, [c * v for c in mech.axis_n(j.axis)])); }
+            out = out + [origin];
+        }
+        return out + [mech.plus3(origin, mech.mv(r, [c.n for c in robot.tool]))];
+    }
+
+    /// A sample point on a body's centre line, with the body's radius.
+    record BodyPoint { body: Text; at: Array<Scalar>; radius: Scalar; }
+
+    fn body_points(robot: val.Robot, q: Array<Scalar>) -> Array<BodyPoint> {
+        const ps = nodes(robot, q);
+        const names = body_names(robot);
+        const radii = [robot.base_radius] + [j.radius for j in robot.joints];
+        var out: Array<BodyPoint> = [];
+        for b in 0..len(names) {
+            const a = ps[b];
+            const e = ps[b + 1];
+            const n = max(1, ceil_n(mech.distance_n(a, e) / segment_sample));
+            out = out + [BodyPoint(body: names[b], at: [a[c] + (e[c] - a[c]) * ((0.0 + k) / (0.0 + n)) for c in 0..3], radius: radii[b]) for k in 0..n + 1];
+        }
+        return out;
+    }
+
+    /// A body as a capsule: its name, the ends of its centre line, its radius.
+    record Capsule { name: Text; a: Array<Scalar>; b: Array<Scalar>; radius: Scalar; }
+
+    fn capsules(robot: val.Robot, q: Array<Scalar>) -> Array<Capsule> {
+        const ps = nodes(robot, q);
+        const names = body_names(robot);
+        const radii = [robot.base_radius] + [j.radius for j in robot.joints];
+        return [Capsule(name: names[k], a: ps[k], b: ps[k + 1], radius: radii[k]) for k in 0..len(names)];
+    }
+
+    record Pair { i: Int; j: Int; }
+
+    /// The bodies to test against each other: not neighbours (they share a joint), and not of zero length.
+    fn self_pairs(cs: Array<Capsule>) -> Array<Pair> {
+        const real = [k for k in 0..len(cs) if mech.distance_n(cs[k].a, cs[k].b) > 0.000000001];
+        var out: Array<Pair> = [];
+        for x in 0..len(real) { out = out + [Pair(i: real[x], j: real[y]) for y in x + 2..len(real)]; }
+        return out;
+    }
+
+    fn dot3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = mech.sum3(a[0] * b[0], a[1] * b[1], a[2] * b[2]);
+
+    fn clamp01(x: Scalar) -> Scalar = min(max(x, 0.0), 1.0);
+
+    /// The shortest distance between segments p1-q1 and p2-q2.
+    fn segment_distance(p1: Array<Scalar>, q1: Array<Scalar>, p2: Array<Scalar>, q2: Array<Scalar>) -> Scalar {
+        const d1 = mech.minus3(q1, p1);
+        const d2 = mech.minus3(q2, p2);
+        const r = mech.minus3(p1, p2);
+        const a = dot3(d1, d1);
+        const e = dot3(d2, d2);
+        const f = dot3(d2, r);
+        const c = dot3(d1, r);
+        const b = dot3(d1, d2);
+        const den = a * e - b * b;
+        const s0 = if den > 0.000000000000000001 { clamp01((b * f - c * e) / den) } else { 0.0 };
+        const t0 = if e > 0.0 { (b * s0 + f) / e } else { 0.0 };
+        const s = if a < 0.000000000000000001 { 0.0 } else if e < 0.000000000000000001 { clamp01(-c / a) } else if t0 < 0.0 { clamp01(-c / a) } else if t0 > 1.0 { clamp01((b - c) / a) } else { s0 };
+        const t = if a < 0.000000000000000001 { if e > 0.0 { clamp01(f / e) } else { 0.0 } } else if e < 0.000000000000000001 { 0.0 } else if t0 < 0.0 { 0.0 } else if t0 > 1.0 { 1.0 } else { t0 };
+        return if a < 0.000000000000000001 && e < 0.000000000000000001 { mech.distance_n(p1, p2) }
+            else { mech.distance_n([p1[k] + d1[k] * s for k in 0..3], [p2[k] + d2[k] * t for k in 0..3]) };
+    }
+
+    // ---------------------------------------------------------------- robots side by side (motion.at, motion.conflict)
+
+    /// Where a robot's base stands in a shared cell: x, y, z (m) and a turn about z (rad).
+    fn at(a: Map<Text, val.Value>) -> mech.Out {
+        const x = mech.q_arg(a, "x", val.zero_q).n;
+        const y = mech.q_arg(a, "y", val.zero_q).n;
+        const z = mech.q_arg(a, "z", val.zero_q).n;
+        const yaw = mech.q_arg(a, "yaw", val.zero_q).n;
+        return mech.gave(val.thing("Placement", "Placement(" + val.g_text(x) + ", " + val.g_text(y) + ", " + val.g_text(z) + " m, yaw " + val.g_text(yaw * (180.0 / pi)) + " deg)",
+            ["@x": val.number(val.scalar(x)), "@y": val.number(val.scalar(y)), "@z": val.number(val.scalar(z)), "@yaw": val.number(val.scalar(yaw))]));
+    }
+
+    record Placed { x: Scalar; y: Scalar; z: Scalar; c: Scalar; s: Scalar; }
+
+    fn placed_of(v: val.Value) -> Placed {
+        const yaw = val.q_of(val.member_of(v, "@yaw")).n;
+        return Placed(x: val.q_of(val.member_of(v, "@x")).n, y: val.q_of(val.member_of(v, "@y")).n, z: val.q_of(val.member_of(v, "@z")).n,
+                      c: mech.r_cos(yaw), s: mech.r_sin(yaw));
+    }
+
+    fn apply(p: Placed, v: Array<Scalar>) -> Array<Scalar> = [p.x + p.c * v[0] - p.s * v[1], p.y + p.s * v[0] + p.c * v[1], p.z + v[2]];
+
+    fn moved(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..len(a) { s = s + abs(a[k] - b[k]); }
+        return s;
+    }
+
+    /// Two or more robots' paths, each robot placed in a shared cell, checked against each other sample by sample
+    /// (std_mobile.conflict): the first overlap fails; otherwise the closest approach, bounded when the clearance
+    /// is larger than the motion between samples.
+    fn conflict(a: Map<Text, val.Value>, step: Scalar) -> mech.Out {
+        const paths = [traj_of(p) for p in val.items_of(mech.arg(a, "paths"))];
+        const places = [placed_of(p) for p in val.items_of(mech.arg(a, "placements"))];
+        return if len(paths) != len(places) || len(paths) < 2 { mech.fail("MOTION_WAYPOINTS_INVALID", "give two or more paths and one placement for each") }
+            else { mech.gave(conflicted(paths, places, step)) };
+    }
+
+    fn conflicted(paths: Array<val.Traj>, places: Array<Placed>, step: Scalar) -> val.Value {
+        var duration = 0.0;
+        for k in 0..len(paths) { duration = if k == 0 { paths[k].duration } else { max(duration, paths[k].duration) }; }
+        const n = max(1, ceil_n(duration / step));
+        const reach = [mech.max_reach(p.robot) for p in paths];
+        var worst = 1.0e308 * 10.0;
+        var closest = 1.0e308 * 10.0;
+        var closest_what = "";
+        var closest_t = 0.0;
+        var failed = "";
+        var prev: Array<Array<Scalar>> = [];
+        for k in 0..n + 1 {
+            if failed == "" {
+                const t = duration * (0.0 + k) / (0.0 + n);
+                var moves: Array<Scalar> = [];
+                var segs: Array<Array<Capsule>> = [];
+                var now: Array<Array<Scalar>> = [];
+                for i in 0..len(paths) {
+                    const p = paths[i];
+                    const q = q_at(p, min(t, p.duration));
+                    const qn = q_at(p, min(duration * (0.0 + min(k + 1, n)) / (0.0 + n), p.duration));
+                    const mv0 = moved(q, qn) * reach[i];
+                    moves = moves + [if len(prev) > i { max(mv0, moved(q, prev[i]) * reach[i]) } else { mv0 }];
+                    now = now + [q];
+                    segs = segs + [[Capsule(name: c.name, a: apply(places[i], c.a), b: apply(places[i], c.b), radius: c.radius) for c in capsules(p.robot, q)]];
+                }
+                prev = now;
+                for i in 0..len(paths) {
+                    for j in i + 1..len(paths) {
+                        for s1 in segs[i] {
+                            for s2 in segs[j] {
+                                if failed == "" {
+                                    const d = segment_distance(s1.a, s1.b, s2.a, s2.b) - s1.radius - s2.radius;
+                                    if d < 0.0 {
+                                        failed = "robots " + text(i + 1) + " and " + text(j + 1) + " collide at t = " + mech.g4(t) + " s: robot " + text(i + 1) + "'s " + s1.name
+                                            + " and robot " + text(j + 1) + "'s " + s2.name + " overlap by " + g3(-d * 1000.0) + " mm";
+                                    } else {
+                                        if d < closest { closest = d; closest_what = "robot " + text(i + 1) + "'s " + s1.name + " and robot " + text(j + 1) + "'s " + s2.name; closest_t = t; }
+                                        worst = min(worst, d - moves[i] - moves[j]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const near = "closest " + g3(closest * 1000.0) + " mm (" + closest_what + ", t = " + g3(closest_t) + " s)";
+        const method = text(n + 1) + " samples every " + g3(duration / (0.0 + n) * 1000.0) + " ms; links as capsules";
+        return if failed != "" { val.Value.verdict(status: "fail", message: failed) }
+            else if worst > 0.0 { val.Value.verdict(status: "pass", message: "pass (bounded): no contact for the whole motion; " + near + "; " + method + ", clearance larger than the motion between samples") }
+            else { val.Value.verdict(status: "pass", message: "pass (sampled): no contact at any sample; " + near + "; " + method + "; not a guarantee between samples") };
+    }
+
+    /// The signed distance from a point to a zone's box: negative inside.
+    fn box_distance(p: Array<Scalar>, z: val.Zone) -> Scalar {
+        const d = [abs(p[k] - z.center[k]) - z.half[k] for k in 0..3];
+        const outside = sqrt(mech.sum3(max(d[0], 0.0) * max(d[0], 0.0), max(d[1], 0.0) * max(d[1], 0.0), max(d[2], 0.0) * max(d[2], 0.0)));
+        return outside + min(max(max(d[0], d[1]), d[2]), 0.0);
+    }
+
+    fn ignores(z: val.Zone, body: Text) -> Bool = any([x == body for x in z.ignore]);
+
+    fn ignore_problem(robot: val.Robot, z: val.Zone) -> mech.Out {
+        const unknown = [n for n in z.ignore if !any([b == n for b in body_names(robot)])];
+        return if len(unknown) > 0 { mech.fail("MOTION_INVALID", "keep-out zone '" + z.label + "' ignores " + join(unknown, ", ") + ", which is not a body of this robot" + mech.help_mark + "bodies: " + join(body_names(robot), ", ")) }
+            else { mech.gave(val.Value.empty) };
+    }
+
+    fn samples(p: val.Traj, step: Scalar) -> Int = max(1, ceil_n(p.duration / step));
+
+    /// The closest a path comes to a zone: the signed distance, when, the joint values then and which body.
+    record Closest { dist: Scalar; t: Scalar; q: Array<Scalar>; body: Text; }
+
+    fn scan(p: val.Traj, z: val.Zone, step: Scalar) -> Closest {
+        const n = samples(p, step);
+        var best = Closest(dist: huge, t: 0.0, q: p.start, body: "");
+        for k in 0..n + 1 {
+            const t = p.duration * (0.0 + k) / (0.0 + n);
+            const q = q_at(p, t);
+            for bp in body_points(p.robot, q) {
+                if !ignores(z, bp.body) {
+                    const dist = box_distance(bp.at, z) - bp.radius;
+                    if dist < best.dist { best = Closest(dist: dist, t: t, q: q, body: bp.body); }
+                }
+            }
+        }
+        return best;
+    }
+
+    fn clearance(op: Text, p: val.Traj, z: val.Zone, step: Scalar) -> mech.Out {
+        const bad = ignore_problem(p.robot, z);
+        const c = scan(p, z, step);
+        return if bad.code != "" { bad }
+            else if op == "clear_of" { mech.gave(val.Value.flag(b: c.dist >= 0.0)) }
+            else { mech.gave(mm_q(c.dist)) };
+    }
+
+    fn verify(p: val.Traj, zones: Array<val.Zone>, step: Scalar) -> mech.Out {
+        var out = mech.gave(val.Value.traj(p: p));
+        for z in zones {
+            if out.code == "" {
+                const bad = ignore_problem(p.robot, z);
+                const c = scan(p, z, step);
+                if bad.code != "" { out = bad; }
+                else if c.dist < 0.0 {
+                    out = mech.fail_noted("KEEPOUT_VIOLATION", "the arm enters keep-out zone '" + z.label + "' at t = " + mech.g4(c.t) + " s (body '" + c.body + "', " + g3(-c.dist * 1000.0) + " mm inside)",
+                        ["joint angles at that moment: [" + join([deg4(x) + "°" for x in c.q], ", ") + "]",
+                         "sampled check: every " + val.g_text(step * 1000.0) + " ms and every " + val.g_text(segment_sample * 1000.0) + " mm along each link, with links as capsules of their declared radius (spec 9.12)"], "");
+                }
+            }
+        }
+        return out;
+    }
+
+    fn collision_check(p: val.Traj, zones: Array<val.Zone>, self_collision: Bool, step: Scalar) -> mech.Out {
+        const robot = p.robot;
+        const bad = [x for x in [ignore_problem(robot, z) for z in zones] if x.code != ""];
+        const n = samples(p, step);
+        const reach = mech.max_reach(robot);
+        var worst = huge;
+        var prev: Array<Scalar> = [];
+        var found = "";
+        for k in 0..n + 1 {
+            if found == "" {
+                const t = p.duration * (0.0 + k) / (0.0 + n);
+                const q = q_at(p, t);
+                const q_next = q_at(p, p.duration * (0.0 + min(k + 1, n)) / (0.0 + n));
+                const ahead = abs_sum(q, q_next) * reach;
+                const move = max(ahead, if len(prev) > 0 { abs_sum(q, prev) * reach } else { 0.0 });
+                prev = q;
+                for z in zones {
+                    for bp in body_points(robot, q) {
+                        if found == "" && !ignores(z, bp.body) {
+                            const d = box_distance(bp.at, z) - bp.radius;
+                            if d < 0.0 { found = "keep-out zone '" + z.label + "' entered at t = " + mech.g4(t) + " s by the " + bp.body + " (" + g3(-d * 1000.0) + " mm deep); sampled every " + val.g_text(step * 1000.0) + " ms"; }
+                            else { worst = min(worst, d - move - segment_sample / 2.0); }
+                        }
+                    }
+                }
+                if self_collision && found == "" {
+                    const cs = capsules(robot, q);
+                    for pr in self_pairs(cs) {
+                        if found == "" {
+                            const d = segment_distance(cs[pr.i].a, cs[pr.i].b, cs[pr.j].a, cs[pr.j].b) - cs[pr.i].radius - cs[pr.j].radius;
+                            if d < 0.0 { found = "self-collision at t = " + mech.g4(t) + " s: " + cs[pr.i].name + " and " + cs[pr.j].name + " overlap by " + g3(-d * 1000.0) + " mm; sampled every " + val.g_text(step * 1000.0) + " ms"; }
+                            else { worst = min(worst, d - 2.0 * move); }
+                        }
+                    }
+                }
+            }
+        }
+        const parts = (if len(zones) > 0 { [text(len(zones)) + " keep-out zone(s)"] } else { [] }) + (if self_collision { ["self-collision"] } else { [] });
+        const what = if len(parts) > 0 { join(parts, ", ") } else { "nothing" };
+        const method = text(n + 1) + " samples every " + g3(p.duration / (0.0 + n) * 1000.0) + " ms; bodies as capsules";
+        return if len(bad) > 0 { bad[0] }
+            else if found != "" { mech.gave(val.Value.verdict(status: "fail", message: found)) }
+            else if worst > 0.0 { mech.gave(val.Value.verdict(status: "pass", message: "pass (bounded): " + what + " clear for the whole path; " + method
+                + ", and the clearance at every sample exceeds how far any body can move before the next (smallest spare " + g3(worst * 1000.0) + " mm)")) }
+            else { mech.gave(val.Value.verdict(status: "pass", message: "pass (sampled): " + what + " clear at every sample; " + method
+                + "; not a guarantee between samples (the clearance is smaller than the motion bound there; use a smaller step: to prove it)")) };
+    }
+
+    fn abs_sum(a: Array<Scalar>, b: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for k in 0..min(len(a), len(b)) { s = s + abs(a[k] - b[k]); }
+        return s;
+    }
+
+    /// Whether a zone can be reached: proven unreachable by the reach bound; otherwise the sampled search, which
+    /// draws Python's own random numbers, is not worked out here yet.
+    fn reach(robot: val.Robot, z: val.Zone, samples: Int, seed: Int) -> mech.Out {
+        var thickest = robot.base_radius;
+        for j in robot.joints { thickest = max(thickest, j.radius); }
+        const bound = mech.max_reach(robot) + thickest;
+        const gap = box_distance([0.0, 0.0, 0.0], z) - bound;
+        const bad = ignore_problem(robot, z);
+        return if bad.code != "" { bad }
+            else if gap > 0.0 { mech.gave(val.Value.verdict(status: "pass", message: "zone '" + z.label + "' is unreachable (proven): it is " + mech.g4(gap * 1000.0)
+                + " mm beyond the robot's reach bound of " + mech.g4(bound * 1000.0) + " mm (sum of link lengths and the thickest link)")) }
+            else if samples < 1 || samples > 20000 { mech.fail("EVAL_BUDGET_EXCEEDED", "samples must be between 1 and 20000, found " + text(samples)) }
+            else { mech.gave(sampled_reach(robot, z, samples, seed)) };
+    }
+
+    /// Seeded random configurations (CPython's random.Random(seed).uniform over each joint's range) until a body
+    /// enters the zone: the first that does, or none in the samples.
+    fn sampled_reach(robot: val.Robot, z: val.Zone, samples: Int, seed: Int) -> val.Value {
+        const ms = mech.movable(robot);
+        var g = rnd.seeded(seed);
+        var found = "";
+        for k in 0..samples {
+            if found == "" {
+                var q: Array<Scalar> = [];
+                for j in ms {
+                    const u = rnd.uniform(g, j.lower.n, j.upper.n);
+                    g = u.g;
+                    q = q + [u.x];
+                }
+                for bp in body_points(robot, q) {
+                    if found == "" && !ignores(z, bp.body) && box_distance(bp.at, z) - bp.radius <= 0.0 {
+                        found = "zone '" + z.label + "' is reachable: the " + bp.body + " enters it at "
+                            + join([if ms[i].kind == "revolute" { ms[i].name + " " + mech.g4(q[i] * (180.0 / pi)) + "°" } else { ms[i].name + " " + mech.g4(q[i] * 1000.0) + " mm" } for i in 0..len(ms)], ", ");
+                    }
+                }
+            }
+        }
+        return if found != "" { val.Value.verdict(status: "fail", message: found) }
+            else { val.Value.verdict(status: "unknown", message: "zone '" + z.label + "' was not reached in " + text(samples) + " seeded samples (seed " + text(seed)
+                   + "), and it is inside the reach bound, so this is not a proof that it cannot be reached") };
+    }
+
+    // ---------------------------------------------------------------- timing
+
+    fn mj1(u: Scalar) -> Scalar = 30.0 * u * u * ((1.0 - u) * (1.0 - u));
+    fn mj2(u: Scalar) -> Scalar = 60.0 * u * (1.0 - u) * (1.0 - 2.0 * u);
+    fn mj3(u: Scalar) -> Scalar = 60.0 * (1.0 - 6.0 * u + 6.0 * u * u);
+
+    fn grid_h(p: val.Traj) -> Scalar = if len(p.waypoints) > 0 { 1.0 / (0.0 + len(p.waypoints) - 1) } else { 0.001 };
+
+    record Derivs { d1: Array<Scalar>; d2: Array<Scalar>; d3: Array<Scalar>; }
+
+    /// dq/ds, d2q/ds2 and d3q/ds3 by central differences (h: the grid step in s).
+    fn derivs(p: val.Traj, s0: Scalar, h: Scalar) -> Derivs {
+        const s = min(max(s0, 2.0 * h), 1.0 - 2.0 * h);
+        const qm2 = q_of_s(p, clamp01(s - 2.0 * h));
+        const qm1 = q_of_s(p, clamp01(s - h));
+        const q0 = q_of_s(p, clamp01(s));
+        const qp1 = q_of_s(p, clamp01(s + h));
+        const qp2 = q_of_s(p, clamp01(s + 2.0 * h));
+        const h3 = h ^ 3.0;
+        return Derivs(d1: [(qp1[k] - qm1[k]) / (2.0 * h) for k in 0..len(q0)], d2: [(qp1[k] - 2.0 * q0[k] + qm1[k]) / (h * h) for k in 0..len(q0)],
+                      d3: [(qp2[k] - 2.0 * qp1[k] + 2.0 * qm1[k] - qm2[k]) / (2.0 * h3) for k in 0..len(q0)]);
+    }
+
+    record Rates { v: Array<Scalar>; a: Array<Scalar>; j: Array<Scalar>; }
+
+    fn rates(p: val.Traj, t: Scalar) -> Rates {
+        const big_t = p.duration;
+        const tau = min(max(t / big_t, 0.0), 1.0);
+        const sd = mj1(tau) / big_t;
+        const sdd = mj2(tau) / big_t ^ 2.0;
+        const sddd = mj3(tau) / big_t ^ 3.0;
+        const d = derivs(p, s_at(p, t), grid_h(p));
+        return Rates(v: [x * sd for x in d.d1], a: [d.d2[k] * sd * sd + d.d1[k] * sdd for k in 0..len(d.d1)],
+                     j: [d.d3[k] * sd ^ 3.0 + 3.0 * d.d2[k] * sd * sdd + d.d1[k] * sddd for k in 0..len(d.d1)]);
+    }
+
+    fn top(x: Scalar, xs: Array<Scalar>) -> Scalar {
+        var m = x;
+        for v in xs { m = max(m, abs(v)); }
+        return m;
+    }
+
+    fn retime(p: val.Traj, max_speed: Scalar, max_accel: Scalar, max_jerk: Array<Scalar>) -> mech.Out {
+        const unit = val.Traj(p, duration: 1.0, timing: "minjerk");
+        var vp = 0.0;
+        var ap = 0.0;
+        var jp = 0.0;
+        for k in 0..401 {
+            const r = rates(unit, (0.0 + k) / 400.0);
+            vp = top(vp, r.v);
+            ap = top(ap, r.a);
+            jp = top(jp, r.j);
+        }
+        return if any([j.kind != "revolute" for j in mech.movable(p.robot)]) { mech.fail("TYPE_NOT_YET_SUPPORTED", "retime supports revolute joints in this version") }
+            else if min(max_speed, min(max_accel, if len(max_jerk) > 0 { max_jerk[0] } else { 1.0 })) <= 0.0 { mech.fail("MOTION_INVALID", "speed, acceleration and jerk limits must be positive") }
+            else { mech.gave(val.Value.traj(p: val.Traj(p, duration: retimed(vp, ap, jp, max_speed, max_accel, max_jerk), timing: "minjerk"))) };
+    }
+
+    /// The shortest duration of the unit-time profile that keeps every peak within its limit.
+    fn retimed(vp: Scalar, ap: Scalar, jp: Scalar, max_speed: Scalar, max_accel: Scalar, max_jerk: Array<Scalar>) -> Scalar {
+        const by_jerk = if len(max_jerk) > 0 && max_jerk[0] != 0.0 { (jp / max_jerk[0]) ^ (1.0 / 3.0) } else { 0.0 };
+        return max(max(vp / max_speed, sqrt(ap / max_accel)), max(by_jerk, 0.000001));
+    }
+
+    fn peak(op: Text, p: val.Traj) -> mech.Out {
+        var vp = 0.0;
+        var ap = 0.0;
+        if p.timing == "linear" {
+            const a = q_of_s(p, 0.0);
+            const b = q_of_s(p, 1.0);
+            var v = 0.0;
+            for k in 0..len(a) { v = max(v, abs(b[k] - a[k])); }
+            vp = v / p.duration;
+            if len(p.waypoints) > 0 {
+                const h = grid_h(p);
+                var w = 0.0;
+                for k in 0..len(p.waypoints) { w = top(w, derivs(p, (0.0 + k) * h, h).d1); }
+                vp = w / p.duration;
+            }
+        } else {
+            for k in 0..401 {
+                const r = rates(p, p.duration * (0.0 + k) / 400.0);
+                vp = top(vp, r.v);
+                ap = top(ap, r.a);
+            }
+        }
+        return if op == "peak_speed" { mech.gave(shown(vp, "deg/s", units.Dim(m: 0, kg: 0, s: -1, a: 0, k: 0, mol: 0, cd: 0), "angular_velocity")) }
+            else if p.timing == "linear" { mech.fail("MOTION_UNBOUNDED", "this path has linear timing: it starts and stops instantly, so its peak acceleration is unbounded" + mech.help_mark + "use motion.retime(...) first") }
+            else { mech.gave(shown(ap, "rad/s^2", units.Dim(m: 0, kg: 0, s: -2, a: 0, k: 0, mol: 0, cd: 0), "")) };
+    }
+
+    /// The largest distance (m) of the sampled tool point from the straight segment between the path's ends.
+    fn straightness(p: val.Traj, n: Int) -> Scalar {
+        const a = mech.pose(p.robot, q_at(p, 0.0)).tip;
+        const b = mech.pose(p.robot, q_at(p, p.duration)).tip;
+        const ab = mech.minus3(b, a);
+        const ab2_ = dot3(ab, ab);
+        const ab2 = if ab2_ == 0.0 { 1.0e-300 } else { ab2_ };
+        var worst = 0.0;
+        for k in 0..n + 1 {
+            const q = mech.pose(p.robot, q_at(p, p.duration * (0.0 + k) / (0.0 + n))).tip;
+            const t = max(0.0, min(1.0, mech.sum3((q[0] - a[0]) * ab[0], (q[1] - a[1]) * ab[1], (q[2] - a[2]) * ab[2]) / ab2));
+            worst = max(worst, mech.distance_n(q, [a[c] + t * ab[c] for c in 0..3]));
+        }
+        return worst;
+    }
+
+    // ---------------------------------------------------------------- planning (RRT-Connect, then shortcuts)
+
+    const edge_step = 2.0 * 3.141592653589793 / 180.0;
+    const extend_rad = 6.0 * 3.141592653589793 / 180.0;
+
+    /// What a configuration hits ("" when it is clear).
+    fn config_hit(robot: val.Robot, q: Array<Scalar>, zones: Array<val.Zone>, self_collision: Bool) -> Text {
+        var hit = "";
+        for z in zones {
+            for bp in body_points(robot, q) {
+                if hit == "" && !ignores(z, bp.body) && box_distance(bp.at, z) - bp.radius <= 0.0 { hit = "the " + bp.body + " is inside '" + z.label + "'"; }
+            }
+        }
+        if hit == "" && self_collision {
+            const cs = capsules(robot, q);
+            for pr in self_pairs(cs) {
+                if hit == "" && segment_distance(cs[pr.i].a, cs[pr.i].b, cs[pr.j].a, cs[pr.j].b) - cs[pr.i].radius - cs[pr.j].radius <= 0.0 {
+                    hit = cs[pr.i].name + " touches " + cs[pr.j].name;
+                }
+            }
+        }
+        return hit;
+    }
+
+    fn edge_ok(robot: val.Robot, a: Array<Scalar>, b: Array<Scalar>, zones: Array<val.Zone>, self_collision: Bool) -> Bool {
+        var big = 0.0;
+        for k in 0..len(a) { big = max(big, abs(a[k] - b[k])); }
+        const n = max(1, ceil_n(big / edge_step));
+        var ok = true;
+        for k in 1..n + 1 {
+            if ok && config_hit(robot, [a[c] + (b[c] - a[c]) * (0.0 + k) / (0.0 + n) for c in 0..len(a)], zones, self_collision) != "" { ok = false; }
+        }
+        return ok;
+    }
+
+    fn dist_n(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = nav.py_norm([a[k] - b[k] for k in 0..len(a)]);
+
+    fn steer(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const d = dist_n(a, b);
+        return if d <= extend_rad { b } else { [a[k] + (b[k] - a[k]) * extend_rad / d for k in 0..len(a)] };
+    }
+
+    /// One tree of the search: its nodes and each one's parent (-1 at the root).
+    record Tree { nodes: Array<Array<Scalar>>; parent: Array<Int>; }
+
+    /// The tree grown one step toward a target, and the new node's index (-1 when the step is blocked).
+    record Grown { tree: Tree; k: Int; }
+
+    fn extend(robot: val.Robot, t: Tree, target: Array<Scalar>, zones: Array<val.Zone>, self_collision: Bool) -> Grown {
+        var i = 0;
+        var best = dist_n(t.nodes[0], target);
+        for k in 1..len(t.nodes) {
+            const d = dist_n(t.nodes[k], target);
+            if d < best { best = d; i = k; }
+        }
+        const new = steer(t.nodes[i], target);
+        return if edge_ok(robot, t.nodes[i], new, zones, self_collision) { Grown(tree: Tree(nodes: t.nodes + [new], parent: t.parent + [i]), k: len(t.nodes)) }
+            else { Grown(tree: t, k: -1) };
+    }
+
+    fn chain(t: Tree, i0: Int) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        var i = i0;
+        for step in 0..len(t.nodes) + 1 {
+            if i != -1 {
+                out = out + [t.nodes[i]];
+                i = t.parent[i];
+            }
+        }
+        return out;
+    }
+
+    fn reversed(xs: Array<Array<Scalar>>) -> Array<Array<Scalar>> = [xs[len(xs) - 1 - k] for k in 0..len(xs)];
+
+    fn plan(robot: val.Robot, start: Array<Scalar>, goal: Array<Scalar>, duration: Scalar, zones: Array<val.Zone>, self_collision: Bool, seed: Int, budget: Int) -> mech.Out {
+        const ms = mech.movable(robot);
+        const l1 = mech.limits(robot, [val.Q(val.scalar(x), kind: "angle") for x in start]);
+        const l2 = mech.limits(robot, [val.Q(val.scalar(x), kind: "angle") for x in goal]);
+        const bad = [x for x in [ignore_problem(robot, z) for z in zones] if x.code != ""];
+        const hit_start = if l1.code == "" && l2.code == "" && len(bad) == 0 { config_hit(robot, start, zones, self_collision) } else { "" };
+        const hit_goal = if l1.code == "" && l2.code == "" && len(bad) == 0 && hit_start == "" { config_hit(robot, goal, zones, self_collision) } else { "" };
+        return if any([j.kind != "revolute" for j in ms]) { mech.fail("TYPE_NOT_YET_SUPPORTED", "the planner supports revolute joints in this version") }
+            else if l1.code != "" { l1 } else if l2.code != "" { l2 } else if len(bad) > 0 { bad[0] }
+            else if hit_start != "" { refused("the start configuration is in collision (" + hit_start + "), so no collision-free path can begin there") }
+            else if hit_goal != "" { refused("the goal configuration is in collision (" + hit_goal + "), so no collision-free path can begin there") }
+            else { search(robot, start, goal, duration, zones, self_collision, seed, budget) };
+    }
+
+    fn refused(message: Text) -> mech.Out = mech.gave(val.Value.res(ok: false, inner: val.Value.words(t: message)));
+
+    fn search(robot: val.Robot, start: Array<Scalar>, goal: Array<Scalar>, duration: Scalar, zones: Array<val.Zone>, self_collision: Bool, seed: Int, budget: Int) -> mech.Out {
+        const ms = mech.movable(robot);
+        const lo = [j.lower.n for j in ms];
+        const hi = [j.upper.n for j in ms];
+        var g = rnd.seeded(seed);
+        var t0 = Tree(nodes: [start], parent: [-1]);
+        var t1 = Tree(nodes: [goal], parent: [-1]);
+        var found: Array<Array<Scalar>> = [];
+        if edge_ok(robot, start, goal, zones, self_collision) { found = [start, goal]; }
+        for it in 0..(if len(found) > 0 { 0 } else { budget }) {
+            if len(found) == 0 {
+                const forward = it % 2 == 0;
+                const coin = rnd.random(g);
+                g = coin.g;
+                var sample = goal;
+                if coin.x >= 0.05 {
+                    var xs: Array<Scalar> = [];
+                    for k in 0..len(lo) {
+                        const u = rnd.uniform(g, lo[k], hi[k]);
+                        g = u.g;
+                        xs = xs + [u.x];
+                    }
+                    sample = xs;
+                }
+                const ga = extend(robot, if forward { t0 } else { t1 }, sample, zones, self_collision);
+                if forward { t0 = ga.tree; } else { t1 = ga.tree; }
+                if ga.k >= 0 {
+                    const target = ga.tree.nodes[ga.k];
+                    var going = true;
+                    for step in 0..100000 {
+                        if going {
+                            const gb = extend(robot, if forward { t1 } else { t0 }, target, zones, self_collision);
+                            if forward { t1 = gb.tree; } else { t0 = gb.tree; }
+                            if gb.k < 0 { going = false; }
+                            else if dist_n(gb.tree.nodes[gb.k], target) < 0.000000001 {
+                                const path_a = chain(ga.tree, ga.k);
+                                const path_b = chain(gb.tree, gb.k);
+                                found = if forward { reversed(path_a) + [path_b[k] for k in 1..len(path_b)] } else { reversed(path_b) + [path_a[k] for k in 1..len(path_a)] };
+                                going = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return if len(found) == 0 { refused("inconclusive: no path found within " + text(budget) + " samples (seed " + text(seed) + "); this does not prove that none exists. A larger budget: or another seed: may find one") }
+            else { shortened(robot, found, duration, zones, self_collision, g) };
+    }
+
+    fn shortened(robot: val.Robot, found0: Array<Array<Scalar>>, duration: Scalar, zones: Array<val.Zone>, self_collision: Bool, g0: rnd.Gen) -> mech.Out {
+        var found = found0;
+        var g = g0;
+        var stop = false;
+        for round in 0..100 {
+            if !stop && len(found) <= 2 { stop = true; }
+            if !stop {
+                const pick = rnd.sample2(g, len(found));
+                g = pick.g;
+                const i = min(pick.a, pick.b);
+                const j = max(pick.a, pick.b);
+                if j - i >= 2 && edge_ok(robot, found[i], found[j], zones, self_collision) { found = [found[k] for k in 0..i + 1] + [found[k] for k in j..len(found)]; }
+            }
+        }
+        var lengths = [0.0];
+        for k in 0..len(found) - 1 { lengths = lengths + [lengths[k] + dist_n(found[k], found[k + 1])]; }
+        const last = lengths[len(lengths) - 1];
+        const total = if last == 0.0 { 1.0 } else { last };
+        const n = max(2, ceil_n(total / edge_step) + 1);
+        var pts: Array<Array<Scalar>> = [];
+        for k in 0..n {
+            const d = total * (0.0 + k) / (0.0 + n - 1);
+            var first = -1;
+            for m in 0..len(lengths) - 1 { if first < 0 && lengths[m + 1] >= d { first = m; } }
+            const i = max(0, min(len(found) - 2, if first < 0 { len(found) - 2 } else { first }));
+            const seg0 = lengths[i + 1] - lengths[i];
+            const seg = if seg0 == 0.0 { 1.0 } else { seg0 };
+            const f = (d - lengths[i]) / seg;
+            pts = pts + [[found[i][c] + (found[i + 1][c] - found[i][c]) * f for c in 0..len(found[i])]];
+        }
+        return mech.gave(val.Value.res(ok: true, inner: val.Value.traj(p: val.Traj(robot: robot, start: pts[0], goal: pts[len(pts) - 1], duration: duration, waypoints: pts,
+                                                                                    kind: "planned", timing: "linear", times: []))));
+    }
+}

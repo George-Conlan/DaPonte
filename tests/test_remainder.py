@@ -67,18 +67,18 @@ class Backends(unittest.TestCase):
         if shutil.which(tool) is None:
             self.skipTest(f"{tool} is not installed")
         with tempfile.TemporaryDirectory() as d:
-            src = Path(d, "m.vey")
+            src = Path(d, "m.dp")
             src.write_text(SRC, encoding="utf-8")
             import contextlib
             import io
 
-            from veyra.cli import main
+            from daponte.cli import main
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 rc = main(["compile", str(src), "--target", target, "--check", "--out", str(Path(d, "out"))])
             self.assertEqual(rc, 0, out.getvalue())
-            self.assertIn("5/5 values match Veyra", out.getvalue())
+            self.assertIn("5/5 values match Da Ponte", out.getvalue())
 
     def test_cpp(self):
         self.check("cpp", "g++")

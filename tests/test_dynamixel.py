@@ -12,8 +12,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate
 
-from veyra import dynamixel as dxl
-from veyra import firmware
+from daponte import dynamixel as dxl
+from daponte import firmware
 from test_feetech import bus_model
 from test_firmware import _platformio_ready, codes
 
@@ -44,8 +44,8 @@ class SameBytesInCpp(unittest.TestCase):
         reply = dxl.status_reply(7, position=0x01FDFFFF, load=-25, voltage=118, temperature=41)
         stuffed = dxl.status_reply(7, position=0x0123, load=0, velocity=0x01FDFFFF)
         harness = r"""#include <stdio.h>
-#include "veyra_dxl.hpp"
-using namespace veyra_dxl;
+#include "daponte_dxl.hpp"
+using namespace daponte_dxl;
 static void show(const uint8_t* b, int n) { for (int i = 0; i < n; i++) printf("%02X", b[i]); printf("\n"); }
 int main() {
     uint8_t b[64]; uint8_t ids[3] = {1, 7, 12}; uint16_t pos[3] = {0, 2048, 4095};
@@ -66,7 +66,7 @@ int main() {
 }
 """.replace("R1", ", ".join(str(x) for x in reply)).replace("R2", ", ".join(str(x) for x in stuffed))
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_dxl.hpp").write_text(dxl.HEADER, encoding="utf-8")
+            Path(d, "daponte_dxl.hpp").write_text(dxl.HEADER, encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-o", str(Path(d, "h")), str(Path(d, "h.cpp"))], check=True, cwd=d)
@@ -92,9 +92,9 @@ class BusFirmware(unittest.TestCase):
         self.assertTrue(ev.ok, [d.render() for d in r.diags])
         fw = {s.qualified: x for s, x in ev.values}["devices.arm_fw"]
         files = firmware.arm_project(fw, r.checker)
-        self.assertIn("include/veyra_dxl.hpp", files)
-        self.assertNotIn("include/veyra_feetech.hpp", files)
-        self.assertIn("veyra_dxl::sync_positions", files["src/main.cpp"])
+        self.assertIn("include/daponte_dxl.hpp", files)
+        self.assertNotIn("include/daponte_feetech.hpp", files)
+        self.assertIn("daponte_dxl::sync_positions", files["src/main.cpp"])
         self.assertIn("Dynamixel protocol 2.0", files["src/main.cpp"])
 
     def test_not_on_a_feetech_bus(self):

@@ -1,6 +1,6 @@
 """A board from its schematic (roadmap item 173b): KiCad's real footprints, the schematic's nets, tracks from pad to
 pad. Checked by KiCad's DRC with --schematic-parity (the board must be the schematic), a board deliberately wired
-wrong must fail it, and every real pad must land in the Gerber exactly where Veyra put it."""
+wrong must fail it, and every real pad must land in the Gerber exactly where Da Ponte put it."""
 
 import re
 import tempfile
@@ -9,12 +9,12 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import kicad_lib as K
-from veyra import std_board as B
-from veyra.pcb_refresh import kicad_cli
+from daponte import kicad_lib as K
+from daponte import std_board as B
+from daponte.pcb_refresh import kicad_cli
 
 HAVE_KICAD = kicad_cli() is not None and K.kicad_share() is not None
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "schematics.vey"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "schematics.dp"
 
 
 def board_values(edit=None):
@@ -43,7 +43,7 @@ class FromTheSchematic(unittest.TestCase):
         cls.v = board_values()
         cls.b = cls.v["power.pcb"]
 
-    def test_veyra_and_kicad_agree_it_is_right(self):
+    def test_daponte_and_kicad_agree_it_is_right(self):
         self.assertEqual(self.v["power.pcb_rules"].status, "pass", self.v["power.pcb_rules"].message)
         r = self.v["power.pcb_kicad"]
         self.assertEqual(r.status, "pass", r.message)
@@ -66,7 +66,7 @@ class FromTheSchematic(unittest.TestCase):
         self.assertEqual(st, "fail")
         self.assertIn("schematic parity", "\n".join(lines))
 
-    def test_real_pads_land_where_veyra_puts_them(self):
+    def test_real_pads_land_where_daponte_puts_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             files = B.build(self.b, Path(tmp) / "b")
             text = (Path(tmp) / "b" / "gerbers" / "power_board-F_Cu.gbr").read_text(encoding="utf-8")
@@ -82,7 +82,7 @@ class FromTheSchematic(unittest.TestCase):
 
     def test_pads_of_one_number_follow_the_footprint(self):
         # the SOT-223's tab and pin 2 are both pad 2, and its footprint does not join them inside: without the
-        # link, Veyra and KiCad both say +3V3 is not routed
+        # link, Da Ponte and KiCad both say +3V3 is not routed
         v = board_values(('                brd.track("+3V3", points: [[16.85 mm, 20 mm], [23.15 mm, 20 mm]], '
                           'width: 0.8 mm),\n', ""))
         self.assertIn("+3V3 is not routed", v["power.pcb_rules"].message)

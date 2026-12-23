@@ -14,9 +14,9 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import body_link, ik_code
-from veyra.body_firmware import body_project
-from veyra.std_kinematics import TreeVal
+from daponte import body_link, ik_code
+from daponte.body_firmware import body_project
+from daponte.std_kinematics import TreeVal
 from test_boards import UNO, _platform, model as body_model
 
 
@@ -72,12 +72,12 @@ class Solver(unittest.TestCase):
     export const too_few = ik.check(rushed, samples: 100);
     export const n = foot.joints;"""))
         self.assertTrue(v["m.reached"])
-        self.assertLess(math.dist([c.n for c in v["m.there"].veyra_member("point")], (0.1748, 0.1364, 0.0205)), 0.0005)
+        self.assertLess(math.dist([c.n for c in v["m.there"].daponte_member("point")], (0.1748, 0.1364, 0.0205)), 0.0005)
         self.assertFalse(v["m.far"].reached)
         self.assertEqual(v["m.ok"].status, "pass")
         self.assertEqual(v["m.too_few"].status, "fail")
         self.assertEqual(v["m.n"].n, 3)
-        self.assertIn("from the joints' midpoints", v["m.hurried"].veyra_fmt() if hasattr(v["m.hurried"], "veyra_fmt")
+        self.assertIn("from the joints' midpoints", v["m.hurried"].daponte_fmt() if hasattr(v["m.hurried"], "daponte_fmt")
                       else str(v["m.hurried"].message))
 
     def test_refusals(self):
@@ -103,7 +103,7 @@ class SameStepsInCpp(unittest.TestCase):
         cases.append(((0.9, 0.0, 0.0), [0.0, 0.0, 0.0]))  # out of reach
         rows = ",\n".join("{{%r, %r, %r}, {%r, %r, %r}}" % (*p, *sd) for p, sd in cases)
         harness = """#include <stdio.h>
-#include "veyra_ik_a.hpp"
+#include "daponte_ik_a.hpp"
 struct Case { double p[3], seed[3]; };
 static const Case CASES[] = {
 %s
@@ -111,13 +111,13 @@ static const Case CASES[] = {
 int main() {
     for (unsigned k = 0; k < sizeof CASES / sizeof CASES[0]; k++) {
         double q[3], err; int it;
-        bool ok = veyra_ik_a::solve(CASES[k].p, CASES[k].seed, q, &it, &err);
+        bool ok = daponte_ik_a::solve(CASES[k].p, CASES[k].seed, q, &it, &err);
         printf("%%d %%d %%.17g %%.17g %%.17g %%.17g\\n", ok, it, q[0], q[1], q[2], err);
     }
 }
 """ % rows
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_ik_a.hpp").write_text(ik_code.header(ch, "veyra_ik_a"), encoding="utf-8")
+            Path(d, "daponte_ik_a.hpp").write_text(ik_code.header(ch, "daponte_ik_a"), encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-O0", "-ffp-contract=off", "-o", str(Path(d, "h")),
@@ -153,9 +153,9 @@ class OnTheBody(unittest.TestCase):
     def test_reach_is_generated(self):
         fw, files = self.build()
         main = files["src/main.cpp"]
-        self.assertIn("veyra_ik_a::solve(goal, seed, q, 0, 0)", main)
+        self.assertIn("daponte_ik_a::solve(goal, seed, q, 0, 0)", main)
         self.assertIn("REACH_COUNT = 6", main)
-        self.assertIn("include/veyra_ik_b.hpp", files)
+        self.assertIn("include/daponte_ik_b.hpp", files)
 
     def test_the_client_sends_reach(self):
         _, files = self.build()

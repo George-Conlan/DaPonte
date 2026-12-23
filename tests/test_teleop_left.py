@@ -10,8 +10,8 @@ import unittest
 from helpers import check_text, evaluate, values
 from test_teleop_imus import MAP, frame, limbs, random_q, random_quat
 
-from veyra import firmware
-from veyra.std_teleop import _qmul, mirror_left
+from daponte import firmware
+from daponte.std_teleop import _qmul, mirror_left
 
 LEFT = MAP.replace('hand: "hand",\n', 'hand: "hand", side: "left",\n')
 

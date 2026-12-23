@@ -8,9 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra import native
-from veyra.cli import main as cli_main
-from veyra.driver import check_text
+from daponte import native
+from daponte.cli import main as cli_main
+from daponte.driver import check_text
 
 CODE = "MODULE_NOT_A_VALUE"
 
@@ -75,7 +75,7 @@ class ModuleNotAValue(unittest.TestCase):
     def test_reported_once_with_the_fix(self):
         for src in SOURCES:
             with self.subTest(src=src[:80]):
-                r = check_text(src, "r.vey")
+                r = check_text(src, "r.dp")
                 self.assertFalse(r.ok)
                 self.assertEqual(r.diags.codes(), [CODE])
                 d = r.diags[0] if hasattr(r.diags, "__getitem__") else list(r.diags)[0]
@@ -85,14 +85,14 @@ class ModuleNotAValue(unittest.TestCase):
     def test_an_uncalled_operation(self):
         for src in OPS:
             with self.subTest(src=src[:80]):
-                r = check_text(src, "r.vey")
+                r = check_text(src, "r.dp")
                 self.assertEqual(r.diags.codes(), [CODE])
                 d = list(r.diags)[0]
                 self.assertIn("is an operation, not a value", d.message)
                 self.assertIn("(...)", d.help)
 
     def test_members_are_fine(self):
-        self.assertTrue(check_text(FINE, "r.vey").ok)
+        self.assertTrue(check_text(FINE, "r.dp").ok)
 
 
 @unittest.skipUnless(shutil.which("g++"), "needs g++")
@@ -101,7 +101,7 @@ class BothCompilers(unittest.TestCase):
         native.compiler()
         with tempfile.TemporaryDirectory() as d:
             for k, src in enumerate(SOURCES + OPS + (FINE,)):
-                f = Path(d) / f"r{k}.vey"
+                f = Path(d) / f"r{k}.dp"
                 f.write_text(src, encoding="utf-8")
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

@@ -6,8 +6,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_dynamics as dyn
-from veyra import std_sim
+from daponte import std_dynamics as dyn
+from daponte import std_sim
 
 ARM = """frame base;
 @mechanics module m {

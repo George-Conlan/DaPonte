@@ -1,0 +1,23 @@
+// std.tool: a program run from a constant in its own folder, with a file beside the source, texts it writes, and files read back
+module tool_fx {
+    import std.tool as tool;
+    const script = "import sys; print(open('tool_input.txt').read().strip().upper()); print(open('extra.txt').read()); open('out.txt', 'w').write('made')";
+    fn shout(sources: Array<File>) -> Result<ToolRun, Text> =
+        tool.run("python", args: ["-c", script], files: sources, write: ["extra.txt": "written"], read: ["out.txt", "never.txt"]);
+    fn text_of(f: File) -> Text = tool.read(f);
+    fn name_of(f: File) -> Text = f.name;
+    fn clash(sources: Array<File>) -> Result<ToolRun, Text> = tool.run("python", files: sources, write: ["tool_input.txt": "again"]);
+    export const there = tool.found("python");
+    export const missing = tool.found("no_such_program_for_daponte");
+    export const r = shout(["tool_input.txt"]);
+    export const status = match r { ok(x) => x.status, err(why) => -1 };
+    export const output = match r { ok(x) => trim(x.output), err(why) => why };
+    export const made = match r { ok(x) => x.files, err(why) => ["": ""] };
+    export const read_back = text_of("tool_input.txt");
+    export const name = name_of("tool_input.txt");
+    export const failing = tool.run("python", args: ["-c", "import sys; sys.exit(3)"]);
+    export const failed_status = match failing { ok(x) => x.status, err(why) => -1 };
+    export const not_a_name = tool.run("python", read: ["a/b"]);
+    export const twice = clash(["tool_input.txt"]);
+    export const absent = tool.run("no_such_program_for_daponte");
+}

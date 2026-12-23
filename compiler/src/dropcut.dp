@@ -1,0 +1,489 @@
+/// Drop-cutter (roadmap item 184), as src/daponte/cad_drop.py does it for the Python evaluator: where a ball-nose or
+/// flat end mill, lowered straight down at (x, y), first touches a part's triangulated surface. The tool's tip
+/// height is the highest of its contacts with every triangle's face, edges and corners (the standard method, as in
+/// OpenCAMLib), so a path built from these heights never cuts into the triangulated part.
+///
+/// Along a line the heights are sampled at most `step` apart and then refined: wherever the true height at a
+/// quarter, the middle or three quarters of the way between two neighbouring points is off the straight line
+/// between them by more than 0.8 of the tolerance, the middle is added (where the heights bend at one point between
+/// two, the straight move strays by at most 7/6 of what those three show).
+module dropcut {
+    const big = 1.0e300;
+    // a tool exactly touching (a sample exactly its radius from a corner or an edge) counts as touching: 1e-9 mm^2 of
+    // slack, so the last bit of rounding cannot decide whether the tool holds there or falls
+    const touch = 1.0e-9;
+
+    /// A triangle as the tool meets it: its corners, its unit normal turned up, the plane's offset along it, and
+    /// whether it faces up at all (a vertical face holds the tool by its edges and corners), and its box seen from
+    /// above (lx, ly to hx, hy).
+    record Tri { v: Array<Scalar>; nx: Scalar; ny: Scalar; nz: Scalar; off: Scalar; up: Bool; det: Scalar; lx: Scalar; ly: Scalar; hx: Scalar; hy: Scalar; }
+
+    /// The triangles bucketed on a square grid seen from above, each in every cell its outline (grown by the tool's
+    /// radius, and `grow` more) covers: cell (i, j) holds cells[(j - j0) * nx + (i - i0)], highest first (by each
+    /// triangle's highest corner, tops[k]: no tool touching a triangle rests above it). The triangles a point meets
+    /// are those of its cell whose outline grown by the radius covers its square of a grid `grid` across (gi0 to
+    /// gi1, gj0 to gj1), as cad_drop.Index's.
+    export record Index { tris: Array<Tri>; cell: Scalar; i0: Int; j0: Int; nx: Int; ny: Int; cells: Array<Array<Int>>; tops: Array<Scalar>;
+                          grid: Scalar; gi0: Array<Int>; gi1: Array<Int>; gj0: Array<Int>; gj1: Array<Int>; }
+
+    fn tri_of(v: Array<Scalar>) -> Tri {
+        const ax = v[3] - v[0];
+        const ay = v[4] - v[1];
+        const az = v[5] - v[2];
+        const bx = v[6] - v[0];
+        const by = v[7] - v[1];
+        const bz = v[8] - v[2];
+        const cx = ay * bz - az * by;
+        const cy = az * bx - ax * bz;
+        const cz = ax * by - ay * bx;
+        const norm = sqrt(cx * cx + cy * cy + cz * cz);
+        const d = if norm > 1.0e-24 { norm } else { 1.0 };
+        const s = if cz / d < 0.0 { -1.0 } else { 1.0 };
+        const nx = s * cx / d;
+        const ny = s * cy / d;
+        const nz = s * cz / d;
+        const det = (v[4] - v[7]) * (v[0] - v[6]) + (v[6] - v[3]) * (v[1] - v[7]);
+        return Tri(v: v, nx: nx, ny: ny, nz: nz, off: nx * v[0] + ny * v[1] + nz * v[2], up: norm > 1.0e-24 && nz > 1.0e-12, det: det,
+                   lx: min(min(v[0], v[3]), v[6]), ly: min(min(v[1], v[4]), v[7]), hx: max(max(v[0], v[3]), v[6]), hy: max(max(v[1], v[4]), v[7]));
+    }
+
+    fn cell_of(x: Scalar, cell: Scalar) -> Int = floor(x / cell);
+
+    /// The index of the triangles (each nine numbers: the corners' x y z, mm) for a tool of the radius, on cells a
+    /// quarter of the radius (at least 1 mm) across, so a point meets little more than the triangles within its
+    /// reach; doubled while the triangles would fill more than `places` cells in all (cad_drop.Index).
+    export fn index(corners: Array<Array<Scalar>>, radius: Scalar) -> Index {
+        var cell = max(radius, 1.0) / 4.0;
+        var settled = false;
+        for _ in 0..64 {
+            if !settled {
+                var filled = 0;
+                for v in corners {
+                    const ni = cell_of(max(max(v[0], v[3]), v[6]) + radius + grow, cell) - cell_of(min(min(v[0], v[3]), v[6]) - radius - grow, cell) + 1;
+                    const nj = cell_of(max(max(v[1], v[4]), v[7]) + radius + grow, cell) - cell_of(min(min(v[1], v[4]), v[7]) - radius - grow, cell) + 1;
+                    filled = filled + ni * nj;
+                }
+                if filled > places { cell = cell * 2.0; } else { settled = true; }
+            }
+        }
+        return index_on(corners, radius, cell);
+    }
+
+    const places = 4000000;
+    // the cells' outlines grown a little past the radius, so they hold every triangle within `touch` of it
+    const grow = 1.0e-6;
+
+    fn index_on(corners: Array<Array<Scalar>>, radius: Scalar, cell: Scalar) -> Index {
+        const tris = [tri_of(v) for v in corners];
+        // the triangles a point meets: those whose outline, grown by the radius, covers the point's square of a grid
+        // max(radius, 1 mm) across. Where the tool just touches a triangle (within `touch` of the radius) the squares
+        // decide whether it is met, so they stay as they were before roadmap item 188j, and the G-code with them; the
+        // finer cells only find those triangles faster.
+        const grid = max(radius, 1.0);
+        const gi0 = [cell_of(min(min(t.v[0], t.v[3]), t.v[6]) - radius, grid) for t in tris];
+        const gi1 = [cell_of(max(max(t.v[0], t.v[3]), t.v[6]) + radius, grid) for t in tris];
+        const gj0 = [cell_of(min(min(t.v[1], t.v[4]), t.v[7]) - radius, grid) for t in tris];
+        const gj1 = [cell_of(max(max(t.v[1], t.v[4]), t.v[7]) + radius, grid) for t in tris];
+        const lo_i = [cell_of(min(min(t.v[0], t.v[3]), t.v[6]) - radius - grow, cell) for t in tris];
+        const hi_i = [cell_of(max(max(t.v[0], t.v[3]), t.v[6]) + radius + grow, cell) for t in tris];
+        const lo_j = [cell_of(min(min(t.v[1], t.v[4]), t.v[7]) - radius - grow, cell) for t in tris];
+        const hi_j = [cell_of(max(max(t.v[1], t.v[4]), t.v[7]) + radius + grow, cell) for t in tris];
+        var i0 = 0;
+        var i1 = -1;
+        var j0 = 0;
+        var j1 = -1;
+        for k in 0..len(tris) {
+            if k == 0 || lo_i[k] < i0 { i0 = lo_i[k]; }
+            if k == 0 || hi_i[k] > i1 { i1 = hi_i[k]; }
+            if k == 0 || lo_j[k] < j0 { j0 = lo_j[k]; }
+            if k == 0 || hi_j[k] > j1 { j1 = hi_j[k]; }
+        }
+        const nx = i1 - i0 + 1;
+        const ny = j1 - j0 + 1;
+        const tops = [max(max(t.v[2], t.v[5]), t.v[8]) for t in tris];
+        // highest first, so each cell's list is too (ties in their own order, as std_cad's stable sort keeps them)
+        const order = highest_first([k for k in 0..len(tris)], tops);
+        var cells: Array<Array<Int>> = [];
+        for j in 0..max(ny, 0) {
+            const row = [k for k in order if lo_j[k] <= j0 + j && j0 + j <= hi_j[k]];
+            for i in 0..max(nx, 0) {
+                const here = [k for k in row if lo_i[k] <= i0 + i && i0 + i <= hi_i[k]];
+                cells = cells + [here];
+            }
+        }
+        return Index(tris: tris, cell: cell, i0: i0, j0: j0, nx: max(nx, 0), ny: max(ny, 0), cells: cells, tops: tops,
+                     grid: grid, gi0: gi0, gi1: gi1, gj0: gj0, gj1: gj1);
+    }
+
+    /// The indices ks sorted by their tops, highest first; equal tops kept in the order given.
+    fn highest_first(ks: Array<Int>, tops: Array<Scalar>) -> Array<Int> {
+        const n = len(ks);
+        const h = floor(n / 2);
+        return if n < 2 { ks } else { merged_high(highest_first([ks[k] for k in 0..h], tops), highest_first([ks[k] for k in h..n], tops), tops) };
+    }
+
+    fn merged_high(a: Array<Int>, b: Array<Int>, tops: Array<Scalar>) -> Array<Int> {
+        var out: Array<Int> = [];
+        var i = 0;
+        var j = 0;
+        for k in 0..len(a) + len(b) {
+            const take_a = j >= len(b) || (i < len(a) && tops[a[i]] >= tops[b[j]]);
+            out = out + [if take_a { a[i] } else { b[j] }];
+            if take_a { i = i + 1; } else { j = j + 1; }
+        }
+        return out;
+    }
+
+    // max and min of two numbers, written out: the same answer as max(a, b) and min(a, b) (the first unless the
+    // second is beyond it), without making a list of the two at every step of the loops below
+    fn hi2(a: Scalar, b: Scalar) -> Scalar = if b > a { b } else { a };
+    fn lo2(a: Scalar, b: Scalar) -> Scalar = if b < a { b } else { a };
+
+    /// The tip's height where the tool touches one triangle at (x, y), -big where the triangle does not hold it.
+    fn on_tri(t: Tri, x: Scalar, y: Scalar, r: Scalar, ball: Bool, corner: Scalar) -> Scalar =
+        if corner > 0.0 { on_tri_bull(t, x, y, r, corner) } else { on_tri_plain(t, x, y, r, ball) };
+
+    /// How far above the tip a bull-nose's surface is at distance d from its axis (cad_drop._profile).
+    fn profile(d: Scalar, rr: Scalar, c: Scalar) -> Scalar {
+        const s = lo2(hi2(d - (rr - c), 0.0), c);
+        return c - sqrt(hi2(c * c - s * s, 0.0));
+    }
+
+    /// How far above the tip the tool's surface is at distance d from its axis, d taken 1e-9 mm nearer (so rounding
+    /// cannot put a point nearer than that): no contact further than d from the axis holds the tool higher than the
+    /// point's height less this (cad_drop.Index.heights).
+    fn rise(d0: Scalar, r: Scalar, ball: Bool, corner: Scalar) -> Scalar {
+        const d = hi2(d0 - 1.0e-9, 0.0);
+        return if corner > 0.0 { profile(d, r, corner) } else if ball { r - sqrt(hi2(r * r - d * d, 0.0)) } else { 0.0 };
+    }
+
+    /// A bull-nose end mill (cad_drop._block_bull, operation for operation): a flat bottom of radius rr - c with a
+    /// quarter-round corner of radius c. Corners and faces in closed form; along an edge the height for contact at
+    /// the edge's point u is concave in u, so its peak is found by golden-section search (80 steps).
+    /// A bull-nose's first pass over a triangle (cad_drop._bull_first): its corners and face exactly, and each edge
+    /// at its point nearest the axis, a height the tool must at least rise to.
+    fn on_tri_bull(t: Tri, x: Scalar, y: Scalar, rr: Scalar, c: Scalar) -> Scalar {
+        var best = -big;
+        const r2 = rr * rr;
+        for i in 0..3 {  // corners
+            const vx = t.v[3 * i];
+            const vy = t.v[3 * i + 1];
+            const d2 = (x - vx) * (x - vx) + (y - vy) * (y - vy);
+            const z = t.v[3 * i + 2] - profile(sqrt(d2), rr, c);
+            if d2 <= r2 + touch && z > best { best = z; }
+        }
+        for i in 0..3 {  // edges, at one point each
+            const e = edge_bull(t.v, i, (i + 1) % 3, x, y, rr, c, big);
+            if e > best { best = e; }
+        }
+        const f = facet_bull(t, x, y, rr, c);
+        return if f > best { f } else { best };
+    }
+
+    fn bull_at(az: Scalar, dz: Scalar, dx: Scalar, dy: Scalar, wx: Scalar, wy: Scalar, u: Scalar, rr: Scalar, c: Scalar) -> Scalar =
+        az + u * dz - profile(sqrt((wx - u * dx) * (wx - u * dx) + (wy - u * dy) * (wy - u * dy)), rr, c);
+
+    /// An edge's highest contact. With `above` at least `big`, only its point nearest the axis; otherwise the
+    /// golden-section search for its peak, where the peak can be higher than `above`: at most the edge's highest
+    /// point within reach, less the profile at its nearest approach to the axis.
+    fn edge_bull(v: Array<Scalar>, ia: Int, ib: Int, x: Scalar, y: Scalar, rr: Scalar, c: Scalar, above: Scalar) -> Scalar {
+        const ax = v[3 * ia];
+        const ay = v[3 * ia + 1];
+        const az = v[3 * ia + 2];
+        const dx = v[3 * ib] - ax;
+        const dy = v[3 * ib + 1] - ay;
+        const dz = v[3 * ib + 2] - az;
+        const dxy2 = dx * dx + dy * dy;
+        const real = dxy2 > 1.0e-24;
+        const safe = if real { dxy2 } else { 1.0 };
+        const wx = x - ax;
+        const wy = y - ay;
+        const tc = (wx * dx + wy * dy) / safe;
+        const h2 = wx * wx + wy * wy - tc * tc * dxy2;
+        const half = sqrt(hi2(rr * rr - h2, 0.0) / safe);
+        const lo0 = hi2(tc - half, 0.0);
+        const hi0 = lo2(tc + half, 1.0);
+        const ok = real && h2 <= rr * rr + touch && lo0 <= hi0;
+        var lo = if ok { lo0 } else { 0.0 };
+        var hi = if ok { hi0 } else { 0.0 };
+        // the first pass wants only the point nearest the axis; the second, the search where the bound beats `above`
+        const first = above >= big;
+        const one = if ok && first { bull_at(az, dz, dx, dy, wx, wy, lo2(hi2(tc, lo), hi), rr, c) } else { -big };
+        const bound = if ok && !first { az + (if dz > 0.0 { hi } else { lo }) * dz - profile(sqrt(hi2(h2, 0.0)), rr, c) } else { -big };
+        const search = ok && !first && bound > above + 1.0e-12;
+        const k = (sqrt(5.0) - 1.0) / 2.0;
+        var p = hi - k * (hi - lo);
+        var q = lo + k * (hi - lo);
+        var gp = if search { bull_at(az, dz, dx, dy, wx, wy, p, rr, c) } else { 0.0 };
+        var gq = if search { bull_at(az, dz, dx, dy, wx, wy, q, rr, c) } else { 0.0 };
+        for n in 0..(if search { 80 } else { 0 }) {
+            if gp >= gq {
+                hi = q;
+                q = p;
+                p = hi - k * (hi - lo);
+                gq = gp;
+                gp = bull_at(az, dz, dx, dy, wx, wy, p, rr, c);
+            } else {
+                lo = p;
+                p = q;
+                q = lo + k * (hi - lo);
+                gp = gq;
+                gq = bull_at(az, dz, dx, dy, wx, wy, q, rr, c);
+            }
+        }
+        const top = if search { hi2(hi2(bull_at(az, dz, dx, dy, wx, wy, lo, rr, c), bull_at(az, dz, dx, dy, wx, wy, hi, rr, c)), hi2(gp, gq)) } else { -big };
+        return if !ok { -big } else if first { one } else { top };
+    }
+
+    /// A bound on an edge's highest contact, -big where the edge is out of reach or its bound (as edge_bull's) is no
+    /// higher than `above` + 1e-12: otherwise the reach cut in `pieces` pieces, each bounded by its own highest point
+    /// less the profile at its own nearest approach to the axis, taken 1e-9 mm nearer (cad_drop._bound).
+    fn edge_bound(v: Array<Scalar>, ia: Int, ib: Int, x: Scalar, y: Scalar, rr: Scalar, c: Scalar, above: Scalar) -> Scalar {
+        const ax = v[3 * ia];
+        const ay = v[3 * ia + 1];
+        const az = v[3 * ia + 2];
+        const dx = v[3 * ib] - ax;
+        const dy = v[3 * ib + 1] - ay;
+        const dz = v[3 * ib + 2] - az;
+        const dxy2 = dx * dx + dy * dy;
+        const real = dxy2 > 1.0e-24;
+        const safe = if real { dxy2 } else { 1.0 };
+        const wx = x - ax;
+        const wy = y - ay;
+        const tc = (wx * dx + wy * dy) / safe;
+        const h2 = wx * wx + wy * wy - tc * tc * dxy2;
+        const half = sqrt(hi2(rr * rr - h2, 0.0) / safe);
+        const lo = hi2(tc - half, 0.0);
+        const hi = lo2(tc + half, 1.0);
+        const ok = real && h2 <= rr * rr + touch && lo <= hi;
+        const bound = if ok { az + (if dz > 0.0 { hi } else { lo }) * dz - profile(sqrt(hi2(h2, 0.0)), rr, c) } else { -big };
+        var best = -big;
+        if ok && bound > above + 1.0e-12 {
+            var a = lo;
+            for j in 1..(pieces + 1) {
+                const b = if j == pieces { hi } else { lo + (hi - lo) * (1.0 * j / pieces) };
+                const z = az + (if dz > 0.0 { b } else { a }) * dz;
+                const u = lo2(hi2(tc, a), b);
+                const d = if tc >= a && tc <= b { sqrt(hi2(h2, 0.0)) } else { sqrt((wx - u * dx) * (wx - u * dx) + (wy - u * dy) * (wy - u * dy)) };
+                best = hi2(best, z - profile(hi2(d - 1.0e-9, 0.0), rr, c));
+                a = b;
+            }
+        }
+        return if best > above + 1.0e-12 { best } else { -big };
+    }
+
+    const pieces = 16;
+
+    /// The torus's tube centre is c out from the plane along its normal, rr - c from the axis towards where the
+    /// plane is highest; the contact is c back along the normal from there.
+    fn facet_bull(t: Tri, x: Scalar, y: Scalar, rr: Scalar, c: Scalar) -> Scalar {
+        const nzs = if t.up { t.nz } else { 1.0 };
+        const g = sqrt(t.nx * t.nx + t.ny * t.ny);
+        const gs = if g > 1.0e-12 { g } else { 1.0 };
+        const ux = if g > 1.0e-12 { -t.nx / gs } else { 0.0 };
+        const uy = if g > 1.0e-12 { -t.ny / gs } else { 0.0 };
+        const cx = x + (rr - c) * ux;
+        const cy = y + (rr - c) * uy;
+        const z = (c + t.off - t.nx * cx - t.ny * cy) / nzs - c;
+        const qx = cx - c * t.nx;
+        const qy = cy - c * t.ny;
+        const v = t.v;
+        const dets = if abs(t.det) > 1.0e-24 { t.det } else { 1.0 };
+        const l0 = ((v[4] - v[7]) * (qx - v[6]) + (v[6] - v[3]) * (qy - v[7])) / dets;
+        const l1 = ((v[7] - v[1]) * (qx - v[6]) + (v[0] - v[6]) * (qy - v[7])) / dets;
+        const e = -1.0e-12;
+        const inside = abs(t.det) > 1.0e-24 && l0 >= e && l1 >= e && 1.0 - l0 - l1 >= e;
+        return if t.up && inside { z } else { -big };
+    }
+
+    fn on_tri_plain(t: Tri, x: Scalar, y: Scalar, r: Scalar, ball: Bool) -> Scalar {
+        var best = -big;
+        const r2 = r * r;
+        for i in 0..3 {  // corners
+            const vx = t.v[3 * i];
+            const vy = t.v[3 * i + 1];
+            const d2 = (x - vx) * (x - vx) + (y - vy) * (y - vy);
+            const z = t.v[3 * i + 2] + (if ball { sqrt(hi2(r2 - d2, 0.0)) - r } else { 0.0 });
+            if d2 <= r2 + touch && z > best { best = z; }
+        }
+        for i in 0..3 {  // edges
+            const e = on_edge(t.v, i, (i + 1) % 3, x, y, r, ball);
+            if e > best { best = e; }
+        }
+        const f = on_facet(t, x, y, r, ball);
+        return if f > best { f } else { best };
+    }
+
+    fn on_edge(v: Array<Scalar>, ia: Int, ib: Int, x: Scalar, y: Scalar, r: Scalar, ball: Bool) -> Scalar {
+        const ax = v[3 * ia];
+        const ay = v[3 * ia + 1];
+        const az = v[3 * ia + 2];
+        const dx = v[3 * ib] - ax;
+        const dy = v[3 * ib + 1] - ay;
+        const dz = v[3 * ib + 2] - az;
+        const dxy2 = dx * dx + dy * dy;
+        const real = dxy2 > 1.0e-24;  // a vertical edge: its ends are the corners
+        const safe = if real { dxy2 } else { 1.0 };
+        const wx = x - ax;
+        const wy = y - ay;
+        const p = wx * dx + wy * dy;
+        return if ball { edge_ball(az, dz, dxy2, real, wx, wy, p, r) } else { edge_flat(az, dz, dxy2, real, safe, wx, wy, p, r) };
+    }
+
+    /// The ball's centre (x, y, c) is r from the edge's line, touching it between its ends: with u = c - a_z,
+    /// |w|^2 - (w.d)^2 / L2 = r^2 is a quadratic in u.
+    fn edge_ball(az: Scalar, dz: Scalar, dxy2: Scalar, real: Bool, wx: Scalar, wy: Scalar, p: Scalar, r: Scalar) -> Scalar {
+        const l2s = if real { dxy2 + dz * dz } else { 1.0 };
+        const qa = 1.0 - dz * dz / l2s;
+        const qb = -2.0 * p * dz / l2s;
+        const qc = wx * wx + wy * wy - p * p / l2s - r * r;
+        const disc = qb * qb - 4.0 * qa * qc;
+        const u = (-qb + sqrt(hi2(disc, 0.0))) / (2.0 * (if qa > 1.0e-300 { qa } else { 1.0 }));
+        const tt = (p + u * dz) / l2s;
+        return if real && disc >= 0.0 - touch && tt >= 0.0 && tt <= 1.0 { az + u - r } else { -big };
+    }
+
+    /// The flat bottom's rim: the edge's highest point within r of (x, y), seen from above.
+    fn edge_flat(az: Scalar, dz: Scalar, dxy2: Scalar, real: Bool, safe: Scalar, wx: Scalar, wy: Scalar, p: Scalar, r: Scalar) -> Scalar {
+        const tc = p / safe;
+        const h2 = wx * wx + wy * wy - tc * tc * dxy2;
+        const half = sqrt(hi2(r * r - h2, 0.0) / safe);
+        const t0 = hi2(tc - half, 0.0);
+        const t1 = lo2(tc + half, 1.0);
+        return if real && h2 <= r * r + touch && t0 <= t1 { hi2(az + t0 * dz, az + t1 * dz) } else { -big };
+    }
+
+    fn on_facet(t: Tri, x: Scalar, y: Scalar, r: Scalar, ball: Bool) -> Scalar {
+        const nzs = if t.up { t.nz } else { 1.0 };
+        const g = sqrt(t.nx * t.nx + t.ny * t.ny);
+        const gs = if g > 1.0e-12 { g } else { 1.0 };
+        const ux = if g > 1.0e-12 { -t.nx / gs } else { 0.0 };
+        const uy = if g > 1.0e-12 { -t.ny / gs } else { 0.0 };
+        // a ball's centre is r out from the plane along its normal, the contact r back along it; a flat bottom's
+        // rim touches the plane where the plane is highest, up its slope, r out
+        const qx = if ball { x - r * t.nx } else { x + r * ux };
+        const qy = if ball { y - r * t.ny } else { y + r * uy };
+        const z = if ball { (r + t.off - t.nx * x - t.ny * y) / nzs - r } else { (t.off - t.nx * qx - t.ny * qy) / nzs };
+        const v = t.v;
+        const dets = if abs(t.det) > 1.0e-24 { t.det } else { 1.0 };
+        const l0 = ((v[4] - v[7]) * (qx - v[6]) + (v[6] - v[3]) * (qy - v[7])) / dets;
+        const l1 = ((v[7] - v[1]) * (qx - v[6]) + (v[0] - v[6]) * (qy - v[7])) / dets;
+        const e = -1.0e-12;
+        const inside = abs(t.det) > 1.0e-24 && l0 >= e && l1 >= e && 1.0 - l0 - l1 >= e;
+        return if t.up && inside { z } else { -big };
+    }
+
+    /// The tool tip's height at (x, y): the floor where no triangle holds the tool, and never below it (the same
+    /// maximum as cad_drop.Index.heights, over every triangle that can hold the tool).
+    export fn height(ix: Index, x: Scalar, y: Scalar, r: Scalar, ball: Bool, corner: Scalar, low: Scalar) -> Scalar {
+        const i = cell_of(x, ix.cell) - ix.i0;
+        const j = cell_of(y, ix.cell) - ix.j0;
+        var best = -big;
+        if i >= 0 && i < ix.nx && j >= 0 && j < ix.ny {
+            const reach = r * r + touch;
+            const gi = cell_of(x, ix.grid);
+            const gj = cell_of(y, ix.grid);
+            // highest first: once the tool rests at or above a triangle's highest corner, neither it nor any after it
+            // can lift the tool; nor can a triangle whose box (seen from above) lies further than the radius, nor one
+            // whose highest corner less the tool's rise over the box's nearest approach is no higher than the tool
+            var done = false;
+            var met: Array<Int> = [];
+            for k in ix.cells[j * ix.nx + i] {
+                const now = hi2(best, low);
+                if !done && now >= ix.tops[k] { done = true; }
+                if !done {
+                    const gx = hi2(hi2(ix.tris[k].lx - x, x - ix.tris[k].hx), 0.0);
+                    const gy = hi2(hi2(ix.tris[k].ly - y, y - ix.tris[k].hy), 0.0);
+                    const g2 = gx * gx + gy * gy;
+                    const met_here = ix.gi0[k] <= gi && gi <= ix.gi1[k] && ix.gj0[k] <= gj && gj <= ix.gj1[k];
+                    if g2 <= reach && met_here && ix.tops[k] - rise(sqrt(g2), r, ball, corner) + 1.0e-12 > now {
+                        const z = on_tri(ix.tris[k], x, y, r, ball, corner);
+                        if z > best { best = z; }
+                        if corner > 0.0 { met = met + [k]; }
+                    }
+                }
+            }
+            if corner > 0.0 { best = edges_searched(ix, met, x, y, r, corner, best, low); }
+        }
+        return if best <= -big / 2.0 { low } else { max(best, low) };
+    }
+
+    /// A bull-nose's edges searched (edge_bull) only where they can lift it above what it already rests on: those
+    /// whose bound (edge_bound) is highest first, so that what they find spares the rest.
+    fn edges_searched(ix: Index, met: Array<Int>, x: Scalar, y: Scalar, r: Scalar, c: Scalar, best0: Scalar, low: Scalar) -> Scalar {
+        var cand: Array<Int> = [];
+        var bounds: Array<Scalar> = [];
+        const now = hi2(best0, low);
+        for k in met {
+            for e in 0..3 {
+                const b = edge_bound(ix.tris[k].v, e, (e + 1) % 3, x, y, r, c, now);
+                if b > -big { cand = cand + [3 * k + e]; bounds = bounds + [b]; }
+            }
+        }
+        var best = best0;
+        for n in highest_first([m for m in 0..len(cand)], bounds) {
+            if bounds[n] > hi2(best, low) + 1.0e-12 {
+                const k = floor(cand[n] / 3);
+                const e = cand[n] % 3;
+                const z = edge_bull(ix.tris[k].v, e, (e + 1) % 3, x, y, r, c, hi2(best, low));
+                if z > best { best = z; }
+            }
+        }
+        return best;
+    }
+
+    /// The tool tip's points [x, y, z] along the line from (x0, y0) to (x1, y1), adaptively refined.
+    export fn along(ix: Index, x0: Scalar, y0: Scalar, x1: Scalar, y1: Scalar, r: Scalar, ball: Bool, corner: Scalar, step: Scalar, tol: Scalar, low: Scalar) -> Array<Array<Scalar>> {
+        const length = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        const n = max(ceil(length / step - 1.0e-9), 1);
+        var us = [1.0 * i / n for i in 0..(n + 1)];
+        var zv = [height(ix, x0 + u * (x1 - x0), y0 + u * (y1 - y0), r, ball, corner, low) for u in us];
+        var done = false;
+        for _ in 0..30 {
+            if !done {
+                const m = len(us) - 1;
+                var nu = [us[0]];
+                var nz = [zv[0]];
+                var added = 0;
+                for i in 0..m {
+                    const a = us[i];
+                    const b = us[i + 1];
+                    const za = zv[i];
+                    const zb = zv[i + 1];
+                    const z25 = height(ix, x0 + (a + (b - a) * 0.25) * (x1 - x0), y0 + (a + (b - a) * 0.25) * (y1 - y0), r, ball, corner, low);
+                    const um = a + (b - a) * 0.5;
+                    const z50 = height(ix, x0 + um * (x1 - x0), y0 + um * (y1 - y0), r, ball, corner, low);
+                    const z75 = height(ix, x0 + (a + (b - a) * 0.75) * (x1 - x0), y0 + (a + (b - a) * 0.75) * (y1 - y0), r, ball, corner, low);
+                    const off = max(max(abs(z25 - (za + (zb - za) * 0.25)), abs(z50 - (za + (zb - za) * 0.5))), abs(z75 - (za + (zb - za) * 0.75)));
+                    if length * (b - a) > 1.0e-4 && off > 0.8 * tol {
+                        nu = nu + [um];
+                        nz = nz + [z50];
+                        added = added + 1;
+                    }
+                    nu = nu + [b];
+                    nz = nz + [zb];
+                }
+                if added == 0 { done = true; } else { us = nu; zv = nz; }
+            }
+        }
+        // a point on the straight between the points either side of it adds nothing to the path, and a point
+        // between two others less than 2.5e-4 mm either side (refining stops at about 1.2e-4), its height between
+        // theirs, is on a drop straight down
+        // (where exactly the tool's radius from a face, which triangles hold it is down to rounding)
+        var ku = [us[0]];
+        var kz = [zv[0]];
+        for i in 1..(len(us) - 1) {
+            const au = ku[len(ku) - 1];
+            const az = kz[len(kz) - 1];
+            const drop = length * (us[i] - au) < 2.5e-4 && length * (us[i + 1] - us[i]) < 2.5e-4
+                         && zv[i] >= min(az, zv[i + 1]) - 1.0e-9 && zv[i] <= max(az, zv[i + 1]) + 1.0e-9;
+            if abs(az + (zv[i + 1] - az) * (us[i] - au) / (us[i + 1] - au) - zv[i]) > 1.0e-7 && !drop {
+                ku = ku + [us[i]];
+                kz = kz + [zv[i]];
+            }
+        }
+        ku = ku + [us[len(us) - 1]];
+        kz = kz + [zv[len(zv) - 1]];
+        return [[x0 + ku[k] * (x1 - x0), y0 + ku[k] * (y1 - y0), kz[k]] for k in 0..len(ku)];
+    }
+}

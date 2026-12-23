@@ -1,4 +1,4 @@
-"""The chip flow (roadmap item 124; std.chip written in Veyra, item 178i): a counter and a small RISC-V core
+"""The chip flow (roadmap item 124; std.chip written in Da Ponte, item 178i): a counter and a small RISC-V core
 through Verilator lint, Icarus simulation, Yosys synthesis and OpenSTA timing, with results that agree with each
 other and failures that are named. Needs yosys, iverilog, verilator and opensta (in WSL on Windows)."""
 
@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 import helpers  # noqa: F401  (puts src on the path)
-from veyra.driver import check_file, evaluate
-from veyra.std_tool import found
+from daponte.driver import check_file, evaluate
+from daponte.std_tool import found
 
 TOOLS = ("yosys", "iverilog", "vvp", "sta", "verilator")
 OK = all(found(t, True) for t in TOOLS)
@@ -41,7 +41,7 @@ def n(q) -> float:
 
 
 def run_file(folder: Path, body: str) -> dict:
-    src = folder / "m.vey"
+    src = folder / "m.dp"
     src.write_text("module m {\n    import std.chip as chip;\n" + body + "\n}\n", encoding="utf-8")
     r = check_file(src)
     assert r.ok, [d.render() for d in r.diags]
@@ -90,7 +90,7 @@ class Flow(unittest.TestCase):
         self.assertIn("NOT a real process", v["fast_report"])
 
     def test_riscv_reference(self):
-        r = check_file(ROOT / "examples" / "riscv_chip.vey")
+        r = check_file(ROOT / "examples" / "riscv_chip.dp")
         self.assertTrue(r.ok, [d.render() for d in r.diags])
         vals = {s.qualified: x for s, x in evaluate(r).values}
         self.assertEqual(vals["clean"].status, "pass", vals["clean"].message)
@@ -101,7 +101,7 @@ class Flow(unittest.TestCase):
 
     def test_missing_source_is_named(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "m.vey"
+            src = Path(tmp) / "m.dp"
             src.write_text('module m {\n    import std.chip as chip;\n    const c = chip.design(name: "x", '
                            'sources: ["nope.v"], top: "x", period: 1 ns);\n}\n', encoding="utf-8")
             self.assertIn("ASSET_NOT_FOUND", check_file(src).diags.codes())

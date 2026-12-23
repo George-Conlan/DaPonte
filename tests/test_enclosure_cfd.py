@@ -5,8 +5,8 @@ import unittest
 
 from helpers import values, wrap
 
-from veyra import cfd_enclosure as CE
-from veyra import std_cfd
+from daponte import cfd_enclosure as CE
+from daponte import std_cfd
 
 OK, WHY = std_cfd.available()
 

@@ -1,4 +1,4 @@
-"""Every CLI command in spec 16.1, and the extra ones `veyra --help` lists, exists and runs (roadmap item 85).
+"""Every CLI command in spec 16.1, and the extra ones `daponte --help` lists, exists and runs (roadmap item 85).
 Detailed behaviour is tested beside each feature; this file guards the command surface itself."""
 
 import contextlib
@@ -10,10 +10,10 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (puts src on the path)
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = ROOT / "Veyra_Unified_Robotics_Specification.md"
+SPEC = ROOT / "DaPonte_Unified_Robotics_Specification.md"
 SMALL = """module m {
     export const reach = 220 mm + 180 mm;
 }
@@ -34,7 +34,7 @@ class Commands(unittest.TestCase):
     def test_spec_commands_are_all_implemented(self):
         text = SPEC.read_text(encoding="utf-8")
         block = text[text.index("### 16.1"):text.index("### 16.2")]
-        spec_cmds = {m.group(1) for m in re.finditer(r"^veyra ([a-z]+)", block, re.M)}
+        spec_cmds = {m.group(1) for m in re.finditer(r"^daponte ([a-z]+)", block, re.M)}
         rc, helptext = run("--help")
         self.assertEqual(rc, 0)
         missing = {c for c in spec_cmds if not re.search(rf"\b{c}\b", helptext)}
@@ -43,19 +43,19 @@ class Commands(unittest.TestCase):
 
     def test_small_file_through_the_core_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "m.vey"
+            f = Path(tmp) / "m.dp"
             f.write_text(SMALL, encoding="utf-8")
             for args in (("check", str(f)), ("eval", str(f)), ("ir", str(f)), ("fmt", "--check", str(f)),
                          ("impact", str(f), "reach")):
                 rc, out = run(*args)
-                self.assertEqual(rc, 0, f"veyra {' '.join(args[:1])}: {out}")
+                self.assertEqual(rc, 0, f"daponte {' '.join(args[:1])}: {out}")
             rc, out = run("eval", str(f))
             self.assertIn("400", out)
 
     def test_annotations_and_explain(self):
         rc, out = run("annotations")
         self.assertEqual(rc, 0)
-        from veyra.annotations import NEEDS_BACKEND, is_supported
+        from daponte.annotations import NEEDS_BACKEND, is_supported
 
         # all 16 domain and 5 role annotations, but for @cad and @sim when their backends are not installed
         self.assertEqual(out.count(" supported "), 21 - sum(not is_supported(n) for n in NEEDS_BACKEND), out)

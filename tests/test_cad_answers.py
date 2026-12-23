@@ -13,7 +13,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from veyra import native  # noqa: E402
+from daponte import native  # noqa: E402
 
 SOURCE = """module t {
     export @cad module c {
@@ -32,7 +32,7 @@ def cad_worker():
 
 
 def evaluated(src: Path) -> str:
-    p = subprocess.run([sys.executable, "-m", "veyra", "eval", str(src)], capture_output=True, text=True,
+    p = subprocess.run([sys.executable, "-m", "daponte", "eval", str(src)], capture_output=True, text=True,
                        env={**__import__("os").environ, "PYTHONPATH": str(SRC)})
     return p.stdout
 
@@ -42,7 +42,7 @@ class Answers(unittest.TestCase):
     def setUp(self):
         self.worker = cad_worker()
         self.tmp = Path(tempfile.mkdtemp())
-        self.src = self.tmp / "t.vey"
+        self.src = self.tmp / "t.dp"
         # a hole size no earlier run asked about, so its answers are new
         self.src.write_text(SOURCE.replace("RADIUS", "%.6f" % (4 + __import__("random").random())), encoding="utf-8")
 
@@ -83,7 +83,7 @@ class Answers(unittest.TestCase):
     def test_questions_that_write_files_are_not_kept(self):
         before = self.answers()
         out = self.tmp / "out"
-        subprocess.run([sys.executable, "-m", "veyra", "build", str(self.src), "--out", str(out)], capture_output=True,
+        subprocess.run([sys.executable, "-m", "daponte", "build", str(self.src), "--out", str(out)], capture_output=True,
                        env={**__import__("os").environ, "PYTHONPATH": str(SRC)})
         for p in self.answers() - before:
             self.assertFalse(p.read_text(encoding="utf-8").startswith(("brep ", "fea ", "motor ", "mold ")), p.name)

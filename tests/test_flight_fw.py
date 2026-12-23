@@ -14,7 +14,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import firmware, flight_fw
+from daponte import firmware, flight_fw
 from test_firmware import _platformio_ready
 
 DRONE = """export @mechanics module air_m {
@@ -90,7 +90,7 @@ class OneController(unittest.TestCase):
         files = flight_fw.flight_project(vals["board.fc"], r.checker)
         main = files["src/main.cpp"]
         for want in ("arming.update(sw, thr,", "input.throttle = stick(p, 0,", "input.roll = filter.roll;",
-                     "esc_write(3, veyra_flight::esc_pulse_us(step.command.m4, true));", "delay(3000);"):
+                     "esc_write(3, daponte_flight::esc_pulse_us(step.command.m4, true));", "delay(3000);"):
             self.assertIn(want, main)
         self.assertIn("include/glove_packet.hpp", files)
         self.assertIn("GlovePacket", firmware.glove_project(vals["board.tx"])["src/main.cpp"])
@@ -115,27 +115,27 @@ class SameStepsInCpp(unittest.TestCase):
         rows = ",\n".join("{%s}" % ", ".join(repr(x) for x in r) for r in imu)
         arms = ",\n".join("{%d, %r, %d, %r}" % (a, b, c, d) for a, b, c, d in arm_seq)
         harness = """#include <stdio.h>
-#include "veyra_flight.hpp"
+#include "daponte_flight.hpp"
 static const double IMU[][6] = {%s};
 struct A { int sw; double thr; int ok; double tilt; };
 static const A ARM[] = {%s};
 int main() {
-    veyra_flight::Filter f;
+    daponte_flight::Filter f;
     for (unsigned k = 0; k < sizeof IMU / sizeof IMU[0]; k++) {
         f.update(IMU[k][0], IMU[k][1], IMU[k][2], IMU[k][3], IMU[k][4], IMU[k][5], 0.0025);
         printf("%%.17g %%.17g %%.17g\\n", f.roll, f.pitch, f.yaw);
     }
-    veyra_flight::Arming a;
+    daponte_flight::Arming a;
     for (unsigned k = 0; k < sizeof ARM / sizeof ARM[0]; k++) {
         int why = a.update(ARM[k].sw, ARM[k].thr, ARM[k].ok, ARM[k].tilt);  // before printf reads a.armed
         printf("%%d %%d\\n", why, (int)a.armed);
     }
-    for (int k = 0; k <= 10; k++) printf("%%.17g %%.17g\\n", veyra_flight::esc_pulse_us(k / 10.0, true),
-                                         veyra_flight::esc_pulse_us(k / 10.0, false));
+    for (int k = 0; k <= 10; k++) printf("%%.17g %%.17g\\n", daponte_flight::esc_pulse_us(k / 10.0, true),
+                                         daponte_flight::esc_pulse_us(k / 10.0, false));
 }
 """ % (rows, arms)
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_flight.hpp").write_text(flight_fw.HEADER, encoding="utf-8")
+            Path(d, "daponte_flight.hpp").write_text(flight_fw.HEADER, encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-ffp-contract=off", "-o", str(Path(d, "h")), str(Path(d, "h.cpp"))],

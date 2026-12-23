@@ -12,8 +12,8 @@ from pathlib import Path
 import helpers  # noqa: F401
 from helpers import needs_cad
 
-from veyra import std_cad
-from veyra.cli import main
+from daponte import std_cad
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,7 +22,7 @@ MANIFEST = """
 name = "bot"
 version = "0.1.0"
 edition = "robotics-1"
-entry = "src/main.vey"
+entry = "src/main.dp"
 
 [targets.fw]
 kind = "firmware"
@@ -55,13 +55,13 @@ class Project:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "src").mkdir()
-        (self.root / "veyra.toml").write_text(textwrap.dedent(MANIFEST), encoding="utf-8")
+        (self.root / "daponte.toml").write_text(textwrap.dedent(MANIFEST), encoding="utf-8")
         self.write(mass, gain)
-        self.run("resolve", str(self.root / "src/main.vey"))
+        self.run("resolve", str(self.root / "src/main.dp"))
 
     def write(self, mass="0.1 kg", gain="2", label='"unrelated"'):
         text = MAIN.replace("MASS", mass).replace("GAIN", gain).replace('"unrelated"', label)
-        (self.root / "src/main.vey").write_text(text, encoding="utf-8")
+        (self.root / "src/main.dp").write_text(text, encoding="utf-8")
 
     def run(self, *args: str) -> tuple[int, str]:
         out = io.StringIO()
@@ -79,7 +79,7 @@ class Project:
 def files(folder: Path) -> dict[str, bytes]:
     """Artifact bytes; metadata (with its provenance timestamp) and the cache are compared separately."""
     return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob("*"))
-            if p.is_file() and p.name != ".veyra-cache.json" and not p.name.endswith(".meta.json")}
+            if p.is_file() and p.name != ".daponte-cache.json" and not p.name.endswith(".meta.json")}
 
 
 def metas(folder: Path) -> dict[str, dict]:
@@ -98,7 +98,7 @@ class AFailureDoesNotStopTheBuild(unittest.TestCase):
         # reported, the others are still written, and the build exits 1 naming the one that failed
         from unittest import mock
 
-        from veyra import cli
+        from daponte import cli
 
         p = Project()
         self.addCleanup(p.close)
@@ -113,7 +113,7 @@ class AFailureDoesNotStopTheBuild(unittest.TestCase):
             "    export module control {",
             "    export @cad module parts {\n        import std.cad as cad;\n"
             "        export const plate = cad.box([20 mm, 10 mm, 3 mm]);\n    }\n    export module control {")
-        (p.root / "src/main.vey").write_text(src, encoding="utf-8")
+        (p.root / "src/main.dp").write_text(src, encoding="utf-8")
         with mock.patch.object(cli, "_write_artifact", writer):
             rc, text = p.build()
         self.assertEqual(rc, 1, text)
@@ -149,7 +149,7 @@ class Incremental(unittest.TestCase):
 
     def test_a_recorded_choice_is_an_input(self):
         self.p.build()
-        choices = self.p.root / "veyra.choices"
+        choices = self.p.root / "daponte.choices"
         data = json.loads(choices.read_text(encoding="utf-8"))
         data["choices"]["reach"]["value"] = {"index": 1, "display": "200 mm"}  # as if re-resolved
         choices.write_text(json.dumps(data), encoding="utf-8")
@@ -169,7 +169,7 @@ class Incremental(unittest.TestCase):
 
     def test_cache_key_has_no_timestamps(self):
         self.p.build()
-        cache = json.loads((self.p.root / "build/.veyra-cache.json").read_text(encoding="utf-8"))
+        cache = json.loads((self.p.root / "build/.daponte-cache.json").read_text(encoding="utf-8"))
         text = json.dumps(cache)
         for word in ("time", "date", "mtime"):
             self.assertNotIn(word, text)
@@ -196,7 +196,7 @@ class Incremental(unittest.TestCase):
                       "reproducibility", "provenance"):
             self.assertIn(field, m)
         self.assertEqual(m["artifact_type"], "sim.mjcf")
-        self.assertEqual(m["source"], {"declaration": "robot.arm", "file": "src/main.vey", "line": 9})
+        self.assertEqual(m["source"], {"declaration": "robot.arm", "file": "src/main.dp", "line": 9})
         self.assertIn("link_mass", m["inputs"]["declarations"])
         self.assertEqual(m["reproducibility"]["class"], "content")
         self.assertEqual(m["provenance"]["policy"]["name"], "release")
@@ -218,14 +218,14 @@ class Limits(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         (root / "src").mkdir()
-        (root / "veyra.toml").write_text(textwrap.dedent(MANIFEST).split("[targets")[0] + limits, encoding="utf-8")
-        (root / "src/main.vey").write_text("module main {\n" + body + "\n}\n", encoding="utf-8")
+        (root / "daponte.toml").write_text(textwrap.dedent(MANIFEST).split("[targets")[0] + limits, encoding="utf-8")
+        (root / "src/main.dp").write_text("module main {\n" + body + "\n}\n", encoding="utf-8")
         return root
 
     def run_eval(self, root: Path) -> str:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            main(["eval", str(root / "src/main.vey")])
+            main(["eval", str(root / "src/main.dp")])
         return out.getvalue()
 
     LOOP = "fn count(n: Int) -> Int {\n var c = 0;\n for i in 0..n { c = c + 1; }\n return c;\n}\nexport const x = count(500);"
@@ -243,10 +243,10 @@ class Limits(unittest.TestCase):
         self.assertIn("x = 0", self.run_eval(self.project("", body)))
 
     def test_bad_limits(self):
-        from veyra.driver import check_file
+        from daponte.driver import check_file
         for limits in ("[limits]\nloop_steps = 0\n", "[limits]\nspeed = 3\n", '[limits]\ncall_depth = "deep"\n'):
             root = self.project(limits, "export const a = 1;")
-            self.assertIn("MANIFEST_INVALID", check_file(root / "src/main.vey").diags.codes(), limits)
+            self.assertIn("MANIFEST_INVALID", check_file(root / "src/main.dp").diags.codes(), limits)
 
 
 @unittest.skipUnless(std_cad.available(), "CadQuery is not installed")

@@ -6,8 +6,8 @@ import unittest
 from helpers import values
 from test_assembly import cad, codes
 
-from veyra import std_cad
-from veyra.evaluator import fmt_value
+from daponte import std_cad
+from daponte.evaluator import fmt_value
 
 
 @unittest.skipUnless(std_cad.available(), "CadQuery is not installed")

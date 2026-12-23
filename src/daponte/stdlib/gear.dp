@@ -1,0 +1,472 @@
+/// std.gear: involute spur and helical gears, planetary gearsets and cycloidal drives, written in Da Ponte (roadmap item 196e).
+///
+///     import std.gear as gear;
+///     export const p = gear.pair(m: 1 mm, pinion: 12, wheel: 36, face: 8 mm, torque: 2 [N*m],
+///                                pinion_shift: 0.3);
+///     export const box = gear.planetary(m: 0.8 mm, sun: 15, planet: 21, ring: 57, planets: 3, face: 10 mm,
+///                                       torque: 1.5 [N*m]);
+///
+/// Geometry (ISO 21771, written the way KHK's gear technical reference works it): standard addendum 1 m and
+/// dedendum 1.25 m. A profile shift x moves the cutter x m away from the centre. With shifts the working pressure
+/// angle comes from inv aw = inv a + 2 tan a (x1 + x2) / (z1 + z2), the centre distance from it, and the tips are
+/// shortened (by the centre distance modification) so the working tip clearance stays 0.25 m.
+///
+/// Checks, each a reason in `problems` when it fails:
+/// - undercut: a rack cutter undercuts a tooth with less shift than 1 - z sin^2 a / 2 (for addendum 1 m); an
+///   undercut under 0.02 m deep is let pass, as practice does (17 unshifted teeth at 20 deg, theoretically 17.1);
+/// - a pointed tooth: the tip thinner than 0.25 m (KHK and common practice ask 0.25 m or more; hardened teeth 0.4 m);
+/// - involute interference: the mate's tip reaching inside a gear's base circle along the line of action;
+/// - contact ratio below 1.2 (below 1 the pair does not run smoothly at all; 1.2 is the usual least);
+/// - planetary sets: the planet's tooth count fitting between sun and ring, the planets assembling evenly
+///   ((sun + ring) / planets a whole number), neighbouring planets' tips clearing each other by 0.5 m, and the ring
+///   having at least 10 more teeth than the planet (the usual rule against an internal gear's tip interference at
+///   20 degrees; it is a rule of thumb, not a full trochoid check).
+///
+/// Stresses, for a pinion torque and a face width:
+/// - contact stress by ISO 6336-2 for spur gears: ZH ZE Ze sqrt(Ft (u + 1) / (d1 b u) KA), with Ze = sqrt((4 - ea) / 3);
+///   the dynamic, load distribution and transverse factors are taken as 1, so add margin for speed and alignment;
+/// - root bending stress by Lewis, Ft / (b m Y), with the form factor Y from Shigley's Table 14-2 (20 degrees, full
+///   depth), for unshifted teeth only: a shifted tooth's form factor is not in the table, so its bending stress is
+///   `none` and `notes` says so.
+module gear {
+    // ------------------------------------------------------------------------------------------ geometry
+
+    fn inv(a: Scalar) -> Scalar = tan(a * 1 rad) - a;
+
+    /// The angle (radians) whose involute is `target`, by Newton's method from a good start.
+    fn inv_inverse(target: Scalar) -> Scalar {
+        var a = if target < 0.0001 { (3 * target) ^ (1 / 3) } else { 0.5 };
+        for i in 0..60 {
+            const t = tan(a * 1 rad);
+            a = a - (t - a - target) / (t * t);
+        }
+        return a;
+    }
+
+    fn arccos(x: Scalar) -> Scalar = radians(acos(x));
+
+    /// One gear of a pair: its pitch, base and tip diameters (mm) and its tip thickness (mm).
+    export record Wheel {
+        teeth: Int; shift: Scalar; pitch: Length; base: Length; tip: Length; root: Length; tip_thickness: Length;
+        undercut: Bool; least_shift: Scalar;
+    }
+
+    /// mn: the normal module; an: the normal pressure angle; at: the transverse one; beta: the helix angle (0 for
+    /// spur gears); x: the shift in normal modules. The tip thickness is the normal one, at the tip's own helix.
+    fn gear_of(mn: Scalar, z: Int, x: Scalar, an: Scalar, at: Scalar, beta: Scalar, tip_d: Scalar) -> Wheel {
+        const d = mn * z / cos(beta * 1 rad);
+        const db = d * cos(at * 1 rad);
+        const aa = arccos(db / tip_d);
+        const sat = tip_d * (pi / (2 * z) + 2 * x * tan(an * 1 rad) / z + inv(at) - inv(aa));
+        const beta_a = atan(tan(beta * 1 rad) * tip_d / d);
+        const least = 1 - z * sin(at * 1 rad) ^ 2 / (2 * cos(beta * 1 rad));
+        return Wheel(teeth: z, shift: x, pitch: d * 1 mm, base: db * 1 mm, tip: tip_d * 1 mm,
+                     root: (d - 2 * 1.25 * mn + 2 * x * mn) * 1 mm, tip_thickness: sat * cos(beta_a) * 1 mm,
+                     undercut: x < least - 0.02, least_shift: least);
+    }
+
+    /// Steel's Young's modulus and Poisson's ratio (ISO 6336-2 uses 206 GPa and 0.3), or another material's.
+    fn elastic(material: Text) -> Array<Scalar> {
+        require(material == "steel" || material == "cast iron" || material == "bronze" || material == "pom"
+                || material == "nylon",
+                "the material is \"steel\", \"cast iron\", \"bronze\", \"pom\" or \"nylon\", not \"" + material + "\"",
+                code: "GEAR_INVALID");
+        return if material == "steel" { [206000.0, 0.3] }
+            else { if material == "cast iron" { [118000.0, 0.3] }
+            else { if material == "bronze" { [103000.0, 0.3] }
+            else { if material == "pom" { [2800.0, 0.35] } else { [3000.0, 0.4] } } } };
+    }
+
+    fn ze(m1: Text, m2: Text) -> Scalar {
+        const a = elastic(m1);
+        const b = elastic(m2);
+        return sqrt(1 / (pi * ((1 - a[1] ^ 2) / a[0] + (1 - b[1] ^ 2) / b[0])));   // sqrt(MPa)
+    }
+
+    // Shigley, Table 14-2: the Lewis form factor, 20 degrees, full depth teeth
+    const lewis_z = [12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 24.0, 26.0, 28.0, 30.0, 34.0,
+                     38.0, 43.0, 50.0, 60.0, 75.0, 100.0, 150.0, 300.0, 400.0];
+    const lewis_y = [0.245, 0.261, 0.277, 0.290, 0.296, 0.303, 0.309, 0.314, 0.322, 0.328, 0.331, 0.337, 0.346, 0.353,
+                     0.359, 0.371, 0.384, 0.397, 0.409, 0.422, 0.435, 0.447, 0.460, 0.472, 0.480];
+
+    fn lewis(z: Int) -> Scalar {
+        var y = if z <= 12 { lewis_y[0] } else { 0.485 };
+        for i in 0..len(lewis_z) - 1 {
+            if z > lewis_z[i] && z <= lewis_z[i + 1] {
+                y = lewis_y[i] + (lewis_y[i + 1] - lewis_y[i]) * (z - lewis_z[i]) / (lewis_z[i + 1] - lewis_z[i]);
+            }
+        }
+        return y;
+    }
+
+    // ------------------------------------------------------------------------------------------ a pair
+
+    /// A spur or helical gear pair, rated. For helical gears m is the normal module, the angles are the
+    /// transverse ones, contact_ratio is the transverse one and overlap_ratio the face's (0 for spur gears).
+    export record Pair {
+        m: Length; pressure_angle: Angle; working_angle: Angle; helix: Angle; center: Length; ratio: Scalar;
+        pinion: Wheel; wheel: Wheel; contact_ratio: Scalar; overlap_ratio: Scalar; total_contact_ratio: Scalar;
+        tangential_force: Force; axial_force: Force; contact_stress: Pressure;
+        pinion_bending: Option<Pressure>; wheel_bending: Option<Pressure>;
+        problems: Array<Text>; notes: Array<Text>; ok: Bool;
+    }
+
+    fn tip_problems(name: Text, w: Wheel, m: Scalar) -> Array<Text> {
+        var out: Array<Text> = [];
+        if w.undercut {
+            out = out + ["the " + name + "'s " + text(w.teeth) + " teeth are undercut: shift it by at least "
+                         + text(w.least_shift, digits: 3) + " (it has " + text(w.shift, digits: 3) + ")"];
+        }
+        if w.tip_thickness < 0.25 * m * 1 mm {
+            out = out + ["the " + name + "'s tip is " + text(w.tip_thickness, unit: "mm", digits: 3)
+                         + " thick, under 0.25 m (" + text(0.25 * m, digits: 3) + " mm): the tooth is nearly pointed; "
+                         + "shift it less"];
+        }
+        return out;
+    }
+
+    /// An external pair: module (the normal module of helical gears), tooth counts, shifts (in modules), face
+    /// width and the pinion's torque; `helix:` makes them helical (ISO 21771's normal system).
+    export fn pair(m: Length, pinion: Int, wheel: Int, face: Length, torque: Torque,
+                   pressure_angle: Angle = 20 deg, pinion_shift: Scalar = 0.0, wheel_shift: Scalar = 0.0,
+                   application: Scalar = 1.0, pinion_material: Text = "steel", wheel_material: Text = "steel",
+                   helix: Angle = 0 deg) -> Pair =
+        rated(m, pinion, wheel, face, torque, pressure_angle, pinion_shift, wheel_shift, application, pinion_material,
+              wheel_material, "pinion", "wheel", helix);
+
+    fn rated(m: Length, pinion: Int, wheel: Int, face: Length, torque: Torque, pressure_angle: Angle,
+             pinion_shift: Scalar, wheel_shift: Scalar, application: Scalar, pinion_material: Text,
+             wheel_material: Text, first: Text, second: Text, helix: Angle) -> Pair {
+        require(m > 0 mm && face > 0 mm, "the module and face width are positive", code: "GEAR_INVALID");
+        require(pinion >= 5 && wheel >= 5, "a gear has at least 5 teeth", code: "GEAR_INVALID");
+        require(pressure_angle >= 14 deg && pressure_angle <= 30 deg, "the pressure angle is from 14 to 30 deg",
+                code: "GEAR_INVALID");
+        require(application >= 1, "the application factor KA is 1 or more", code: "GEAR_INVALID");
+        require(helix >= 0 deg && helix <= 45 deg, "the helix angle is from 0 to 45 deg (the hand does not change the rating)",
+                code: "GEAR_INVALID");
+        const k = m / 1 mm;
+        const an = radians(pressure_angle);
+        const be = radians(helix);
+        const cb = cos(be * 1 rad);
+        const al = radians(atan(tan(an * 1 rad) / cb));  // the transverse pressure angle (radians)
+        const kt = k / cb;                              // the transverse module
+        const z1 = pinion;
+        const z2 = wheel;
+        const x1 = pinion_shift;
+        const x2 = wheel_shift;
+        const aw = inv_inverse(inv(al) + 2 * tan(an * 1 rad) * (x1 + x2) / (z1 + z2));
+        const y = (z1 + z2) / (2 * cb) * (cos(al * 1 rad) / cos(aw * 1 rad) - 1);
+        const a = (z1 + z2) * kt / 2 + y * k;
+        const g1 = gear_of(k, z1, x1, an, al, be, kt * z1 + 2 * (1 + y - x2) * k);
+        const g2 = gear_of(k, z2, x2, an, al, be, kt * z2 + 2 * (1 + y - x1) * k);
+        const r_a1 = g1.tip / 2 mm;
+        const r_b1 = g1.base / 2 mm;
+        const r_a2 = g2.tip / 2 mm;
+        const r_b2 = g2.base / 2 mm;
+        const along1 = sqrt(r_a1 ^ 2 - r_b1 ^ 2);
+        const along2 = sqrt(r_a2 ^ 2 - r_b2 ^ 2);
+        const line = a * sin(aw * 1 rad);
+        const ea = (along1 + along2 - line) / (pi * kt * cos(al * 1 rad));
+        const eb = (face / 1 mm) * sin(be * 1 rad) / (pi * k);
+        var problems: Array<Text> = tip_problems(first, g1, k) + tip_problems(second, g2, k);
+        if along2 > line {
+            problems = problems + ["the " + second + "'s tip reaches inside the " + first + "'s base circle (involute interference): "
+                                   + "shift the " + first + " more, or give it more teeth"];
+        }
+        if along1 > line {
+            problems = problems + ["the " + first + "'s tip reaches inside the " + second + "'s base circle (involute interference)"];
+        }
+        if helix == 0 deg && ea < 1.2 {
+            problems = problems + ["the contact ratio is " + text(ea, digits: 3) + ", under 1.2: the teeth hand over "
+                                   + "roughly; use a smaller module and more teeth, or less shift"];
+        }
+        if helix > 0 deg && ea < 1.0 {
+            problems = problems + ["the transverse contact ratio is " + text(ea, digits: 3) + ", under 1: in each "
+                                   + "plane the teeth lose contact; use a smaller module and more teeth, or less shift"];
+        }
+        const d1 = kt * z1;
+        const ft = (torque / 1 [N*m]) * 1000 / (d1 / 2);    // N
+        const u = z2 / z1;
+        // ISO 6336-2: the zone factor with the base helix, the contact ratio factor for the overlap, the helix factor
+        const bb = atan(tan(be * 1 rad) * cos(al * 1 rad));
+        const zh = sqrt(2 * cos(bb) * cos(aw * 1 rad) / (cos(al * 1 rad) ^ 2 * sin(aw * 1 rad)));
+        const zeps = if eb >= 1 { sqrt(1 / ea) } else { sqrt((4 - min(ea, 2.0)) / 3 * (1 - eb) + eb / ea) };
+        const zbeta = sqrt(1 / cb);
+        const sh = zh * ze(pinion_material, wheel_material) * zeps * zbeta
+                   * sqrt(ft * application / (d1 * (face / 1 mm)) * (u + 1) / u);
+        const standard = abs(pressure_angle - 20 deg) < 0.001 deg;
+        const b = face / 1 mm;
+        // Lewis on the normal module and the virtual tooth count z / cos^3 beta (Shigley's form for helical gears)
+        const v1 = round(z1 / cb ^ 3);
+        const v2 = round(z2 / cb ^ 3);
+        const bend1: Option<Pressure> = if standard && abs(x1) < 1e-9 { some(ft * application / (b * k * lewis(v1)) * 1 MPa) } else { none };
+        const bend2: Option<Pressure> = if standard && abs(x2) < 1e-9 { some(ft * application / (b * k * lewis(v2)) * 1 MPa) } else { none };
+        var notes: Array<Text> = ["contact stress by ISO 6336-2 with KA " + text(application, digits: 2)
+                                  + " and the dynamic and load factors 1: add margin for speed and misalignment"];
+        if helix > 0 deg {
+            notes = notes + ["helical: root bending by Lewis on the virtual tooth count z / cos^3 beta; the axial force "
+                             + "is the tangential force times tan beta, for the bearings to carry"];
+        }
+        if !(standard && abs(x1) < 1e-9 && abs(x2) < 1e-9) {
+            notes = notes + ["root bending by Lewis covers unshifted 20 deg teeth only: a shifted gear's bending stress is not rated"];
+        }
+        return Pair(m: m, pressure_angle: al / pi * 180 * 1 deg, working_angle: aw / pi * 180 * 1 deg, helix: helix,
+                    center: a * 1 mm, ratio: u, pinion: g1, wheel: g2, contact_ratio: ea, overlap_ratio: eb,
+                    total_contact_ratio: ea + eb, tangential_force: ft * 1 N, axial_force: ft * tan(be * 1 rad) * 1 N,
+                    contact_stress: sh * 1 MPa, pinion_bending: bend1, wheel_bending: bend2,
+                    problems: problems, notes: notes, ok: len(problems) == 0);
+    }
+
+    // ------------------------------------------------------------------------------------------ a planetary set
+
+    /// A simple planetary set: ring fixed, sun in, carrier out.
+    export record Planetary {
+        ratio: Scalar; center: Length; sun_planet: Pair; ring_contact_ratio: Scalar; planet_gap: Length;
+        sun_torque_per_planet: Torque; problems: Array<Text>; ok: Bool;
+    }
+
+    export fn planetary(m: Length, sun: Int, planet: Int, ring: Int, planets: Int, face: Length, torque: Torque,
+                        pressure_angle: Angle = 20 deg, application: Scalar = 1.0, material: Text = "steel") -> Planetary {
+        require(planets >= 2, "a planetary set has at least 2 planets", code: "GEAR_INVALID");
+        require(ring > planet, "the ring has more teeth than the planet", code: "GEAR_INVALID");
+        const k = m / 1 mm;
+        const al = radians(pressure_angle);
+        var problems: Array<Text> = [];
+        if ring != sun + 2 * planet {
+            problems = problems + ["the teeth do not fit: with unshifted gears the ring has sun + 2 planet = "
+                                   + text(sun + 2 * planet) + " teeth, not " + text(ring)];
+        }
+        if (sun + ring) % planets != 0 {
+            problems = problems + [text(planets) + " planets do not assemble evenly spaced: (sun + ring) = "
+                                   + text(sun + ring) + " is not a multiple of " + text(planets)];
+        }
+        if ring - planet < 10 {
+            problems = problems + ["the ring has only " + text(ring - planet) + " more teeth than the planet: under 10 "
+                                   + "the planet's tip fouls the ring's (internal tip interference)"];
+        }
+        // each planet carries an equal share (no load sharing factor): the sun-planet mesh is rated with it
+        const share = torque / planets;
+        const sp = rated(m, sun, planet, face, share, pressure_angle, 0.0, 0.0, application, material, material,
+                         "sun", "planet", 0 deg);
+        const a = sp.center / 1 mm;
+        const gap = 2 * a * sin(pi / planets * 1 rad) - sp.wheel.tip / 1 mm;
+        if gap < 0.5 * k {
+            problems = problems + ["neighbouring planets' tips are " + text(gap, digits: 3) + " mm apart, under 0.5 m: "
+                                   + "use fewer planets or a smaller planet"];
+        }
+        // the planet and the ring, an internal mesh: the ring's tip circle is inside its pitch circle
+        const rb_p = k * planet * cos(al * 1 rad) / 2;
+        const ra_p = k * (planet + 2) / 2;
+        const rb_r = k * ring * cos(al * 1 rad) / 2;
+        const ra_r = k * (ring - 2) / 2;
+        const internal_a = k * (ring - planet) / 2;
+        const er = (sqrt(ra_p ^ 2 - rb_p ^ 2) - sqrt(ra_r ^ 2 - rb_r ^ 2) + internal_a * sin(al * 1 rad))
+                   / (pi * k * cos(al * 1 rad));
+        if er < 1.2 {
+            problems = problems + ["the planet-ring contact ratio is " + text(er, digits: 3) + ", under 1.2"];
+        }
+        problems = problems + sp.problems;
+        return Planetary(ratio: 1.0 + ring / sun, center: sp.center, sun_planet: sp, ring_contact_ratio: er,
+                         planet_gap: gap * 1 mm, sun_torque_per_planet: share, problems: problems,
+                         ok: len(problems) == 0);
+    }
+
+    // ------------------------------------------------------------------------------------------ a cycloidal drive
+
+    /// A single-disc cycloidal drive: `pins` fixed pins on a circle, a disc of pins - 1 lobes on an eccentric,
+    /// the output taken from the disc (reversed).
+    export record Cycloidal {
+        ratio: Scalar; lobes: Int; shortening: Scalar; pin_gap: Length; max_pin_force: Force; loaded_pins: Int;
+        contact_stress: Pressure; bearing_load: Force; largest_pin: Length;
+        profile: Array<Array<Length>>; problems: Array<Text>; notes: Array<Text>; ok: Bool;
+    }
+
+    /// The disc's profile at parameter f (Shin and Kwon's equation, in the disc's own frame, mm): the pin centres'
+    /// path (an epitrochoid) moved in by the pin's radius along its normal.
+    fn disc_point(r: Scalar, rr: Scalar, e: Scalar, np: Int, f: Scalar) -> Array<Scalar> {
+        const s = (1 - np) * f;
+        const psi = radians(atan2(sin(s * 1 rad), r / (e * np) - cos(s * 1 rad)));
+        return [r * cos(f * 1 rad) - rr * cos((f + psi) * 1 rad) - e * cos(np * f * 1 rad),
+                -r * sin(f * 1 rad) + rr * sin((f + psi) * 1 rad) + e * sin(np * f * 1 rad)];
+    }
+
+    /// pins: their number; pin_circle: the diameter they stand on; pin: a pin's (or roller's) diameter; torque:
+    /// the output torque the disc carries; width: the disc's thickness.
+    export fn cycloidal(pins: Int, pin_circle: Length, pin: Length, eccentricity: Length, width: Length, torque: Torque,
+                        material: Text = "steel") -> Cycloidal {
+        require(pins >= 6, "a cycloidal drive has at least 6 pins", code: "GEAR_INVALID");
+        require(pin_circle > 0 mm && pin > 0 mm && eccentricity > 0 mm && width > 0 mm,
+                "the pin circle, pin, eccentricity and width are positive", code: "GEAR_INVALID");
+        const r = pin_circle / 2 mm;
+        const rr = pin / 2 mm;
+        const e = eccentricity / 1 mm;
+        const np = pins;
+        const zd = np - 1;
+        const k1 = e * np / r;
+        var problems: Array<Text> = [];
+        if k1 >= 1 {
+            problems = problems + ["the eccentricity is too large for the pin circle: e pins / R = " + text(k1, digits: 3)
+                                   + ", 1 or more, so the disc's lobes come to cusps; keep it under 1 (0.5 to 0.8 is usual)"];
+        }
+        const gap = 2 * r * sin(pi / np * 1 rad) - 2 * rr;
+        if gap <= 0 {
+            problems = problems + ["the pins overlap: " + text(np) + " pins of " + text(2 * rr, digits: 3) + " mm on a "
+                                   + text(2 * r, digits: 4) + " mm circle"];
+        }
+        // the profile, and where it doubles back on itself (undercut): its direction reversed against the pin
+        // centres' path at the same parameter
+        const n = 360 * zd;
+        var profile: Array<Array<Length>> = [];
+        var loops = false;
+        var shrink = 2.0;   // the least of |profile's step| / |pin path's step| (signed): 1 - (pin radius) x curvature
+        if k1 < 1 {
+            for i in 0..n {
+                const f = 2 * pi * i / n;
+                const p = disc_point(r, rr, e, np, f);
+                profile = profile + [[p[0] * 1 mm, p[1] * 1 mm]];
+                const h = 1.0e-5;
+                const a = disc_point(r, rr, e, np, f - h);
+                const b = disc_point(r, rr, e, np, f + h);
+                const ta = [b[0] - a[0], b[1] - a[1]];
+                const tx = -r * sin(f * 1 rad) + e * np * sin(np * f * 1 rad);
+                const ty = -r * cos(f * 1 rad) + e * np * cos(np * f * 1 rad);
+                if ta[0] * tx + ta[1] * ty <= 0 { loops = true; }
+                shrink = min(shrink, (ta[0] * tx + ta[1] * ty) / (2 * h) / (tx * tx + ty * ty));
+            }
+        }
+        if loops {
+            problems = problems + ["the disc's profile loops back on itself (undercut): a " + text(2 * rr, digits: 3)
+                                   + " mm pin is larger than the profile's tightest curve allows; use smaller pins or "
+                                   + "less eccentricity"];
+        }
+        // the load (Blanche and Yang): every pin's force passes through the pitch point P, e pins from the
+        // centre on the line of the eccentric; the pins on one side carry the torque, each in proportion to its
+        // lever arm about the disc's centre
+        var arms: Array<Scalar> = [];
+        for i in 0..np {
+            const f = 2 * pi * i / np;
+            arms = arms + [e * zd * sin(f * 1 rad) / sqrt(1 + k1 * k1 - 2 * k1 * cos(f * 1 rad))];
+        }
+        var sum2 = 0.0;
+        var top = 0.0;
+        var at = 0;
+        var loaded = 0;
+        for i in 0..np {
+            if arms[i] > 1e-9 {
+                sum2 = sum2 + arms[i] * arms[i];
+                loaded = loaded + 1;
+                if arms[i] > top { top = arms[i]; at = i; }
+            }
+        }
+        const t_nmm = (torque / 1 [N*m]) * 1000;
+        const fmax = if sum2 > 0 { t_nmm * top / sum2 } else { 0.0 };
+        // the eccentric bearing's load: the pins' forces added up, each along the line from its pin to P
+        var fx = 0.0;
+        var fy = 0.0;
+        for i in 0..np {
+            if arms[i] > 1e-9 {
+                const f = 2 * pi * i / np;
+                const dx = e * np - r * cos(f * 1 rad);
+                const dy = -r * sin(f * 1 rad);
+                const l = sqrt(dx * dx + dy * dy);
+                const fi = fmax * arms[i] / top;
+                fx = fx + fi * dx / l;
+                fy = fy + fi * dy / l;
+            }
+        }
+        // Hertz line contact at the most loaded pin: the pin against the disc's profile there, its curvature taken
+        // from the profile at that pin's parameter (-angle), convex where its centre is on the disc's side
+        const fc = -2 * pi * at / np;
+        const h = 1.0e-4;
+        const p0 = disc_point(r, rr, e, np, fc);
+        const pa = disc_point(r, rr, e, np, fc - h);
+        const pb = disc_point(r, rr, e, np, fc + h);
+        const vx = (pb[0] - pa[0]) / (2 * h);
+        const vy = (pb[1] - pa[1]) / (2 * h);
+        const ax = (pb[0] - 2 * p0[0] + pa[0]) / (h * h);
+        const ay = (pb[1] - 2 * p0[1] + pa[1]) / (h * h);
+        const kappa = (vx * ay - vy * ax) / (vx * vx + vy * vy) ^ 1.5;
+        const pin_x = r * cos(2 * pi * at / np * 1 rad) - e;
+        const pin_y = r * sin(2 * pi * at / np * 1 rad);
+        const len_v = sqrt(vx * vx + vy * vy);
+        const towards_pin = (-vy / len_v) * (pin_x - p0[0]) + (vx / len_v) * (pin_y - p0[1]);   // the left normal
+        const convex = kappa * towards_pin < 0;          // the centre of curvature away from the pin
+        const rho = if abs(kappa) > 1e-12 { 1 / abs(kappa) } else { 1.0e9 };
+        const inv_r = if convex { 1 / rr + 1 / rho } else { 1 / rr - 1 / rho };
+        const el = elastic(material);
+        const estar = 1 / (2 * (1 - el[1] ^ 2) / el[0]);
+        const sh = if inv_r > 0 { sqrt(fmax * estar * inv_r / (pi * (width / 1 mm))) } else { 0.0 };
+        return Cycloidal(ratio: zd, lobes: zd, shortening: k1, pin_gap: gap * 1 mm, max_pin_force: fmax * 1 N,
+                         loaded_pins: loaded, contact_stress: sh * 1 MPa, bearing_load: sqrt(fx * fx + fy * fy) * 1 N,
+                         largest_pin: (if shrink < 1 { 2 * rr / (1 - shrink) } else { 1.0e9 }) * 1 mm, profile: profile, problems: problems,
+                         notes: ["the output turns the other way from the input, " + text(zd) + " to 1",
+                                 "the pin forces assume no clearance and rigid parts (Blanche and Yang): real "
+                                 + "clearances load fewer pins harder"],
+                         ok: len(problems) == 0);
+    }
+    /// A strain-wave (harmonic) drive: a thin flexspline of flex_teeth pushed into an ellipse (or more waves) by the
+    /// wave generator, meshing with a rigid circular spline of circular_teeth.
+    export record StrainWave {
+        ratio: Scalar; deflection: Length; neutral_radius: Length; bending_stress: Pressure; shear_stress: Pressure;
+        safety: Scalar; problems: Array<Text>; notes: Array<Text>; ok: Bool;
+    }
+
+    /// flex_teeth, circular_teeth: the two splines' teeth (they differ by the number of waves, usually 2);
+    /// gear_module: the teeth's module; wall: the flexspline's wall under its teeth; torque: the output torque;
+    /// strength: the flexspline steel's tensile strength (1080 MPa is 40CrNiMoA, quenched and tempered, the usual
+    /// flexspline steel).
+    export fn strain_wave(flex_teeth: Int, circular_teeth: Int, gear_module: Length, wall: Length, torque: Torque,
+                          waves: Int = 2, strength: Pressure = 1080 MPa) -> StrainWave {
+        require(flex_teeth > 0 && circular_teeth > flex_teeth,
+                "the circular spline has more teeth than the flexspline", code: "GEAR_INVALID");
+        require(waves >= 2, "a strain-wave drive has at least 2 waves", code: "GEAR_INVALID");
+        require(gear_module > 0 mm && wall > 0 mm && strength > 0 MPa, "the module, wall and strength are positive",
+                code: "GEAR_INVALID");
+        const m = gear_module / 1 mm;
+        const t = wall / 1 mm;
+        const diff = circular_teeth - flex_teeth;
+        // the wave generator pushes the flexspline's pitch circle out by half the teeth's difference in modules
+        const w0 = m * diff / 2;
+        // the wall's middle: under the tooth roots (1.25 modules inside the pitch circle) by half the wall
+        const rm = m * flex_teeth / 2 - 1.25 * m - t / 2;
+        require(rm > 0, "the flexspline's wall is thicker than its radius", code: "GEAR_INVALID");
+        // an inextensible thin ring bent into w0 cos(n phi): its curvature changes by (n^2 - 1) w0 / rm^2 at most,
+        // so its surface is strained by that times half the wall, once each way as each wave passes
+        const e = elastic("steel")[0];
+        const sb = e * (t / 2) * (waves * waves - 1) * w0 / (rm * rm);
+        // the torque through the thin tube: its shear stress, steady while the torque is
+        const tau = (torque / 1 [N*m]) * 1000 / (2 * pi * rm * rm * t);
+        // Goodman: the bending fully reversed against an endurance limit of 0.4 of the strength (half for a
+        // polished test piece, times 0.8 for a ground surface), the shear (as von Mises, sqrt(3) tau) steady
+        const su = strength / 1 MPa;
+        const se = 0.4 * su;
+        const safety = 1 / (sb / se + sqrt(3) * abs(tau) / su);
+        var problems: Array<Text> = [];
+        if diff % waves != 0 {
+            problems = problems + ["the splines differ by " + text(diff) + " teeth, not a multiple of the " + text(waves)
+                                   + " waves, so the teeth cannot mesh at every wave"];
+        }
+        if flex_teeth / diff < 30 {
+            problems = problems + ["a " + text(flex_teeth / diff, significant: 3) + " to 1 strain-wave drive bends its "
+                                   + "flexspline too far: below about 30 to 1 the deflection is too large a part of "
+                                   + "its radius; use a planetary or cycloidal stage"];
+        }
+        if safety < 1 {
+            problems = problems + ["the flexspline fails in fatigue: Goodman's safety factor is " + text(safety, digits: 3)
+                                   + " (bending " + text(sb, digits: 4) + " MPa reversed, shear " + text(tau, digits: 3)
+                                   + " MPa); make the wall thinner (it bends less), the flexspline larger or the torque "
+                                   + "lower"];
+        }
+        var notes: Array<Text> = ["with the circular spline fixed the flexspline turns the other way from the input, "
+                                  + text(flex_teeth / diff, significant: 4) + " to 1"];
+        if safety >= 1 && safety < 1.5 {
+            notes = notes + ["Goodman's safety factor is " + text(safety, digits: 3) + ": under the 1.5 usual for a "
+                             + "flexspline, which also carries the tooth roots' stress concentration left out here"];
+        }
+        notes = notes + ["the bending is a thin ring's: the cup's own bending along its length and the tooth roots' "
+                         + "stress concentration are left out"];
+        return StrainWave(ratio: flex_teeth / diff, deflection: w0 * 1 mm, neutral_radius: rm * 1 mm,
+                          bending_stress: sb * 1 MPa, shear_stress: tau * 1 MPa, safety: safety, problems: problems,
+                          notes: notes, ok: len(problems) == 0);
+    }
+}

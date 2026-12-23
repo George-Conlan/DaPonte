@@ -10,7 +10,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_fleet as F
+from daponte import std_fleet as F
 
 FLOOR = """frame floor;
 @navigate module w {

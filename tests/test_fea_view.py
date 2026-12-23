@@ -1,4 +1,4 @@
-"""The FEA heat map (`veyra view` on a study), the end-band selector ("+x 15 mm"), reciprocal units ([1/K]) and a
+"""The FEA heat map (`daponte view` on a study), the end-band selector ("+x 15 mm"), reciprocal units ([1/K]) and a
 syntax error in an imported file reported, not crashed on."""
 
 import unittest
@@ -7,8 +7,8 @@ import tempfile
 
 from helpers import check_text
 
-from veyra import fea_view
-from veyra import std_fea as F
+from daponte import fea_view
+from daponte import std_fea as F
 
 
 class _Level:
@@ -78,17 +78,17 @@ class Units(unittest.TestCase):
 
 class Loader(unittest.TestCase):
     def test_a_broken_import_used_twice(self):
-        from veyra.driver import check_file
+        from daponte.driver import check_file
 
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "veyra.toml").write_text('[package]\nname = "p"\nversion = "0.1.0"\nedition = "robotics-1"\n'
-                                                  'entry = "src/main.vey"\n')
+            (Path(tmp) / "daponte.toml").write_text('[package]\nname = "p"\nversion = "0.1.0"\nedition = "robotics-1"\n'
+                                                  'entry = "src/main.dp"\n')
             d = Path(tmp) / "src"
             d.mkdir()
-            (d / "bad.vey").write_text("module bad { export const x = 1 [W/(m*K)]; }")
-            (d / "a.vey").write_text("module a { import self.bad as b; }")
-            (d / "main.vey").write_text("module main { import self.a as a; import self.bad as b; }")
-            r = check_file(d / "main.vey")
+            (d / "bad.dp").write_text("module bad { export const x = 1 [W/(m*K)]; }")
+            (d / "a.dp").write_text("module a { import self.bad as b; }")
+            (d / "main.dp").write_text("module main { import self.a as a; import self.bad as b; }")
+            r = check_file(d / "main.dp")
             self.assertIn("SYNTAX_ERROR", r.diags.codes())
 
 

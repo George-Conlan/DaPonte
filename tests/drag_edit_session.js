@@ -1,6 +1,6 @@
 // The editor side of drag to edit (editors/vscode/editview.js, roadmap item 191a) on a real model, with a
 // stand-in for VS Code: run by tests/test_drag_edit.py with the forearm example copied to a scratch folder.
-// argv: the copied forearm.vey, then the command that runs veyra (JSON: {command, args, env}).
+// argv: the copied forearm.dp, then the command that runs daponte (JSON: {command, args, env}).
 "use strict";
 const assert = require("assert");
 const Module = require("module");
@@ -27,7 +27,7 @@ const ev = require(path.join(ext, "editview.js"));
 const doc = { uri: { fsPath: file, toString: () => file }, getText: () => text, positionAt: o => o,
               save: async () => { fs.writeFileSync(file, text); } };
 const launcher = () => ({ command: run.command, args: run.args, env: Object.assign({}, process.env, run.env) });
-const shown = () => JSON.parse(panel.webview.html.match(/window\.VEYRA_DRAG = (.*?);<\/script>/)[1]);
+const shown = () => JSON.parse(panel.webview.html.match(/window\.DAPONTE_DRAG = (.*?);<\/script>/)[1]);
 
 (async () => {
   const s = new ev.Session(doc, launcher, { appendLine: m => console.error(m) }, ext);

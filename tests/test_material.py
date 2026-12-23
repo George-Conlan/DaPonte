@@ -5,8 +5,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import provenance, std_cad
-from veyra.std_material import TABLE
+from daponte import provenance, std_cad
+from daponte.std_material import TABLE
 
 
 def cad(body: str) -> str:
@@ -59,7 +59,7 @@ class Mass(unittest.TestCase):
         self.assertTrue(v["parts.m"].c)  # the table's density band carries through
         sym = next(s for s in r.checker.symbols if s.qualified == "parts.m")
         kinds = [(s.kind, s.label) for s in provenance.sources_of(r.checker, sym)]
-        self.assertIn(("catalog", "Veyra material table (typical): 6061-t6"), kinds)
+        self.assertIn(("catalog", "Da Ponte material table (typical): 6061-t6"), kinds)
 
     def test_material_survives_later_edits(self):
         v = values(cad(BAR + "const bar = mat.assign(box, mat.named(\"pla\"));\n"

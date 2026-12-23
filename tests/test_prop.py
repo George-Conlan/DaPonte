@@ -7,7 +7,7 @@ import unittest
 
 from helpers import values, wrap
 
-from veyra import prop as P
+from daponte import prop as P
 
 PROP = P.Propeller("p", 1.8, 0.25, 2, 1.5, 0.16, 0.08)
 PLANE = """    import std.aircraft as ac;
@@ -48,10 +48,10 @@ class Propeller(unittest.TestCase):
     export const jet_low = ac.thrust_check(plane, thrust: 100 N, speed: 55 [m/s]);"""))
         m = v["m"]
         self.assertAlmostEqual(m.run["thrust"], m.drag, delta=0.01 * m.drag)
-        self.assertTrue(m.veyra_member("ok"), m.report())
-        self.assertFalse(v["small"].veyra_member("ok"))
+        self.assertTrue(m.daponte_member("ok"), m.report())
+        self.assertFalse(v["small"].daponte_member("ok"))
         self.assertIn("only 10 kW", v["small"].report())
-        self.assertIn(v["direct"].veyra_member("ok"), (True, False))
+        self.assertIn(v["direct"].daponte_member("ok"), (True, False))
         self.assertEqual(v["jet_ok"].status, "pass")
         self.assertEqual(v["jet_low"].status, "fail")
 

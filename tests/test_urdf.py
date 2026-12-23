@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 from helpers import values, wrap
 
-from veyra import std_sim
+from daponte import std_sim
 
 ARM = wrap("""frame base;
 @mechanics module m {

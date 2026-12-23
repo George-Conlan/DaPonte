@@ -1,5 +1,5 @@
-"""tendon.routing as a Python plugin: the legacy form of examples/tendon_routing/plugin/routing.vey, which only the
-Python compiler runs (the compiler written in Veyra hands such a program back to it). tests/test_extensions.py
+"""tendon.routing as a Python plugin: the legacy form of examples/tendon_routing/plugin/routing.dp, which only the
+Python compiler runs (the compiler written in Da Ponte hands such a program back to it). tests/test_extensions.py
 keeps it to test that boundary (spec 14.1).
 
 A tendon runs from an anchor through guide points to its end. The domain adds routes, their length and
@@ -13,9 +13,9 @@ TYPES declares the new opaque type and its members, BACKEND lowers routes to CSV
 
 import math
 
-from veyra import typesys as T
-from veyra import units
-from veyra.evaluator import Q, _fail
+from daponte import typesys as T
+from daponte import units
+from daponte.evaluator import Q, _fail
 
 ROUTE = "tendon.Route"
 L = units.dim(L=1)
@@ -40,7 +40,7 @@ class RouteVal:
             out.append(math.acos(max(-1.0, min(1.0, cos))))
         return out
 
-    def veyra_member(self, name: str):
+    def daponte_member(self, name: str):
         if name == "length":
             return Q(self.length, L, None, units.parse("mm"))
         if name == "max_bend":
@@ -49,10 +49,10 @@ class RouteVal:
             return len(self.points) - 2
         raise AttributeError(name)
 
-    def veyra_fmt(self) -> str:
+    def daponte_fmt(self) -> str:
         return f"tendon.Route({len(self.points)} points in {self.frame}, {self.length * 1000:.4g} mm)"
 
-    def veyra_key(self):
+    def daponte_key(self):
         return (self.frame, tuple(self.points))
 
 

@@ -1,4 +1,4 @@
-"""Roadmap item 191j: `veyra import robot.step` on a whole assembly from a CAD program writes one Veyra file per
+"""Roadmap item 191j: `daponte import robot.step` on a whole assembly from a CAD program writes one Da Ponte file per
 distinct part and one that places every instance under the name the CAD tree gives it. The STEP files here are made
 with CadQuery's assemblies, written with a product tree as SolidWorks, Onshape and Fusion write theirs. Each placement
 is checked by building the written assembly; the tests plant wrong angles and moves to show that check fails."""
@@ -12,7 +12,7 @@ from pathlib import Path
 
 from helpers import needs_cad
 
-from veyra.cli import main as cli_main
+from daponte.cli import main as cli_main
 
 try:
     import cadquery as cq
@@ -59,15 +59,15 @@ def run_cli(*args) -> tuple[int, str]:
 class AssemblyImport(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from veyra import cad_assembly
+        from daponte import cad_assembly
 
         cls.ca = cad_assembly
         cls.tmp = tempfile.TemporaryDirectory()
         cls.folder = Path(cls.tmp.name)
         cls.step = robot(cls.folder)
         cls.rc, cls.said = run_cli("import", str(cls.step), "--time", "120")
-        cls.vey = cls.folder / "robot.vey"
-        cls.text = cls.vey.read_text(encoding="utf-8") if cls.vey.exists() else ""
+        cls.dp = cls.folder / "robot.dp"
+        cls.text = cls.dp.read_text(encoding="utf-8") if cls.dp.exists() else ""
 
     @classmethod
     def tearDownClass(cls):
@@ -77,9 +77,9 @@ class AssemblyImport(unittest.TestCase):
         self.assertEqual(self.rc, 0, self.said)
         self.assertIn("7 instance(s) of 3 part(s)", self.said)
         self.assertIn("3 part(s) written as features", self.said)
-        parts = sorted(p.name for p in (self.folder / "robot_parts").glob("*.vey"))
+        parts = sorted(p.name for p in (self.folder / "robot_parts").glob("*.dp"))
         # one file per distinct part, named without the CAD program's instance number
-        self.assertEqual(parts, ["base_plate.vey", "bracket.vey", "standoff.vey"])
+        self.assertEqual(parts, ["base_plate.dp", "bracket.dp", "standoff.dp"])
         ids = re.findall(r'id: "([a-z_0-9]+)"', self.text)
         self.assertEqual(ids, ["base_plate", "standoff_1", "standoff_2", "standoff_3", "standoff_4", "bracket_1",
                                "bracket_2"])
@@ -90,7 +90,7 @@ class AssemblyImport(unittest.TestCase):
         """A point of the bracket, asked of the written assembly, lands where the CAD file's transform puts it."""
         src = self.text.replace("        ]);\n", "        ]);\n        export const tip = asm.point(robot, of: "
                                 "\"bracket_1\", at: [40 mm, 10 mm, 4 mm]);\n", 1)
-        probe = self.folder / "probe.vey"
+        probe = self.folder / "probe.dp"
         probe.write_text(src, encoding="utf-8", newline="\n")
         rc, out = run_cli("eval", "--python", str(probe))
         self.assertEqual(rc, 0, out)
@@ -107,14 +107,14 @@ class AssemblyImport(unittest.TestCase):
             i.ident = n
         for p, n in zip(protos, self.ca._unique([self.ca._part_name(p.name) for p in protos])):
             p.ident = n
-        self.ca.check(self.vey, protos, insts, "robot")  # as written: passes
+        self.ca.check(self.dp, protos, insts, "robot")  # as written: passes
         for wrong, why in [(lambda s: re.sub(r"rot_y\(16\.\d+ deg\)", "rot_y(16.3 deg)", s), "an angle 0.03 deg off"),
                            (lambda s: s.replace("at: [50 mm, -30 mm, 3 mm]", "at: [50 mm, -30 mm, -3 mm]"),
                             "a sign of a move"),
                            (lambda s: s.replace("rot_y(90 deg)", "rot_y(-90 deg)"), "a turn the wrong way")]:
             bad = wrong(self.text)
             self.assertNotEqual(bad, self.text, why)
-            planted = self.folder / "robot.vey"
+            planted = self.folder / "robot.dp"
             planted.write_text(bad, encoding="utf-8", newline="\n")
             try:
                 with self.assertRaises(RuntimeError, msg=why) as e:
@@ -129,7 +129,7 @@ class AssemblyImport(unittest.TestCase):
         rc, out = run_cli("import", str(f))
         self.assertEqual(rc, 0, out)
         self.assertNotIn("instance(s)", out)
-        self.assertIn("export const single = cad.translate(cad.extrude(", (self.folder / "single.vey").read_text(encoding="utf-8"))
+        self.assertIn("export const single = cad.translate(cad.extrude(", (self.folder / "single.dp").read_text(encoding="utf-8"))
 
 
 @needs_cad
@@ -139,7 +139,7 @@ class Mirrored(unittest.TestCase):
             step = robot(Path(d), mirrored=True)
             rc, said = run_cli("import", str(step), "--time", "120")
             self.assertEqual(rc, 0, said)
-            text = (Path(d) / "robot.vey").read_text(encoding="utf-8")
+            text = (Path(d) / "robot.dp").read_text(encoding="utf-8")
             self.assertIn('id: "bracket_3"', text)
             self.assertIn("8 instance(s)", said)
 
@@ -159,13 +159,13 @@ class ToCnc(unittest.TestCase):
                 cq.exporters.export(shape, str(f))
                 rc, out = run_cli("import", str(f), "--cnc", "--time", "60")
                 self.assertEqual(rc, 0, out)
-                job = d / f"{name}_cnc.vey"
+                job = d / f"{name}_cnc.dp"
                 self.assertTrue(job.exists(), out)
                 rc, out = run_cli("eval", "--python", str(job))
                 self.assertEqual(rc, 0, out)
                 self.assertRegex(out, r"CNC program: 3 steps, about \d+ min, \d+ lines of G-code")
-            self.assertIn("cad.import_step", (d / "blob.vey").read_text(encoding="utf-8"))
-            job = d / "bracket_cnc.vey"
+            self.assertIn("cad.import_step", (d / "blob.dp").read_text(encoding="utf-8"))
+            job = d / "bracket_cnc.dp"
             job.write_text(job.read_text(encoding="utf-8").replace('"6061-t6"', '"7075-t6"'), encoding="utf-8",
                            newline="\n")
             rc, out = run_cli("import", str(d / "bracket.step"), "--cnc")
@@ -177,14 +177,14 @@ class ToCnc(unittest.TestCase):
 @needs_cad
 class Names(unittest.TestCase):
     def test_instance_numbers_come_off_part_names(self):
-        from veyra.cad_assembly import _part_name
+        from daponte.cad_assembly import _part_name
 
         for n, want in [("bracket-1", "bracket"), ("bracket <3>", "bracket"), ("bracket:2", "bracket"),
                         ("bracket (2)", "bracket"), ("M3-0.5 screw", "M3-0.5 screw"), ("part", "part")]:
             self.assertEqual(_part_name(n), want, n)
 
     def test_turns_are_written_exactly(self):
-        from veyra.cad_assembly import _euler, _orientation, _rot_of
+        from daponte.cad_assembly import _euler, _orientation, _rot_of
 
         import random
 

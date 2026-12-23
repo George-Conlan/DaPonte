@@ -1,8 +1,8 @@
-"""The step-through debugger (roadmap item 175): `python -m veyra debug` driven over the Debug Adapter Protocol as
+"""The step-through debugger (roadmap item 175): `python -m daponte debug` driven over the Debug Adapter Protocol as
 VS Code drives it. A breakpoint on a statement inside a function stops there with the function's parameters and the
 names declared so far as locals (a record opened up); step over goes to the next statement; continue runs to the end,
-where the exported constants' values are written to the console. Run with the compiler written in Veyra (`veyra
-debug`, item 178) and with Python's evaluator (`veyra debug --python`): both must answer alike."""
+where the exported constants' values are written to the console. Run with the compiler written in Da Ponte (`daponte
+debug`, item 178) and with Python's evaluator (`daponte debug --python`): both must answer alike."""
 
 import json
 import os
@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra.debugger import read_message
+from daponte.debugger import read_message
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,7 +32,7 @@ SRC = """module d {
 class Client:
     def __init__(self, program: Path, python: bool):
         env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONIOENCODING="utf-8")
-        self.p = subprocess.Popen([sys.executable, "-m", "veyra", "debug"] + (["--python"] if python else []),
+        self.p = subprocess.Popen([sys.executable, "-m", "daponte", "debug"] + (["--python"] if python else []),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.seq = 0
         self.program = program
@@ -75,21 +75,21 @@ class Debugger(unittest.TestCase):
         self.session(python=True)
 
     def test_break_step_and_finish_natively(self):
-        from veyra import native
+        from daponte import native
 
         try:
-            native.compiler()  # built first: until it is, `veyra debug` is served by Python
+            native.compiler()  # built first: until it is, `daponte debug` is served by Python
         except (native.NativeUnavailable, native.NotCompiled) as err:
             self.skipTest(f"the native compiler is not available: {err}")
         self.session(python=False)
 
     def session(self, python: bool):
         with tempfile.TemporaryDirectory() as tmp:
-            prog = Path(tmp) / "d.vey"
+            prog = Path(tmp) / "d.dp"
             prog.write_text(SRC, encoding="utf-8")
             c = Client(prog, python)
             try:
-                c.request("initialize", adapterID="veyra")
+                c.request("initialize", adapterID="daponte")
                 c.request("launch", program=str(prog))
                 c.request("setBreakpoints", source={"path": str(prog)}, breakpoints=[{"line": 4}])
                 c.request("configurationDone")

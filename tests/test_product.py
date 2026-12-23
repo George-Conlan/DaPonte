@@ -6,8 +6,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import product as P
-from veyra import std_cad
+from daponte import product as P
+from daponte import std_cad
 
 CAD = std_cad.available()
 
@@ -76,11 +76,11 @@ class WaterBottle(unittest.TestCase):
     def test_reference_project(self):
         from pathlib import Path
 
-        from veyra import std_fea
+        from daponte import std_fea
         ok, why = std_fea.available()
         if not ok:
             self.skipTest(why)
-        v = values((Path(__file__).resolve().parents[1] / "examples" / "water_bottle.vey").read_text(encoding="utf-8"))
+        v = values((Path(__file__).resolve().parents[1] / "examples" / "water_bottle.dp").read_text(encoding="utf-8"))
         self.assertTrue(0.75e-3 < v["design.holds"].n < 0.8e-3)  # 750 mL with headspace below the rim
         for k in ("checks.body_moldable", "checks.cap_moldable"):
             self.assertEqual(v[k].status, "pass", v[k].message)

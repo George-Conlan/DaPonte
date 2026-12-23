@@ -1,4 +1,4 @@
-// Drag to edit (roadmap item 191a): the parts of "Veyra: Edit Model in 3D" that need no editor, so Node can test them.
+// Drag to edit (roadmap item 191a): the parts of "Da Ponte: Edit Model in 3D" that need no editor, so Node can test them.
 //
 // A dimension is a number written out with a length or angle unit, in a constant (`const width = 30 mm;`) or a
 // named argument (`radius: 14.9 mm`). Which ones shape the model, where a handle goes and how far it moves are found
@@ -132,7 +132,7 @@ function rewritten(text, d, value) {
 /** A view page's parts as triangle soups in model coordinates (mm): [{name, pos: Float32Array}]. */
 function pageParts(html) {
   const m = html.match(/^const D = (.*);\s*$/m);
-  if (!m) throw new Error("not a Veyra view page (no model data in it)");
+  if (!m) throw new Error("not a Da Ponte view page (no model data in it)");
   const data = JSON.parse(m[1]);
   return data.parts.map(p => ({ name: p.name, pos: f32(p.pos) }));
 }

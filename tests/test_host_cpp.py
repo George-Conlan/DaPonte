@@ -1,4 +1,4 @@
-"""The host C++ backend (roadmap item 178d): every program here runs twice, by `veyra run` (the Python evaluator)
+"""The host C++ backend (roadmap item 178d): every program here runs twice, by `daponte run` (the Python evaluator)
 and as the native program the host backend builds, and both must print the same, exit with the same status, and
 stop with the same diagnostic code when they fail."""
 
@@ -14,17 +14,17 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
-from veyra.cpp_host import NotCompiled, build_program
-from veyra.driver import check_file
+from daponte.cli import main
+from daponte.cpp_host import NotCompiled, build_program
+from daponte.driver import check_file
 
 HAVE_GXX = shutil.which("g++") is not None
 
 
 def both(src: str, *args: str) -> tuple:
-    """((exit, stdout, error code) by veyra run, (the same) natively)."""
+    """((exit, stdout, error code) by daponte run, (the same) natively)."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        f = Path(tmp) / "prog.vey"
+        f = Path(tmp) / "prog.dp"
         f.write_text(src, encoding="utf-8")
         here = os.getcwd()
         os.chdir(tmp)
@@ -62,7 +62,7 @@ PROGRAMS = {
 }''', ()),
     "text": ('''module p { import std.io as io;
     export fn main(args: Array<Text>) -> Int {
-        const t = "  Veyra, ± a language  ";
+        const t = "  Da Ponte, ± a language  ";
         const s = trim(t);
         io.print(s + "|" + text(len(s)) + "|" + s[7] + "|" + slice(s, 0, 5));
         io.print(join(split("a,b,,c", ","), "/") + " " + text(starts_with(s, "Vey")) + " " + text(ends_with(s, "x")));
@@ -238,8 +238,8 @@ class SameProgramBothWays(unittest.TestCase):
                 self.assertEqual(native, py)
 
     def test_programs_by_the_native_compiler(self):
-        # the compiler written in Veyra (item 178) builds each program too, and it runs as `veyra run` runs it
-        from veyra import native
+        # the compiler written in Da Ponte (item 178) builds each program too, and it runs as `daponte run` runs it
+        from daponte import native
 
         try:
             native.compiler()
@@ -248,7 +248,7 @@ class SameProgramBothWays(unittest.TestCase):
         for name, (src, args) in PROGRAMS.items():
             with self.subTest(name):
                 with tempfile.TemporaryDirectory() as tmp:
-                    f = Path(tmp) / "prog.vey"
+                    f = Path(tmp) / "prog.dp"
                     f.write_text(src, encoding="utf-8")
                     out, err = io.StringIO(), io.StringIO()
                     here = os.getcwd()
@@ -280,19 +280,19 @@ class SameProgramBothWays(unittest.TestCase):
     def test_examples_constants_both_ways(self):
         # every constant of these files the backend can compile is worked out natively exactly as by Python (the
         # whole set of examples is compared the same way: 229 constants, none different)
-        from veyra.cpp_host import compare_constants
+        from daponte.cpp_host import compare_constants
 
         root = Path(__file__).resolve().parents[1]
-        for rel in ("examples/controller_math.vey", "examples/arm_project/src/project.vey",
-                    "examples/turret/src/specs.vey", "src/veyra/stdlib/space.vey"):
+        for rel in ("examples/controller_math.dp", "examples/arm_project/src/project.dp",
+                    "examples/turret/src/specs.dp", "src/daponte/stdlib/space.dp"):
             with self.subTest(rel), tempfile.TemporaryDirectory() as tmp:
                 same, differ, _ = compare_constants(str(root / rel), tmp)
                 self.assertEqual(differ, [])
                 self.assertGreater(same, 0)
 
-    def test_veyra_compile_program(self):
+    def test_daponte_compile_program(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "hello.vey"
+            f = Path(tmp) / "hello.dp"
             f.write_text('module hello { import std.io as io; export fn main(args: Array<Text>) -> Int { '
                          'io.print("hello, " + join(args, " ")); return 0; } }', encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
@@ -304,7 +304,7 @@ class SameProgramBothWays(unittest.TestCase):
 
     def test_what_cannot_be_compiled_is_named(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "p.vey"
+            f = Path(tmp) / "p.dp"
             f.write_text('module p { export fn main(args: Array<Text>) -> Int = len(text(3 mm)); }', encoding="utf-8")
             with self.assertRaises(NotCompiled) as ctx:
                 build_program(check_file(str(f)), Path(tmp) / "b")

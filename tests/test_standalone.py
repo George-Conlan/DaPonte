@@ -1,4 +1,4 @@
-"""Veyra on its own (roadmap item 180): the folder tools/make_dist.py lays out runs every command with no Python on
+"""Da Ponte on its own (roadmap item 180): the folder tools/make_dist.py lays out runs every command with no Python on
 the computer, and says what the Python command line says."""
 
 import os
@@ -12,14 +12,14 @@ from pathlib import Path
 import helpers  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = "veyra.exe" if sys.platform == "win32" else "veyra"
+EXE = "daponte.exe" if sys.platform == "win32" else "daponte"
 
 
 def without_python(shims: Path) -> dict:
     """The environment with Python taken away and none of the variables the Python command line sets. On Windows
     each folder with a Python in it leaves the PATH; elsewhere the system's own Python shares /usr/bin with g++, so
     a folder first on the PATH holds a python and python3 that refuse to run, and the running Python's folder goes."""
-    env = {k: v for k, v in os.environ.items() if k not in ("VEYRA_BACKENDS", "VEYRA_EVAL", "VEYRA_RUN", "PYTHONPATH")}
+    env = {k: v for k, v in os.environ.items() if k not in ("DAPONTE_BACKENDS", "DAPONTE_EVAL", "DAPONTE_RUN", "PYTHONPATH")}
     sep = os.pathsep
     ours = Path(sys.executable).resolve().parent
     if sys.platform == "win32":
@@ -36,18 +36,18 @@ def without_python(shims: Path) -> dict:
     return env
 
 
-@unittest.skipUnless(shutil.which("g++"), "needs g++ to build the compiler written in Veyra")
+@unittest.skipUnless(shutil.which("g++"), "needs g++ to build the compiler written in Da Ponte")
 class Standalone(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
-        cls.dist = cls.tmp / "veyra"
+        cls.dist = cls.tmp / "daponte"
         built = subprocess.run([sys.executable, str(ROOT / "tools" / "make_dist.py"), str(cls.dist)],
                                capture_output=True, text=True, encoding="utf-8")
         assert built.returncode == 0, built.stderr
-        cls.home = cls.tmp / "home"  # its own Veyra home: built programs and fetched libraries go there
+        cls.home = cls.tmp / "home"  # its own Da Ponte home: built programs and fetched libraries go there
         cls.env = without_python(cls.tmp / "no-python")
-        cls.env["VEYRA_HOME"] = str(cls.home)
+        cls.env["DAPONTE_HOME"] = str(cls.home)
 
     @classmethod
     def tearDownClass(cls):
@@ -58,9 +58,9 @@ class Standalone(unittest.TestCase):
         return p.returncode, p.stdout.decode("utf-8").replace("\r\n", "\n"), p.stderr.decode("utf-8").replace("\r\n", "\n")
 
     def python(self, *args, cwd=ROOT):
-        env = {k: v for k, v in os.environ.items() if k not in ("VEYRA_EVAL", "VEYRA_RUN")}
+        env = {k: v for k, v in os.environ.items() if k not in ("DAPONTE_EVAL", "DAPONTE_RUN")}
         env["PYTHONPATH"] = str(ROOT / "src")
-        p = subprocess.run([sys.executable, "-m", "veyra", *args], capture_output=True, cwd=cwd, env=env)
+        p = subprocess.run([sys.executable, "-m", "daponte", *args], capture_output=True, cwd=cwd, env=env)
         return p.returncode, p.stdout.decode("utf-8").replace("\r\n", "\n"), p.stderr.decode("utf-8").replace("\r\n", "\n")
 
     def same(self, *args, cwd=ROOT):
@@ -73,10 +73,10 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(Path(found).parent, self.tmp / "no-python")
 
     def test_version_and_help(self):
-        from veyra import __version__
+        from daponte import __version__
 
         code, out, _ = self.standalone("--version")
-        self.assertEqual((code, out), (0, f"veyra {__version__} (spec revision 0.5)\n"))
+        self.assertEqual((code, out), (0, f"daponte {__version__} (spec revision 0.5)\n"))
         code, out, _ = self.standalone("--help")
         self.assertEqual(code, 0)
         for cmd in ("check", "eval", "run", "build", "test", "fmt", "lsp", "setup"):
@@ -87,25 +87,25 @@ class Standalone(unittest.TestCase):
         code, _, err = self.standalone("eval", "--nonsense")
         self.assertEqual(code, 2)
         self.assertIn("unrecognized arguments: --nonsense", err)
-        code, _, err = self.standalone("eval", "--python", "examples/frames.vey")
+        code, _, err = self.standalone("eval", "--python", "examples/frames.dp")
         self.assertEqual(code, 2)
         self.assertIn("no Python", err)
 
     def test_check_and_eval(self):
-        for f in ("examples/frames.vey", "examples/controller_math.vey", "examples/mistakes.vey", "examples/dyson_swarm.vey"):
+        for f in ("examples/frames.dp", "examples/controller_math.dp", "examples/mistakes.dp", "examples/dyson_swarm.dp"):
             with self.subTest(f):
                 self.same("check", f)
                 self.same("eval", f)
         self.same("eval", "examples/robot_math")
-        self.same("eval", "--all", "examples/frames.vey")
-        self.same("check", "nowhere.vey")
-        self.same("eval", "examples")  # a folder with no veyra.toml
+        self.same("eval", "--all", "examples/frames.dp")
+        self.same("check", "nowhere.dp")
+        self.same("eval", "examples")  # a folder with no daponte.toml
 
     def test_check_from_the_standard_input(self):
         src = b"module t {\n    export const x = 2 mm + 3 s;\n}\n"
-        got = self.standalone("check", "-", "--name", "piped.vey", stdin=src)
+        got = self.standalone("check", "-", "--name", "piped.dp", stdin=src)
         self.assertEqual(got[0], 1)
-        self.assertIn("piped.vey", got[2])
+        self.assertIn("piped.dp", got[2])
         self.assertIn("UNIT_MISMATCH", got[2])
 
     def test_explain_annotations_targets(self):
@@ -116,11 +116,11 @@ class Standalone(unittest.TestCase):
         self.assertIn("@mechanics", out)
 
     def test_tests_and_fmt(self):
-        self.same("test", "examples/arm_reach_tests.vey")
+        self.same("test", "examples/arm_reach_tests.dp")
         self.same("test", "examples/robot_math")
-        self.same("fmt", "--check", "examples/frames.vey")
+        self.same("fmt", "--check", "examples/frames.dp")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "messy.vey"
+            f = Path(tmp) / "messy.dp"
             f.write_text("module m {\n  export const a=1 mm;\n}\n", encoding="utf-8")
             code, out, _ = self.standalone("fmt", str(f))
             self.assertEqual((code, out), (0, f"formatted {f}\n1 of 1 file(s) reformatted\n"))
@@ -128,7 +128,7 @@ class Standalone(unittest.TestCase):
 
     def test_a_program_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "greet.vey"
+            f = Path(tmp) / "greet.dp"
             f.write_text('module greet {\n    import std.io as io;\n    export fn main(args: Array<Text>) -> Int {\n'
                          '        io.print("hello " + join(args, ","));\n        return 3;\n    }\n}\n', encoding="utf-8")
             code, out, err = self.standalone("run", str(f), "a", "b c")
@@ -137,33 +137,33 @@ class Standalone(unittest.TestCase):
             self.assertEqual((code, out), (3, "hello again\n"), err)
 
     def test_check_as_json(self):
-        """`veyra check --format json`, for editors and scripts: a unit mistake with the place it concerns, a
+        """`daponte check --format json`, for editors and scripts: a unit mistake with the place it concerns, a
         failing constant (evaluated too), a syntax error with a character outside ASCII, a detached doc comment,
         and a clean file."""
         sources = {
-            "units.vey": "module u {\n    fn f(x: Int) -> Int = x;\n    const d = f(2 m);\n    const a = 1 m + 2 s;\n}\n",
-            "zero.vey": "module z {\n    const b = 3 m / 0 m;\n    const c = sqrt(-1.0);\n}\n",
-            "syntax.vey": "module s {\n    const \u00e9 = 2;\n}\n",
-            "doc.vey": "module d {\n    const a = 1;\n    /// nothing after it\n}\n",
-            "fine.vey": "module f {\n    export const a = 2 mm * 3;\n}\n",
+            "units.dp": "module u {\n    fn f(x: Int) -> Int = x;\n    const d = f(2 m);\n    const a = 1 m + 2 s;\n}\n",
+            "zero.dp": "module z {\n    const b = 3 m / 0 m;\n    const c = sqrt(-1.0);\n}\n",
+            "syntax.dp": "module s {\n    const \u00e9 = 2;\n}\n",
+            "doc.dp": "module d {\n    const a = 1;\n    /// nothing after it\n}\n",
+            "fine.dp": "module f {\n    export const a = 2 mm * 3;\n}\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in sources.items():
                 (Path(tmp) / name).write_text(text, encoding="utf-8")
                 with self.subTest(source=name):
                     self.same("check", name, "--format", "json", cwd=tmp)
-            text = sources["zero.vey"].encode("utf-8")
-            got = subprocess.run([str(self.dist / EXE), "check", "-", "--format", "json", "--name", "in.vey"],
+            text = sources["zero.dp"].encode("utf-8")
+            got = subprocess.run([str(self.dist / EXE), "check", "-", "--format", "json", "--name", "in.dp"],
                                  capture_output=True, env=self.env, input=text, cwd=tmp)
             env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-            want = subprocess.run([sys.executable, "-m", "veyra", "check", "-", "--format", "json", "--name", "in.vey"],
+            want = subprocess.run([sys.executable, "-m", "daponte", "check", "-", "--format", "json", "--name", "in.dp"],
                                   capture_output=True, env=env, input=text, cwd=tmp)
             self.assertEqual(got.stdout.replace(b"\r\n", b"\n"), want.stdout.replace(b"\r\n", b"\n"))
 
     def test_a_robot_target_viewed(self):
-        """`veyra run --target T --view` writes the robot's MuJoCo model as Python writes it, and (VEYRA_NO_GUI)
+        """`daponte run --target T --view` writes the robot's MuJoCo model as Python writes it, and (DAPONTE_NO_GUI)
         says how to open it in MuJoCo's viewer instead of opening it."""
-        toml = ('[package]\nname = "two"\nversion = "0.1.0"\nedition = "robotics-1"\nentry = "src/arm.vey"\n\n'
+        toml = ('[package]\nname = "two"\nversion = "0.1.0"\nedition = "robotics-1"\nentry = "src/arm.dp"\n\n'
                 '[targets.arm_model]\nkind = "simulation"\nexport = "robot.arm"\n')
         arm = ("module two {\nframe base;\nexport @mechanics module robot {\n    import std.mechanics as mech;\n"
                "    export const arm = mech.chain(base: base, joints: [\n"
@@ -174,17 +174,17 @@ class Standalone(unittest.TestCase):
         for side in ("standalone", "python"):
             with tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / "src").mkdir()
-                (Path(tmp) / "veyra.toml").write_text(toml, encoding="utf-8")
-                (Path(tmp) / "src" / "arm.vey").write_text(arm, encoding="utf-8")
+                (Path(tmp) / "daponte.toml").write_text(toml, encoding="utf-8")
+                (Path(tmp) / "src" / "arm.dp").write_text(arm, encoding="utf-8")
                 if side == "standalone":
-                    env = {**self.env, "VEYRA_NO_GUI": "1"}
+                    env = {**self.env, "DAPONTE_NO_GUI": "1"}
                     p = subprocess.run([str(self.dist / EXE), "run", tmp, "--target", "arm_model", "--view"],
                                        capture_output=True, env=env)
                     self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8"))
                     self.assertIn("view with:", p.stdout.decode("utf-8"))
                 else:
-                    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "VEYRA_NO_GUI": "1"}
-                    p = subprocess.run([sys.executable, "-m", "veyra", "run", tmp, "--target", "arm_model", "--view"],
+                    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "DAPONTE_NO_GUI": "1"}
+                    p = subprocess.run([sys.executable, "-m", "daponte", "run", tmp, "--target", "arm_model", "--view"],
                                        capture_output=True, env=env)
                     self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8"))
                 found = list((Path(tmp) / "build").glob("*.xml"))
@@ -200,9 +200,9 @@ class Standalone(unittest.TestCase):
         for text, made in ((drawn, ["quad_system.svg"]), (QUAD, None)):
             with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
                 for d in (a, b):
-                    (Path(d) / "quad.vey").write_text(text, encoding="utf-8")
-                got = self.standalone("diagram", "quad.vey", "--no-open", "--out", "d", cwd=a)
-                want = self.python("diagram", "quad.vey", "--no-open", "--out", "d", cwd=b)
+                    (Path(d) / "quad.dp").write_text(text, encoding="utf-8")
+                got = self.standalone("diagram", "quad.dp", "--no-open", "--out", "d", cwd=a)
+                want = self.python("diagram", "quad.dp", "--no-open", "--out", "d", cwd=b)
                 self.assertEqual(got, want)
                 for d in (a, b):
                     out = Path(d) / "d"
@@ -213,7 +213,7 @@ class Standalone(unittest.TestCase):
             code, out, err = self.standalone("init", "arm-kit", cwd=tmp)
             self.assertEqual(code, 0, err)
             pkg = Path(tmp) / "arm-kit"
-            self.assertTrue((pkg / "veyra.toml").is_file())
+            self.assertTrue((pkg / "daponte.toml").is_file())
             code, out, err = self.standalone("check", cwd=pkg)
             self.assertEqual(code, 0, err)
             code, out, err = self.standalone("test", cwd=pkg)

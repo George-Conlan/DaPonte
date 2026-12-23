@@ -6,28 +6,28 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.diagnostic_codes import CODES, PLANNED
+from daponte.diagnostic_codes import CODES, PLANNED
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE = r"[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+"
 # quoted UPPER_SNAKE names that are not diagnostics: environment variables, a tool's end-of-run marker, cell names
-NOT_CODES = {"EDGE_SETS", "VEYRA_CACHE", "VEYRA_SLICER", "VEYRA_HOME", "VEYRA_DONE", "VEYRA_EVAL", "VEYRA_PROFILE", "VEYRA_RUN", "VEYRA_NO_GUI", "VEYRA_HLR_INLINE", "VEYRA_BACKENDS", "CLKBUF_X2", "CLKBUF_X3",
+NOT_CODES = {"EDGE_SETS", "DAPONTE_CACHE", "DAPONTE_SLICER", "DAPONTE_HOME", "DAPONTE_DONE", "DAPONTE_EVAL", "DAPONTE_PROFILE", "DAPONTE_RUN", "DAPONTE_NO_GUI", "DAPONTE_HLR_INLINE", "DAPONTE_BACKENDS", "CLKBUF_X2", "CLKBUF_X3",
              "PWR_FLAG"}  # KiCad's power-flag symbol
 
 
 def codes_in_source() -> set[str]:
     found: set[str] = set()
-    for f in (ROOT / "src" / "veyra").glob("*.py"):
+    for f in (ROOT / "src" / "daponte").glob("*.py"):
         if f.name == "diagnostic_codes.py":
             continue
         found |= set(re.findall(rf'"({CODE})"', f.read_text(encoding="utf-8")))
-    for f in (ROOT / "src" / "veyra" / "stdlib").glob("*.vey"):  # the standard library written in Veyra
+    for f in (ROOT / "src" / "daponte" / "stdlib").glob("*.dp"):  # the standard library written in Da Ponte
         found |= set(re.findall(rf'code: "({CODE})"', f.read_text(encoding="utf-8")))
     return found - NOT_CODES
 
 
 def codes_in_spec() -> set[str]:
-    text = (ROOT / "Veyra_Unified_Robotics_Specification.md").read_text(encoding="utf-8")
+    text = (ROOT / "DaPonte_Unified_Robotics_Specification.md").read_text(encoding="utf-8")
     return set(re.findall(rf"`({CODE})`", text)) - NOT_CODES
 
 

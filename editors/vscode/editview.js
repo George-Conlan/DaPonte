@@ -1,4 +1,4 @@
-// "Veyra: Edit Model in 3D" (roadmap item 191a): the model beside its source, with a handle on each dimension.
+// "Da Ponte: Edit Model in 3D" (roadmap item 191a): the model beside its source, with a handle on each dimension.
 // Dragging a handle rewrites that number in the file; saving the file (an edit typed by hand) builds the view
 // again. The source stays the one truth: the view only ever changes it the way a person typing would.
 //
@@ -18,14 +18,14 @@ const drag = require("./dragedit");
 
 const COPIES = 3;                 // nudged builds at once
 const MOST = 24;                  // dimensions tried, in source order
-const SKIP = new Set(["build", ".git", "node_modules", "dist", "out", "__pycache__", ".veyra"]);
+const SKIP = new Set(["build", ".git", "node_modules", "dist", "out", "__pycache__", ".daponte"]);
 const LIMIT = 300 * 1024 * 1024;  // a package bigger than this is not copied
 
-/** The folder a file's package starts at: the nearest veyra.toml above it, else the file's own folder. */
+/** The folder a file's package starts at: the nearest daponte.toml above it, else the file's own folder. */
 function packageRoot(file) {
   let dir = path.dirname(file);
   for (;;) {
-    if (fs.existsSync(path.join(dir, "veyra.toml"))) return dir;
+    if (fs.existsSync(path.join(dir, "daponte.toml"))) return dir;
     const up = path.dirname(dir);
     if (up === dir) return path.dirname(file);
     dir = up;
@@ -50,7 +50,7 @@ function mirror(from, to, budget = { left: LIMIT }) {
   }
 }
 
-/** Run veyra; resolves {code, out, err}. */
+/** Run daponte; resolves {code, out, err}. */
 function run(launcher, args, cwd) {
   return new Promise(resolve => {
     const v = launcher();
@@ -82,12 +82,12 @@ class Session {
     this.launcher = launcher;
     this.output = output;
     this.root = packageRoot(doc.uri.fsPath);
-    this.work = path.join(os.tmpdir(), "veyra-drag", crypto.createHash("sha1").update(this.root).digest("hex").slice(0, 12));
+    this.work = path.join(os.tmpdir(), "daponte-drag", crypto.createHash("sha1").update(this.root).digest("hex").slice(0, 12));
     this.page = fs.readFileSync(path.join(extensionPath, "dragpage.js"), "utf8");
     this.name = "";
     this.busy = false;
     this.again = false;
-    this.panel = vscode.window.createWebviewPanel("veyraDrag", "3D: " + path.basename(doc.uri.fsPath), vscode.ViewColumn.Beside,
+    this.panel = vscode.window.createWebviewPanel("daponteDrag", "3D: " + path.basename(doc.uri.fsPath), vscode.ViewColumn.Beside,
                                                   { enableScripts: true, retainContextWhenHidden: true });
     this.panel.webview.html = `<!doctype html><body style="font:13px system-ui;padding:20px">Building the model…</body>`;
     this.panel.webview.onDidReceiveMessage(m => this.received(m));
@@ -156,29 +156,29 @@ class Session {
     try {
       await Promise.all([...Array(Math.min(COPIES, Math.max(1, dims.length))).keys()].map(worker));
     } catch (e) {
-      this.output.appendLine("Veyra: " + e.message);
+      this.output.appendLine("Da Ponte: " + e.message);
     }
     handles.sort((a, b) => a.line - b.line);
     const data = { handles, idle, note: `built in ${((Date.now() - started) / 1000).toFixed(1)} s; drag an orange knob, or type a value` };
-    const inject = `<script>window.VEYRA_DRAG = ${JSON.stringify(data).replace(/</g, "\\u003c")};</script><script>${this.page}</script></body>`;
+    const inject = `<script>window.DAPONTE_DRAG = ${JSON.stringify(data).replace(/</g, "\\u003c")};</script><script>${this.page}</script></body>`;
     this.panel.webview.html = base.html.replace(/<\/body>(?![\s\S]*<\/body>)/, inject);
   }
 }
 
 function escape(s) { return s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]); }
 
-/** Register the command; `launcher` runs veyra as the rest of the extension does. */
+/** Register the command; `launcher` runs daponte as the rest of the extension does. */
 function register(context, launcher, output) {
   const sessions = new Map();
   context.subscriptions.push(
-    vscode.commands.registerCommand("veyra.editModel", async () => {
+    vscode.commands.registerCommand("daponte.editModel", async () => {
       if (!vscode.workspace.isTrusted) {
-        vscode.window.showInformationMessage("Veyra builds the model to show it: trust this folder first (Restricted Mode).");
+        vscode.window.showInformationMessage("Da Ponte builds the model to show it: trust this folder first (Restricted Mode).");
         return;
       }
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document.languageId !== "veyra" || editor.document.isUntitled) {
-        vscode.window.showInformationMessage("Open a saved .vey file with a part or assembly first.");
+      if (!editor || editor.document.languageId !== "daponte" || editor.document.isUntitled) {
+        vscode.window.showInformationMessage("Open a saved .dp file with a part or assembly first.");
         return;
       }
       const doc = editor.document;
@@ -191,26 +191,26 @@ function register(context, launcher, output) {
       s.panel.onDidDispose(() => sessions.delete(key));
       s.build();
     }),
-    vscode.commands.registerCommand("veyra.pullSolidWorks", async () => {
-      // dimensions changed in SolidWorks (its global variables) written back into this file: `veyra pull` (191c)
+    vscode.commands.registerCommand("daponte.pullSolidWorks", async () => {
+      // dimensions changed in SolidWorks (its global variables) written back into this file: `daponte pull` (191c)
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document.languageId !== "veyra" || editor.document.isUntitled) {
-        vscode.window.showInformationMessage("Open the saved .vey file the SolidWorks part was built from first.");
+      if (!editor || editor.document.languageId !== "daponte" || editor.document.isUntitled) {
+        vscode.window.showInformationMessage("Open the saved .dp file the SolidWorks part was built from first.");
         return;
       }
       const doc = editor.document;
       await doc.save();
       const found = solidWorksFiles(packageRoot(doc.uri.fsPath));
       if (found.length === 0) {
-        vscode.window.showInformationMessage("No SolidWorks file has been built from this package yet: run veyra build with --format solidworks first.");
+        vscode.window.showInformationMessage("No SolidWorks file has been built from this package yet: run daponte build with --format solidworks first.");
         return;
       }
       const pick = found.length === 1 ? found[0] : await vscode.window.showQuickPick(found, { placeHolder: "The SolidWorks part or assembly to pull from" });
       if (!pick) return;
-      const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Veyra: reading SolidWorks" },
+      const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Da Ponte: reading SolidWorks" },
         () => run(launcher, ["pull", pick, "--source", doc.uri.fsPath], path.dirname(doc.uri.fsPath)));
       output.appendLine((r.out + r.err).trim());
-      const said = (r.code === 0 ? r.out : r.err + r.out).trim().split(/\r?\n/)[0] || "veyra pull did not run";
+      const said = (r.code === 0 ? r.out : r.err + r.out).trim().split(/\r?\n/)[0] || "daponte pull did not run";
       if (r.code === 0) vscode.window.showInformationMessage(said);
       else vscode.window.showErrorMessage(said);
       for (const s of sessions.values()) if (s.doc.uri.toString() === doc.uri.toString()) s.build();
@@ -222,7 +222,7 @@ function register(context, launcher, output) {
   );
 }
 
-/** The SolidWorks parts and assemblies `veyra build --format solidworks` wrote under a package (in its
+/** The SolidWorks parts and assemblies `daponte build --format solidworks` wrote under a package (in its
  * NAME_solidworks folders), the newest first. */
 function solidWorksFiles(root) {
   const out = [];
@@ -243,7 +243,7 @@ function solidWorksFiles(root) {
 
 function isInside(file, root) {
   const r = path.relative(root, file);
-  return r && !r.startsWith("..") && !path.isAbsolute(r) && file.endsWith(".vey");
+  return r && !r.startsWith("..") && !path.isAbsolute(r) && file.endsWith(".dp");
 }
 
 module.exports = { register, packageRoot, mirror, view, Session, solidWorksFiles };

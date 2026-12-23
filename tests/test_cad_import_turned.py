@@ -1,4 +1,4 @@
-"""Roadmap item 191e (first part): `veyra import` writes turned parts (solids of revolution) as a profile and
+"""Roadmap item 191e (first part): `daponte import` writes turned parts (solids of revolution) as a profile and
 `cad.revolve`, turned parts with features turning cannot make (bolt holes, cross holes, flats, keyways) as the turned
 body and straight cuts, and parts drawn along X or Y as the part on Z turned back. Every written source is built
 again and compared with the file by exact volumes, a boolean and points; a planted fault in each kind is caught."""
@@ -53,7 +53,7 @@ def featured_shaft():
 @needs_cad
 class Turned(unittest.TestCase):
     def setUp(self):
-        from veyra import cad_import
+        from daponte import cad_import
         self.ci = cad_import
         self.tmp = Path(tempfile.mkdtemp())
 

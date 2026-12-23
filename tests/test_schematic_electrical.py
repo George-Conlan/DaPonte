@@ -8,9 +8,9 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import kicad_lib as K
-from veyra import schematic as S
-from veyra.pcb_refresh import kicad_cli
+from daponte import kicad_lib as K
+from daponte import schematic as S
+from daponte.pcb_refresh import kicad_cli
 
 HAVE_KICAD = kicad_cli() is not None and K.kicad_share() is not None
 

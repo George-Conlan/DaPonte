@@ -2,9 +2,9 @@
 io.run_each, several at a time, and the answers gathered into a table in the order of the cases. The sweep must
 give exactly what running each case one at a time in the same program gives (the numbers pass between the
 programs written exactly), whatever the number of jobs; a case that fails is a row that says why, and the rest
-are kept. Run by `veyra run` and as the program the C++ back end builds, with the same output; the compiler
-written in Veyra is compared in test_native_check, and the parts that need no program (grid, steps, the table,
-best) in tests/fixtures/eval_std/sweep.vey."""
+are kept. Run by `daponte run` and as the program the C++ back end builds, with the same output; the compiler
+written in Da Ponte is compared in test_native_check, and the parts that need no program (grid, steps, the table,
+best) in tests/fixtures/eval_std/sweep.dp."""
 
 import shutil
 import sys
@@ -18,11 +18,11 @@ from test_host_cpp import both
 HAVE_GXX = shutil.which("g++") is not None
 SRC = Path(__file__).resolve().parents[1] / "src"
 
-# runs a case: `veyra run FILE --python -- ARGS...` (a program's arguments go after --, and the case's first one
-# names it as a case, so it cannot be taken for one of veyra's own)
+# runs a case: `daponte run FILE --python -- ARGS...` (a program's arguments go after --, and the case's first one
+# names it as a case, so it cannot be taken for one of daponte's own)
 RUNNER = f'''import sys
 sys.path.insert(0, {str(SRC)!r})
-from veyra.cli import main
+from daponte.cli import main
 sys.exit(main(["run", sys.argv[1], "--python", "--"] + sys.argv[2:]))
 '''
 
@@ -67,7 +67,7 @@ PROGRAM = '''module magnets {
             const mixed = sw.run(sw.listed(["magnet_mm", "slot_mm"], [[2.0, 10.0], [2.0, 0.0], [3.0, 10.0]]), command: args, jobs: 2);
             io.print(sw.table(mixed));
             io.print(match sw.best(mixed, by: "torque_Nm", most: true) { some(r) => "most torque: " + sw.describe(r.case), none => "none" });
-            const missing = sw.run(cases, command: ["no_such_program_veyra"], jobs: 2);
+            const missing = sw.run(cases, command: ["no_such_program_daponte"], jobs: 2);
             io.print(text(len([r for r in missing if !r.ok])) + " did not start: " + missing[0].why);
         }
         return 0;
@@ -82,7 +82,7 @@ class Sweep(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             runner = Path(d) / "case.py"
             runner.write_text(RUNNER, encoding="utf-8")
-            py, native = both(PROGRAM, sys.executable, str(runner), "prog.vey")
+            py, native = both(PROGRAM, sys.executable, str(runner), "prog.dp")
         self.assertEqual(py, native)
         self.assertEqual(py[0], 0, py)
         lines = py[1].strip().split("\n")
@@ -92,7 +92,7 @@ class Sweep(unittest.TestCase):
         for want in ("same as worked out here: true", "same one at a time: true", "exact: 18 of 18", "in order: true",
                      "best per gram: magnet_mm 3.1, slot_mm 10", "lightest: magnet_mm 2, slot_mm 8",
                      "most torque: magnet_mm 3, slot_mm 10",
-                     "6 did not start: no_such_program_veyra: cannot be started"):
+                     "6 did not start: no_such_program_daponte: cannot be started"):
             self.assertIn(want, lines)
         failed = [ln for ln in lines if "did not finish" in ln]
         self.assertEqual(len(failed), 1)

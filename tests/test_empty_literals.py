@@ -1,5 +1,5 @@
 """An empty list `[]` or map `[:]` takes its type from where it is written, as a bare `none` does (found writing the
-parser in Veyra, item 178f): a parameter, a record or variant field, a function's result, an assignment to a typed
+parser in Da Ponte, item 178f): a parameter, a record or variant field, a function's result, an assignment to a typed
 variable, or the other branch of an `if` or `match`. Where nothing says what it holds, it is still an error."""
 
 import unittest

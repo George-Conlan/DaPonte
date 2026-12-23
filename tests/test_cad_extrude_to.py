@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
+from daponte import std_cad
 
 # a tube of radius 20 mm lying along x, its axis 40 mm up; a 10 x 6 mm post from the floor up to it
 TUBE = ("    const tube = cad.extrude(cad.on(cad.circle(20 mm, x: 0 mm, y: 40 mm), plane: \"yz\", at: -30 mm), 60 mm);\n")

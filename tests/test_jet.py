@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import std_jet
+from daponte import std_jet
 
 
 def model(body: str, engine: str = "") -> str:

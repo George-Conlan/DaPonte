@@ -7,7 +7,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap, needs_cad
 
-from veyra import std_fea
+from daponte import std_fea
 
 OK, WHY = std_fea.available()
 
@@ -57,7 +57,7 @@ class Validation(unittest.TestCase):
     def test_cantilever_deflection_matches_beam_theory(self):
         v = values(model(CANT + " export const ok = fea.check(beam, min_safety: 2);"))
         expect = P * L ** 3 / (3 * E * I)
-        self.assertAlmostEqual(v["check.beam"].veyra_member("max_displacement").n, expect, delta=0.01 * expect)
+        self.assertAlmostEqual(v["check.beam"].daponte_member("max_displacement").n, expect, delta=0.01 * expect)
         # the clamped corners are a stress singularity: the check refuses to pass on that number
         self.assertEqual(v["check.ok"].status, "unknown")
         self.assertIn("stress singularity", v["check.ok"].message)
@@ -68,7 +68,7 @@ class Validation(unittest.TestCase):
                          'levels: 2);'))
         rho_a = 2700 * B * H
         expect = 1.875104 ** 2 / (2 * math.pi) * math.sqrt(E * I / (rho_a * L ** 4))
-        self.assertAlmostEqual(v["check.m"].veyra_member("first").n, expect, delta=0.02 * expect)
+        self.assertAlmostEqual(v["check.m"].daponte_member("first").n, expect, delta=0.02 * expect)
         self.assertTrue(v["check.m"].converged)
 
     def test_load_on_a_named_feature(self):

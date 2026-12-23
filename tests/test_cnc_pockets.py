@@ -8,8 +8,8 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra.std_cnc import verify_gcode
+from daponte import std_cad
+from daponte.std_cnc import verify_gcode
 
 PART = """
 @cad module parts {

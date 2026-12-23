@@ -1,0 +1,132 @@
+/// The syntax tree, for the compiler in Da Ponte (roadmap item 178f): the same nodes as src/daponte/syntax.py, each
+/// with its place in the source. Expressions, statements, patterns, types and declarations are enums with data,
+/// so a tree is a value; the parts that are always the same shape (an argument, a field, a parameter) are records.
+module syntax {
+    import self.units as units;
+
+    /// Where a node is: character positions from 0, the end not included.
+    export record Span { start: Int; end: Int; }
+
+    export fn span_to(a: Span, b: Span) -> Span = Span(start: a.start, end: b.end);
+
+    // ---------------------------------------------------------------- expressions
+
+    export enum Expr {
+        /// A number as written: its digits without `_`; `whole` when it has no point and no exponent (an Int).
+        number(span: Span, digits: Text, whole: Bool),
+        /// A number with a unit: 12 mm, 9.81 [m/s^2].
+        quantity(span: Span, value: Scalar, unit: units.Unit),
+        boolean(span: Span, value: Bool),
+        text(span: Span, value: Text),
+        name(span: Span, ident: Text),
+        member(span: Span, obj: Expr, attr: Text, attr_span: Span),
+        call(span: Span, callee: Expr, args: Array<Arg>),
+        index(span: Span, obj: Expr, at: Expr),
+        array(span: Span, items: Array<Expr>),
+        map(span: Span, entries: Array<Entry>),
+        /// [elem for var in items if cond], or in low..high.
+        comprehension(span: Span, elem: Expr, variable: Text, var_span: Span, low: Option<Expr>, high: Option<Expr>,
+                      items: Option<Expr>, cond: Option<Expr>),
+        unary(span: Span, op: Text, operand: Expr),
+        binary(span: Span, op: Text, left: Expr, right: Expr),
+        /// nominal ± dev (symmetric), or nominal + plus - minus tol.
+        toleranced(span: Span, nominal: Expr, minus: Expr, plus: Expr, symmetric: Bool),
+        nothing(span: Span),
+        matching(span: Span, subject: Expr, arms: Array<Arm>),
+        choice(span: Span, cond: Expr, then: Expr, otherwise: Expr),
+        /// choose in low..high or in [options], minimizing or maximizing an objective, subject to constraints.
+        chosen(span: Span, low: Option<Expr>, high: Option<Expr>, options: Option<Array<Expr>>,
+               direction: Option<Text>, objective: Option<Expr>, constraints: Array<Expr>, settings: Array<Arg>),
+    }
+
+    /// An argument: named (`radius: 3 mm`) or not.
+    export record Arg { name: Option<Text>; value: Expr; span: Span; }
+
+    export record Entry { key: Expr; value: Expr; }
+
+    export fn span_of(e: Expr) -> Span = match e {
+        Expr.number(span) => span, Expr.quantity(span) => span, Expr.boolean(span) => span, Expr.text(span) => span,
+        Expr.name(span) => span, Expr.member(span) => span, Expr.call(span) => span, Expr.index(span) => span,
+        Expr.array(span) => span, Expr.map(span) => span, Expr.comprehension(span) => span,
+        Expr.unary(span) => span, Expr.binary(span) => span, Expr.toleranced(span) => span,
+        Expr.nothing(span) => span, Expr.matching(span) => span, Expr.choice(span) => span, Expr.chosen(span) => span,
+    };
+
+    // ---------------------------------------------------------------- patterns
+
+    /// A match pattern, as syntax.py keeps it: its kind (some, none, ok, err, variant, wild, bind), the name it
+    /// binds, the variant it names, the pattern inside some/ok/err, and the fields a variant pattern looks at.
+    export enum Pattern {
+        pattern(span: Span, kind: Text, bind: Option<Text>, bind_span: Option<Span>, variant: Option<Expr>,
+                sub: Option<Pattern>, fields: Option<Array<FieldPattern>>),
+    }
+
+    export record FieldPattern { name: Text; span: Span; pattern: Pattern; }
+
+    export record Arm { span: Span; pattern: Pattern; body: Expr; }
+
+    export fn pattern_span(p: Pattern) -> Span = match p { Pattern.pattern(span) => span };
+
+    // ---------------------------------------------------------------- types
+
+    /// A type: its name and what is between < >: types, numbers (Array<Length, 3>), and named ones
+    /// (Fitted<Scalar, from: bench>).
+    export enum Type {
+        named(span: Span, name: Text, args: Array<TypeArg>, named: Array<NamedType>),
+    }
+
+    export enum TypeArg { of_type(t: Type), of_expr(e: Expr) }
+
+    export record NamedType { key: Text; value: Text; }
+
+    // ---------------------------------------------------------------- statements
+
+    export enum Stmt {
+        local(span: Span, name: Text, type_expr: Option<Type>, value: Expr, mutable: Bool),
+        assign(span: Span, name: Text, name_span: Span, value: Expr),
+        loop(span: Span, variable: Text, var_span: Span, low: Option<Expr>, high: Option<Expr>, items: Option<Expr>,
+             body: Array<Stmt>),
+        branch(span: Span, cond: Expr, then: Array<Stmt>, otherwise: Option<Array<Stmt>>),
+        require(span: Span, cond: Expr, why: Expr, code: Option<Text>, code_span: Option<Span>),
+        call(span: Span, call: Expr),
+        /// a function declared inside a function body
+        local_fn(span: Span, decl: Decl),
+    }
+
+    // ---------------------------------------------------------------- declarations
+
+    export record Annotation { span: Span; name: Text; args: Array<Arg>; }
+
+    export record Param { span: Span; name: Text; type_expr: Type; default: Option<Expr>; }
+
+    export record TParam { span: Span; name: Text; bound: Text; }
+
+    export record Field { span: Span; name: Text; type_expr: Type; doc: Option<Text>; }
+
+    export record Variant { span: Span; name: Text; fields: Array<Field>; doc: Option<Text>; }
+
+    /// A function's body: an expression after `=`, a block of statements ending in `return`, or none (an
+    /// @interface operation).
+    export enum Body {
+        expr(e: Expr),
+        block(span: Span, stmts: Array<Stmt>, result: Expr),
+        nobody,
+    }
+
+    /// A declaration. `doc` is the `///` text before it where the parser attaches one (none where it does not
+    /// look, "" where it looked and found none).
+    export enum Decl {
+        module_decl(span: Span, name: Text, name_span: Span, exported: Bool, annotations: Array<Annotation>,
+               decls: Array<Decl>, doc: Option<Text>),
+        imported(span: Span, name: Text, name_span: Span, exported: Bool, path: Array<Text>, doc: Option<Text>),
+        constant(span: Span, name: Text, name_span: Span, exported: Bool, type_expr: Option<Type>, value: Expr,
+                 doc: Option<Text>),
+        function(span: Span, name: Text, name_span: Span, exported: Bool, params: Array<Param>, ret: Type,
+                 body: Body, tparams: Array<TParam>, doc: Option<Text>),
+        record_decl(span: Span, name: Text, name_span: Span, exported: Bool, fields: Array<Field>, tparams: Array<TParam>,
+               members: Array<Decl>, doc: Option<Text>),
+        enumeration(span: Span, name: Text, name_span: Span, exported: Bool, variants: Array<Variant>,
+                    doc: Option<Text>),
+        frame(span: Span, name: Text, name_span: Span, exported: Bool, kind: Text, doc: Option<Text>),
+    }
+}

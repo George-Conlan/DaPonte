@@ -1,4 +1,4 @@
-"""Turn VEYRA_SYNTAX_GUIDE.md into a LaTeX article (the subset the guide uses: headings, paragraphs, lists, tables,
+"""Turn DAPONTE_SYNTAX_GUIDE.md into a LaTeX article (the subset the guide uses: headings, paragraphs, lists, tables,
 code blocks, inline code, bold, links)."""
 import re
 import sys
@@ -97,7 +97,7 @@ while i < len(lines):
             block.append(lines[i])
             i += 1
         i += 1
-        style = "veyra" if lang == "veyra" else "plain"
+        style = "daponte" if lang == "daponte" else "plain"
         body.append(r"\begin{lstlisting}[style=" + style + "]")
         body += block
         body.append(r"\end{lstlisting}")
@@ -186,7 +186,7 @@ doc = r"""\documentclass[11pt,a4paper]{article}
 \definecolor{cm}{HTML}{5F7F5F}
 \definecolor{st}{HTML}{9A3A1F}
 \definecolor{bg}{HTML}{F6F7F9}
-\lstdefinelanguage{Veyra}{
+\lstdefinelanguage{Da Ponte}{
   morekeywords={module,import,export,const,var,fn,record,enum,as,return,if,else,for,match,true,false,none,choose,
                 in,tol,minimizing,maximizing,subject},
   morecomment=[l]{//},
@@ -196,7 +196,7 @@ doc = r"""\documentclass[11pt,a4paper]{article}
   framesep=4pt,xleftmargin=4pt,xrightmargin=4pt,breaklines=true,columns=fullflexible,keepspaces=true,
   showstringspaces=false,upquote=true,
   literate={±}{{$\pm$}}1 {·}{{$\cdot$}}1 {…}{{\ldots}}1}
-\lstdefinestyle{veyra}{style=base,language=Veyra,keywordstyle=\color{kw}\bfseries,commentstyle=\color{cm}\itshape,
+\lstdefinestyle{daponte}{style=base,language=Da Ponte,keywordstyle=\color{kw}\bfseries,commentstyle=\color{cm}\itshape,
   stringstyle=\color{st},moredelim=[s][\color{kw}]{@}{\ }}
 \lstdefinestyle{plain}{style=base}
 \title{""" + esc(title) + r"""}

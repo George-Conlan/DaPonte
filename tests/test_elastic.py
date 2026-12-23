@@ -1,4 +1,4 @@
-"""std.elastic (roadmap item 178i): linear static stress written in Veyra, a std.solid mesh solved by CalculiX
+"""std.elastic (roadmap item 178i): linear static stress written in Da Ponte, a std.solid mesh solved by CalculiX
 through std.tool, agrees with beam theory on a cantilever, and names a face it does not know."""
 
 import importlib.util
@@ -8,9 +8,9 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (puts src on the path)
 
-from veyra import clibs
-from veyra.driver import check_file, evaluate
-from veyra.std_tool import found
+from daponte import clibs
+from daponte.driver import check_file, evaluate
+from daponte.std_tool import found
 
 HAVE = importlib.util.find_spec("gmsh") is not None and found("ccx", linux=True)
 
@@ -27,7 +27,7 @@ SOURCE = """module beam {
 
 def run(src: str):
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "beam.vey"
+        path = Path(tmp) / "beam.dp"
         path.write_text(src, encoding="utf-8")
         r = check_file(path)
         if not r.ok:

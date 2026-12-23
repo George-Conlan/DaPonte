@@ -7,8 +7,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_sim
-from veyra.cli import main
+from daponte import std_sim
+from daponte.cli import main
 
 ROBOT = """frame base;
 @mechanics module m {
@@ -89,9 +89,9 @@ class Replay(unittest.TestCase):
         (self.dir / "runs" / "bench.csv").write_text(CSV, encoding="utf-8")
 
     def check(self, src: str):
-        f = self.dir / "replay.vey"
+        f = self.dir / "replay.dp"
         f.write_text(src, encoding="utf-8")
-        from veyra.driver import check_file
+        from daponte.driver import check_file
         r = check_file(str(f))
         return r
 
@@ -132,7 +132,7 @@ class Replay(unittest.TestCase):
         self.assertEqual(self.check(src).diags.codes(), ["TYPE_MISMATCH"])
 
     def test_changing_the_recording_rebuilds(self):
-        from veyra import buildcache
+        from daponte import buildcache
         r1 = self.check(replay_model("runs/bench.csv"))
         sym = next(s for s in r1.checker.symbols if s.qualified == "mo.mid")
         k1 = buildcache.inputs_of(r1.checker, [sym])

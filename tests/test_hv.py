@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import hv as H
+from daponte import hv as H
 
 INV = ('hv.inverter(name: "SiC", device: "mosfet", on_resistance: 2 mohm, switching_energy: 1 mJ, '
        'ref_voltage: 600 V, ref_current: 200 A, frequency: 10 kHz, max_current: 500 A, device_voltage: 1200 V)')
@@ -39,7 +39,7 @@ class Hv(unittest.TestCase):
     export const st = hv.cable_at(main, current: 250 A, ambient: 40 degC);"""))
         area = round(v["a"].n * 1e6, 6)
         smaller = H.SIZES_MM2[H.SIZES_MM2.index(area) - 1]
-        self.assertTrue(v["st"].veyra_member("ok"))
+        self.assertTrue(v["st"].daponte_member("ok"))
         # the next size down fails one of the two limits
         sm = H.Cable(smaller * 1e-6, 4, "copper", 423.15)
         self.assertTrue(sm.temperature(250, 313.15) > 423.15 or sm.drop(250, 313.15) > 4.0)

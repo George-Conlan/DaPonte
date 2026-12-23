@@ -1,7 +1,7 @@
-"""C functions from Veyra (roadmap item 178j): an @native module's body-less functions are C functions, which a
+"""C functions from Da Ponte (roadmap item 178j): an @native module's body-less functions are C functions, which a
 native program calls. A system header, a local C header with its source, and a module with no header (prototypes
-from the Veyra types) are built by the native compiler and run; Text crosses as UTF-8. Both evaluators, Python's and
-the one written in Veyra, call the same functions from constants (each module built once into a shared library) with
+from the Da Ponte types) are built by the native compiler and run; Text crosses as UTF-8. Both evaluators, Python's and
+the one written in Da Ponte, call the same functions from constants (each module built once into a shared library) with
 the same values; the Python back end refuses them by name, and both checkers give the same diagnostics for @native
 mistakes."""
 
@@ -15,8 +15,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (puts src on the path)
 
-from veyra.cpp_host import NotCompiled, compile_program
-from veyra.driver import check_file, evaluate
+from daponte.cpp_host import NotCompiled, compile_program
+from daponte.driver import check_file, evaluate
 
 HAVE_GXX = shutil.which("g++") is not None
 
@@ -48,7 +48,7 @@ PROGRAM = """module prog {
         export fn twice(x: Int) -> Int;
         export fn is_even(x: Int) -> Bool;
         export fn greet(name: Text) -> Text;
-        /// a Veyra function beside them
+        /// a Da Ponte function beside them
         export fn four(x: Int) -> Int = twice(twice(x));
     }
 
@@ -61,7 +61,7 @@ PROGRAM = """module prog {
     export fn main(args: Array<Text>) -> Int {
         io.print(text(cm.hypot(3, 4)) + " " + text(cm.cbrt(27.0)));
         io.print(text(shim.twice(21)) + " " + text(shim.four(5)) + " " + text(shim.is_even(7)));
-        io.print(shim.greet("Veyra ✓"));
+        io.print(shim.greet("Da Ponte ✓"));
         io.print(text(bare.triple(1.5)) + " " + text(bare.add_one(1.5)));
         return 0;
     }
@@ -158,8 +158,8 @@ SHAPES_OUT = ["13 0", "-2 3 7", "1 2 15", "0.5 1", "entity 4 4", "9 2 true"]
 
 
 def cli_run(argv: list) -> tuple:
-    """What `veyra ARGV` exits with and writes on stdout and stderr."""
-    from veyra.cli import main
+    """What `daponte ARGV` exits with and writes on stdout and stderr."""
+    from daponte.cli import main
 
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -184,7 +184,7 @@ def folder_with(tmp: str, name: str, source: str) -> Path:
 class Checked(unittest.TestCase):
     def test_mistakes_are_named(self):
         with tempfile.TemporaryDirectory() as tmp:
-            codes = check_file(folder_with(tmp, "bad.vey", MISTAKES)).diags.codes()
+            codes = check_file(folder_with(tmp, "bad.dp", MISTAKES)).diags.codes()
         self.assertEqual(sorted(codes), sorted(["ASSET_NOT_FOUND", "NATIVE_ARG_INVALID", "NATIVE_TYPE_UNSUPPORTED",
                                                 "NATIVE_TYPE_UNSUPPORTED", "NATIVE_TYPE_UNSUPPORTED",
                                                 "NATIVE_ARG_INVALID", "NATIVE_TYPE_UNSUPPORTED",
@@ -193,42 +193,42 @@ class Checked(unittest.TestCase):
     def test_the_python_back_end_refuses_by_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(NotCompiled) as ctx:
-                compile_program(check_file(folder_with(tmp, "p2.vey", PROGRAM)))
+                compile_program(check_file(folder_with(tmp, "p2.dp", PROGRAM)))
             self.assertIn("is a C function of an @native module", str(ctx.exception))
 
 
 @unittest.skipUnless(HAVE_GXX, "needs g++")
 class Native(unittest.TestCase):
     def test_a_program_calls_c(self):
-        from veyra import native
+        from daponte import native
 
         with tempfile.TemporaryDirectory() as tmp:
-            exe = native.build(folder_with(tmp, "prog.vey", PROGRAM), Path(tmp) / "out", "prog")
+            exe = native.build(folder_with(tmp, "prog.dp", PROGRAM), Path(tmp) / "out", "prog")
             run = subprocess.run([str(exe)], capture_output=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.decode("utf-8").splitlines(),
-                         ["5 3", "42 20 false", "hello, Veyra ✓", "4.5 2.5"])
+                         ["5 3", "42 20 false", "hello, Da Ponte ✓", "4.5 2.5"])
 
     def test_constants_call_c_as_the_program_does(self):
         """The evaluator builds each module's C code into a library and calls it: the same values and text."""
         consts = ("export const a = text(cm.hypot(3, 4)) + \" \" + text(cm.cbrt(27.0));\n"
                   "    export const b = text(shim.twice(21)) + \" \" + text(shim.four(5)) + \" \" + text(shim.is_even(7));\n"
-                  "    export const c = shim.greet(\"Veyra ✓\");\n"
+                  "    export const c = shim.greet(\"Da Ponte ✓\");\n"
                   "    export const d = text(bare.triple(1.5)) + \" \" + text(bare.add_one(1.5));\n"
                   "    export fn main")
         with tempfile.TemporaryDirectory() as tmp:
-            r = check_file(folder_with(tmp, "prog.vey", PROGRAM.replace("export fn main", consts)))
+            r = check_file(folder_with(tmp, "prog.dp", PROGRAM.replace("export fn main", consts)))
             self.assertTrue(r.ok, [d.render() for d in r.diags])
             values = evaluate(r).values
             self.assertFalse(r.diags.has_errors, [d.render() for d in r.diags])
         got = {s.name: v for s, v in values}
-        self.assertEqual([got[k] for k in "abcd"], ["5 3", "42 20 false", "hello, Veyra ✓", "4.5 2.5"])
+        self.assertEqual([got[k] for k in "abcd"], ["5 3", "42 20 false", "hello, Da Ponte ✓", "4.5 2.5"])
 
     def test_arrays_outputs_and_handles(self):
         """With the header beside the source, the C function's own types say what crosses: arrays as a pointer and
         a count, what it writes through its pointers as the fields of a record, a handle as an Int."""
         with tempfile.TemporaryDirectory() as tmp:
-            r = check_file(folder_with(tmp, "shaped.vey", SHAPES))
+            r = check_file(folder_with(tmp, "shaped.dp", SHAPES))
             self.assertTrue(r.ok, [d.render() for d in r.diags])
             values = evaluate(r).values
             self.assertFalse(r.diags.has_errors, [d.render() for d in r.diags])
@@ -236,10 +236,10 @@ class Native(unittest.TestCase):
         self.assertEqual([got[k] for k in "abcdef"], SHAPES_OUT)
 
     def test_a_program_with_arrays_and_outputs(self):
-        from veyra import native
+        from daponte import native
 
         with tempfile.TemporaryDirectory() as tmp:
-            exe = native.build(folder_with(tmp, "shaped.vey", SHAPES), Path(tmp) / "out", "shaped")
+            exe = native.build(folder_with(tmp, "shaped.dp", SHAPES), Path(tmp) / "out", "shaped")
             run = subprocess.run([str(exe)], capture_output=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.decode("utf-8").splitlines(), SHAPES_OUT)
@@ -247,25 +247,25 @@ class Native(unittest.TestCase):
     def test_a_build_failure_is_named(self):
         broken = "double triple(double x) { return 3 * ; }\n"
         with tempfile.TemporaryDirectory() as tmp:
-            src = folder_with(tmp, "prog.vey", PROGRAM.replace("export fn main", "export const t = bare.triple(2.0);\n"
+            src = folder_with(tmp, "prog.dp", PROGRAM.replace("export fn main", "export const t = bare.triple(2.0);\n"
                                                                "    export fn main"))
             (Path(tmp) / "c" / "bare.c").write_text(broken, encoding="utf-8")
             r = check_file(src)
             evaluate(r)
         self.assertIn("NATIVE_BUILD_FAILED", r.diags.codes())
 
-    def test_the_evaluator_in_veyra_calls_c_as_python_does(self):
-        """The evaluator written in Veyra builds each module's C code into a library of its own (text in, text
-        out: cffi.vey) and calls it through io.call_library: the same values, to the last digit, as Python's."""
-        from veyra import native
+    def test_the_evaluator_in_daponte_calls_c_as_python_does(self):
+        """The evaluator written in Da Ponte builds each module's C code into a library of its own (text in, text
+        out: cffi.dp) and calls it through io.call_library: the same values, to the last digit, as Python's."""
+        from daponte import native
 
         consts = ("export const a = text(cm.hypot(3, 4)) + \" \" + text(cm.cbrt(27.0));\n"
                   "    export const b = text(shim.twice(21)) + \" \" + text(shim.four(5)) + \" \" + text(shim.is_even(7));\n"
-                  "    export const c = shim.greet(\"Veyra ✓\");\n"
+                  "    export const c = shim.greet(\"Da Ponte ✓\");\n"
                   "    export const d = text(bare.triple(1.5)) + \" \" + text(bare.add_one(0.1));\n"
                   "    export fn main")
         with tempfile.TemporaryDirectory() as tmp:
-            for name, source in (("prog.vey", PROGRAM.replace("export fn main", consts)), ("shaped.vey", SHAPES)):
+            for name, source in (("prog.dp", PROGRAM.replace("export fn main", consts)), ("shaped.dp", SHAPES)):
                 with self.subTest(name):
                     src = folder_with(tmp, name, source)
                     python = cli_run(["eval", "--python", str(src)])
@@ -273,12 +273,12 @@ class Native(unittest.TestCase):
                     self.assertEqual(python[0], 0, python[2])
                     self.assertEqual((got.code, got.out), (0, python[1]), got.errors)
 
-    def test_a_build_failure_is_named_by_the_evaluator_in_veyra(self):
-        from veyra import native
+    def test_a_build_failure_is_named_by_the_evaluator_in_daponte(self):
+        from daponte import native
 
         broken = "double triple(double x) { return 3 * ; }\n"
         with tempfile.TemporaryDirectory() as tmp:
-            src = folder_with(tmp, "prog.vey", PROGRAM.replace("export fn main", "export const t = bare.triple(2.0);\n"
+            src = folder_with(tmp, "prog.dp", PROGRAM.replace("export fn main", "export const t = bare.triple(2.0);\n"
                                                                "    export fn main"))
             (Path(tmp) / "c" / "bare.c").write_text(broken, encoding="utf-8")
             got = native.evaluate(src)
@@ -286,11 +286,11 @@ class Native(unittest.TestCase):
         self.assertIn("NATIVE_BUILD_FAILED", got.errors)
         self.assertIn("C function triple cannot be called: g++ could not build its C code", got.errors)
 
-    def test_the_veyra_checker_agrees(self):
-        from veyra import native
+    def test_the_daponte_checker_agrees(self):
+        from daponte import native
 
         with tempfile.TemporaryDirectory() as tmp:
-            src = folder_with(tmp, "bad.vey", MISTAKES)
+            src = folder_with(tmp, "bad.dp", MISTAKES)
             r = check_file(src)
             python = [f"{d.code} {d.span.start} {d.span.end} {d.message}" for d in r.diags.items]
             with self.assertRaises(native.NotCompiled) as ctx:

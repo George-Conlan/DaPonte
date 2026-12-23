@@ -1,4 +1,4 @@
-"""Lattices for powder-bed printing (roadmap item 189; std.lattice, written in Veyra). Checked against independent
+"""Lattices for powder-bed printing (roadmap item 189; std.lattice, written in Da Ponte). Checked against independent
 working:
 
 - every mesh is closed: each edge is used by exactly two triangles, once each way, and no triangle has no area;
@@ -159,7 +159,7 @@ class Lattices(unittest.TestCase):
     def test_stl_bytes(self):
         b = bytes(num(x) for x in self.got["bytes"])
         tris = tris_of(self.got["b"])
-        self.assertTrue(b[:80].startswith(b"Veyra std.lattice: bcc"))
+        self.assertTrue(b[:80].startswith(b"Da Ponte std.lattice: bcc"))
         n = struct.unpack("<I", b[80:84])[0]
         self.assertEqual(n, len(tris))
         self.assertEqual(len(b), 84 + 50 * n)

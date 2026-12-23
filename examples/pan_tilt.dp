@@ -1,0 +1,73 @@
+/// A pan-tilt camera head: a base plate, a pan servo turning a turntable, a U-shaped yoke, a tilt servo and a
+/// camera on its plate. Every part is modelled here, given its material and colour, and placed in one assembly.
+///
+///   daponte build examples/pan_tilt.dp                          STEP and STL of each part and of the assembly
+///   daponte build examples/pan_tilt.dp --format solidworks      the same, saved by SolidWorks as .SLDPRT / .SLDASM
+module pan_tilt {
+    export @cad module head {
+        import std.cad as cad;
+        import std.assembly as asm;
+        import std.material as mat;
+
+        const black_anodised = mat.material(name: "6061-T6, black anodised", density: 2700 [kg/m^3], colour: "#26282C", finish: "anodised");
+        const blue_anodised = mat.material(name: "6061-T6, blue anodised", density: 2700 [kg/m^3], colour: "#1E4FA8", finish: "anodised");
+        const orange_petg = mat.material(name: "PETG, orange", density: 1270 [kg/m^3], colour: "#F08A24", finish: "satin");
+        const servo_case = mat.material(name: "nylon (servo case)", density: 1150 [kg/m^3], colour: "#141518", finish: "matte");
+        const glass = mat.material(name: "lens", density: 2500 [kg/m^3], colour: "#5A6472", finish: "gloss");
+
+        // ---------------------------------------------------------------- parts
+
+        /// The base: a rounded square plate, four counterbored M4 screws at the corners, a bore for the cables.
+        const plate = cad.fillet_edges(cad.box([90 mm, 90 mm, 6 mm]), radius: 8 mm);
+        const screwed = cad.holes(plate, at: [[-36 mm, -36 mm], [36 mm, -36 mm], [36 mm, 36 mm], [-36 mm, 36 mm]], name: "mount",
+                                  diameter: 4.5 mm, counterbore: 8 mm, counterbore_depth: 3 mm);
+        export const base = mat.assign(cad.hole(screwed, x: -28 mm, y: 0 mm, diameter: 12 mm, name: "cable_bore"), black_anodised);
+
+        /// A standard-size servo: the case, its mounting ears and the output spline.
+        const case_body = cad.box([40.5 mm, 20 mm, 37 mm]);
+        const ear_plate = cad.holes(cad.box([54 mm, 20 mm, 2.5 mm]), at: [[-24.5 mm, -5 mm], [-24.5 mm, 5 mm], [24.5 mm, -5 mm], [24.5 mm, 5 mm]],
+                                    name: "ear", diameter: 4.2 mm);
+        const eared = cad.union(case_body, cad.translate(ear_plate, z: 9 mm));
+        const spline = cad.translate(cad.cylinder(radius: 3 mm, height: 5 mm), x: 10 mm, z: 21 mm);
+        export const servo = cad.named(mat.assign(cad.union(eared, spline), servo_case), name: "MG996R servo");
+
+        /// The turntable on the pan servo's spline: a printed disc with four screws for the yoke.
+        const disc = cad.cylinder(radius: 32 mm, height: 5 mm);
+        export const turntable = mat.assign(cad.holes(disc, at: [[-20 mm, 0 mm], [20 mm, 0 mm], [0 mm, -12 mm], [0 mm, 12 mm]], name: "yoke_screw",
+                                                      diameter: 3.2 mm), orange_petg);
+
+        /// The yoke's floor and its two cheeks, each cheek with the tilt bore near its top.
+        const floor_plate = cad.fillet(cad.box([70 mm, 40 mm, 4 mm]), edges: "vertical", radius: 4 mm);
+        export const yoke_floor = mat.assign(cad.holes(floor_plate, at: [[-20 mm, 0 mm], [20 mm, 0 mm], [0 mm, -12 mm], [0 mm, 12 mm]],
+                                                       name: "screw", diameter: 3.2 mm), blue_anodised);
+        const cheek_blank = cad.fillet(cad.box([56 mm, 40 mm, 4 mm]), edges: "vertical", radius: 6 mm);
+        const cheek_bored = cad.hole(cheek_blank, x: 16 mm, y: 0 mm, diameter: 8 mm, name: "tilt_bore");
+        export const cheek = mat.assign(cad.slot(cheek_bored, x: -10 mm, y: 0 mm, length: 16 mm, width: 4 mm, name: "lightening", angle: 0 deg),
+                                        blue_anodised);
+
+        /// The camera's plate, which the tilt servo turns, and the camera on it.
+        export const camera_plate = mat.assign(cad.slot(cad.fillet(cad.box([60 mm, 44 mm, 4 mm]), edges: "vertical", radius: 4 mm),
+                                                        x: 0 mm, y: 0 mm, length: 20 mm, width: 6.5 mm, name: "tripod_slot"), orange_petg);
+        export const camera = cad.named(mat.assign(cad.fillet(cad.box([50 mm, 34 mm, 30 mm]), edges: "vertical", radius: 5 mm), servo_case),
+                                        name: "camera body");
+        const lens_barrel = cad.union(cad.cylinder(radius: 12 mm, height: 12 mm), cad.translate(cad.cylinder(radius: 9.5 mm, height: 4 mm), z: 7 mm));
+        export const lens = cad.named(mat.assign(lens_barrel, glass), name: "lens");
+
+        // ---------------------------------------------------------------- the head
+
+        export const pan_tilt = asm.assembly([
+            asm.place(base, id: "base"),
+            asm.place(servo, id: "pan_servo", at: [0 mm, 0 mm, 21.5 mm]),
+            asm.place(turntable, id: "turntable", at: [10 mm, 0 mm, 47.5 mm]),
+            asm.place(yoke_floor, id: "yoke_floor", at: [10 mm, 0 mm, 52 mm]),
+            asm.place(cheek, id: "cheek_left", at: [-23 mm, 0 mm, 82 mm], orientation: rot_y(-90 deg)),
+            asm.place(cheek, id: "cheek_right", at: [43 mm, 0 mm, 82 mm], orientation: rot_y(-90 deg)),
+            asm.place(servo, id: "tilt_servo", at: [68.5 mm, 0 mm, 88 mm], orientation: rot_y(-90 deg)),
+            asm.place(camera_plate, id: "camera_plate", at: [10 mm, 0 mm, 98 mm]),
+            asm.place(camera, id: "camera", at: [10 mm, 0 mm, 115 mm]),
+            asm.place(lens, id: "lens", at: [10 mm, 23 mm, 115 mm], orientation: rot_x(-90 deg))]);
+
+        /// No two parts may occupy the same space.
+        export const fits = asm.overlap(pan_tilt);
+    }
+}

@@ -4,7 +4,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra.evaluator import fmt_value
+from daponte.evaluator import fmt_value
 
 
 def typ(src: str, name: str) -> str:

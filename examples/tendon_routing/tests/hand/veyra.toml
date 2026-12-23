@@ -1,8 +1,0 @@
-[package]
-name = "hand"
-version = "0.1.0"
-edition = "robotics-1"
-entry = "src/hand.vey"
-
-[dependencies]
-tendon = { path = "../.." }

@@ -1,4 +1,4 @@
-"""Record update (found writing the checker in Veyra, item 178g): `R(r, field: v)` is r with those fields changed, the
+"""Record update (found writing the checker in Da Ponte, item 178g): `R(r, field: v)` is r with those fields changed, the
 rest as they were. The state of a program that keeps state in a record is passed from step to step this way,
 without writing every field out."""
 

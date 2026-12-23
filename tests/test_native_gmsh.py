@@ -1,4 +1,4 @@
-"""A real C library from Veyra (roadmap item 178j): Gmsh's C API (gmshc.h, OpenCascade underneath) declared in an
+"""A real C library from Da Ponte (roadmap item 178j): Gmsh's C API (gmshc.h, OpenCascade underneath) declared in an
 @native module and called with arrays, outputs through pointers and the library's own free function, by the
 evaluator (a constant) and by a native program, which give the same lines."""
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import helpers  # noqa: F401  (puts src on the path)
 
-from veyra.driver import check_file, evaluate
+from daponte.driver import check_file, evaluate
 
 try:
     import gmsh as _gmsh
@@ -74,7 +74,7 @@ SOURCE = """module meshed {
 def source_in(tmp: str) -> Path:
     text = (SOURCE.replace("INCLUDE", INCLUDE.as_posix()).replace('["LIB"]', f'["{LIB.as_posix()}"]')
             .replace('["DLL"]', f'["{DLL}"]'))
-    src = Path(tmp) / "meshed.vey"
+    src = Path(tmp) / "meshed.dp"
     src.write_text(text, encoding="utf-8")
     return src
 
@@ -82,7 +82,7 @@ def source_in(tmp: str) -> Path:
 @unittest.skipUnless(HAVE_GMSH and shutil.which("g++"), "needs Gmsh's C API (pip install gmsh) and g++")
 class Gmsh(unittest.TestCase):
     def test_the_evaluator_and_a_program_agree(self):
-        from veyra import native
+        from daponte import native
 
         with tempfile.TemporaryDirectory() as tmp:
             r = check_file(source_in(tmp))

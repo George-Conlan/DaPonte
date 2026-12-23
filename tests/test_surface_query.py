@@ -1,4 +1,4 @@
-"""std.cad's surface queries (src/veyra/surface_query.py, item 188g) against answers worked out without them.
+"""std.cad's surface queries (src/daponte/surface_query.py, item 188g) against answers worked out without them.
 
 The index (points in cubes, triangles in 1 mm cubes) must change nothing: every answer is compared with a brute
 force over all triangles or all points. The nearest point on a triangle is compared with the nearest of a fine
@@ -10,7 +10,7 @@ import random
 import unittest
 
 import helpers  # noqa: F401
-from veyra import surface_query as sq
+from daponte import surface_query as sq
 
 CORNERS = [(10, 0, 0), (-10, 0, 0), (0, 10, 0), (0, -10, 0), (0, 0, 10), (0, 0, -10)]
 FACES = [(0, 2, 4), (2, 1, 4), (1, 3, 4), (3, 0, 4), (2, 0, 5), (1, 2, 5), (3, 1, 5), (0, 3, 5)]

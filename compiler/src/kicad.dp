@@ -1,0 +1,587 @@
+/// KiCad's own symbol and footprint libraries for the evaluator in Da Ponte (roadmap item 178k), read as
+/// src/daponte/kicad_lib.py reads them: S-expressions, symbols with their units, pins and electrical types, derived
+/// symbols (`extends`) flattened, footprints' pads, and where a library pin lands on the sheet. Also uuid5 (SHA-1),
+/// which names everything a schematic file holds.
+module kicad {
+    import std.io as io;
+    import self.values as val;
+
+    // ---------------------------------------------------------------- S-expressions
+
+    /// A bare token, a quoted string (written back quoted), or a list.
+    export enum Sx { atom(t: Text), quoted(t: Text), list(items: Array<Sx>) }
+
+    export fn items(s: Sx) -> Array<Sx> = match s { Sx.list(items) => items, _ => [] };
+
+    /// A token's or a string's text ("" for a list).
+    export fn word(s: Sx) -> Text = match s { Sx.atom(t) => t, Sx.quoted(t) => t, _ => "" };
+
+    export fn is_list(s: Sx) -> Bool = match s { Sx.list => true, _ => false };
+
+    /// The head of a list: its first item's text.
+    export fn head(s: Sx) -> Text {
+        const xs = items(s);
+        return if len(xs) > 0 { word(xs[0]) } else { "" };
+    }
+
+    /// The i-th item's text ("" past the end).
+    export fn at(s: Sx, i: Int) -> Text {
+        const xs = items(s);
+        return if i < len(xs) { word(xs[i]) } else { "" };
+    }
+
+    export fn num(s: Sx, i: Int) -> Scalar = match parse_number(at(s, i)) { some(v) => v, none => 0.0 };
+
+    /// The lists inside `s` headed `name`, in order.
+    export fn kids(s: Sx, name: Text) -> Array<Sx> = [k for k in items(s) if is_list(k) && head(k) == name];
+
+    /// The first list inside `s` headed `name`.
+    export fn kid(s: Sx, name: Text) -> Option<Sx> {
+        const ks = kids(s, name);
+        return if len(ks) > 0 { some(ks[0]) } else { none };
+    }
+
+    export fn has(s: Sx, name: Text) -> Bool = len(kids(s, name)) > 0;
+
+    fn space(c: Text) -> Bool = c == " " || c == "\t" || c == char(13) || c == "\n";
+
+    record Read { text: Text; end: Int; }
+
+    /// A quoted string starting at `start` (the quote): its text unescaped, and where it ends (after the quote).
+    fn read_string(t: Text, start: Int) -> Read {
+        var out = "";
+        var esc = false;
+        var end = -1;
+        var from = start + 1;
+        for k in start + 1..len(t) {
+            if end < 0 {
+                const c = t[k];
+                if esc {
+                    out = out + (if c == "n" { "\n" } else if c == "t" { "\t" } else { c });
+                    esc = false;
+                    from = k + 1;
+                } else if c == "\\" {
+                    out = out + slice(t, from, k);
+                    esc = true;
+                } else if c == "\"" {
+                    out = out + slice(t, from, k);
+                    end = k + 1;
+                }
+            }
+        }
+        return Read(text: out, end: if end < 0 { len(t) } else { end });
+    }
+
+    fn add_top(stack: Array<Array<Sx>>, x: Sx) -> Array<Array<Sx>> = [if k == len(stack) - 1 { stack[k] + [x] } else { stack[k] } for k in 0..len(stack)];
+
+    fn none_yet() -> Array<Sx> = [];
+
+    /// The first list of a text, as kicad_lib.parse reads it.
+    export fn parse(t: Text) -> Sx {
+        var stack: Array<Array<Sx>> = [none_yet()];
+        var skip = 0;
+        var token = -1;
+        for k in 0..len(t) {
+            if k >= skip {
+                const c = t[k];
+                if token >= 0 && (space(c) || c == "(" || c == ")" || c == "\"") {
+                    stack = add_top(stack, Sx.atom(t: slice(t, token, k)));
+                    token = -1;
+                }
+                if token >= 0 { }
+                else if c == "(" { stack = stack + [none_yet()]; }
+                else if c == ")" {
+                    if len(stack) > 1 {
+                        const top = stack[len(stack) - 1];
+                        stack = add_top([stack[i] for i in 0..len(stack) - 1], Sx.list(items: top));
+                    }
+                }
+                else if c == "\"" {
+                    const r = read_string(t, k);
+                    stack = add_top(stack, Sx.quoted(t: r.text));
+                    skip = r.end;
+                }
+                else if !space(c) { token = k; }
+            }
+        }
+        if token >= 0 { stack = add_top(stack, Sx.atom(t: slice(t, token, len(t)))); }
+        return if len(stack[0]) > 0 { stack[0][0] } else { Sx.list(items: []) };
+    }
+
+    /// Where the list opening at `start` closes (the index after its ")"), strings skipped; -1 if it does not.
+    export fn list_end(t: Text, start: Int) -> Int {
+        var depth = 0;
+        var end = -1;
+        var in_str = false;
+        var esc = false;
+        for k in start..len(t) {
+            if end < 0 {
+                const c = t[k];
+                if in_str {
+                    if esc { esc = false; } else if c == "\\" { esc = true; } else if c == "\"" { in_str = false; }
+                } else if c == "\"" { in_str = true; }
+                else if c == "(" { depth = depth + 1; }
+                else if c == ")" {
+                    depth = depth - 1;
+                    if depth == 0 { end = k + 1; }
+                }
+            }
+        }
+        return end;
+    }
+
+    export fn quote(s: Text) -> Text {
+        var out = "";
+        for k in 0..len(s) {
+            const c = s[k];
+            out = out + (if c == "\\" { "\\\\" } else if c == "\"" { "\\\"" } else if c == "\n" { "\\n" } else { c });
+        }
+        return "\"" + out + "\"";
+    }
+
+    fn tabs(n: Int) -> Text = join(["\t" for k in 0..n], "");
+
+    /// A tree written back, one list per line when it holds lists, as KiCad writes it (kicad_lib.dump).
+    export fn dump(s: Sx, indent: Int) -> Text = match s {
+        Sx.quoted(t) => quote(t),
+        Sx.atom(t) => t,
+        Sx.list(items) => dump_list(items, indent),
+    };
+
+    fn dump_list(xs: Array<Sx>, indent: Int) -> Text {
+        const lists = [k for k in 0..len(xs) if is_list(xs[k])];
+        const first = if len(lists) > 0 { lists[0] } else { len(xs) };
+        const pad = tabs(indent + 1);
+        return if len(lists) == 0 { "(" + join([dump(x, 0) for x in xs], " ") + ")" }
+            else { "(" + join([dump(xs[k], 0) for k in 0..first], " ") + "\n" + join([pad + dump(xs[k], indent + 1) for k in first..len(xs)], "\n")
+                + "\n" + tabs(indent) + ")" };
+    }
+
+    // ---------------------------------------------------------------- where the libraries are
+
+    /// The folders libraries are in: KiCad's share folder first, then vendor libraries (each with symbols/ and
+    /// footprints/), as kicad_lib.Libraries.roots gives them; the evaluator is told them (--kicad-lib).
+    export record Libs { roots: Array<Text>; }
+
+    export record Found { path: Text; message: Text; }
+
+    /// The separator a root is written with (a Windows path as Python writes it has backslashes).
+    export fn sep(root: Text) -> Text = match find(root, "\\") { some(_) => "\\", none => "/" };
+
+    /// A path with forward slashes (pathlib as_posix).
+    export fn posix(path: Text) -> Text = join(split(path, "\\"), "/");
+
+    fn plain(lib: Text) -> Text = if starts_with(lib, "PCM_") { slice(lib, 4, len(lib)) } else { lib };
+
+    fn names_of(lib: Text) -> Array<Text> = if plain(lib) == lib { [lib] } else { [lib, plain(lib)] };
+
+    export fn symbol_path(l: Libs, lib: Text) -> Found {
+        var tried: Array<Text> = [];
+        var found = "";
+        for root in l.roots {
+            for name in names_of(lib) {
+                const p = root + sep(root) + "symbols" + sep(root) + name + ".kicad_sym";
+                tried = tried + [p];
+                if found == "" && io.exists(p) { found = p; }
+            }
+        }
+        return if found != "" { Found(path: found, message: "") }
+            else if len(l.roots) == 0 { Found(path: "", message: "KiCad's libraries were not found (install KiCad, or set DAPONTE_KICAD_SHARE)") }
+            else { Found(path: "", message: "there is no KiCad symbol library '" + lib + "' (looked in " + join([tried[k] for k in 0..min(3, len(tried))], ", ") + " ...)") };
+    }
+
+    export fn footprint_path(l: Libs, fp_id: Text) -> Found {
+        const colon = find(fp_id, ":");
+        const lib = match colon { some(c) => slice(fp_id, 0, c), none => "" };
+        const name = match colon { some(c) => slice(fp_id, c + 1, len(fp_id)), none => "" };
+        var found = "";
+        for root in l.roots {
+            for lname in names_of(lib) {
+                const p = root + sep(root) + "footprints" + sep(root) + lname + ".pretty" + sep(root) + name + ".kicad_mod";
+                if found == "" && match colon { some(_) => true, none => false } && io.exists(p) { found = p; }
+            }
+        }
+        return match colon {
+            none => Found(path: "", message: "'" + fp_id + "' is not a footprint: write library:name, e.g. Resistor_SMD:R_0805_2012Metric"),
+            some(_) => if found != "" { Found(path: found, message: "") }
+                else if len(l.roots) == 0 { Found(path: "", message: "KiCad's libraries were not found (install KiCad, or set DAPONTE_KICAD_SHARE)") }
+                else { Found(path: "", message: "there is no KiCad footprint '" + fp_id + "' in KiCad's libraries or the vendor libraries") },
+        };
+    }
+
+    // ---------------------------------------------------------------- symbols
+
+    export record Pin { number: Text; name: Text; kind: Text; unit: Int; x: Scalar; y: Scalar; angle: Scalar; length: Scalar;
+                        hidden: Bool; stack: Text; }
+
+    export record Symbol { lib_id: Text; tree: Sx; pins: Array<Pin>; units: Int; prop_names: Array<Text>; props: Map<Text, Text>; power: Bool; }
+
+    export record Got { sym: Array<Symbol>; message: Text; }
+
+    export fn prop(s: Symbol, name: Text) -> Text = match get(s.props, name) { some(v) => v, none => "" };
+
+    export fn has_prop(s: Symbol, name: Text) -> Bool = match get(s.props, name) { some(_) => true, none => false };
+
+    export fn unit_pins(s: Symbol, unit: Int) -> Array<Pin> = [p for p in s.pins if p.unit == 0 || p.unit == unit];
+
+    fn digits(t: Text) -> Bool = len(t) > 0 && all([code(t[k]) >= 48 && code(t[k]) <= 57 for k in 0..len(t)]);
+
+    /// A stacked pin's numbers: "[3,9]" -> ["3", "9"]; "[1-4]" -> ["1", "2", "3", "4"]; others as they are.
+    export fn expand_number(number: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        if starts_with(number, "[") && ends_with(number, "]") && len(number) >= 2 {
+            for raw in split(slice(number, 1, len(number) - 1), ",") {
+                const part = trim(raw);
+                const dash = if len(part) > 1 { find(part, "-", 1) } else { none };
+                const lo = match dash { some(d) => slice(part, 0, d), none => "" };
+                const hi = match dash { some(d) => slice(part, d + 1, len(part)), none => "" };
+                const a = match parse_int(lo) { some(v) => v, none => 0 };
+                const b = match parse_int(hi) { some(v) => v, none => -1 };
+                if digits(lo) && digits(hi) && a <= b { out = out + [text(k) for k in a..b + 1]; }
+                else { out = out + [part]; }
+            }
+        } else { out = [number]; }
+        return out;
+    }
+
+    export record Style { unit: Int; style: Int; }
+
+    /// A sub-symbol's unit and body style from its name: R_1_1 is unit 1, style 1; LM2904_0_1 every unit, style 1.
+    export fn unit_style(name: Text) -> Style {
+        const parts = split(name, "_");
+        const n = len(parts);
+        const u = if n >= 3 { parse_int(parts[n - 2]) } else { none };
+        const s = if n >= 3 { parse_int(parts[n - 1]) } else { none };
+        return match u { some(a) => match s { some(b) => Style(unit: a, style: b), none => Style(unit: 0, style: 0) }, none => Style(unit: 0, style: 0) };
+    }
+
+    /// Where the top-level symbol `name` starts in a library's text (-1 when it has none).
+    fn symbol_at(t: Text, name: Text) -> Int = match find(t, "(symbol " + quote(name)) {
+        some(k) => if k + len("(symbol " + quote(name)) < len(t) && (space(t[k + len("(symbol " + quote(name))]) || t[k + len("(symbol " + quote(name))] == ")") { k } else { -1 },
+        none => -1,
+    };
+
+    fn lower(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    /// Text order by code point (Python's < on str).
+    export fn before(a: Text, b: Text) -> Bool {
+        var decided = false;
+        var less = false;
+        for k in 0..min(len(a), len(b)) {
+            if !decided && a[k] != b[k] {
+                decided = true;
+                less = code(a[k]) < code(b[k]);
+            }
+        }
+        return if decided { less } else { len(a) < len(b) };
+    }
+
+    export fn sorted_texts(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const lo = [y for y in out if !before(x, y)];
+            const hi = [y for y in out if before(x, y)];
+            out = lo + [x] + hi;
+        }
+        return out;
+    }
+
+    /// The names of a library's top-level symbols.
+    fn top_names(t: Text) -> Array<Text> {
+        var depth = 0;
+        var in_str = false;
+        var esc = false;
+        var out: Array<Text> = [];
+        for k in 0..len(t) {
+            const c = t[k];
+            if in_str {
+                if esc { esc = false; } else if c == "\\" { esc = true; } else if c == "\"" { in_str = false; }
+            } else if c == "\"" { in_str = true; }
+            else if c == "(" {
+                depth = depth + 1;
+                if depth == 2 && slice(t, k, k + 9) == "(symbol \"" { out = out + [read_string(t, k + 8).text]; }
+            } else if c == ")" { depth = depth - 1; }
+        }
+        return out;
+    }
+
+    fn top_symbol(t: Text, name: Text) -> Option<Sx> {
+        const k = symbol_at(t, name);
+        const end = if k >= 0 { list_end(t, k) } else { -1 };
+        return if end > k && k >= 0 { some(parse(slice(t, k, end))) } else { none };
+    }
+
+    fn opt_list(o: Option<Sx>) -> Array<Sx> = match o { some(x) => [x], none => [] };
+
+    fn renamed(sub: Sx, name: Text) -> Sx {
+        const st = unit_style(at(sub, 1));
+        const xs = items(sub);
+        return Sx.list(items: [if k == 1 { Sx.quoted(t: name + "_" + text(st.unit) + "_" + text(st.style)) } else { xs[k] } for k in 0..len(xs)]);
+    }
+
+    /// The symbol `lib_id` ("Device:R"), flattened (kicad_lib.Libraries.symbol); `message` says why it cannot be.
+    export fn symbol(l: Libs, lib_id: Text) -> Got {
+        const colon = find(lib_id, ":");
+        const lib = match colon { some(c) => slice(lib_id, 0, c), none => "" };
+        const name = match colon { some(c) => slice(lib_id, c + 1, len(lib_id)), none => "" };
+        const where = match colon { some(_) => symbol_path(l, lib), none => Found(path: "", message: "'" + lib_id + "' is not a symbol: write library:name, e.g. Device:R") };
+        const t = if where.path == "" { "" } else { match io.read_text(where.path) { ok(x) => x, err(_) => "" } };
+        const own = if where.path == "" { none } else { top_symbol(t, name) };
+        return if where.message != "" { Got(sym: [], message: where.message) } else { match own {
+            none => Got(sym: [], message: "library " + lib + " has no symbol '" + name + "'" + near_names(t, name)),
+            some(s) => flattened(t, lib, lib_id, name, s),
+        } };
+    }
+
+    fn near_names(t: Text, name: Text) -> Text {
+        const want = slice(lower(name), 0, min(3, len(name)));
+        const near = sorted_texts([n for n in top_names(t) if starts_with(lower(n), want)]);
+        return if len(near) == 0 { "" } else { " (did you mean " + join([near[k] for k in 0..min(6, len(near))], ", ") + "?)" };
+    }
+
+    fn flattened(t: Text, lib: Text, lib_id: Text, name: Text, own: Sx) -> Got {
+        var chain = [own];
+        var missing = "";
+        var going = true;
+        for step in 0..10 {
+            const ext = kids(chain[len(chain) - 1], "extends");
+            if going && missing == "" && len(ext) > 0 {
+                const parent = at(ext[0], 1);
+                const ps = if len(chain) > 8 { [] } else { opt_list(top_symbol(t, parent)) };
+                if len(ps) > 0 { chain = chain + ps; } else { missing = parent; }
+            } else { going = false; }
+        }
+        return if missing != "" { Got(sym: [], message: lib_id + " extends '" + missing + "', which library " + lib + " does not have") }
+            else { Got(sym: [built(lib_id, name, chain)], message: "") };
+    }
+
+    fn built(lib_id: Text, name: Text, chain: Array<Sx>) -> Symbol {
+        const base = chain[len(chain) - 1];
+        // the most derived properties, each in the place it first had
+        var names: Array<Text> = [];
+        var props: Map<Text, Sx> = [:];
+        for step in 0..len(chain) {
+            const s = chain[len(chain) - 1 - step];
+            for p in kids(s, "property") {
+                const key = at(p, 1);
+                if !any([n == key for n in names]) { names = names + [key]; }
+                props = put(props, key, p);
+            }
+        }
+        const body = [k for k in drop2(items(base)) if !(is_list(k) && (head(k) == "property" || head(k) == "extends"))];
+        const fixed = [if is_list(k) && head(k) == "symbol" { renamed(k, name) } else { k } for k in body];
+        const first = first_sub(fixed);
+        const prop_items = [match get(props, n) { some(p) => p, none => Sx.atom(t: "") } for n in names];
+        const flat = [Sx.atom(t: "symbol"), Sx.quoted(t: lib_id)] + [fixed[k] for k in 0..first] + prop_items + [fixed[k] for k in first..len(fixed)];
+        const tree = Sx.list(items: flat);
+        var units = 0;
+        var pins: Array<Pin> = [];
+        for sub in kids(tree, "symbol") {
+            const st = unit_style(at(sub, 1));
+            if st.unit > units { units = st.unit; }
+            if st.style == 0 || st.style == 1 {
+                for p in kids(sub, "pin") { pins = pins + pins_of(p, st.unit); }
+            }
+        }
+        var values: Map<Text, Text> = [:];
+        for n in names { values = put(values, n, match get(props, n) { some(p) => at(p, 2), none => "" }); }
+        return Symbol(lib_id: lib_id, tree: tree, pins: pins, units: if units > 0 { units } else { 1 }, prop_names: names, props: values,
+                      power: has(base, "power"));
+    }
+
+    fn drop2(xs: Array<Sx>) -> Array<Sx> = [xs[k] for k in 2..len(xs)];
+
+    fn first_sub(xs: Array<Sx>) -> Int {
+        const subs = [k for k in 0..len(xs) if is_list(xs[k]) && head(xs[k]) == "symbol"];
+        return if len(subs) > 0 { subs[0] } else { len(xs) };
+    }
+
+    fn word_hide(x: Sx) -> Bool = match x { Sx.atom(t) => t == "hide", Sx.quoted(t) => t == "hide", _ => false };
+
+    fn pins_of(p: Sx, unit: Int) -> Array<Pin> {
+        const a = match kid(p, "at") { some(x) => x, none => Sx.list(items: []) };
+        const name = match kid(p, "name") { some(x) => at(x, 1), none => "" };
+        const raw = match kid(p, "number") { some(x) => at(x, 1), none => "" };
+        const length = match kid(p, "length") { some(x) => num(x, 1), none => 0.0 };
+        const hidden = match kid(p, "hide") { some(h) => len(items(h)) < 2 || at(h, 1) == "yes", none => false } || any([word_hide(x) for x in items(p)]);
+        const numbers = expand_number(raw);
+        return [Pin(number: n, name: name, kind: at(p, 1), unit: unit, x: num(a, 1), y: num(a, 2), angle: if len(items(a)) > 3 { num(a, 3) } else { 0.0 },
+                    length: length, hidden: hidden, stack: if len(numbers) > 1 { raw } else { "" }) for n in numbers];
+    }
+
+    const pi = 3.141592653589793;
+
+    /// Degrees to radians as Python's math.radians does it.
+    fn radians(d: Scalar) -> Scalar = d * (pi / 180.0);
+
+    fn rcos(x: Scalar) -> Scalar = val.r_cos(x);
+    fn rsin(x: Scalar) -> Scalar = val.r_sin(x);
+
+    fn points(node: Sx) -> Array<Array<Scalar>> {
+        var pts: Array<Array<Scalar>> = [];
+        for name in ["start", "end", "center", "mid"] {
+            pts = pts + [[num(k, 1), num(k, 2)] for k in opt_list(kid(node, name))];
+        }
+        for p in opt_list(kid(node, "pts")) { pts = pts + [[num(xy, 1), num(xy, 2)] for xy in kids(p, "xy")]; }
+        if head(node) == "circle" && has(node, "radius") {
+            const c = match kid(node, "center") { some(x) => x, none => Sx.list(items: []) };
+            const r = match kid(node, "radius") { some(x) => num(x, 1), none => 0.0 };
+            pts = pts + [[num(c, 1) - r, num(c, 2) - r], [num(c, 1) + r, num(c, 2) + r]];
+        }
+        return pts;
+    }
+
+    fn shape_points(node: Sx, unit: Int, unit_ok: Bool) -> Array<Array<Scalar>> {
+        var pts: Array<Array<Scalar>> = [];
+        for k in items(node) {
+            if is_list(k) && head(k) == "symbol" {
+                const st = unit_style(at(k, 1));
+                pts = pts + shape_points(k, unit, (st.unit == 0 || st.unit == unit) && (st.style == 0 || st.style == 1));
+            } else if is_list(k) && unit_ok && (head(k) == "rectangle" || head(k) == "polyline" || head(k) == "circle" || head(k) == "arc") {
+                pts = pts + points(k);
+            }
+        }
+        return pts;
+    }
+
+    /// [xmin, ymin, xmax, ymax] in library coordinates, over the body graphics and pin ends.
+    export fn bbox(s: Symbol, unit: Int) -> Array<Scalar> {
+        var pts = shape_points(s.tree, unit, true);
+        for p in unit_pins(s, unit) {
+            pts = pts + [[p.x, p.y], [p.x + p.length * rcos(radians(p.angle)), p.y + p.length * rsin(radians(p.angle))]];
+        }
+        var b = [0.0, 0.0, 0.0, 0.0];
+        for k in 0..len(pts) {
+            b = if k == 0 { [pts[k][0], pts[k][1], pts[k][0], pts[k][1]] }
+                else { [min(b[0], pts[k][0]), min(b[1], pts[k][1]), max(b[2], pts[k][0]), max(b[3], pts[k][1])] };
+        }
+        return if len(pts) == 0 { [-2.54, -2.54, 2.54, 2.54] } else { b };
+    }
+
+    // ---------------------------------------------------------------- footprints
+
+    export record Pads { names: Array<Text>; message: Text; }
+
+    /// A footprint's pad names, each once, in the order they first come ("" included).
+    export fn pads(l: Libs, fp_id: Text) -> Pads {
+        const where = footprint_path(l, fp_id);
+        const t = if where.path == "" { "" } else { match io.read_text(where.path) { ok(x) => x, err(_) => "" } };
+        var names: Array<Text> = [];
+        if where.path != "" {
+            for p in kids(parse(t), "pad") {
+                const n = at(p, 1);
+                if !any([x == n for x in names]) { names = names + [n]; }
+            }
+        }
+        return Pads(names: names, message: where.message);
+    }
+
+    // ---------------------------------------------------------------- the measured transform
+
+    /// Python's round(x, 4).
+    export fn round4(x: Scalar) -> Scalar = match parse_number(val.py_fixed(x, 4)) { some(v) => v, none => x };
+
+    /// Where a library pin lands on the sheet for a symbol placed at (at_x, at_y), not turned or mirrored (the
+    /// layout never turns one): library y is up and the sheet's is down.
+    export fn pin_on_sheet(px: Scalar, py: Scalar, at_x: Scalar, at_y: Scalar) -> Array<Scalar> {
+        const x = px;
+        const y = -py;
+        const r = radians(-0.0);
+        const x2 = x * rcos(r) - y * rsin(r);
+        const y2 = x * rsin(r) + y * rcos(r);
+        return [round4(at_x + x2), round4(at_y + y2)];
+    }
+
+    /// Python's round() to a whole number (half to even).
+    fn round_int(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - (0.0 + f);
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    /// The unit step from a pin's connection point toward its body, on the sheet.
+    export fn pin_direction(angle_lib: Scalar) -> Array<Int> {
+        const a = radians(angle_lib);
+        const p = pin_on_sheet(rcos(a), rsin(a), 0.0, 0.0);
+        return [round_int(p[0]), round_int(p[1])];
+    }
+
+    // ---------------------------------------------------------------- numbers as Python writes them
+
+    /// Python's repr of a float (shortest round trip, with ".0" on a whole number).
+    export fn py_repr(x: Scalar) -> Text {
+        const t = text(x, exact: true);
+        const dot = match find(t, ".") { some(_) => true, none => false };
+        const exp = match find(t, "e") { some(_) => true, none => false };
+        return if dot || exp || t == "inf" || t == "-inf" || t == "nan" { t } else { t + ".0" };
+    }
+
+    // ---------------------------------------------------------------- uuid5 (SHA-1)
+
+    const mask = 4294967295;
+
+    fn rotl(x: Int, n: Int) -> Int = bit_and(bit_or(shift_left(bit_and(x, mask), n), shift_right(bit_and(x, mask), 32 - n)), mask);
+
+    fn add32(a: Int, b: Int) -> Int = bit_and(a + b, mask);
+
+    /// The UTF-8 bytes of a text.
+    export fn utf8(t: Text) -> Array<Int> {
+        var out: Array<Int> = [];
+        for k in 0..len(t) {
+            const c = code(t[k]);
+            out = out + (if c < 128 { [c] }
+                else if c < 2048 { [192 + shift_right(c, 6), 128 + bit_and(c, 63)] }
+                else if c < 65536 { [224 + shift_right(c, 12), 128 + bit_and(shift_right(c, 6), 63), 128 + bit_and(c, 63)] }
+                else { [240 + shift_right(c, 18), 128 + bit_and(shift_right(c, 12), 63), 128 + bit_and(shift_right(c, 6), 63), 128 + bit_and(c, 63)] });
+        }
+        return out;
+    }
+
+    /// The SHA-1 digest of some bytes, 20 bytes.
+    export fn sha1(msg: Array<Int>) -> Array<Int> {
+        const bits = len(msg) * 8;
+        const pad = (55 - len(msg) % 64 + 64) % 64;
+        const data = msg + [128] + [0 for k in 0..pad] + [bit_and(shift_right(bits, 8 * (7 - k)), 255) for k in 0..8];
+        var h = [1732584193, 4023233417, 2562383102, 271733878, 3285377520];
+        for block in 0..shift_right(len(data), 6) {
+            const o = block * 64;
+            var w = [bit_or(bit_or(shift_left(data[o + 4 * i], 24), shift_left(data[o + 4 * i + 1], 16)), bit_or(shift_left(data[o + 4 * i + 2], 8), data[o + 4 * i + 3])) for i in 0..16];
+            for i in 16..80 { w = w + [rotl(bit_xor(bit_xor(w[i - 3], w[i - 8]), bit_xor(w[i - 14], w[i - 16])), 1)]; }
+            var a = h[0];
+            var b = h[1];
+            var c = h[2];
+            var d = h[3];
+            var e = h[4];
+            for i in 0..80 {
+                const f = if i < 20 { bit_or(bit_and(b, c), bit_and(bit_xor(b, mask), d)) }
+                    else if i < 40 { bit_xor(bit_xor(b, c), d) }
+                    else if i < 60 { bit_or(bit_or(bit_and(b, c), bit_and(b, d)), bit_and(c, d)) }
+                    else { bit_xor(bit_xor(b, c), d) };
+                const k = if i < 20 { 1518500249 } else if i < 40 { 1859775393 } else if i < 60 { 2400959708 } else { 3395469782 };
+                const t = add32(add32(add32(rotl(a, 5), f), add32(e, k)), w[i]);
+                e = d;
+                d = c;
+                c = rotl(b, 30);
+                b = a;
+                a = t;
+            }
+            h = [add32(h[0], a), add32(h[1], b), add32(h[2], c), add32(h[3], d), add32(h[4], e)];
+        }
+        var out: Array<Int> = [];
+        for x in h { out = out + [bit_and(shift_right(x, 24), 255), bit_and(shift_right(x, 16), 255), bit_and(shift_right(x, 8), 255), bit_and(x, 255)]; }
+        return out;
+    }
+
+    const hex = "0123456789abcdef";
+
+    fn hex2(b: Int) -> Text = hex[shift_right(b, 4)] + hex[bit_and(b, 15)];
+
+    /// uuid.uuid5(uuid.NAMESPACE_URL, name), written as Python writes it.
+    export fn uuid5_url(name: Text) -> Text {
+        const space = [107, 167, 184, 17, 157, 173, 17, 209, 128, 180, 0, 192, 79, 212, 48, 200];
+        const d = sha1(space + utf8(name));
+        const b = [if k == 6 { bit_or(bit_and(d[6], 15), 80) } else if k == 8 { bit_or(bit_and(d[8], 63), 128) } else { d[k] } for k in 0..16];
+        const h = [hex2(x) for x in b];
+        return join([h[k] for k in 0..4], "") + "-" + h[4] + h[5] + "-" + h[6] + h[7] + "-" + h[8] + h[9] + "-" + join([h[k] for k in 10..16], "");
+    }
+}

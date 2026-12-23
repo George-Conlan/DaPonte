@@ -1,0 +1,270 @@
+/// `daponte view` worked out in Da Ponte (roadmap item 178m), as src/daponte/viewer.py works it: each part of a model (an
+/// assembly's instances where they stand, or the one part) meshed by the mesh worker as the viewer meshes it, its
+/// look read from its material, its mass, its tapped holes' threads and the assembly's joints, written into one
+/// self-contained page (viewpage.dp) that turns the model in any browser.
+module view {
+    import std.io as io;
+    import self.values as val;
+    import self.cad as cad;
+    import self.asm as asm;
+    import self.json as json;
+    import self.viewpage as viewpage;
+
+    /// What a part looks like: its colour, how metallic and how rough it is (0..1), and what it is called.
+    record Look { colour: Text; metal: Scalar; rough: Scalar; kind: Text; }
+
+    /// A look and the words in a material's name that choose it, the first rule that matches winning.
+    record Rule { keys: Array<Text>; look: Look; }
+
+    const looks = [
+        Rule(keys: ["painted red", "red paint"], look: Look(colour: "#b3241c", metal: 0.45, rough: 0.42, kind: "red paint")),
+        Rule(keys: ["champagne"], look: Look(colour: "#c8b48f", metal: 0.75, rough: 0.32, kind: "cast aluminium, champagne")),
+        Rule(keys: ["cast aluminium", "cast aluminum"], look: Look(colour: "#b9bcc0", metal: 0.8, rough: 0.4, kind: "cast aluminium")),
+        Rule(keys: ["rubber", "skin", "silicone"], look: Look(colour: "#2c2c2e", metal: 0.0, rough: 0.7, kind: "rubber")),
+        Rule(keys: ["servo"], look: Look(colour: "#26272b", metal: 0.0, rough: 0.4, kind: "black plastic")),
+        Rule(keys: ["belt", "rubber", "neoprene"], look: Look(colour: "#141414", metal: 0.0, rough: 0.85, kind: "rubber")),
+        Rule(keys: ["green solder"], look: Look(colour: "#1d5c34", metal: 0.1, rough: 0.35, kind: "circuit board, green")),
+        Rule(keys: ["blue solder"], look: Look(colour: "#1b3f86", metal: 0.1, rough: 0.35, kind: "circuit board, blue")),
+        Rule(keys: ["red solder"], look: Look(colour: "#8e1d1d", metal: 0.1, rough: 0.35, kind: "circuit board, red")),
+        Rule(keys: ["circuit", "pcb", "solder"], look: Look(colour: "#17191c", metal: 0.1, rough: 0.4, kind: "circuit board")),
+        Rule(keys: ["bearing"], look: Look(colour: "#c4c8cd", metal: 1.0, rough: 0.25, kind: "bearing steel")),
+        Rule(keys: ["aluminum", "aluminium", "6061", "7075"], look: Look(colour: "#cdd1d6", metal: 1.0, rough: 0.35, kind: "aluminium")),
+        Rule(keys: ["304", "stainless"], look: Look(colour: "#d2d4d8", metal: 1.0, rough: 0.3, kind: "stainless steel")),
+        Rule(keys: ["1018", "steel"], look: Look(colour: "#3a3c40", metal: 0.9, rough: 0.4, kind: "black-oxide steel")),
+        Rule(keys: ["brass", "c360"], look: Look(colour: "#c9a64a", metal: 1.0, rough: 0.3, kind: "brass")),
+        Rule(keys: ["petg", "pla", "abs", "pa12", "pom", "hdpe"], look: Look(colour: "#e8762d", metal: 0.0, rough: 0.55, kind: "printed plastic")),
+    ];
+
+    const default_look = Look(colour: "#9aa3ad", metal: 0.2, rough: 0.5, kind: "");
+
+    /// A text in lower case (ASCII letters).
+    fn lowered(t: Text) -> Text = join([if code(t[i]) >= 65 && code(t[i]) <= 90 { char(code(t[i]) + 32) } else { t[i] } for i in 0..len(t)], "");
+
+    fn has_word(low: Text, key: Text) -> Bool = match find(low, key) { some(_) => true, none => false };
+
+    /// The look a material's name chooses (viewer.look).
+    export fn look_named(name: Text) -> Look {
+        const low = lowered(name);
+        const hits = [r.look for r in looks if any([has_word(low, k) for k in r.keys])];
+        return if len(hits) > 0 { hits[0] } else { default_look };
+    }
+
+    /// A finish's metal and roughness (std_material.FINISHES).
+    fn finish_look(colour: Text, finish: Text) -> Look {
+        const f = if finish == "" { "satin" } else { finish };
+        const mr = if f == "gloss" { [0.05, 0.18] } else if f == "matte" { [0.0, 0.8] } else if f == "metal" { [0.9, 0.3] }
+            else if f == "brushed" { [0.95, 0.45] } else if f == "anodised" { [0.75, 0.3] } else if f == "cast" { [0.8, 0.42] }
+            else if f == "painted" { [0.45, 0.42] } else { [0.05, 0.45] };
+        return Look(colour: colour, metal: mr[0], rough: mr[1], kind: f);
+    }
+
+    /// The surface a look is drawn with in the page's shader: 1 print layers, 2 casting grain, 3 brushing, 4 paint.
+    fn texture_of(kind: Text) -> Int =
+        if kind == "printed plastic" { 1 } else if kind == "cast aluminium" || kind == "cast aluminium, champagne" || kind == "cast" { 2 }
+        else if kind == "brushed" { 3 } else if kind == "painted" || kind == "red paint" { 4 } else { 0 };
+
+    fn member_text(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    /// How a part looks (viewer.look_of): its material's own colour and finish when given, else from its name.
+    fn look_of(material: Array<val.Value>) -> Look {
+        const colour = if len(material) > 0 { member_text(material[0], "@colour") } else { "" };
+        return if colour != "" { finish_look(colour, member_text(material[0], "@finish")) }
+            else { look_named(if len(material) > 0 { member_text(material[0], "@desc") } else { "" }) };
+    }
+
+    // ---------------------------------------------------------------- meshing
+
+    /// A part as the page shows it: its name, look, material and mass (g; none when it has no material), its mesh
+    /// (base64 float32: positions, normals, edges, and the thread, "" when it has none), its triangles and its box.
+    export record Meshed { name: Text; look: Look; material: Text; mass: Array<Scalar>; pos: Text; nor: Text; edges: Text; thread: Text;
+                           triangles: Int; low: Array<Scalar>; high: Array<Scalar>; }
+
+    /// The parts meshed, or why they could not be (a code and message: the mesh worker's, or NOT_EVALUATED).
+    export record Meshes { parts: Array<Meshed>; code: Text; message: Text; }
+
+    fn failed(code_name: Text, message: Text) -> Meshes = Meshes(parts: [], code: code_name, message: message);
+
+    /// A tapped hole of a part (viewer.threads_of) as the mesh worker reads it: its axis, the centre of its drill's
+    /// box, its pitch, its drill radius and the thread's extent along the axis, on one line; or why it is not known.
+    record Thread { line: Text; code: Text; message: Text; }
+
+    fn exact(x: Scalar) -> Text = text(x, exact: true);
+
+    fn thread_of(f: cad.Feat, worker: Text) -> Thread {
+        const asked = cad.ask(worker, ["measure " + f.tool]);
+        const w = if asked.code == "" && len(asked.lines) > 0 { cad.words(asked.lines[0]) } else { [] };
+        const ok = len(w) == 8 && w[0] == "measure";
+        const b = if ok { [cad.num(w[k]) for k in 2..8] } else { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        const c = [(b[3] + b[0]) / 2.0, (b[4] + b[1]) / 2.0, (b[5] + b[2]) / 2.0];
+        const ax = f.axis;
+        var along: Array<Scalar> = [];
+        for x in [b[0], b[3]] {
+            for y in [b[1], b[4]] {
+                for z in [b[2], b[5]] { along = along + [val.py_sum([(x - c[0]) * ax[0], (y - c[1]) * ax[1], (z - c[2]) * ax[2]])]; }
+            }
+        }
+        const top = max_of(along) - 1.0;  // the drill stands 1 mm proud of the face it enters
+        const parts = split(f.thread, "|");
+        const pitch = if len(parts) > 1 { cad.num(parts[1]) } else { 0.0 };
+        const depth = if len(parts) > 2 && parts[2] != "" { [cad.num(parts[2])] } else { [] };
+        const lo = if len(depth) > 0 { top - depth[0] } else { min_of(along) };
+        const r = if len(f.diameter) > 0 { f.diameter[0].n * 500.0 } else { 0.0 };
+        return if asked.code != "" { Thread(line: "", code: asked.code, message: asked.message) }
+            else if !ok { Thread(line: "", code: "CAD_OPERATION_FAILED", message: if len(w) > 2 && w[0] == "fail" { join([w[k] for k in 2..len(w)], " ") } else { "the CAD worker could not box a tapped hole's drill" }) }
+            else { Thread(line: join([exact(x) for x in ax + c + [pitch, r, lo, top]], " "), code: "", message: "") };
+    }
+
+    fn max_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x > m { m = x; } }
+        return m;
+    }
+
+    fn min_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x < m { m = x; } }
+        return m;
+    }
+
+    fn to_int(x: Scalar) -> Int = floor(x);
+
+    /// One part meshed (viewer._mesh, through the mesh worker), named `name`; the k-th of the model, for its files.
+    fn meshed_part(v: val.Value, name: Text, k: Int, worker: Text, mesher: Text, folder: Text) -> Meshes {
+        const p = cad.part_of(v);
+        const threads = [thread_of(f, worker) for f in p.feats if f.thread != "" && f.tool != ""];
+        const bad = [t for t in threads if t.code != ""];
+        const brep = folder + "/view" + text(k) + ".brep";
+        const tfile = folder + "/view" + text(k) + ".threads";
+        const out = folder + "/view" + text(k) + ".mesh";
+        const listed = len(threads) == 0 || (match io.write_text(tfile, join([t.line + "\n" for t in threads], "")) { ok(_) => true, err(_) => false });
+        const wrote = if len(bad) == 0 && listed { cad.ask(worker, ["brep " + cad.escaped(brep) + " " + p.shape]) } else { cad.Asked(lines: [], code: "", message: "") };
+        const wfail = wrote.code == "" && len(wrote.lines) > 0 && starts_with(wrote.lines[0], "fail ");
+        const go = len(bad) == 0 && listed && wrote.code == "" && !wfail;
+        const ran = io.run(mesher, args: if go { ["view", brep, if len(threads) > 0 { tfile } else { "-" }, out] } else { [] }, limit: if go { 600 s } else { 1 s });
+        const said = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] };
+        const last = if len(said) > 0 { cad.words(said[len(said) - 1]) } else { ["fail", "CAD_OPERATION_FAILED", "the mesh worker gave no answer"] };
+        const lines = if go && len(last) == 8 && last[0] == "view" { match io.read_text(out) { ok(t) => split(t, "\n"), err(_) => [] } } else { [] };
+        const material = p.material;
+        const lk = look_of(material);
+        const mass: Array<Scalar> = if len(material) > 0 { [val.q_of(val.member_of(material[0], "density")).n * p.volume * 1.0e-9 * 1000.0] } else { [] };
+        return if len(bad) > 0 { failed(bad[0].code, bad[0].message) }
+            else if !listed { failed("BUILD_FAILED", "could not write " + tfile) }
+            else if wrote.code != "" { failed(wrote.code, wrote.message) }
+            else if wfail { failed(cad.words(wrote.lines[0])[1], join([cad.words(wrote.lines[0])[i] for i in 2..len(cad.words(wrote.lines[0]))], " ")) }
+            else if len(last) > 1 && last[0] == "fail" { failed(last[1], join([last[i] for i in 2..len(last)], " ")) }
+            else if len(lines) < 4 { failed("CAD_OPERATION_FAILED", "the mesh worker's answer could not be read") }
+            else { Meshes(parts: [Meshed(name: name, look: lk, material: if len(material) > 0 && member_text(material[0], "@desc") != "" { member_text(material[0], "@desc") } else { "none" },
+                                         mass: mass, pos: lines[0], nor: lines[1], edges: lines[2], thread: lines[3], triangles: to_int(cad.num(last[1])),
+                                         low: [cad.num(last[i]) for i in 2..5], high: [cad.num(last[i]) for i in 5..8])], code: "", message: "") };
+    }
+
+    /// A part drawn plain around an FEA map (fea_view._context): its triangles' positions and normals (base64
+    /// float32), meshed coarser (0.2 mm, 0.3 rad) and with no threads.
+    export record Plain { pos: Text; nor: Text; code: Text; message: Text; }
+
+    export fn plain(v: val.Value, k: Int, worker: Text, mesher: Text, folder: Text) -> Plain {
+        const p = cad.part_of(v);
+        const brep = folder + "/plain" + text(k) + ".brep";
+        const out = folder + "/plain" + text(k) + ".mesh";
+        const wrote = cad.ask(worker, ["brep " + cad.escaped(brep) + " " + p.shape]);
+        const wfail = wrote.code == "" && len(wrote.lines) > 0 && starts_with(wrote.lines[0], "fail ");
+        const go = wrote.code == "" && !wfail;
+        const ran = io.run(mesher, args: if go { ["view", brep, "-", out, "0.2", "0.3"] } else { [] }, limit: if go { 600 s } else { 1 s });
+        const said = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] };
+        const last = if len(said) > 0 { cad.words(said[len(said) - 1]) } else { ["fail", "CAD_OPERATION_FAILED", "the mesh worker gave no answer"] };
+        const lines = if go && len(last) == 8 && last[0] == "view" { match io.read_text(out) { ok(t) => split(t, "\n"), err(_) => [] } } else { [] };
+        const ws = if wfail { cad.words(wrote.lines[0]) } else { [] };
+        return if wrote.code != "" { Plain(pos: "", nor: "", code: wrote.code, message: wrote.message) }
+            else if wfail { Plain(pos: "", nor: "", code: ws[1], message: join([ws[i] for i in 2..len(ws)], " ")) }
+            else if len(last) > 1 && last[0] == "fail" { Plain(pos: "", nor: "", code: last[1], message: join([last[i] for i in 2..len(last)], " ")) }
+            else if len(lines) < 2 { Plain(pos: "", nor: "", code: "CAD_OPERATION_FAILED", message: "the mesh worker's answer could not be read") }
+            else { Plain(pos: lines[0], nor: lines[1], code: "", message: "") };
+    }
+
+    /// The parts of a model meshed for the page (viewer.meshes): an assembly's instances as placed, or the part.
+    export fn meshes(v: val.Value, worker: Text, mesher: Text, folder: Text) -> Meshes {
+        const items = if is_assembly(v) { asm.placed_parts(v) } else { [asm.Placed(id: "part", part: v)] };
+        var out = Meshes(parts: [], code: if mesher == "" { "NOT_EVALUATED" } else if folder == "" { "NOT_EVALUATED" } else { "" },
+                         message: if mesher == "" { "viewing a model needs Open CASCADE's headers set up for Da Ponte (daponte setup occt)" }
+                                  else if folder == "" { "viewing a model needs a work folder (--work) in the evaluator in Da Ponte" } else { "" });
+        for k in 0..len(items) {
+            if out.code == "" {
+                const m = meshed_part(items[k].part, items[k].id, k, worker, mesher, folder);
+                out = if m.code != "" { m } else { Meshes(out, parts: out.parts + m.parts) };
+            }
+        }
+        return out;
+    }
+
+    export fn is_assembly(v: val.Value) -> Bool = match v { val.Value.thing(cls) => cls == "Assembly", _ => false };
+
+    // ---------------------------------------------------------------- the page
+
+    fn num(x: Scalar) -> Text = text(x, exact: true);
+
+    fn nums(xs: Array<Scalar>) -> Text = "[" + join([num(x) for x in xs], ", ") + "]";
+
+    /// Text as html.escape writes it (quotes too).
+    export fn escaped(t: Text) -> Text =
+        join(split(join(split(join(split(join(split(join(split(t, "&"), "&amp;"), "<"), "&lt;"), ">"), "&gt;"), "\""), "&quot;"), "'"), "&#x27;");
+
+    fn replaced(t: Text, a: Text, b: Text) -> Text = join(split(t, a), b);
+
+    /// A whole number with its thousands marked, as Python's format(x, ",.0f").
+    fn grouped_fixed(x: Scalar) -> Text {
+        const t = text(x, digits: 0);
+        const neg = starts_with(t, "-");
+        const d = if neg { slice(t, 1, len(t)) } else { t };
+        const n = len(d);
+        return (if neg { "-" } else { "" }) + join([(if k > 0 && (n - k) % 3 == 0 { "," } else { "" }) + d[k] for k in 0..n], "");
+    }
+
+    /// A number rounded to one decimal as Python's str(round(x, 1)) writes it.
+    fn round1(x: Scalar) -> Text = match parse_number(text(x, digits: 1)) { some(y) => num(y + 0.0), none => num(x) };
+
+    fn part_json(p: Meshed) -> Text =
+        "{" + join(["\"name\": " + json.ascii_quoted(p.name), "\"colour\": " + json.ascii_quoted(p.look.colour), "\"metal\": " + num(p.look.metal),
+                    "\"rough\": " + num(p.look.rough), "\"material\": " + json.ascii_quoted(p.material), "\"kind\": " + json.ascii_quoted(p.look.kind),
+                    "\"tex\": " + text(texture_of(p.look.kind)), "\"mass\": " + (if len(p.mass) > 0 { num(p.mass[0]) } else { "null" }),
+                    "\"pos\": " + json.ascii_quoted(p.pos), "\"nor\": " + json.ascii_quoted(p.nor), "\"edges\": " + json.ascii_quoted(p.edges),
+                    "\"bbox\": [" + nums(p.low) + ", " + nums(p.high) + "]", "\"thread\": " + json.ascii_quoted(p.thread)], ", ") + "}";
+
+    fn index_of(names: Array<Text>, name: Text) -> Int {
+        var at = -1;
+        for k in 0..len(names) { if at < 0 && names[k] == name { at = k; } }
+        return at;
+    }
+
+    /// The assembly's joints for the page (viewer.joints_of): each with the indices of the parts it turns and of
+    /// its parent, its range in degrees.
+    fn joints_json(v: val.Value, parts: Array<Meshed>) -> Text {
+        const js = if is_assembly(v) { asm.joints_in(v) } else { asm.no_joints };
+        const index = [p.name for p in parts];
+        const names = [j.name for j in js];
+        const deg = 180.0 / 3.141592653589793;
+        return "[" + join(["{" + join(["\"name\": " + json.ascii_quoted(j.name), "\"at\": " + nums(j.at), "\"axis\": " + nums(j.axis),
+                                       "\"parts\": [" + join([text(index_of(index, i)) for i in j.parts], ", ") + "]",
+                                       "\"parent\": " + text(if j.parent != "" { index_of(names, j.parent) } else { -1 }),
+                                       "\"lo\": " + num(j.lo * deg), "\"hi\": " + num(j.hi * deg), "\"slider\": " + json.ascii_quoted(j.slider),
+                                       "\"ratio\": " + num(j.ratio)], ", ") + "}" for j in js], ", ") + "]";
+    }
+
+    /// The page (viewer.html): the model's title and what it is, its size, a row for each part, and its meshes.
+    export fn page(title: Text, subtitle: Text, v: val.Value, parts: Array<Meshed>) -> Text {
+        const lo = [min_of([p.low[k] for p in parts]) for k in 0..3];
+        const hi = [max_of([p.high[k] for p in parts]) for k in 0..3];
+        const size = join([val.g_sig(hi[k] - lo[k], 4) for k in 0..3], " × ") + " mm";
+        const total = val.py_sum([if len(p.mass) > 0 { p.mass[0] } else { 0.0 } for p in parts]);
+        const payload = "{\"parts\": [" + join([part_json(p) for p in parts], ", ") + "], \"lo\": " + nums(lo) + ", \"hi\": " + nums(hi)
+            + ", \"joints\": " + joints_json(v, parts) + "}";
+        const rows = join(["<label class=\"row\" data-i=\"" + text(k) + "\"><input type=\"checkbox\" checked data-i=\"" + text(k) + "\"><span class=\"sw\" "
+                           + "style=\"background:" + parts[k].look.colour + "\"></span><span class=\"nm\">" + escaped(parts[k].name) + "</span>"
+                           + "<span class=\"ms\">" + (if len(parts[k].mass) > 0 && parts[k].mass[0] != 0.0 { round1(parts[k].mass[0]) + " g" } else { "" }) + "</span></label>"
+                           for k in 0..len(parts)], "");
+        var tris = 0;
+        for p in parts { tris = tris + p.triangles; }
+        const a = replaced(replaced(replaced(viewpage.page, "%TITLE%", escaped(title)), "%SUB%", escaped(subtitle)), "%SIZE%", escaped(size));
+        const b = replaced(replaced(a, "%ROWS%", rows), "%TRIS%", val.grouped(tris));
+        return replaced(replaced(b, "%MASS%", if total != 0.0 { grouped_fixed(total) + " g" } else { "mass not given" }), "%DATA%", payload);
+    }
+}

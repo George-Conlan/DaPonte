@@ -1,4 +1,4 @@
-"""Heat exchangers and recuperated gas turbines (roadmap item 185; std.heat, written in Veyra). Checked against
+"""Heat exchangers and recuperated gas turbines (roadmap item 185; std.heat, written in Da Ponte). Checked against
 independent working:
 
 - gas properties against the real-gas module std.jet uses (realgas.py, the same GRI-Mech data, which the jet tests
@@ -15,8 +15,8 @@ import unittest
 
 from helpers import check_text, evaluate, values
 
-from veyra import realgas
-from veyra.evaluator import OptVal
+from daponte import realgas
+from daponte.evaluator import OptVal
 
 T_TAB = [250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000, 1100, 1200, 1300, 1400,
          1500]

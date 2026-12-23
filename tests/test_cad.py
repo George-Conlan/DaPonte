@@ -6,8 +6,8 @@ from pathlib import Path
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra import tolerance as tol
+from daponte import std_cad
+from daponte import tolerance as tol
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -120,9 +120,9 @@ class Cad(unittest.TestCase):
         import contextlib
         import io
 
-        from veyra.cli import main
+        from daponte.cli import main
         with tempfile.TemporaryDirectory() as out, contextlib.redirect_stdout(io.StringIO()):
-            rc = main(["build", str(ROOT / "examples/forearm/src/forearm.vey"), "--out", out])
+            rc = main(["build", str(ROOT / "examples/forearm/src/forearm.dp"), "--out", out])
             self.assertEqual(rc, 0)
             stl = Path(out) / "parts_forearm.stl"
             self.assertTrue(stl.is_file() and stl.stat().st_size > 1000)

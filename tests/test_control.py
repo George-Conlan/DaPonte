@@ -12,10 +12,10 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples" / "joint_controller.vey"
+EXAMPLE = ROOT / "examples" / "joint_controller.dp"
 HAVE_CXX = shutil.which("g++")
 
 
@@ -109,7 +109,7 @@ class GeneratedController(unittest.TestCase):
                 self.assertEqual(main(["compile", str(EXAMPLE), "--out", tmp]), 0)
             driver = Path(tmp) / "drive.cpp"
             driver.write_text(
-                '#include "joint_controller.hpp"\n#include <stdio.h>\nusing namespace veyra_gen;\n'
+                '#include "joint_controller.hpp"\n#include <stdio.h>\nusing namespace daponte_gen;\n'
                 "int main() {\n    shoulder_controller c;\n"
                 "    const double target = 10.0 * 3.141592653589793 / 180.0;\n"
                 "    const double ages[] = {0.001, 0.001, 0.045, 0.002};\n"

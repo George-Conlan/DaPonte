@@ -15,7 +15,7 @@ try:
 except ImportError:
     OK = False
 
-from veyra import magnetics as M
+from daponte import magnetics as M
 
 SLOTTED = M.Machine(4, 24, 3, 0.06, 0.035, 0.012, 0.004, 0.001, 0.004, 0.85, 1.2, 1.05, 20, 0.05)
 
@@ -87,7 +87,7 @@ class Magnetics(unittest.TestCase):
         self.assertTrue(got.outer_rotor)
         self.assertAlmostEqual(got.back_iron, 0.004, places=12)
         self.assertAlmostEqual(got.boundary, 0.040 + 0.0006 + 0.003 + 0.004, places=12)
-        self.assertIn("outer rotor, stator 80 mm, back iron 4 mm", v["sec"].veyra_fmt())
+        self.assertIn("outer rotor, stator 80 mm, back iron 4 mm", v["sec"].daponte_fmt())
 
     def test_iron_loss(self):
         """Stator iron loss from the no-load sweep against the textbook estimate (the gap field from the magnet
@@ -302,7 +302,7 @@ class ToothTips(unittest.TestCase):
                                    slot_width: 4 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20,
                                    length: 50 mm, slot_opening: 1.5 mm, tip_depth: 1.5 mm);"""
         v = values(wrap(src))
-        self.assertIn("24 slots (openings 1.5 mm)", v["sec"].veyra_fmt())
+        self.assertIn("24 slots (openings 1.5 mm)", v["sec"].daponte_fmt())
         for bad, says in (("slot_opening: 1.5 mm", "both slot_opening"),
                           ("slot_opening: 5 mm, tip_depth: 1 mm", "between zero"),
                           ("slot_opening: 1 mm, tip_depth: 7 mm", "half the slot depth")):
@@ -374,7 +374,7 @@ class ParallelTeeth(unittest.TestCase):
                                    tooth_width: 4.5 mm, airgap: 1 mm, magnet: 4 mm, remanence: 1.2 T, turns: 20,
                                    length: 50 mm, slot_opening: 1.5 mm, tip_depth: 1.5 mm);"""
         v = values(wrap(src))
-        self.assertIn("24 slots (parallel teeth 4.5 mm, openings 1.5 mm)", v["sec"].veyra_fmt())
+        self.assertIn("24 slots (parallel teeth 4.5 mm, openings 1.5 mm)", v["sec"].daponte_fmt())
         for bad, says in (("", "one way"), ("tooth_width: 4.5 mm, slot_width: 4 mm, ", "one way"),
                           ("tooth_width: 9.5 mm, ", "teeth do not fit")):
             d = check_text(wrap(src.replace("tooth_width: 4.5 mm, ", bad)))

@@ -128,7 +128,7 @@ class Soil(unittest.TestCase):
         self.assertIn("friction angle (28 deg)", steep["m.c"].message)  # sand does not stand at 30 deg
 
     def test_refusals(self):
-        # names and robot kinds are checked when the library runs (std.ground is Veyra source, item 168)
+        # names and robot kinds are checked when the library runs (std.ground is Da Ponte source, item 168)
         self.assertIn("GROUND_INVALID", codes(src('export const t = gnd.terrain(tank, soil: "mud");')))
         self.assertIn("GROUND_INVALID", codes(src('export const t = gnd.terrain(skid, soil: "snow");')))
         self.assertIn("GROUND_INVALID", codes(src("export const t = gnd.turn_check(cart, radius: 1 m);")))

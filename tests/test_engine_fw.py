@@ -14,7 +14,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import engine_fw as E
+from daponte import engine_fw as E
 from test_firmware import _platformio_ready
 
 FIRING = [1, 3, 7, 8, 6, 2, 4, 5]  # an LS V8
@@ -110,10 +110,10 @@ def twin_trace(edges, cam, cmd, n_cyl=8, tdc_of=TDC, tdc=90.0, inject_end=360.0,
     return lines
 
 
-DRIVER = r"""#include "veyra_engine.hpp"
+DRIVER = r"""#include "daponte_engine.hpp"
 #include <cstdio>
 int main() {
-    veyra_engine::Decoder w;
+    daponte_engine::Decoder w;
     int teeth, missing, cam, n;
     double tdc, inject_end, dwell, T[12];
     if (scanf("%d %d %lf %d %d %lf %lf", &teeth, &missing, &tdc, &cam, &n, &inject_end, &dwell) != 7) return 1;
@@ -127,8 +127,8 @@ int main() {
         bool s = w.edge(now);
         printf("S %d %.17g %.17g %.17g %.17g\n", (int)s, w.angle(), w.us_per_deg(), w.window(), w.speed());
         if (s) {
-            veyra_engine::Event ev[48];
-            int k = veyra_engine::plan(T, n, w.cycle, inject_end, dwell, w.angle(), w.us_per_deg(), w.window(), now,
+            daponte_engine::Event ev[48];
+            int k = daponte_engine::plan(T, n, w.cycle, inject_end, dwell, w.angle(), w.us_per_deg(), w.window(), now,
                                        pulse, adv, fuel != 0, ev);
             for (int i = 0; i < k; i++) printf("V %u %d %d\n", ev[i].at, (int)ev[i].out, (int)ev[i].level);
         }
@@ -155,7 +155,7 @@ class TwinMatchesTheBoard(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         d = Path(cls.tmp.name)
-        (d / "veyra_engine.hpp").write_text(E.HEADER, encoding="utf-8")
+        (d / "daponte_engine.hpp").write_text(E.HEADER, encoding="utf-8")
         (d / "main.cpp").write_text(DRIVER, encoding="utf-8")
         cls.exe = d / "drive.exe"
         cxx = shutil.which("g++") or shutil.which("clang++")
@@ -280,7 +280,7 @@ class Checks(unittest.TestCase):
                       main)  # the two banks' O2 sensors, averaged
         self.assertIn("input.clt = thermistor(3, 2490.0, 2800.0, 3450.0);", main)
         self.assertIn("firing order 1-3-7-8-6-2-4-5", main)
-        self.assertIn("include/veyra_engine.hpp", files)
+        self.assertIn("include/daponte_engine.hpp", files)
 
     def test_wasted_spark(self):
         fw = values(src(cam=""))["board.ecu_fw"]

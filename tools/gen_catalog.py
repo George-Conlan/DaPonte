@@ -1,9 +1,9 @@
-"""Write compiler/src/catalog.vey: the annotation catalog and the standard modules, as Veyra data, from the Python
+"""Write compiler/src/catalog.dp: the annotation catalog and the standard modules, as Da Ponte data, from the Python
 compiler's tables (roadmap item 178g). Run it when an annotation or a standard module is added:
 
     python tools/gen_catalog.py
 
-The file it writes is checked in and is what the checker written in Veyra reads; a test checks it is current.
+The file it writes is checked in and is what the checker written in Da Ponte reads; a test checks it is current.
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from veyra import annotations as ann  # noqa: E402
-from veyra import checker, domains  # noqa: E402
+from daponte import annotations as ann  # noqa: E402
+from daponte import checker, domains  # noqa: E402
 
 
 def q(s: str) -> str:
@@ -36,9 +36,9 @@ def quantity(t) -> str:
 
 
 def vtype(t) -> str:
-    """A type of the Python checker written as a Veyra types.Type; a domain value this layer does not model is
+    """A type of the Python checker written as a Da Ponte types.Type; a domain value this layer does not model is
     types.Type.error, so the checker says nothing about it."""
-    from veyra import typesys as T
+    from daponte import typesys as T
 
     if isinstance(t, T.QType):
         d = t.dim
@@ -57,7 +57,7 @@ def vtype(t) -> str:
 
 
 def render() -> str:
-    out = ['''/// The annotation catalog and the standard modules, for the checker written in Veyra (roadmap item 178g).
+    out = ['''/// The annotation catalog and the standard modules, for the checker written in Da Ponte (roadmap item 178g).
 /// Written by tools/gen_catalog.py from the Python compiler's tables; do not edit it by hand.
 module catalog {
     import self.types as types;
@@ -105,7 +105,7 @@ module catalog {
                          "std.jet", "std.rotor", "std.vehicle", "std.battery", "std.motor", "std.hv", "std.aircraft",
                          "std.composite", "std.product", "std.chip", "std.electronics")
              if ann.namespace_milestone(p) == "M3" and not any(p in s.namespaces for s in ann.CATALOG.values())]
-    from veyra import typesys
+    from daponte import typesys
 
     out.append("    /// Domain values a program can name as a type (a Motor, a Sketch), built and used by the standard modules.")
     out.append(f"    export const nameable_opaque = {texts(sorted(typesys.NAMEABLE_OPAQUE))};")
@@ -115,7 +115,7 @@ module catalog {
     out.append("    ];")
     out.append("    /// The built-in functions every module can call (a name of one's own wins).")
     out.append(f"    export const builtins = {texts(sorted(checker.BUILTINS))};")
-    from veyra.diagnostic_codes import CODES
+    from daponte.diagnostic_codes import CODES
 
     out.append("    /// One parameter of a standard operation: its name, its kind (checked by the kinds rules) and whether it is required.")
     out.append("    export record StdParam { name: Text; kind: Text; required: Bool; }")
@@ -143,9 +143,9 @@ module catalog {
     for i, (ns, table) in enumerate(tables):
         out.append(f"        {'if' if i == 0 else 'else if'} ns == {q(ns)} {{ keys({table}) }}")
     out.append("        else { [] };")
-    from veyra.cad_shapes import EDGE_SETS, FACES, PLANES
-    from veyra.std_electrical import PIN_KINDS
-    from veyra.std_print3d import MATERIALS
+    from daponte.cad_shapes import EDGE_SETS, FACES, PLANES
+    from daponte.std_electrical import PIN_KINDS
+    from daponte.std_print3d import MATERIALS
 
     out.append("    /// Named edge sets, faces and planes of std.cad, the printing materials of std.print3d, the pin kinds of std.electrical.")
     out.append(f"    export const edge_sets = {texts(EDGE_SETS)};")
@@ -153,19 +153,19 @@ module catalog {
     out.append(f"    export const planes = {texts(PLANES)};")
     out.append(f"    export const print_materials = {texts(list(MATERIALS))};")
     out.append(f"    export const pin_kinds = {texts(PIN_KINDS)};")
-    from veyra.std_material import TABLE, TABLE_SOURCE
+    from daponte.std_material import TABLE, TABLE_SOURCE
 
     out.append("    /// The built-in material table's names (std.material.named), and the source its numbers are recorded under.")
     out.append(f"    export const material_names = {texts(list(TABLE))};")
     out.append(f"    export const material_source = {q(TABLE_SOURCE)};")
-    from veyra.std_drive import KINDS as DRIVE_KINDS
+    from daponte.std_drive import KINDS as DRIVE_KINDS
 
     out.append(f"    export const drive_kinds = {texts(list(DRIVE_KINDS))};")
-    from veyra.firmware import BOARDS
-    from veyra.flight_fw import STICK_FIELDS
-    from veyra.std_firmware import IMU_ANGLES, bus_protocols
-    from veyra.std_deploy import DRIVER_KINDS
-    from veyra.std_device import EVENTS, RESPONSES
+    from daponte.firmware import BOARDS
+    from daponte.flight_fw import STICK_FIELDS
+    from daponte.std_firmware import IMU_ANGLES, bus_protocols
+    from daponte.std_deploy import DRIVER_KINDS
+    from daponte.std_device import EVENTS, RESPONSES
 
     out.append("    /// Firmware boards (std.firmware) by key, with the name a message gives them; those with an ESP32 (a radio).")
     out.append("    export const fw_boards: Map<Text, Text> = [")
@@ -173,9 +173,9 @@ module catalog {
     out.append("    ];")
     out.append(f"    export const fw_esp32 = {texts(sorted(k for k, v in BOARDS.items() if v.family == 'esp32'))};")
     out.append(f"    export const stick_fields = {texts(STICK_FIELDS)};")
-    from veyra.std_ftc import TABLES as FTC_TABLES
-    from veyra.std_teleop import POLICIES as TELEOP_POLICIES
-    from veyra.schematic import LOGIC_FAMILIES
+    from daponte.std_ftc import TABLES as FTC_TABLES
+    from daponte.std_teleop import POLICIES as TELEOP_POLICIES
+    from daponte.schematic import LOGIC_FAMILIES
     out.append(f"    export const logic_families = {texts(list(LOGIC_FAMILIES))};")
     out.append("    /// The parts std.ftc knows, by the operation that takes them (an encoder is its motor's).")
     out.append("    export const ftc_parts: Map<Text, Array<Text>> = [")
@@ -191,7 +191,7 @@ module catalog {
     out.append("    ];")
     out.append("    /// The members of opaque domain values (a Motor's continuous, a Workspace's max_reach), in their order.")
     out.append("    export const opaque_members: Map<Text, Array<types.FieldType>> = [")
-    from veyra import typesys as TS
+    from daponte import typesys as TS
 
     for kind, members in TS.OPAQUE_MEMBERS.items():
         fs = ", ".join(f"types.FieldType(name: {q(n)}, t: {vtype(mt)})" for n, mt in members.items())
@@ -209,7 +209,7 @@ module catalog {
 
 
 if __name__ == "__main__":
-    target = ROOT / "compiler" / "src" / "catalog.vey"
+    target = ROOT / "compiler" / "src" / "catalog.dp"
     if len(sys.argv) > 1:
         target = Path(sys.argv[1])
     target.write_text(render(), encoding="utf-8", newline="\n")

@@ -91,7 +91,7 @@ class Checks(unittest.TestCase):
         self.assertIn("GANTRY_UNKNOWN", codes(src("export const c = x.critical_speed;")))
         self.assertIn("GANTRY_INVALID", codes(src("export const s = gan.screw_axis(travel: 100 mm, lead: 5 mm, "
                                                   "diameter: 10 mm, root: 12 mm, moving_mass: 1 kg);")))
-        # std.gantry is Veyra source (item 168): its support names are checked when it runs
+        # std.gantry is Da Ponte source (item 168): its support names are checked when it runs
         self.assertIn("GANTRY_INVALID", codes(src('export const s = gan.screw_axis(travel: 100 mm, lead: 5 mm, '
                                                  'diameter: 10 mm, supports: "glued", moving_mass: 1 kg);')))
 

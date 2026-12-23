@@ -6,7 +6,7 @@ import unittest
 from helpers import values
 from test_firmware import codes, model
 
-from veyra import firmware
+from daponte import firmware
 
 
 def linked(arm: int, glove: int) -> str:

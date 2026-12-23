@@ -1,4 +1,4 @@
-"""[targets] and [assets] in veyra.toml; veyra build/run --target; veyra targets (spec 12.3, 15.4)."""
+"""[targets] and [assets] in daponte.toml; daponte build/run --target; daponte targets (spec 12.3, 15.4)."""
 
 import contextlib
 import io
@@ -9,8 +9,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
-from veyra.driver import check_file
+from daponte.cli import main
+from daponte.driver import check_file
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,7 +19,7 @@ MANIFEST = """
 name = "bot"
 version = "0.1.0"
 edition = "robotics-1"
-entry = "src/main.vey"
+entry = "src/main.dp"
 """
 
 MAIN = """
@@ -48,8 +48,8 @@ class Pkg:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "src").mkdir()
-        (self.root / "veyra.toml").write_text(MANIFEST + textwrap.dedent(extra), encoding="utf-8")
-        (self.root / "src/main.vey").write_text(MAIN, encoding="utf-8")
+        (self.root / "daponte.toml").write_text(MANIFEST + textwrap.dedent(extra), encoding="utf-8")
+        (self.root / "src/main.dp").write_text(MAIN, encoding="utf-8")
         for rel, text in (files or {}).items():
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -62,7 +62,7 @@ class Pkg:
         return rc, out.getvalue()
 
     def codes(self) -> list[str]:
-        return check_file(self.root / "src/main.vey").diags.codes()
+        return check_file(self.root / "src/main.dp").diags.codes()
 
 
 def pkg(test, extra: str, files: dict | None = None) -> Pkg:
@@ -93,14 +93,14 @@ class Manifest(unittest.TestCase):
         self.assertEqual(p.codes(), [])
         rc, text = p.run("targets")
         self.assertEqual(rc, 0)
-        self.assertIn("firmware  firmware      control  (entry src/main.vey)", text)
+        self.assertIn("firmware  firmware      control  (entry src/main.dp)", text)
         self.assertIn("provenance: release", text)
 
     def test_target_problems_are_manifest_errors(self):
         cases = [
             '[targets.a]\nkind = "rocket"\nexport = "x"\n',
             '[targets.a]\nkind = "cad"\n',
-            '[targets.a]\nkind = "cad"\nexport = "x"\nentry = "src/nope.vey"\n',
+            '[targets.a]\nkind = "cad"\nexport = "x"\nentry = "src/nope.dp"\n',
             '[targets.a]\nkind = "simulation"\nexport = "x"\nformats = ["stl"]\n',
             '[targets.a]\nkind = "cad"\nexport = "x"\nformats = ["obj"]\n',
             '[targets.a]\nkind = "cad"\nexport = "x"\nprovenance = "flight"\n',

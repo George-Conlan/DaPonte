@@ -15,8 +15,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import can_proto as cp
-from veyra.body_firmware import body_project
+from daponte import can_proto as cp
+from daponte.body_firmware import body_project
 from test_firmware import _platformio_ready
 
 
@@ -52,8 +52,8 @@ class Frames(unittest.TestCase):
 class SameBytesInCpp(unittest.TestCase):
     def test_header_matches_the_reference(self):
         harness = r"""#include <stdio.h>
-#include "veyra_can.hpp"
-using namespace veyra_can;
+#include "daponte_can.hpp"
+using namespace daponte_can;
 static void show(const Frame& f) { printf("%03X", (unsigned)f.id); for (int i = 0; i < f.len; i++) printf(" %02X", f.data[i]); printf("\n"); }
 int main() {
     show(odrive_set_state(3, 8)); show(odrive_set_pos(3, -2.25f, 1.5f, -0.25f));
@@ -70,7 +70,7 @@ int main() {
 }
 """
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_can.hpp").write_text(cp.HEADER, encoding="utf-8")
+            Path(d, "daponte_can.hpp").write_text(cp.HEADER, encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-o", str(Path(d, "h")), str(Path(d, "h.cpp"))], check=True, cwd=d)
@@ -154,10 +154,10 @@ class OnTheBody(unittest.TestCase):
     def test_generated(self):
         files = self.build()
         main = files["src/main.cpp"]
-        for want in ('#include "driver/twai.h"', "TWAI_TIMING_CONFIG_1MBITS", "veyra_can::odrive_set_pos",
-                     "veyra_can::mit_command", "veyra_can::cia402_target", "can_on();", "can_monitor();"):
+        for want in ('#include "driver/twai.h"', "TWAI_TIMING_CONFIG_1MBITS", "daponte_can::odrive_set_pos",
+                     "daponte_can::mit_command", "daponte_can::cia402_target", "can_on();", "can_monitor();"):
             self.assertIn(want, main)
-        self.assertIn("include/veyra_can.hpp", files)
+        self.assertIn("include/daponte_can.hpp", files)
 
     def test_raw_units(self):
         v = values(model())

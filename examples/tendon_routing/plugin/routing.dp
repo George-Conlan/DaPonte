@@ -1,0 +1,59 @@
+/// tendon.routing, a sample extension domain written in Da Ponte (spec 14.1).
+///
+/// A tendon runs from an anchor through guide points to its end. The domain adds routes, their length and
+/// bend angles, and elastic stretch, and reuses the language's own points and quantities: the guide points
+/// share one frame (checked by the type checker), and lengths, angles and forces keep their units.
+///
+/// The contract (spec 14.2): the top module exports one module per namespace named in daponte.toml, with the
+/// annotation [extension] gives. A namespace lowers its own record types by exporting
+/// `fn lower(value, profile: Text) -> Map<Text, Text>`, a map from each file's suffix to its text (spec 14.3).
+module tendon_plugin {
+    export @mechanics module routing {
+        /// A tendon's path: its anchor, guide points and end, all in frame F, with what route(...) worked out.
+        export record Route<F: frame> {
+            points: Array<Point<F>>;
+            /// The length of the path, point to point.
+            length: Length;
+            /// The sharpest turn at a guide point (0 deg for a straight route).
+            max_bend: Angle;
+            /// How many guide points the tendon runs through between its ends.
+            guides: Int;
+        }
+
+        /// The turn at each guide point: the angle between the run into it and the run out of it.
+        fn bends<F: frame>(points: Array<Point<F>>) -> Array<Angle> =
+            [turn(points[i + 1] - points[i], points[i + 2] - points[i + 1]) for i in 0..len(points) - 2];
+
+        fn turn<F: frame>(u: Vector<F>, v: Vector<F>) -> Angle = acos(max(-1.0, min(1.0, dot(u, v) / (norm(u) * norm(v)))));
+
+        /// A route through the given points, in order. No two neighbours may coincide, and no turn may be sharper
+        /// than max_bend.
+        export fn route<F: frame>(through: Array<Point<F>>, max_bend: Angle = 180 deg) -> Route<F> {
+            require(len(through) >= 2, "a tendon route needs at least its two ends");
+            require(all([distance(through[i], through[i + 1]) > 0 mm for i in 0..len(through) - 1]),
+                "two consecutive guide points coincide");
+            const turns = bends(through);
+            const sharp = [i for i in 0..len(turns) if turns[i] > max_bend];
+            require(len(sharp) == 0, "the tendon turns " + text(max([0 deg] + turns), unit: "deg", significant: 3)
+                    + " at guide point " + text(if len(sharp) > 0 { sharp[0] + 1 } else { 0 }) + ", more than max_bend "
+                    + text(max_bend, unit: "deg", significant: 3) + ": add a guide point to split the bend, or move it");
+            return Route(points: through, length: sum([distance(through[i], through[i + 1]) for i in 0..len(through) - 1]),
+                max_bend: max([0 deg] + turns), guides: len(through) - 2);
+        }
+
+        /// How far the tendon stretches under a tension, for an axial stiffness (E·A).
+        export fn stretch<F: frame>(route: Route<F>, tension: Force, stiffness: Force) -> Length {
+            require(stiffness > 0 N, "stiffness (E·A) must be positive");
+            return route.length * tension / stiffness;
+        }
+
+        fn mm(x: Length) -> Text = text(x / 1 mm, significant: 6);
+
+        /// The route as a CSV of its points in millimetres (the backend, spec 14.3).
+        export fn lower<F: frame>(route: Route<F>, profile: Text) -> Map<Text, Text> {
+            const rows = ["# tendon route; length " + mm(route.length) + " mm; profile " + profile, "x_mm,y_mm,z_mm"]
+                + [mm(p.x) + "," + mm(p.y) + "," + mm(p.z) for p in route.points];
+            return [".tendon.csv": join(rows, "\n") + "\n"];
+        }
+    }
+}

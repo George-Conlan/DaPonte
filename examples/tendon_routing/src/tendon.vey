@@ -1,6 +1,0 @@
-/// Shared, plain-Veyra definitions of the tendon package. The routing domain itself is the
-/// plugin (plugin/routing.vey, written in Veyra), which runs only after `veyra extension activate tendon`.
-@library module tendon {
-    /// Axial stiffness (E·A) of 0.5 mm braided Dyneema line, a typical catalog value.
-    export const dyneema_05_ea = 1800 N;
-}

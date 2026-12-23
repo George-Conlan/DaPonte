@@ -1,6 +1,6 @@
 """@teleop with std.teleop (roadmap item 79; spec 11.5, 9.12): calibrated glove channels, explicit
 retargeting conventions, a clutch, and an explicitly chosen infeasible-target policy, rehearsed in
-simulation; a rehearsal builds into a run log that `veyra teach` accepts."""
+simulation; a rehearsal builds into a run log that `daponte teach` accepts."""
 
 import contextlib
 import io
@@ -10,8 +10,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import runlog
-from veyra.cli import main
+from daponte import runlog
+from daponte.cli import main
 
 
 def model(policy: str = "hold", frames: str = "[[500, 180, 1000], [900, 520, 1000], [500, 860, 1000]]",
@@ -89,7 +89,7 @@ class Teleop(unittest.TestCase):
 
     def test_rehearsal_builds_a_log_that_teach_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "glove.vey"
+            f = Path(tmp) / "glove.dp"
             f.write_text(model(), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["build", str(f), "--out", tmp]), 0)

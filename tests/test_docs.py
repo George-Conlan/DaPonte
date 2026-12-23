@@ -1,4 +1,4 @@
-"""`veyra docs` (spec 17.4): API docs from signatures and /// comments."""
+"""`daponte docs` (spec 17.4): API docs from signatures and /// comments."""
 
 import contextlib
 import io
@@ -8,15 +8,15 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-import veyra
+import daponte
 
-from veyra.cli import main
+from daponte.cli import main
 
 MANIFEST = """[package]
 name = "kit"
 version = "1.2.0"
 kind = "library"
-entry = "src/lib.vey"
+entry = "src/lib.dp"
 license = "UNLICENSED"
 
 [targets.fw]
@@ -64,10 +64,10 @@ class Docs(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / "src").mkdir()
-        (self.root / "veyra.toml").write_text(MANIFEST, encoding="utf-8")
-        (self.root / "src/lib.vey").write_text(LIB, encoding="utf-8")
-        (self.root / "src/extra.vey").write_text(EXTRA, encoding="utf-8")
-        (self.root / "src/unused.vey").write_text("module unused {\n    export const k = 3;\n}\n", encoding="utf-8")
+        (self.root / "daponte.toml").write_text(MANIFEST, encoding="utf-8")
+        (self.root / "src/lib.dp").write_text(LIB, encoding="utf-8")
+        (self.root / "src/extra.dp").write_text(EXTRA, encoding="utf-8")
+        (self.root / "src/unused.dp").write_text("module unused {\n    export const k = 3;\n}\n", encoding="utf-8")
 
     def build(self, *flags) -> Path:
         out = self.root / "docs"
@@ -97,10 +97,10 @@ class Docs(unittest.TestCase):
     def test_index(self):
         index = (self.build() / "index.md").read_text(encoding="utf-8")
         self.assertIn("# kit 1.2.0", index)
-        self.assertIn("A Veyra library (edition robotics-1).", index)
+        self.assertIn("A Da Ponte library (edition robotics-1).", index)
         self.assertIn("| `fw` | firmware | `control` |", index)
         self.assertIn("- [lib](lib.md)", index)
-        self.assertIn(f"Veyra {veyra.__version__}", index)
+        self.assertIn(f"Da Ponte {daponte.__version__}", index)
 
     def test_html(self):
         out = self.build("--format", "html")

@@ -1,0 +1,731 @@
+/// A package's daponte.toml read and judged, as the loader reads it (spec 12.3): its [package] fields, its
+/// [dependencies], and the [provenance], [targets], [assets], [limits] and [extension] sections. Each mistake is
+/// reported with the place of the first time its key is written in the manifest (TOML gives no places), and the
+/// field it is in is then left out, so one mistake is reported once.
+///
+/// Versions and version requirements (Semantic Versioning 2.0's three numbers) are read here too: a dependency
+/// may ask for a version of the package it names ("^0.1", "~1.2.3", "=1.0.0", ">=1.0, <2.0").
+module manifest {
+    import std.io as io;
+    import self.toml as toml;
+    import self.json as json;
+    import self.catalog as catalog;
+    import self.sha256 as sha;
+
+    /// A build target (spec 12.3, 15.4): what it is, the entry file it is built from, the export, and the
+    /// provenance policy it is held to ("" for none).
+    export record Target { name: Text; kind: Text; entry: Text; export_path: Text; provenance: Text; }
+
+    /// What the manifest says is wrong: its code, where (start -1 for nowhere: the whole package), and the words.
+    export record Report { code: Text; start: Int; end: Int; message: Text; help: Text; notes: Array<Text>; }
+
+    /// A package as its manifest declares it. `found` is false when the folder has no daponte.toml. `entry` is the
+    /// entry file's path ("" for none). `deps` are the dependencies by alias, in the order written: a path one's
+    /// folder, a git one's checkout (fetched into the cache as the manifest is read). `reqs` are the versions they ask
+    /// for. `namespaces` are what an [extension] provides (`extension` false when it has none, or a broken one).
+    export record Package {
+        found: Bool; root: Text; file: Text; text: Text;
+        name: Text; version: Text; kind: Text; edition: Text; entry: Text; source_root: Text; license: Text;
+        /// the [assets] roots declared without a mistake (folders inside the package)
+        assets: Array<Text>;
+        deps: Map<Text, Text>; dep_order: Array<Text>; reqs: Map<Text, Text>; git: Map<Text, Text>;
+        /// where each dependency comes from, as daponte.lock writes it: "path+../x" or "git+URL@commit"
+        sources: Map<Text, Text>;
+        extension: Bool; namespaces: Array<Text>;
+        /// the [targets] declared without a mistake, in the order written
+        targets: Array<Target>;
+        /// the [limits] given without a mistake (spec 20.4): loop_steps, call_depth, choose_budget, ieee_floats
+        limits: Map<Text, Int>;
+        reports: Array<Report>;
+    }
+
+    const top_keys = ["assets", "dependencies", "extension", "limits", "package", "provenance", "targets"];
+    const package_keys = ["description", "edition", "entry", "kind", "license", "name", "source_root", "version"];
+    const policy_keys = ["forbid", "require", "waiver"];
+    const target_keys = ["entry", "export", "formats", "kind", "provenance"];
+    const target_kinds = ["cad", "firmware", "manufacturing", "simulation"];
+    const cad_formats = ["3mf", "solidworks", "step", "stl"];
+    const provenance_patterns = ["authored", "synthetic", "catalog", "measured", "fitted", "fitted:sim", "fitted:bench", "fitted:hardware", "inferred"];
+    const extension_keys = ["annotation", "description", "effects", "language", "namespaces", "plugin", "tests"];
+    const effects = ["geometry", "offline-simulation", "file-output", "device-access"];
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    // ---------------------------------------------------------------- paths
+
+    export fn path_sep(root: Text) -> Text = match find(root, "\\") { some(_) => "\\", none => "/" };
+
+    export fn path_parts(p: Text, sep: Text) -> Array<Text> {
+        const flat = if sep == "\\" { join(split(p, "/"), "\\") } else { p };
+        return [x for x in split(flat, sep) if x != ""];
+    }
+
+    fn absolute(rel: Text) -> Bool = starts_with(rel, "/") || starts_with(rel, "\\") || (len(rel) > 1 && rel[1] == ":");
+
+    /// A path from a folder, with "." dropped and ".." going up a folder, as Python's resolve() writes it.
+    export fn walk(root: Text, rel: Text) -> Text {
+        const sep = path_sep(root);
+        var out = if absolute(rel) { [] } else { path_parts(root, sep) };
+        for x in path_parts(rel, sep) {
+            if x == ".." { if len(out) > 1 { out = [out[i] for i in 0..len(out) - 1]; } }
+            else if x != "." { out = out + [x]; }
+        }
+        return path_text(out, sep);
+    }
+
+    export fn path_text(parts: Array<Text>, sep: Text) -> Text =
+        if sep == "/" && len(parts) > 0 && ends_with(parts[0], ":") { join(parts, "/") }
+        else if sep == "/" { "/" + join(parts, "/") } else if len(parts) == 1 { parts[0] + "\\" } else { join(parts, "\\") };
+
+    export fn is_file(path: Text) -> Bool = io.exists(path) && match io.list(path) { ok(_) => false, err(_) => true };
+
+    export fn is_dir(path: Text) -> Bool = io.exists(path) && match io.list(path) { ok(_) => true, err(_) => false };
+
+    /// Whether a path is inside a folder (the folder itself is not).
+    fn inside(folder: Text, path: Text) -> Bool {
+        const a = path_parts(folder, path_sep(folder));
+        const b = path_parts(path, path_sep(folder));
+        return len(b) > len(a) && all([a[i] == b[i] for i in 0..len(a)]);
+    }
+
+    fn last_name(path: Text) -> Text {
+        const parts = path_parts(path, path_sep(path));
+        return if len(parts) == 0 { path } else { parts[len(parts) - 1] };
+    }
+
+    // ---------------------------------------------------------------- values as Python writes them
+
+    fn value_of(v: json.Value, k: Text) -> Option<json.Value> = json.field(v, k);
+
+    fn has_key(v: json.Value, k: Text) -> Bool = match json.field(v, k) { some(_) => true, none => false };
+
+    fn is_table(v: json.Value) -> Bool = match v { json.Value.object => true, _ => false };
+
+    fn is_list(v: json.Value) -> Bool = match v { json.Value.array => true, _ => false };
+
+    fn table_at(v: json.Value, k: Text) -> json.Value = match json.field(v, k) { some(x) => x, none => json.Value.object(keys: [], fields: [:]) };
+
+    /// str() of a value read from TOML.
+    export fn py_str(v: json.Value) -> Text = match v {
+        json.Value.string(t) => t,
+        _ => py_repr(v),
+    };
+
+    /// repr() of a value read from TOML.
+    fn py_repr(v: json.Value) -> Text = match v {
+        json.Value.null_value => "None",
+        json.Value.boolean(b) => if b { "True" } else { "False" },
+        json.Value.number(n, whole) => if whole { text(floor(n)) } else { text(n, exact: true) },
+        json.Value.string(t) => quoted(t),
+        json.Value.array(items) => "[" + join([py_repr(x) for x in items], ", ") + "]",
+        json.Value.object(keys, fields) => "{" + join([quoted(k) + ": " + (match get(fields, k) { some(x) => py_repr(x), none => "None" }) for k in keys], ", ") + "}",
+    };
+
+    fn quoted(t: Text) -> Text {
+        const q = if is_some(find(t, "'")) && !is_some(find(t, "\"")) { "\"" } else { "'" };
+        var out = q;
+        for i in 0..len(t) {
+            const c = t[i];
+            out = out + if c == "\\" { "\\\\" } else if c == q { "\\" + q } else if c == "\n" { "\\n" } else if c == "\t" { "\\t" } else if code(c) == 13 { "\\r" } else { c };
+        }
+        return out + q;
+    }
+
+    fn is_some(o: Option<Int>) -> Bool = match o { some(_) => true, none => false };
+
+    fn truthy(v: Option<json.Value>) -> Bool = match v {
+        none => false,
+        some(x) => match x {
+            json.Value.null_value => false, json.Value.boolean(b) => b, json.Value.number(n) => n != 0.0,
+            json.Value.string(t) => t != "", json.Value.array(items) => len(items) > 0, json.Value.object(keys) => len(keys) > 0,
+        },
+    };
+
+    /// A whole number with commas between thousands, as Python's format(n, ",") writes it.
+    fn thousands(n: Int) -> Text {
+        const t = text(n);
+        var out = "";
+        for i in 0..len(t) {
+            if i > 0 && (len(t) - i) % 3 == 0 { out = out + ","; }
+            out = out + t[i];
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- versions
+
+    fn digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn all_digits(t: Text) -> Bool = len(t) > 0 && all([digit(t[i]) for i in 0..len(t)]);
+
+    fn strip(t: Text) -> Text = trim(t);
+
+    fn whole(t: Text) -> Int = match parse_int(t) { some(n) => n, none => 0 };
+
+    fn text_is(v: json.Value, t: Text) -> Bool = json.is_text(v) && json.text_of(v) == t;
+
+    /// MAJOR.MINOR.PATCH, perhaps followed by -pre or +build: its three numbers, or none.
+    export fn parse_version(text0: Text) -> Option<Array<Int>> {
+        const t = strip(text0);
+        const cut = first([i for i in 0..len(t) if t[i] == "-" || t[i] == "+"]);
+        const core = match cut { some(i) => slice(t, 0, i), none => t };
+        const parts = split(core, ".");
+        return if len(parts) == 3 && all([all_digits(p) for p in parts]) { some([whole(p) for p in parts]) } else { none };
+    }
+
+    fn partial(t0: Text) -> Option<Array<Int>> {
+        const t = strip(t0);
+        const parts = split(t, ".");
+        return if len(parts) >= 1 && len(parts) <= 3 && all([all_digits(p) for p in parts]) { some([whole(p) for p in parts]) } else { none };
+    }
+
+    /// One condition of a requirement: an operator and the version numbers written (one to three).
+    export record Cond { op: Text; v: Array<Int>; }
+
+    fn condition(part0: Text) -> Option<Cond> {
+        const part = strip(part0);
+        const op = if starts_with(part, ">=") || starts_with(part, "<=") { slice(part, 0, 2) }
+            else if starts_with(part, "^") || starts_with(part, "~") || starts_with(part, "=") || starts_with(part, ">") || starts_with(part, "<") { slice(part, 0, 1) }
+            else { "" };
+        const rest = slice(part, len(op), len(part));
+        return if trim(rest) == "" { none } else { match partial(rest) { some(v) => some(Cond(op: if op == "" { "^" } else { op }, v: v)), none => none } };
+    }
+
+    /// '^1.2', '~1.2.3', '=1.2.3', '>=1.0, <2.0' or a bare '1.2' (the same as ^1.2): its conditions, or none.
+    export fn parse_requirement(t: Text) -> Option<Array<Cond>> {
+        const conds = [condition(p) for p in split(t, ",")];
+        return if any([match c { some(_) => false, none => true } for c in conds]) { none }
+            else { some([match c { some(x) => x, none => Cond(op: "", v: []) } for c in conds]) };
+    }
+
+    fn padded3(v: Array<Int>) -> Array<Int> = v + [0 for i in len(v)..3];
+
+    /// -1, 0 or 1 as a is before, the same as or after b (the first n numbers).
+    fn compare(a: Array<Int>, b: Array<Int>, n: Int) -> Int {
+        var out = 0;
+        for i in 0..n { if out == 0 && a[i] != b[i] { out = if a[i] < b[i] { -1 } else { 1 }; } }
+        return out;
+    }
+
+    fn holds(v: Array<Int>, c: Cond) -> Bool {
+        const full = padded3(c.v);
+        const n = len(c.v);
+        const cmp = compare(v, full, 3);
+        return if c.op == "=" { cmp == 0 }
+            else if c.op == ">=" { cmp >= 0 } else if c.op == ">" { cmp > 0 } else if c.op == "<=" { cmp <= 0 } else if c.op == "<" { cmp < 0 }
+            else if c.op == "^" { cmp >= 0 && (if full[0] > 0 || n == 1 { v[0] == full[0] } else if full[1] > 0 || n == 2 { compare(v, full, 2) == 0 } else { cmp == 0 }) }
+            else { cmp >= 0 && compare(v, full, min(n, 2)) == 0 };
+    }
+
+    /// Whether a version meets a requirement.
+    export fn satisfies(version: Text, requirement: Text) -> Bool = match parse_version(version) {
+        none => false,
+        some(v) => match parse_requirement(requirement) { none => false, some(cs) => all([holds(v, c) for c in cs]) },
+    };
+
+    // ---------------------------------------------------------------- the manifest
+
+    fn key_span(text: Text, key: Text) -> Array<Int> = match find(text, key) {
+        some(i) => [i, i + len(key)],
+        none => [0, min(1, len(text))],
+    };
+
+    fn report(p: Package, code: Text, key: Text, message: Text) -> Package = noted(p, code, key, message, "", []);
+
+    fn noted(p: Package, code: Text, key: Text, message: Text, help: Text, notes: Array<Text>) -> Package {
+        const at = key_span(p.text, key);
+        return Package(p, reports: p.reports + [Report(code: code, start: at[0], end: at[1], message: message, help: help, notes: notes)]);
+    }
+
+    const missing = Package(found: false, root: "", file: "", text: "", name: "", version: "0.0.0", kind: "application", edition: "robotics-1",
+                            entry: "", source_root: "", deps: [:], dep_order: [], reqs: [:], git: [:], sources: [:], extension: false, namespaces: [], targets: [], license: "", assets: [], limits: [:], reports: []);
+
+    /// A TOML text as a value, or none where it is not TOML.
+    export fn toml_of(t: Text) -> Option<json.Value> = match toml.parse(t) { ok(v) => some(v), err(_) => none };
+
+    /// The package whose root folder this is (it has a daponte.toml), with what its manifest says is wrong.
+    export fn read(root: Text) -> Package {
+        const sep = path_sep(root);
+        const file = walk(root, "daponte.toml");
+        const text = match io.read_text(file) { ok(t) => join(split(t, char(13) + "\n"), "\n"), err(_) => "" };
+        const parsed = toml.parse(text);
+        const data = match parsed { ok(v) => v, err(_) => json.Value.object(keys: [], fields: [:]) };
+        var p = Package(missing, found: true, root: root, file: file, text: text, name: last_name(root), source_root: walk(root, "src"));
+        p = match parsed {
+            ok(_) => p,
+            err(e) => Package(p, reports: [Report(code: "MANIFEST_INVALID", start: 0, end: min(1, len(text)), message: "daponte.toml is not valid TOML: " + e, help: "", notes: [])]),
+        };
+        for k in json.keys_of(data) {
+            if !among(top_keys, k) { p = noted(p, "MANIFEST_INVALID", k, "unknown section [" + k + "] in daponte.toml", "known sections: " + join(top_keys, ", "), []); }
+        }
+        const pkg = table_at(data, "package");
+        for k in json.keys_of(pkg) {
+            if !among(package_keys, k) { p = noted(p, "MANIFEST_INVALID", k, "unknown field '" + k + "' in [package]", "known fields: " + join(package_keys, ", "), []); }
+        }
+        const name = value_of(pkg, "name");
+        p = if !truthy(name) { report(p, "MANIFEST_INVALID", "[package]", "[package] needs a name") }
+            else { named(p, match name { some(x) => py_str(x), none => "" }) };
+        p = match value_of(pkg, "version") {
+            some(v) => match parse_version(py_str(v)) {
+                some(_) => Package(p, version: py_str(v)),
+                none => Package(report(p, "MANIFEST_INVALID", "version", "version '" + py_str(v) + "' must be MAJOR.MINOR.PATCH, e.g. 0.1.0"), version: py_str(v)),
+            },
+            none => p,
+        };
+        const kind = match value_of(pkg, "kind") { some(v) => v, none => json.Value.string(t: "application") };
+        p = if text_is(kind, "application") || text_is(kind, "library") { Package(p, kind: py_str(kind)) }
+            else { Package(report(p, "MANIFEST_INVALID", "kind", "kind is \"application\" or \"library\""), kind: py_str(kind)) };
+        const edition = match value_of(pkg, "edition") { some(v) => py_str(v), none => "robotics-1" };
+        p = if edition == "robotics-1" { p } else { noted(p, "MANIFEST_INVALID", "edition", "unsupported edition '" + edition + "'", "supported: robotics-1", []) };
+        p = Package(p, license: match value_of(pkg, "license") { some(v) => py_str(v), none => "" }, edition: edition, source_root: walk(root, match value_of(pkg, "source_root") { some(v) => py_str(v), none => "src" }));
+        p = match value_of(pkg, "entry") {
+            some(e) => if is_file(walk(root, py_str(e))) { Package(p, entry: walk(root, py_str(e))) }
+                else { Package(report(p, "MANIFEST_INVALID", "entry", "entry file '" + py_str(e) + "' does not exist"), entry: walk(root, py_str(e))) },
+            none => p,
+        };
+        const deps = table_at(data, "dependencies");
+        for alias in json.keys_of(deps) { p = dependency(p, alias, table_at(deps, alias), value_of(deps, alias)); }
+        const policies = provenance_policies(p, value_of(data, "provenance"));
+        p = targets(policies.p, value_of(data, "targets"), policies.names);
+        p = asset_roots(p, value_of(data, "assets"));
+        p = limits(p, value_of(data, "limits"));
+        return match value_of(data, "extension") { some(x) => extension(p, x), none => p };
+    }
+
+    fn named(p: Package, name: Text) -> Package =
+        if len(name) > 0 && code(name[0]) >= 97 && code(name[0]) <= 122
+                && all([(code(name[i]) >= 97 && code(name[i]) <= 122) || digit(name[i]) || name[i] == "_" || name[i] == "-" for i in 0..len(name)]) {
+            Package(p, name: name) }
+        else { Package(report(p, "MANIFEST_INVALID", "name", "package name '" + name + "' must be lowercase letters, digits, - and _, starting with a letter"), name: name) };
+
+    fn hex40(t: Text) -> Bool = len(t) == 40 && all([digit(t[i]) || (code(t[i]) >= 97 && code(t[i]) <= 102) for i in 0..len(t)]);
+
+    /// One [dependencies] entry: `alias = { path = "../x" }` or `{ git = "URL", rev = "<commit>" }`, perhaps with
+    /// a version requirement.
+    fn dependency(p: Package, alias: Text, spec: json.Value, given: Option<json.Value>) -> Package {
+        const ks = json.keys_of(spec);
+        const shape_ok = match given { some(x) => is_table(x), none => false }
+            && all([among(["path", "git", "rev", "version"], k) for k in ks])
+            && has_key(spec, "path") != has_key(spec, "git") && !(has_key(spec, "rev") && !has_key(spec, "git"));
+        const req = match value_of(spec, "version") { some(v) => py_str(v), none => "" };
+        const rev = match value_of(spec, "rev") { some(v) => py_str(v), none => "" };
+        return if !shape_ok {
+                report(p, "MANIFEST_INVALID", alias, "dependency '" + alias + "' is written " + alias + " = { path = \"../" + alias + "\" } or " + alias
+                       + " = { git = \"URL\", rev = \"<commit>\" }, optionally with version = \"^0.1\"") }
+            else if alias == "self" || alias == "std" { report(p, "MANIFEST_INVALID", alias, "'" + alias + "' is reserved and cannot name a dependency") }
+            else if has_key(spec, "version") && !is_some_req(parse_requirement(req)) {
+                report(p, "MANIFEST_INVALID", alias, "dependency '" + alias + "': '" + req + "' is not a version requirement (e.g. \"^0.1\", \"~1.2.3\", \"=1.0.0\", \">=1.0, <2.0\")") }
+            else if has_key(spec, "git") && !hex40(rev) {
+                noted(p, "DEPENDENCY_SOURCE_INVALID", alias, "dependency '" + alias + "': rev must be an exact 40-character commit hash" + (if rev != "" { ", not '" + rev + "'" } else { "" }),
+                      "find the commit with `git rev-parse <branch>` and write it as rev",
+                      ["branch and tag names can move, so builds would not be reproducible (spec 12.8)"]) }
+            else { accepted(if has_key(spec, "version") { Package(p, reqs: put(p.reqs, alias, req)) } else { p }, alias, spec, rev) };
+    }
+
+    fn accepted(p: Package, alias: Text, spec: json.Value, rev: Text) -> Package = match value_of(spec, "git") {
+        some(url) => fetched(p, alias, py_str(url), rev),
+        none => Package(p, dep_order: p.dep_order + [alias], deps: put(p.deps, alias, walk(p.root, written_path(spec))),
+                        sources: put(p.sources, alias, "path+" + written_path(spec))),
+    };
+
+    /// A git dependency checked out at its commit (deps.fetch_git), or why it could not be.
+    fn fetched(p: Package, alias: Text, url: Text, rev: Text) -> Package {
+        const f = fetch_git(url, rev);
+        return if f.error != "" { report(p, "DEPENDENCY_FETCH_FAILED", alias, "dependency '" + alias + "': could not fetch " + url + " at " + slice(rev, 0, 12) + ": " + f.error) }
+            else { Package(p, git: put(p.git, alias, url + "@" + rev), dep_order: p.dep_order + [alias], deps: put(p.deps, alias, f.path),
+                           sources: put(p.sources, alias, "git+" + url + "@" + rev)) };
+    }
+
+    // ---------------------------------------------------------------- git sources (deps.py)
+
+    record Fetched { path: Text; error: Text; }
+
+    /// Where fetched packages are kept: $DAPONTE_CACHE, or ~/.cache/daponte.
+    fn cache_root() -> Text {
+        const given = io.env("DAPONTE_CACHE");
+        const home = if io.env("USERPROFILE") != "" { io.env("USERPROFILE") } else { io.env("HOME") };
+        return if given != "" { given } else { walk(walk(home, ".cache"), "daponte") };
+    }
+
+    fn last_line(t: Text) -> Text {
+        const ls = split(trim(t), "\n");
+        return trim(ls[len(ls) - 1]);
+    }
+
+    /// What a git command said when it failed: the last line of its errors, else of its output.
+    fn git_said(r: Result<ProgramRun, Text>) -> Text = match r {
+        ok(x) => if x.status == 0 { "" } else if trim(x.errors) != "" { last_line(x.errors) } else if trim(x.output) != "" { last_line(x.output) } else { "git failed" },
+        err(why) => why,
+    };
+
+    /// `url` checked out at exactly commit `rev` into the cache, once (deps.fetch_git): cloned beside its place,
+    /// checked out, its HEAD confirmed and marked, then moved into place whole.
+    fn fetch_git(url: Text, rev: Text) -> Fetched {
+        const found = match io.run("git", args: ["--version"], limit: 60 s) { ok(_) => true, err(_) => false };
+        const folder = walk(walk(cache_root(), "git"), slice(sha.hex(url), 0, 16));
+        const dest = walk(folder, rev);
+        const tmp = walk(folder, rev + ".partial");
+        const done = found && io.exists(walk(dest, ".daponte-checkout"));
+        const ready = !found || done || ((match io.remove_tree(tmp) { ok(_) => true, err(_) => true }) && (match io.make_dir(folder) { ok(_) => true, err(_) => true }));
+        const clone = if found && !done { git_said(io.run("git", args: ["clone", "--quiet", "--no-checkout", url, tmp], limit: 3600 s)) } else { "" };
+        const checkout = if found && !done && clone == "" { git_said(io.run("git", args: ["-C", tmp, "-c", "advice.detachedHead=false", "checkout", "--quiet", rev], limit: 3600 s)) } else { "" };
+        const head = if found && !done && ready && clone == "" && checkout == "" {
+                match io.run("git", args: ["-C", tmp, "rev-parse", "HEAD"], limit: 600 s) { ok(r) => trim(r.output), err(_) => "" } } else { rev };
+        const failed = if !found { "git is not installed" } else if clone != "" { clone } else if checkout != "" { checkout } else if head != rev { "checked out " + head + ", not " + rev } else { "" };
+        // a partial checkout left behind is not an error here (deps.fetch_git removes it if it can)
+        const dropped = if found && !done && failed != "" { match io.remove_tree(tmp) { ok(_) => true, err(_) => true } } else { true };
+        const placed = if found && !done && failed == "" {
+                (match io.write_text(walk(tmp, ".daponte-checkout"), url + "\n" + rev + "\n") { ok(_) => true, err(_) => false })
+                && (match io.remove_tree(dest) { ok(_) => true, err(_) => true })
+                && (match io.rename(tmp, dest) { ok(_) => true, err(_) => false }) } else { true };
+        return if failed != "" && dropped { Fetched(path: "", error: failed) }
+            else if !placed { Fetched(path: "", error: "could not move the checkout into " + dest) }
+            else { Fetched(path: dest, error: "") };
+    }
+
+    fn written_path(spec: json.Value) -> Text = match value_of(spec, "path") { some(x) => py_str(x), none => "" };
+
+    // ---------------------------------------------------------------- content identity and daponte.lock (spec 12.8)
+
+    /// sha256 over a package's manifest and source files (their paths from its folder and their bytes), as
+    /// `daponte lock` writes it: the same whatever the files' times.
+    export fn package_digest(root: Text) -> Text {
+        const files = json.sorted_texts(package_files(root, "", 0));
+        const sep = path_sep(root);
+        var bytes: Array<Int> = [];
+        for rel in files {
+            const body = match io.read_text(walk(root, rel)) { ok(t) => t, err(_) => "" };
+            bytes = bytes + sha.utf8(rel) + [0] + sha.utf8(body) + [0];
+        }
+        return "sha256:" + sha.hex_bytes(bytes);
+    }
+
+    fn package_files(root: Text, rel: Text, depth: Int) -> Array<Text> {
+        const here = if rel == "" { root } else { walk(root, rel) };
+        var out: Array<Text> = [];
+        if depth < 40 {
+            for name in match io.list(here) { ok(xs) => xs, err(_) => [] } {
+                const r = if rel == "" { name } else { rel + "/" + name };
+                if is_dir(walk(here, name)) { if name != "build" && name != ".git" && name != "__pycache__" { out = out + package_files(root, r, depth + 1); } }
+                else if ends_with(name, ".dp") || name == "daponte.toml" || name == "daponte.choices" { out = out + [r]; }
+            }
+        }
+        return out;
+    }
+
+    /// Every package reachable through [dependencies] from a package (its own first), each once, in the order
+    /// read; and each one's dependencies that have a manifest, by alias in code-point order.
+    export record Resolved { packages: Array<Package>; edges: Map<Text, Array<Text>>; }
+
+    export fn resolve_all(root: Text) -> Resolved {
+        const own = read(root);
+        return visit(Resolved(packages: [own], edges: [:]), own, 0);
+    }
+
+    /// A package's dependencies, each read and visited before the next (depth first, as the Python loader walks).
+    fn visit(r0: Resolved, p: Package, depth: Int) -> Resolved {
+        var r = r0;
+        var edge: Array<Text> = [];
+        for alias in json.sorted_texts(keys(p.deps)) {
+            const at = match get(p.deps, alias) { some(x) => x, none => "" };
+            if at != "" && is_file(walk(at, "daponte.toml")) {
+                edge = edge + [alias + "=" + at];
+                if !any([q.root == at for q in r.packages]) && depth < 100 {
+                    const dep = read(at);
+                    r = visit(Resolved(r, packages: r.packages + [dep]), dep, depth + 1);
+                }
+            }
+        }
+        return Resolved(r, edges: put(r.edges, p.root, edge));
+    }
+
+    fn package_at(r: Resolved, root: Text) -> Package = match first([p for p in r.packages if p.root == root]) { some(p) => p, none => missing };
+
+    fn after_eq(t: Text) -> Text = match find(t, "=") { some(i) => slice(t, i + 1, len(t)), none => "" };
+    fn before_eq(t: Text) -> Text = match find(t, "=") { some(i) => slice(t, 0, i), none => t };
+
+    /// Where a package comes from, as the first package depending on it says.
+    fn source_of(r: Resolved, pkg: Package) -> Text {
+        var found = "";
+        for owner in r.packages {
+            for alias in keys(owner.deps) {
+                if found == "" && match get(owner.deps, alias) { some(x) => x == pkg.root, none => false } {
+                    found = match get(owner.sources, alias) { some(s) => s, none => "path+" + posix(pkg.root) };
+                }
+            }
+        }
+        return if found == "" { "path+" + posix(pkg.root) } else { found };
+    }
+
+    fn posix(path: Text) -> Text = join(split(path, "\\"), "/");
+
+    /// The text of daponte.lock for a package: every package it resolves to but its own, by name.
+    export fn lock_text(r: Resolved) -> Text {
+        const deps = [r.packages[i] for i in 1..len(r.packages)];
+        const order = json.sorted_texts([p.name + char(1) + p.root for p in deps]);
+        var lines = ["# daponte.lock: written by `daponte lock`. Commit it; do not edit it by hand.", "version = 1", ""];
+        for key in order {
+            const p = package_at(r, slice(key, len(split(key, char(1))[0]) + 1, len(key)));
+            const source = source_of(r, p);
+            const edges = match get(r.edges, p.root) { some(e) => e, none => [] };
+            const named = [before_eq(e) + " = " + package_at(r, after_eq(e)).name + "@" + package_at(r, after_eq(e)).version for e in edges];
+            lines = lines + ["[[package]]", "name = \"" + p.name + "\"", "version = \"" + p.version + "\"", "edition = \"" + p.edition + "\"",
+                             "source = \"" + source + "\"", "digest = \"" + package_digest(p.root) + "\"",
+                             "development = " + (if starts_with(source, "path+") { "true" } else { "false" }),
+                             "dependencies = [" + join(["\"" + d + "\"" for d in named], ", ") + "]", ""];
+        }
+        return join(lines, "\n");
+    }
+
+    /// daponte.lock compared with packages: what is not locked, or changed since (a development resolution for a
+    /// path dependency: `note` true).
+    export record LockIssue { name: Text; problem: Text; note: Bool; }
+
+    export fn verify(root: Text, packages: Array<Package>) -> Array<LockIssue> {
+        const lock_file = walk(root, "daponte.lock");
+        const locked = if is_file(lock_file) { match io.read_text(lock_file) {
+                ok(t) => match toml_of(t) { some(v) => json.items_of(match json.field(v, "package") { some(x) => x, none => json.Value.array(items: []) }), none => [] },
+                err(_) => [] } } else { [] };
+        var out: Array<LockIssue> = [];
+        for p in packages {
+            const same = [e for e in locked if field_text(e, "name") == p.name && field_text(e, "version") == p.version];
+            if len(same) == 0 { out = out + [LockIssue(name: p.name, problem: p.name + " " + p.version + " is not in daponte.lock; run `daponte lock`", note: false)]; }
+            else if field_text(same[0], "digest") != package_digest(p.root) {
+                const dev = json.is_true(match json.field(same[0], "development") { some(x) => x, none => json.Value.boolean(b: false) });
+                out = out + [LockIssue(name: p.name, note: dev,
+                                       problem: p.name + " " + p.version + " changed since daponte.lock was written" + (if dev { " (a path dependency: development resolution)" } else { "" }))];
+            }
+        }
+        return out;
+    }
+
+    fn field_text(e: json.Value, k: Text) -> Text = match json.field(e, k) { some(x) => py_str(x), none => "" };
+
+    fn is_some_req(o: Option<Array<Cond>>) -> Bool = match o { some(_) => true, none => false };
+
+    // ---- [provenance.NAME]
+
+    record Policies { p: Package; names: Array<Text>; }
+
+    fn provenance_policies(p0: Package, section: Option<json.Value>) -> Policies {
+        const s = match section { some(x) => x, none => json.Value.object(keys: [], fields: [:]) };
+        var p = p0;
+        var names: Array<Text> = [];
+        if !is_table(s) { p = report(p, "MANIFEST_INVALID", "provenance", "[provenance] holds named policies, e.g. [provenance.release]"); }
+        for pname in json.keys_of(s) {
+            const problems = policy_problems(table_at(s, pname), value_of(s, pname));
+            for x in problems { p = report(p, "PROVENANCE_POLICY_INVALID", "provenance." + pname, "[provenance." + pname + "]: " + x); }
+            if len(problems) == 0 { names = names + [pname]; }
+        }
+        return Policies(p: p, names: names);
+    }
+
+    fn policy_problems(pol: json.Value, given: Option<json.Value>) -> Array<Text> {
+        var out: Array<Text> = if match given { some(x) => is_table(x), none => false } { [] } else { ["must be a table"] };
+        for k in json.keys_of(pol) { if !among(policy_keys, k) { out = out + ["unknown key '" + k + "' (known: " + join(policy_keys, ", ") + ")"]; } }
+        for kind in json.items_of(table_at(pol, "forbid")) {
+            if !among(provenance_patterns, py_str(kind)) { out = out + ["unknown provenance kind '" + py_str(kind) + "' in forbid"]; }
+        }
+        for rule in json.items_of(table_at(pol, "require")) {
+            if !is_table(rule) || join(json.sorted_texts(json.keys_of(rule)), ",") != "allowed,values" { out = out + ["each [[require]] has exactly values = [...] and allowed = [...]"]; }
+            else { out = out + ["unknown provenance kind '" + py_str(k) + "' in allowed" for k in json.items_of(table_at(rule, "allowed")) if !among(provenance_patterns, py_str(k))]; }
+        }
+        for w in json.items_of(table_at(pol, "waiver")) {
+            const ks = json.keys_of(w);
+            if !is_table(w) || !(among(ks, "value") && among(ks, "allow") && among(ks, "reason")) || any([!among(["value", "allow", "reason", "expires"], k) for k in ks]) {
+                out = out + ["each [[waiver]] has value, allow and reason (and optionally expires)"];
+            } else {
+                if trim(py_str(table_at(w, "reason"))) == "" { out = out + ["the waiver for " + py_str(table_at(w, "value")) + " needs a reason"]; }
+                if !among(provenance_patterns, py_str(table_at(w, "allow"))) || !json.is_text(table_at(w, "allow")) {
+                    out = out + ["unknown provenance kind '" + py_str(table_at(w, "allow")) + "' in a waiver"];
+                }
+            }
+        }
+        return out;
+    }
+
+    // ---- [targets.NAME]
+
+    fn targets(p0: Package, section: Option<json.Value>, policies: Array<Text>) -> Package {
+        const s = match section { some(x) => x, none => json.Value.object(keys: [], fields: [:]) };
+        var p = p0;
+        if !is_table(s) { p = report(p, "MANIFEST_INVALID", "targets", "[targets] holds named targets, e.g. [targets.forearm]"); }
+        for tname in json.keys_of(s) {
+            const t = table_at(s, tname);
+            const problems = target_problems(p, t, value_of(s, tname), policies);
+            for x in problems {
+                p = report(p, "MANIFEST_INVALID", "targets." + tname, "[targets." + tname + "]: " + x);
+            }
+            if len(problems) == 0 {
+                p = Package(p, targets: p.targets + [Target(name: tname, kind: py_str(table_at(t, "kind")),
+                                                            entry: match value_of(t, "entry") { some(e) => walk(p.root, py_str(e)), none => p.entry },
+                                                            export_path: py_str(table_at(t, "export")),
+                                                            provenance: match value_of(t, "provenance") { some(x) => py_str(x), none => "" })]);
+            }
+        }
+        return p;
+    }
+
+    fn text_among(v: Option<json.Value>, xs: Array<Text>) -> Bool = match v { some(x) => json.is_text(x) && among(xs, json.text_of(x)), none => false };
+
+    fn target_problems(p: Package, t: json.Value, given: Option<json.Value>, policies: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = if match given { some(x) => is_table(x), none => false } { [] } else { ["must be a table"] };
+        out = out + ["unknown key '" + k + "' (known: " + join(target_keys, ", ") + ")" for k in json.keys_of(t) if !among(target_keys, k)];
+        const kind = value_of(t, "kind");
+        if !text_among(kind, target_kinds) { out = out + ["kind must be one of " + join(target_kinds, ", ")]; }
+        const export_ok = match value_of(t, "export") { some(x) => json.is_text(x) && trim(json.text_of(x)) != "", none => false };
+        if !export_ok { out = out + ["needs export = \"module.member\", the path from the entry module (its own name left out)"]; }
+        out = out + match value_of(t, "entry") {
+            some(e) => if !is_file(walk(p.root, py_str(e))) { ["entry file '" + py_str(e) + "' does not exist"] }
+                else if !inside(p.root, walk(p.root, py_str(e))) { ["entry file '" + py_str(e) + "' is outside the package"] } else { [] },
+            none => if p.entry == "" { ["needs entry = \"src/….dp\" (the package declares no entry)"] } else { [] },
+        };
+        out = out + match value_of(t, "formats") {
+            some(f) => if !text_among(kind, ["cad"]) { ["formats only applies to cad targets"] }
+                else if !is_list(f) || len(json.items_of(f)) == 0 || any([!json.is_text(x) || !among(cad_formats, json.text_of(x)) for x in json.items_of(f)]) {
+                    ["formats is a list of " + join(cad_formats, ", ")] }
+                else { [] },
+            none => [],
+        };
+        out = out + match value_of(t, "provenance") {
+            some(x) => if json.is_text(x) && (json.text_of(x) == "release" || among(policies, json.text_of(x))) { [] }
+                else { ["provenance = \"" + py_str(x) + "\" names no [provenance." + py_str(x) + "] policy"] },
+            none => [],
+        };
+        return out;
+    }
+
+    // ---- [assets] and [limits]
+
+    fn asset_roots(p0: Package, section: Option<json.Value>) -> Package {
+        const s = match section { some(x) => x, none => json.Value.object(keys: [], fields: [:]) };
+        const shaped = is_table(s) && join(json.keys_of(s), ",") == "roots" && is_list(table_at(s, "roots"));
+        var p = p0;
+        if truthy(section) && !shaped { p = report(p, "MANIFEST_INVALID", "assets", "[assets] has one key: roots = [\"assets\", ...]"); }
+        else if truthy(section) {
+            for r in json.items_of(table_at(s, "roots")) {
+                const at = walk(p.root, py_str(r));
+                if !is_dir(at) { p = report(p, "MANIFEST_INVALID", py_str(r), "asset root '" + py_str(r) + "' is not a folder in this package"); }
+                else if !inside(p.root, at) && at != p.root { p = report(p, "MANIFEST_INVALID", py_str(r), "asset root '" + py_str(r) + "' is outside the package"); }
+                else { p = Package(p, assets: p.assets + [at]); }
+            }
+        }
+        return p;
+    }
+
+    fn limit_range(k: Text) -> Array<Int> = if k == "loop_steps" { [1, 1000000000] } else if k == "call_depth" { [1, 100000] } else if k == "ieee_floats" { [0, 1] } else { [1, 10000000] };
+
+    fn limits(p0: Package, section: Option<json.Value>) -> Package {
+        const s = match section { some(x) => x, none => json.Value.object(keys: [], fields: [:]) };
+        var p = p0;
+        if !is_table(s) { p = report(p, "MANIFEST_INVALID", "limits", "[limits] holds named limits, e.g. loop_steps = 5000000"); }
+        for k in json.keys_of(s) {
+            const r = limit_range(k);
+            const ok_value = match table_at(s, k) { json.Value.number(n, whole) => whole && n >= r[0] && n <= r[1], _ => false };
+            if !among(["call_depth", "choose_budget", "ieee_floats", "loop_steps"], k) { p = report(p, "MANIFEST_INVALID", k, "unknown limit '" + k + "' (known: call_depth, choose_budget, ieee_floats, loop_steps)"); }
+            else if !ok_value { p = report(p, "MANIFEST_INVALID", k, k + " must be a whole number from " + text(r[0]) + " to " + thousands(r[1])); }
+            else { p = Package(p, limits: put(p.limits, k, match table_at(s, k) { json.Value.number(n) => whole(text(floor(n))), _ => 0 })); }
+        }
+        return p;
+    }
+
+    // ---- [extension]
+
+    fn identifier(t: Text) -> Bool =
+        len(t) > 0 && !digit(t[0]) && all([digit(t[i]) || t[i] == "_" || (code(t[i]) >= 65 && code(t[i]) <= 90) || (code(t[i]) >= 97 && code(t[i]) <= 122) || code(t[i]) > 127 for i in 0..len(t)]);
+
+    /// The version of Da Ponte an extension's language requirement is compared with.
+    export const language_version = "0.7.0";
+
+    /// A text field of a package's [extension] ("" when it is not there).
+    export fn extension_text(p: Package, key: Text) -> Text =
+        match toml_of(p.text) { some(v) => match json.field(v, "extension") { some(s) => match json.field(s, key) { some(x) => py_str(x), none => "" }, none => "" }, none => "" };
+
+    /// The plugin of an extension package, as a full path.
+    export fn plugin_path(p: Package) -> Text = walk(p.root, extension_text(p, "plugin"));
+
+    /// The effects an extension package declares.
+    export fn extension_effects(p: Package) -> Array<Text> =
+        match toml_of(p.text) { some(v) => match json.field(v, "extension") { some(s) => match json.field(s, "effects") { some(x) => [json.text_of(e) for e in json.items_of(x)], none => [] }, none => [] }, none => [] };
+
+    /// What an effect means, as `daponte extension` says it.
+    export fn effect_said(e: Text) -> Text =
+        if e == "geometry" { "creates or transforms geometry" } else if e == "offline-simulation" { "runs offline numerical models" }
+        else if e == "file-output" { "writes build artifacts" } else if e == "device-access" { "talks to physical devices" } else { e };
+
+    /// The user's Da Ponte home: $DAPONTE_HOME, or ~/.daponte.
+    export fn daponte_home() -> Text {
+        const home = if io.env("USERPROFILE") != "" { io.env("USERPROFILE") } else { io.env("HOME") };
+        return if io.env("DAPONTE_HOME") != "" { io.env("DAPONTE_HOME") } else { walk(home, ".daponte") };
+    }
+
+    /// The activations recorded in the Da Ponte home, by the SHA-256 of each plugin.
+    export fn activations(home: Text) -> json.Value =
+        match io.read_text(walk(home, "extensions.json")) {
+            ok(t) => match json.parse(t) { some(v) => match v { json.Value.object => v, _ => json.empty_object() }, none => json.empty_object() },
+            err(_) => json.empty_object(),
+        };
+
+    /// The SHA-256 of a plugin file ("" when it cannot be read).
+    export fn plugin_digest(plugin: Text) -> Text = match io.read_bytes(plugin) { ok(b) => sha.hex_bytes(b), err(_) => "" };
+
+    /// Whether a package's plugin may run: "active", "changed since it was activated" or "not activated".
+    export fn plugin_status(name: Text, plugin: Text, records: json.Value) -> Text =
+        if match json.field(records, plugin_digest(plugin)) { some(_) => true, none => false } { "active" }
+        else if any([match json.field(records, k) { some(v) => match json.field(v, "package") { some(x) => py_str(x) == name, none => false }, none => false } for k in json.keys_of(records)]) { "changed since it was activated" }
+        else { "not activated" };
+
+    /// Whether this Da Ponte meets an extension's language requirement.
+    export fn language_met(p: Package) -> Bool = satisfies(language_version, extension_text(p, "language"));
+
+    fn domain_annotation(a: Text) -> Bool = match get(catalog.annotations, a) { some(s) => s.category == "domain", none => false };
+
+    /// [extension] (spec 14): a package that adds standard-library namespaces through a plugin.
+    fn extension(p0: Package, s: json.Value) -> Package {
+        var p = p0;
+        var ok_so_far = true;
+        if !is_table(s) { p = report(p, "MANIFEST_INVALID", "extension", "[extension] must be a table"); ok_so_far = false; }
+        else {
+            for k in json.keys_of(s) {
+                if !among(extension_keys, k) { p = report(p, "MANIFEST_INVALID", k, "unknown field '" + k + "' in [extension] (known: " + join(extension_keys, ", ") + ")"); ok_so_far = false; }
+            }
+            for k in ["plugin", "namespaces", "annotation", "language", "effects"] {
+                if !has_key(s, k) { p = report(p, "MANIFEST_INVALID", "[extension]", "[extension] needs '" + k + "'"); ok_so_far = false; }
+            }
+        }
+        return if ok_so_far { extension_fields(p, s) } else { p };
+    }
+
+    fn extension_fields(p0: Package, s: json.Value) -> Package {
+        var p = p0;
+        var good = true;
+        const plugin = py_str(table_at(s, "plugin"));
+        const plugin_at = walk(p.root, plugin);
+        if !(ends_with(plugin_at, ".dp") || ends_with(plugin_at, ".py")) || !is_file(plugin_at) { p = report(p, "MANIFEST_INVALID", "plugin", "plugin '" + plugin + "' must be an existing .dp (or .py) file in the package"); good = false; }
+        else if !inside(p.root, plugin_at) { p = report(p, "MANIFEST_INVALID", "plugin", "the plugin must be inside the package"); good = false; }
+        const names = table_at(s, "namespaces");
+        if !(is_list(names) && len(json.items_of(names)) > 0 && all([json.is_text(n) for n in json.items_of(names)])) {
+            p = report(p, "MANIFEST_INVALID", "namespaces", "namespaces is a list of names, e.g. [\"routing\"]"); good = false;
+        } else {
+            for n in json.items_of(names) {
+                const parts = split(json.text_of(n), ".");
+                if !all([identifier(x) for x in parts]) || parts[0] == "std" {
+                    p = report(p, "MANIFEST_INVALID", "namespaces", "namespace '" + json.text_of(n) + "' must be dotted identifiers, not under std"); good = false;
+                }
+            }
+        }
+        const a = py_str(table_at(s, "annotation"));
+        if !(json.is_text(table_at(s, "annotation")) && (a == "*" || domain_annotation(a))) {
+            p = report(p, "MANIFEST_INVALID", "annotation", "annotation '" + a + "' must be a standard domain annotation (e.g. \"mechanics\") or \"*\"; an extension cannot add annotations"); good = false;
+        }
+        const language = py_str(table_at(s, "language"));
+        if !is_some_req(parse_requirement(language)) {
+            p = report(p, "MANIFEST_INVALID", "language", "language '" + language + "' is not a version requirement, e.g. \">=0.5, <1.0\""); good = false;
+        }
+        const eff = table_at(s, "effects");
+        if !(is_list(eff) && len(json.items_of(eff)) > 0 && all([json.is_text(e) && among(effects, json.text_of(e)) for e in json.items_of(eff)])) {
+            p = report(p, "MANIFEST_INVALID", "effects", "effects is a non-empty list drawn from: " + join(effects, ", ")); good = false;
+        }
+        return if good { Package(p, extension: true, namespaces: [json.text_of(n) for n in json.items_of(names)]) } else { p };
+    }
+}

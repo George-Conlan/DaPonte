@@ -6,7 +6,7 @@
     python tests/run_all.py --shard 2/4  # the second of four equal shares (CI runs each on its own machine)
 
 Runs the unit tests, the bug benchmark, the conformance index, and checks every example
-(examples/mistakes.vey must fail; everything else, including projects/*, must check and evaluate cleanly).
+(examples/mistakes.dp must fail; everything else, including projects/*, must check and evaluate cleanly).
 An example that uses @cad or @sim, or a library that runs an outside tool (std.fea, std.cfd, std.chip,
 std.schematic), is skipped, and says so, when that is not installed (tests/needs_tools.py); a test that needs one
 is skipped by unittest (helpers.needs_cad, needs_sim).
@@ -41,9 +41,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 from needs_tools import missing, said  # noqa: E402
 
 ENV = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONIOENCODING="utf-8")
-EXPECTED_TO_FAIL = {"mistakes.vey"}
+EXPECTED_TO_FAIL = {"mistakes.dp"}
 # examples evaluated whole, natively, by a test file that checks their results too (hours each: not twice)
-EVALUATED_BY = {"turbojet.vey": "tests/test_turbojet.py"}
+EVALUATED_BY = {"turbojet.dp": "tests/test_turbojet.py"}
 TIMES = ROOT / ".test_times.json"
 PASSED = ROOT / ".test_passed.json"  # each passed job's reads, for skipping it while they are unchanged (--all: run all)
 REFERENCE = ROOT / "tests" / "reference_times.json"  # one full run's times, for --shard
@@ -63,9 +63,9 @@ class Job:
     def run(self, trace: bool = False) -> "Job":
         t = time.time()
         env = dict(ENV, **self.env)
-        folder = tempfile.mkdtemp(prefix="veyra-trace-") if trace else None
+        folder = tempfile.mkdtemp(prefix="daponte-trace-") if trace else None
         if folder:
-            env["VEYRA_TRACE_DIR"] = folder
+            env["DAPONTE_TRACE_DIR"] = folder
         proc = subprocess.run(self.cmd, cwd=self.cwd, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace")
         self.seconds = time.time() - t
@@ -79,11 +79,11 @@ class Job:
 
 # --- the skip cache ------------------------------------------------------------------------------------------------
 # A job that passed is skipped while everything it read is unchanged: the files it opened, the folders it listed
-# (so a new example is seen), the .vey programs it gave the native compiler and the modules they import, and, when
+# (so a new example is seen), the .dp programs it gave the native compiler and the modules they import, and, when
 # it used the native compiler, that compiler's sources and runtime. Python, its packages and g++ count too. A job
 # that started a Python process the tracer could not follow is never skipped.
 
-NATIVE_SOURCES = [ROOT / "compiler" / "src", ROOT / "src" / "veyra" / "runtime"]
+NATIVE_SOURCES = [ROOT / "compiler" / "src", ROOT / "src" / "daponte" / "runtime"]
 IGNORED_NAMES = ("__pycache__",)
 
 
@@ -175,12 +175,12 @@ class Fingerprints:
 
 def missing_backends(example: Path) -> list[str]:
     """Optional backends and outside tools this example (or a file in its package) needs that are not here."""
-    files = [example] if example.parent.name == "examples" else sorted(example.parent.glob("*.vey"))
+    files = [example] if example.parent.name == "examples" else sorted(example.parent.glob("*.dp"))
     return missing("\n".join(f.read_text(encoding="utf-8") for f in files))
 
 
-# test classes that deal their work out over several jobs (VEYRA_TEST_PART "k/n", read by the test file)
-DEALT_OVER = {"tests/test_eval_in_veyra.py::EvaluatorInVeyra": 12}
+# test classes that deal their work out over several jobs (DAPONTE_TEST_PART "k/n", read by the test file)
+DEALT_OVER = {"tests/test_eval_in_daponte.py::EvaluatorInDaPonte": 12}
 SPLIT_OVER_S = 120.0  # a test file that took longer than this last time runs as several jobs
 
 
@@ -220,13 +220,13 @@ def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
                 if n > 1 and part not in times:
                     times[part] = times.get(sub, 60.0 * n) / n  # until it has run: an even share of the whole
                 out.append(Job(part, [py, "-m", "unittest", "-q", name], cwd=ROOT / "tests", serial=f.name in SERIAL,
-                               env={"VEYRA_TEST_PART": f"{k}/{n}"} if n > 1 else None))
+                               env={"DAPONTE_TEST_PART": f"{k}/{n}"} if n > 1 else None))
     out += [Job("bug benchmark", [py, "benchmarks/run_bug_benchmark.py"]),
             Job("conformance index", [py, "tools/conformance.py", "--missing"])]
-    examples = sorted((ROOT / "examples").glob("*.vey")) + sorted((ROOT / "examples").glob("*/src/*.vey"))
-    # real projects built in Veyra (Phase 21): each is a package, evaluated through its entry file
+    examples = sorted((ROOT / "examples").glob("*.dp")) + sorted((ROOT / "examples").glob("*/src/*.dp"))
+    # real projects built in Da Ponte (Phase 21): each is a package, evaluated through its entry file
     examples += [toml.parent / tomllib.loads(toml.read_text(encoding="utf-8"))["package"]["entry"]
-                 for toml in sorted((ROOT / "projects").glob("*/veyra.toml"))]
+                 for toml in sorted((ROOT / "projects").glob("*/daponte.toml"))]
     for ex in examples:
         rel = ex.relative_to(ROOT)
         missing = missing_backends(ex)
@@ -236,16 +236,16 @@ def jobs(py: str, times: dict) -> tuple[list[Job], list[Path]]:
         elif ex.name in EVALUATED_BY and ex.parent.name == "examples":
             continue  # its test file evaluates it (EVALUATED_BY)
         elif ex.name in EXPECTED_TO_FAIL:
-            out.append(Job(f"{rel} (must report errors)", [py, "-m", "veyra", "check", str(rel)], ok_codes=(1,)))
+            out.append(Job(f"{rel} (must report errors)", [py, "-m", "daponte", "check", str(rel)], ok_codes=(1,)))
         elif ex.parent.parent.parent.name == "projects" and (
                 times.get(str(rel), 0.0) > SPLIT_OVER_S or any(k.startswith(f"{rel}::") for k in times)):
             # a large package: each source file's constants as its own job (tests/eval_part.py)
             part = str(ROOT / "tests" / "eval_part.py")
-            for f in sorted(ex.parent.glob("*.vey")):
+            for f in sorted(ex.parent.glob("*.dp")):
                 out.append(Job(f"{rel}::{f.name}", [py, part, str(rel), str(f.relative_to(ROOT))]))
             out.append(Job(f"{rel}::rest", [py, part, str(rel), "--rest"]))
         else:
-            out.append(Job(str(rel), [py, "-m", "veyra", "eval", str(rel)]))
+            out.append(Job(str(rel), [py, "-m", "daponte", "eval", str(rel)]))
     return out, skipped
 
 
@@ -282,7 +282,7 @@ def main(argv=None) -> int:
         times = {}
     if args.shard:
         times = json.loads(REFERENCE.read_text(encoding="utf-8"))  # the same on every shard, so the same split
-        times.update({k.replace("/", os.sep): v for k, v in list(times.items())})  # examples/x.vey is examples\x.vey
+        times.update({k.replace("/", os.sep): v for k, v in list(times.items())})  # examples/x.dp is examples\x.dp
     todo, skipped = jobs(sys.executable, times)
     if args.only:
         todo = [j for j in todo if args.only in j.label]

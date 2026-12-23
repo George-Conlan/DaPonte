@@ -9,9 +9,9 @@ from pathlib import Path
 
 from helpers import evaluate
 
-from veyra import runlog
-from veyra.cli import main
-from veyra.driver import check_file
+from daponte import runlog
+from daponte.cli import main
+from daponte.driver import check_file
 
 
 class Visualize(unittest.TestCase):
@@ -29,7 +29,7 @@ class Visualize(unittest.TestCase):
                      [{"s": "q_shoulder", "seq": k, "t": k / 10, "v": 0.04 * k} for k in range(11)])
 
     def run_src(self, plot: str):
-        f = self.dir / "v.vey"
+        f = self.dir / "v.dp"
         f.write_text(f"""module robot {{
 frame base;
 clock board;

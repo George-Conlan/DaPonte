@@ -1,6 +1,6 @@
 """Every diagnostic code has a test that triggers it (roadmap item 84, Phase 15 audit).
 
-Most codes are triggered from Veyra source, the way a user meets them. Codes that only arise when an external tool
+Most codes are triggered from Da Ponte source, the way a user meets them. Codes that only arise when an external tool
 fails or is missing (Gmsh, OpenFOAM, the chip tools, MuJoCo) or deep inside a command (package checks, run-log
 reading) are triggered at the Python level: the tool's runner is replaced by one that fails, which exercises the
 exact branch that names the code. The last test keeps the property: every registered code appears in some test."""
@@ -18,7 +18,7 @@ from unittest import mock
 
 from helpers import check_text, evaluate, wrap, needs_cad
 
-from veyra.diagnostic_codes import CODES
+from daponte.diagnostic_codes import CODES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -123,11 +123,11 @@ class Domains(unittest.TestCase):
 
     def test_estimate_needs_weights(self):
         import test_estimate as te
-        from veyra.driver import check_file
+        from daponte.driver import check_file
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             te.write_log(d / "enc.csv", 0.01, 1)
-            (d / "e.vey").write_text('''module robot {
+            (d / "e.dp").write_text('''module robot {
 clock board;
 @sensor module joint {
     import std.sensor as sensor;
@@ -139,7 +139,7 @@ clock board;
 }
 }
 ''', encoding="utf-8")
-            r = check_file(str(d / "e.vey"))
+            r = check_file(str(d / "e.dp"))
             self.assertTrue(r.ok, r.diags.codes())
             evaluate(r)
             self.assertEqual(r.diags.codes(), ["ESTIMATE_INVALID"])  # a sensor with no sigma cannot be weighted
@@ -172,8 +172,8 @@ clock board;
         self.assertEqual(codes(tl.model("parts.square").replace("kerf: 0.2 mm", "kerf: 5 mm")), ["LASER_SETUP_INVALID"])
 
     def test_plot_needs_known_kinds_and_data(self):
-        from veyra import std_visualize as viz
-        from veyra.std_visualize import SeriesVal
+        from daponte import std_visualize as viz
+        from daponte.std_visualize import SeriesVal
         e = types.SimpleNamespace(span=None)
 
         def plot(series):
@@ -183,7 +183,7 @@ clock board;
         self.assertEqual(raised(plot, [SeriesVal("q", "measured", [], [], "r")]), "PLOT_INVALID")
 
     def test_deploy_mismatches(self):
-        from veyra import std_deploy
+        from daponte import std_deploy
         drv = types.SimpleNamespace
         bundle = drv(name="b", robot_revision="r1", calibration="bench-1",
                      drivers=[drv(kind="pwm", version="^1.2")])
@@ -197,37 +197,37 @@ class Tools(unittest.TestCase):
     """Codes that name an external tool's absence or failure: the tool's runner is made to fail."""
 
     def test_backend_missing(self):
-        with mock.patch("veyra.std_cad.available", return_value=False):
+        with mock.patch("daponte.std_cad.available", return_value=False):
             self.assertEqual(codes(wrap('''    import std.aircraft as ac;
     const w = ac.surface(name: "w", airfoil: ac.naca("0012"), span: 2 m, root_chord: 0.3 m, tip_chord: 0.3 m,
                          at: [0 m, 0 m, 0 m]);
     export const p = ac.part(w);''')), ["BACKEND_MISSING"])
-        from veyra import cfd_nozzle
+        from daponte import cfd_nozzle
         geo = cfd_nozzle.Geometry(0.02, 0.01, 0.02, 0.04, 0.08)
-        with mock.patch("veyra.std_cfd.foam", return_value=None):
+        with mock.patch("daponte.std_cfd.foam", return_value=None):
             self.assertEqual(raised(cfd_nozzle.run, geo, 1e5, 300, 0.7e5, 60, 5), "BACKEND_MISSING")
 
     def test_cfd_solver_failed(self):
-        from veyra import cfd_nozzle
+        from daponte import cfd_nozzle
         geo = cfd_nozzle.Geometry(0.02, 0.01, 0.02, 0.04, 0.08)
-        with mock.patch("veyra.std_cfd.foam", return_value=(["true"], "/opt/openfoam/etc/bashrc")):
+        with mock.patch("daponte.std_cfd.foam", return_value=(["true"], "/opt/openfoam/etc/bashrc")):
             # a back pressure above the supply: nothing can flow, and the run refuses before calling OpenFOAM
             self.assertEqual(raised(cfd_nozzle.run, geo, 1e5, 300, 2e5, 60, 5), "CFD_SOLVER_FAILED")
 
     def test_fea_codes(self):
-        from veyra import std_fea
+        from daponte import std_fea
         self.assertEqual(raised(std_fea.study, "static", None, [], [], 5.0, 1, 1.5, 0.05), "FEA_UNDERCONSTRAINED")
         with mock.patch.object(std_fea, "_mesh_once", side_effect=Exception("Invalid boundary mesh")):
             self.assertEqual(raised(std_fea._mesh, None, 5.0, Path("part.step")), "FEA_SOLVER_FAILED")
 
     def test_chip_codes(self):
-        """std.chip is written in Veyra (item 178i): one LEF file where two are needed, and a source Yosys cannot
+        """std.chip is written in Da Ponte (item 178i): one LEF file where two are needed, and a source Yosys cannot
         read."""
-        from veyra.driver import check_file, evaluate
-        from veyra.std_tool import found
+        from daponte.driver import check_file, evaluate
+        from daponte.std_tool import found
 
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "m.vey"
+            src = Path(tmp) / "m.dp"
             (Path(tmp) / "tech.lef").write_text("VERSION 5.8 ;\n", encoding="utf-8")
             (Path(tmp) / "x.v").write_text("module x(input a, output b); assign b = a; endmodule\n", encoding="utf-8")
             src.write_text('module m {\n    import std.chip as chip;\n    export const c = chip.design(name: "x", '
@@ -246,18 +246,18 @@ class Tools(unittest.TestCase):
             self.assertIn("CHIP_TOOL_FAILED", r.diags.codes())
 
     def test_slicer_failure(self):
-        from veyra import std_print3d
+        from daponte import std_print3d
         failed = types.SimpleNamespace(returncode=1, stdout="", stderr="Objects could not fit on the bed")
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(std_print3d, "slicer_path", return_value="prusa-slicer"), \
-                mock.patch("veyra.std_cad.export", return_value=[Path(tmp) / "part.stl"]), \
+                mock.patch("daponte.std_cad.export", return_value=[Path(tmp) / "part.stl"]), \
                 mock.patch.object(std_print3d, "config_ini", return_value=""), \
                 mock.patch.object(std_print3d.subprocess, "run", return_value=failed):
             job = types.SimpleNamespace(part=None)
             self.assertEqual(raised(std_print3d.slice_job, job, Path(tmp) / "part"), "BACKEND_FAILED")
 
     def test_sim_codes(self):
-        from veyra import std_sim
+        from daponte import std_sim
         if not std_sim.available():
             self.skipTest("MuJoCo is not installed")
         self.assertEqual(raised(std_sim._load, "<mujoco><bad/></mujoco>"), "SIM_EXPORT_INVALID")
@@ -275,25 +275,25 @@ class Commands(unittest.TestCase):
     """Codes from packages, extensions, PCB refresh, teaching and tests."""
 
     def test_package_codes(self):
-        from veyra import package
-        from veyra.driver import check_file
+        from daponte import package
+        from daponte.driver import check_file
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "lib").mkdir()
-            (root / "lib" / "veyra.toml").write_text('[package]\nname = "lib"\nversion = "0.1.0"\n'
+            (root / "lib" / "daponte.toml").write_text('[package]\nname = "lib"\nversion = "0.1.0"\n'
                                                      'edition = "robotics-1"\n', encoding="utf-8")
             problems, _ = package.check(root / "lib")
             self.assertIn("PACKAGE_INCOMPLETE", [p.code for p in problems])  # no entry file
             app = root / "app"
             (app / "src").mkdir(parents=True)
-            (app / "veyra.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "robotics-1"\n'
-                                            'entry = "src/main.vey"\n\n[dependencies]\nm = { path = "../missing" }\n',
+            (app / "daponte.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "robotics-1"\n'
+                                            'entry = "src/main.dp"\n\n[dependencies]\nm = { path = "../missing" }\n',
                                             encoding="utf-8")
-            (app / "src" / "main.vey").write_text("module main {\n    import m;\n}\n", encoding="utf-8")
-            self.assertIn("PACKAGE_NOT_FOUND", check_file(app / "src" / "main.vey").diags.codes())
+            (app / "src" / "main.dp").write_text("module main {\n    import m;\n}\n", encoding="utf-8")
+            self.assertIn("PACKAGE_NOT_FOUND", check_file(app / "src" / "main.dp").diags.codes())
 
     def test_extension_conflict(self):
-        from veyra.driver import check_file
+        from daponte.driver import check_file
         sample = ROOT / "examples" / "tendon_routing"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -301,10 +301,10 @@ class Commands(unittest.TestCase):
                 shutil.copytree(sample, root / name, ignore=shutil.ignore_patterns("tests"))
             app = root / "app"
             (app / "src").mkdir(parents=True)
-            (app / "veyra.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "robotics-1"\n'
-                                            'entry = "src/main.vey"\n\n[dependencies]\na = { path = "../one" }\n'
+            (app / "daponte.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "robotics-1"\n'
+                                            'entry = "src/main.dp"\n\n[dependencies]\na = { path = "../one" }\n'
                                             'b = { path = "../two" }\n', encoding="utf-8")
-            (app / "src" / "main.vey").write_text(textwrap.dedent("""\
+            (app / "src" / "main.dp").write_text(textwrap.dedent("""\
                 module main {
                     @mechanics module x {
                         import a.routing as ra;
@@ -312,23 +312,23 @@ class Commands(unittest.TestCase):
                     }
                 }
                 """), encoding="utf-8")
-            old = os.environ.get("VEYRA_HOME")
-            os.environ["VEYRA_HOME"] = str(root / "home")
+            old = os.environ.get("DAPONTE_HOME")
+            os.environ["DAPONTE_HOME"] = str(root / "home")
             try:
-                from veyra import extensions
-                from veyra.loader import Loader
+                from daponte import extensions
+                from daponte.loader import Loader
                 # activation pins the plugin's content, which the two copies share: both are now active
                 extensions.activate(Loader().read_manifest(root / "one").extension)
-                self.assertIn("EXTENSION_CONFLICT", check_file(app / "src" / "main.vey").diags.codes())
+                self.assertIn("EXTENSION_CONFLICT", check_file(app / "src" / "main.dp").diags.codes())
             finally:
                 if old is None:
-                    os.environ.pop("VEYRA_HOME", None)
+                    os.environ.pop("DAPONTE_HOME", None)
                 else:
-                    os.environ["VEYRA_HOME"] = old
+                    os.environ["DAPONTE_HOME"] = old
 
     def test_pcb_refresh_codes(self):
         import pcb_fixture
-        from veyra.pcb_refresh import extract, refresh
+        from daponte.pcb_refresh import extract, refresh
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pcb_fixture.make(root)
@@ -340,13 +340,13 @@ class Commands(unittest.TestCase):
             self.assertEqual(raised(extract, bare, root / "models"), "PCB_COVERAGE_INCOMPLETE")
 
     def test_teach_needs_joint_streams(self):
-        from veyra import teach
+        from daponte import teach
         log = types.SimpleNamespace(streams={"t": []}, path=Path("bench.vlog"))
         self.assertEqual(raised(teach.joint_streams, log, ["shoulder", "elbow"]), "TEACH_INPUT_INVALID")
 
     def test_dependency_failed(self):
-        from veyra import testing
-        from veyra.evaluator import DependencyFailed, Evaluator
+        from daponte import testing
+        from daponte.evaluator import DependencyFailed, Evaluator
         r = check_text(wrap('    import std.test as t;\n    export const ok = t.expect(1 mm < 2 mm, "fine");')
                        .replace("module t {", "@test module t {"))
         self.assertTrue(r.ok, r.diags.codes())
@@ -363,8 +363,8 @@ class Registry(unittest.TestCase):
     def test_every_registered_code_appears_in_a_test(self):
         text = "".join(p.read_text(encoding="utf-8") for p in (ROOT / "tests").glob("*.py"))
         text += "".join(p.read_text(encoding="utf-8", errors="replace") for p in (ROOT / "benchmarks").rglob("*")
-                        if p.is_file() and p.suffix in (".py", ".vey", ".json", ".txt", ".md"))
-        text += (ROOT / "examples" / "mistakes.vey").read_text(encoding="utf-8")
+                        if p.is_file() and p.suffix in (".py", ".dp", ".json", ".txt", ".md"))
+        text += (ROOT / "examples" / "mistakes.dp").read_text(encoding="utf-8")
         untested = sorted(c for c in CODES if not re.search(rf"\b{c}\b", text))
         self.assertEqual(untested, [], "add a test that triggers each of these codes")
 

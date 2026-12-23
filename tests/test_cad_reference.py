@@ -1,6 +1,6 @@
 """std.cad against reference models (roadmap item 177c: "each capability proven against a reference model").
 
-Each shape Veyra builds is set beside a reference made another way: a closed form (a frustum's volume, Pappus's
+Each shape Da Ponte builds is set beside a reference made another way: a closed form (a frustum's volume, Pappus's
 theorem for a sweep), or the same solid built from CadQuery's primitives by a different route, compared by the
 volume of their symmetric difference (what is in one and not the other), which is zero for the same solid. Gears
 are proven by what makes an involute right: the tooth fills exactly half the pitch circle, and two gears set at
@@ -53,7 +53,7 @@ class AgainstReferences(unittest.TestCase):
                   "export const o = cad.extrude(cad.offset(cad.rounded_rect(40 mm, 20 mm, 5 mm), 2 mm), 3 mm);")
         for name, (w, h, rr) in (("r", (40, 20, 5)), ("o", (44, 24, 7))):
             ref = cq.Workplane("XY").box(w, h, 3, centered=(True, True, False)).edges("|Z").fillet(rr).val()
-            b = v[name].BoundingBox()  # set the reference where Veyra's sits
+            b = v[name].BoundingBox()  # set the reference where Da Ponte's sits
             ref = ref.translate(cq.Vector(b.center.x, b.center.y, 0))
             self.same(v[name], ref)
 
@@ -399,7 +399,7 @@ class HelicalVolumeAndRing(unittest.TestCase):
                       "export const q = cad.spur_gear(gear_module: 1 mm, teeth: 20, width: 8 mm, helix: -20 deg);")
 
     def test_twisting_keeps_the_volume(self):
-        from veyra.std_cad import volume_props
+        from daponte.std_cad import volume_props
 
         for name, mn, z, deg, x, w, bore in (("h", 2.0, 20, 20.0, 0.0, 16.0, 8.0), ("l", 1.5, 15, -30.0, 0.3, 12.0, 0.0),
                                             ("s", 2.0, 20, 0.0, 0.0, 10.0, 0.0)):

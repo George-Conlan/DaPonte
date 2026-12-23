@@ -1,4 +1,4 @@
-"""Schematics (roadmap item 173). Nothing here trusts Veyra's own reading of KiCad: the symbol pin transform is
+"""Schematics (roadmap item 173). Nothing here trusts Da Ponte's own reading of KiCad: the symbol pin transform is
 measured against KiCad's connectivity, the symbol reader against KiCad's own parts list, and every schematic against
 KiCad's netlist of it. Then the mistakes that build boards that do not work: a part on the wrong package, a pin
 nobody decided about, an ambiguous pin name, a pin in two nets, power nothing drives; each must be refused, and a
@@ -11,8 +11,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import kicad_lib as K
-from veyra.pcb_refresh import kicad_cli
+from daponte import kicad_lib as K
+from daponte.pcb_refresh import kicad_cli
 
 HAVE_KICAD = kicad_cli() is not None and K.kicad_share() is not None
 
@@ -22,7 +22,7 @@ def lib():
 
 
 def circuit():
-    from veyra import schematic as S
+    from daponte import schematic as S
 
     L = lib()
 
@@ -67,7 +67,7 @@ class AgainstKiCad(unittest.TestCase):
         import tempfile
         import uuid
 
-        from veyra.schematic import read_netlist
+        from daponte.schematic import read_netlist
 
         L = lib()
         sym = L.symbol("Connector_Generic:Conn_01x03")
@@ -86,7 +86,7 @@ class AgainstKiCad(unittest.TestCase):
                 x, y = K.pin_on_sheet(p.x, p.y, x0, y0, a, m)
                 labels.append(f'(label "{ref}_P{p.number}" (at {x} {y} 0) (effects (font (size 1.27 1.27))) '
                               f'(uuid "{uuid.uuid4()}"))')
-        text = (f'(kicad_sch (version 20250114) (generator "veyra") (uuid "{sheet}") (paper "A4") (lib_symbols '
+        text = (f'(kicad_sch (version 20250114) (generator "daponte") (uuid "{sheet}") (paper "A4") (lib_symbols '
                 f'{K.dump(sym.tree)}) {" ".join(labels)} {" ".join(body)} (sheet_instances (path "/" (page "1"))))')
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / "t.kicad_sch"
@@ -120,7 +120,7 @@ class AgainstKiCad(unittest.TestCase):
                         f'(in_bom yes) (on_board yes) (uuid "{uuid.uuid4()}") (property "Reference" "X{k + 1}" (at 0 0 '
                         f'0) (effects (font (size 1.27 1.27)))) {pins}(instances (project "v" (path "/{sheet}" '
                         f'(reference "X{k + 1}") (unit 1)))))')
-        text = (f'(kicad_sch (version 20250114) (generator "veyra") (uuid "{sheet}") (paper "A0") (lib_symbols '
+        text = (f'(kicad_sch (version 20250114) (generator "daponte") (uuid "{sheet}") (paper "A0") (lib_symbols '
                 f'{" ".join(K.dump(s.tree) for s in syms)}) {" ".join(body)} (sheet_instances (path "/" (page "1"))))')
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / "v.kicad_sch"
@@ -138,7 +138,7 @@ class AgainstKiCad(unittest.TestCase):
             self.assertEqual(sorted({(p.number, p.name, p.type) for p in s.pins}), theirs[s.lib_id], s.lib_id)
 
     def test_a_board_kicad_reads_back_exactly(self):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         c, L = circuit()
         self.assertTrue(S.check(c, L)[0])
@@ -149,7 +149,7 @@ class AgainstKiCad(unittest.TestCase):
         self.assertEqual(S.write(c, L), S.write(c, L))  # the same circuit, the same file
 
     def test_a_wrong_writer_is_caught(self):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         c, L = circuit()
         orig, odir = K.pin_on_sheet, K.pin_direction_on_sheet
@@ -169,14 +169,14 @@ class AgainstKiCad(unittest.TestCase):
 @unittest.skipUnless(HAVE_KICAD, "needs KiCad's libraries")
 class Mistakes(unittest.TestCase):
     def failed(self, c):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         ok, lines = S.check(c, lib())
         self.assertFalse(ok)
         return "\n".join(ln for ln in lines if ln.startswith("✗"))
 
     def test_the_wrong_package(self):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         L = lib()
         c = S.Circuit("m", "m", [S.Part("U3", L.symbol("Regulator_Linear:AP2112K-3.3"), "Package_TO_SOT_SMD:SOT-23",
@@ -186,14 +186,14 @@ class Mistakes(unittest.TestCase):
         self.assertIn("pins 4, 5 have no pad: the footprint does not fit the symbol", self.failed(c))
 
     def test_every_pin_decided(self):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         c, L = circuit()
         c.unused = ["U2.5", "U2.6"]
         self.assertIn("U2.7", self.failed(c))
 
     def test_ambiguous_and_double(self):
-        from veyra import schematic as S
+        from daponte import schematic as S
 
         L = lib()
         mcu = S.Part("U1", L.symbol("MCU_Microchip_ATmega:ATmega328P-A"), "Package_QFP:TQFP-32_7x7mm_P0.8mm", "m")
@@ -227,7 +227,7 @@ class Language(unittest.TestCase):
     EXTRA
 }"""
 
-    def test_in_veyra(self):
+    def test_in_daponte(self):
         v = values(wrap(self.BODY.replace("EXTRA", "")))
         self.assertEqual((v["m.rules"].status, v["m.kicad"].status), ("pass", "pass"), v["m.kicad"].message)
 
@@ -246,10 +246,10 @@ class Language(unittest.TestCase):
     def test_build_writes_a_project_kicad_agrees_with(self):
         import tempfile
 
-        from veyra.cli import main
+        from daponte.cli import main
 
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "s.vey"
+            src = Path(tmp) / "s.dp"
             src.write_text(wrap(self.BODY.replace("EXTRA", "")), encoding="utf-8")
             self.assertEqual(main(["build", str(src), "--out", str(Path(tmp) / "out")]), 0)
             self.assertTrue((Path(tmp) / "out" / "tb" / "tb.kicad_sch").is_file())

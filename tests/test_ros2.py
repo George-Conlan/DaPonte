@@ -1,5 +1,5 @@
 """ROS 2 description packages (roadmap item 120): URDF with ros2_control, SRDF groups, controller config and a
-launch file. ROS itself is not needed for the tests: MuJoCo's URDF reader checks the kinematics against Veyra's,
+launch file. ROS itself is not needed for the tests: MuJoCo's URDF reader checks the kinematics against Da Ponte's,
 YAML is parsed, and the launch file is compiled."""
 
 import contextlib
@@ -11,8 +11,8 @@ from pathlib import Path
 
 from helpers import check_text, values, needs_yaml
 
-from veyra import ros2, std_sim
-from veyra.cli import main
+from daponte import ros2, std_sim
+from daponte.cli import main
 
 import test_kinematic_trees as trees
 
@@ -42,7 +42,7 @@ def mujoco_tips(urdf_text: str, names: list, q: list, tools: list) -> list:
 
 class Ros2(unittest.TestCase):
     @unittest.skipUnless(std_sim.available(), "MuJoCo is not installed")
-    def test_tree_urdf_matches_veyra_kinematics(self):
+    def test_tree_urdf_matches_daponte_kinematics(self):
         v = values(tree_src())
         pkg = v["out.pkg"]
         text = ros2.urdf(pkg.mech, pkg.name)
@@ -90,7 +90,7 @@ module out { import std.system as sys; export const pkg = sys.ros2(mechanics: m.
 
     def test_build_writes_the_package(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "bot.vey"
+            f = Path(tmp) / "bot.dp"
             f.write_text(tree_src(), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["build", str(f), "--out", tmp]), 0)

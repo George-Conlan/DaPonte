@@ -23,7 +23,7 @@ from needs_tools import missing
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# the spindle of examples/lathe_spindle.vey, as (z, r) in program coordinates (Z0 on the faced end)
+# the spindle of examples/lathe_spindle.dp, as (z, r) in program coordinates (Z0 on the faced end)
 SPINDLE = [(z - 60.0, r) for r, z in [(5, 0), (15, 0), (15, 18), (12, 18), (12, 26), (11, 26), (11, 28), (12, 28), (12, 33),
                                       (8.8, 33), (8.8, 36), (10, 36), (10, 59), (9, 60), (5, 60)]]
 
@@ -48,10 +48,10 @@ SHAFT_PART = [(z - 50.0, r) for r, z in [(0, 0), (15, 0), (15, 20), (10, 22), (1
 
 
 def build(source: Path, out: Path) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     text = io.StringIO()
-    with mock.patch.dict(os.environ, {"VEYRA_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+    with mock.patch.dict(os.environ, {"DAPONTE_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         code = main(["build", "--python", str(source), "--out", str(out), "--clean"])
     assert code == 0, text.getvalue()[-3000:]
     return text.getvalue()
@@ -61,7 +61,7 @@ def build(source: Path, out: Path) -> str:
 class LatheTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.dir = Path(tempfile.mkdtemp(prefix="veyra_lathe_"))
+        cls.dir = Path(tempfile.mkdtemp(prefix="daponte_lathe_"))
 
     @classmethod
     def tearDownClass(cls):
@@ -75,10 +75,10 @@ class LatheTest(unittest.TestCase):
         self.assertLessEqual(result["left"], left_most, result["left_at"])
 
     def test_the_spindle_is_turned_to_its_drawing(self):
-        """Every pass of examples/lathe_spindle.vey, replayed on the bar: no gouge, no rapid through metal, and the
+        """Every pass of examples/lathe_spindle.dp, replayed on the bar: no gouge, no rapid through metal, and the
         relief, the oil groove and the collar's corner cut to size (only the thread's own form is left out)."""
         out = self.dir / "spindle"
-        said = build(ROOT / "examples" / "lathe_spindle.vey", out)
+        said = build(ROOT / "examples" / "lathe_spindle.dp", out)
         self.assertIn("make.job: CNC program, 8 steps", said)
         gcode = (out / "make_job.nc").read_text(encoding="utf-8")
         self.clean(check(gcode, SPINDLE, 16.0, 1.0, 67.0, thread=(0.0, -24.0, 10 - 0.6134 * 1.5, 10.0)))
@@ -107,7 +107,7 @@ class LatheTest(unittest.TestCase):
     def test_an_inside_corner_keeps_the_nose_radius_and_says_so(self):
         """A shaft with a taper into its journal and no groove step: the finishing insert's nose leaves a fillet in
         that corner, the replay measures it, and the setup sheet names it, to within the replay's grid."""
-        src = self.dir / "shaft.vey"
+        src = self.dir / "shaft.dp"
         src.write_text(SHAFT.replace(" DIALECT", ""), encoding="utf-8")
         build(src, self.dir / "shaft")
         result = check((self.dir / "shaft" / "make_job.nc").read_text(encoding="utf-8"), SHAFT_PART, 16.0, 1.0, 57.0)
@@ -122,7 +122,7 @@ class LatheTest(unittest.TestCase):
     def test_linuxcnc_gets_its_own_words(self):
         """The same job for LinuxCNC: diameter mode G7, feed per revolution G95, a speed limit on G96 (D), tool
         changes with M6 and the tool length offset; it still replays clean."""
-        src = self.dir / "shaft_linuxcnc.vey"
+        src = self.dir / "shaft_linuxcnc.dp"
         src.write_text(SHAFT.replace(" DIALECT", ', dialect: "linuxcnc"'), encoding="utf-8")
         build(src, self.dir / "shaft_lcnc")
         gcode = (self.dir / "shaft_lcnc" / "make_job.nc").read_text(encoding="utf-8")

@@ -6,7 +6,7 @@ Item 193 added the shop: the shaft turned, the wheels milled on 5 axes, the comb
 added the rest of the engine (casing, cover, diffuser, guide vanes, nozzle, bearings, tunnel, bellmouth), the
 assembly that checks they fit, and the checks that changed the design: the spool on O-ring mounts, the running tip
 gaps and the inducer's Mach number. Planning the shop takes the Python evaluator hours, so the analysis here is
-evaluated without it; the shop is evaluated by the native compiler, as `veyra eval` runs it for everyone, and its
+evaluated without it; the shop is evaluated by the native compiler, as `daponte eval` runs it for everyone, and its
 checks must pass there."""
 
 import math
@@ -15,11 +15,11 @@ from pathlib import Path
 
 from helpers import values
 
-from veyra import rotor as R
-from veyra import std_fea
+from daponte import rotor as R
+from daponte import std_fea
 
 OK, WHY = std_fea.available()
-FILE = Path(__file__).resolve().parents[1] / "examples" / "turbojet.vey"
+FILE = Path(__file__).resolve().parents[1] / "examples" / "turbojet.dp"
 
 
 def module_cut(text: str, head: str) -> str:
@@ -85,10 +85,10 @@ class Shop(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from veyra import clibs, native
+        from daponte import clibs, native
 
         if not clibs.occt_ready():
-            raise unittest.SkipTest("needs Gmsh and Open CASCADE set up for Veyra (veyra setup gmsh, veyra setup occt)")
+            raise unittest.SkipTest("needs Gmsh and Open CASCADE set up for Da Ponte (daponte setup gmsh, daponte setup occt)")
         # built here, so a worker that does not compile is an error, not a skip (native.evaluate leaves out a worker
         # it cannot build, and the CAD then goes unevaluated)
         native.cad_worker()

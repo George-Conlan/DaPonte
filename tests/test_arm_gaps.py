@@ -7,8 +7,8 @@ import unittest
 
 from helpers import check_text, codes, values, wrap, needs_cad
 
-from veyra import std_cad
-from veyra.std_motion import self_pairs
+from daponte import std_cad
+from daponte.std_motion import self_pairs
 
 
 @unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
@@ -81,7 +81,7 @@ class StiffnessPerJoint(unittest.TestCase):
         mech.revolute("b", axis: "y", offset: [0 mm, 0 mm, 50 mm], lower: -90 deg, upper: 90 deg, mass: 0.1 kg)
     ], tool: [100 mm, 0 mm, 0 mm]);
 }""")
-        from veyra.std_sim import mjcf
+        from daponte.std_sim import mjcf
 
         xml = mjcf(values(src)["m.arm"], [40.0, 360.0])
         self.assertIn('joint="a" kp="40"', xml)

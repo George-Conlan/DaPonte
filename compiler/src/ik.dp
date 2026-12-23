@@ -1,0 +1,245 @@
+/// std.ik worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_ik.py and ik_code.py work it
+/// out: the bounded damped-least-squares position solver a robot's board runs (the same steps, in the same order),
+/// for a chain or one branch of a tree, and a check that samples the joint space with Python's own generator.
+module ik {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.pyrandom as rnd;
+
+    const max_step = 0.5;
+    const length_dim = units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0);
+
+    record J { kind: Text; axis: Text; offset: Array<Scalar>; zero: Scalar; lo: Scalar; hi: Scalar; }
+
+    record Chain { name: Text; mount: Array<Scalar>; r: Array<Scalar>; joints: Array<J>; tool: Array<Scalar>; iterations: Int; tolerance: Scalar; damping: Scalar; }
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn ns(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn movable(c: Chain) -> Array<J> = [j for j in c.joints if j.kind != "fixed"];
+
+    /// One operation of std.ik, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "solver" { solver(a) } else if op == "solve" { solve_op(a) } else { check_op(a) };
+
+    // ---------------------------------------------------------------- the solver, as a value
+
+    fn joint_of(j: val.Joint) -> J = J(kind: j.kind, axis: j.axis, offset: [c.n for c in j.offset], zero: j.zero, lo: if j.kind != "fixed" { j.lower.n } else { 0.0 },
+        hi: if j.kind != "fixed" { j.upper.n } else { 0.0 });
+
+    fn solver(a: Map<Text, val.Value>) -> mech.Out {
+        const its = if mech.given(a, "iterations") { val.q_of(mech.arg(a, "iterations")).i } else { 30 };
+        const tol = mech.q_arg(a, "tolerance", val.scalar(0.0005)).n;
+        const damp = mech.q_arg(a, "damping", val.scalar(0.01)).n;
+        const robot = mech.arg(a, "robot");
+        const branch = mech.text_arg(a, "branch", "");
+        const tree = match robot { val.Value.tree(t: tr) => [tr], _ => [] };
+        const found = [b for b in (match first(tree) { some(t) => t.branches, none => [] }) if b.name == branch];
+        const chain_joints = if len(tree) > 0 { match first(found) { some(b) => b.joints, none => [] } } else { mech.robot_of(robot).joints };
+        const prismatic = [j for j in chain_joints if j.kind == "prismatic"];
+        const ch = if len(tree) > 0 {
+            match first(found) {
+                some(b) => Chain(name: b.name, mount: b.mount, r: b.rotate, joints: [joint_of(j) for j in b.joints], tool: [c.n for c in b.tool], iterations: its, tolerance: tol, damping: damp),
+                none => Chain(name: "", mount: [], r: [], joints: [], tool: [], iterations: its, tolerance: tol, damping: damp),
+            }
+        } else { Chain(name: "chain", mount: [0.0, 0.0, 0.0], r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], joints: [joint_of(j) for j in chain_joints],
+                       tool: [c.n for c in mech.robot_of(robot).tool], iterations: its, tolerance: tol, damping: damp) };
+        const prefix = if len(tree) > 0 { ch.name + "." } else { "" };
+        const jnames = [prefix + j.name for j in chain_joints if j.kind != "fixed"];
+        const count = len(movable(ch));
+        const shown = "IkSolver(" + ch.name + ": " + text(count) + " joints (" + join(jnames, ", ") + "), at most " + text(its) + " iterations, within "
+            + val.g_text(tol * 1000.0) + " mm, damping " + val.g_text(damp * 1000.0) + " mm)";
+        return if !(1 <= its && its <= 1000) || tol <= 0.0 || damp < 0.0 { mech.fail("IK_INVALID", "iterations is 1..1000, tolerance positive, damping not negative") }
+            else if len(tree) > 0 && branch == "" { mech.fail("IK_INVALID", "a tree has several chains: name one" + mech.help_mark + "branch: " + join(["\"" + b.name + "\"" for b in tree[0].branches], " | ")) }
+            else if len(tree) > 0 && len(found) == 0 { mech.fail("IK_INVALID", "no branch '" + branch + "'" + mech.help_mark + "branches: " + join([b.name for b in tree[0].branches], ", ")) }
+            else if len(tree) > 0 && found[0].parent != "base" { mech.fail("IK_INVALID", "branch '" + branch + "' is mounted on '" + found[0].parent + "': this build solves branches mounted on the base") }
+            else if len(tree) == 0 && branch != "" { mech.fail("IK_INVALID", "branch: names a branch of a tree; this robot is a chain") }
+            else if len(prismatic) > 0 { mech.fail("IK_INVALID", "joint '" + prismatic[0].name + "' is prismatic: this build's solver takes revolute joints") }
+            else if count == 0 { mech.fail("IK_INVALID", ch.name + " has no movable joints") }
+            else { mech.gave(val.thing("IkSolver", shown, put(put(put(put(put(val.no_values, "joints", val.number(val.int_q(count))), "report", val.Value.words(t: shown)),
+                "chain", chain_value(ch)), "@names", val.Value.seq(items: [val.Value.words(t: n) for n in jnames])), "@chain", val.Value.words(t: ch.name)))) };
+    }
+
+    /// A chain kept inside the solver's value, to be read back by solve and check.
+    fn chain_value(c: Chain) -> val.Value = val.thing("Chain", "", put(put(put(put(put(put(put(put(val.no_values, "name", val.Value.words(t: c.name)),
+        "mount", val.Value.seq(items: [num(x) for x in c.mount])), "r", val.Value.seq(items: [num(x) for x in c.r])), "tool", val.Value.seq(items: [num(x) for x in c.tool])),
+        "iterations", val.number(val.int_q(c.iterations))), "tolerance", num(c.tolerance)), "damping", num(c.damping)),
+        "joints", val.Value.seq(items: [val.thing("J", "", put(put(put(put(put(put(val.no_values, "kind", val.Value.words(t: j.kind)), "axis", val.Value.words(t: j.axis)),
+            "offset", val.Value.seq(items: [num(x) for x in j.offset])), "zero", num(j.zero)), "lo", num(j.lo)), "hi", num(j.hi))) for j in c.joints])));
+
+    fn chain_of(s: val.Value) -> Chain {
+        const c = val.member_of(s, "chain");
+        return Chain(name: val.text_value(val.member_of(c, "name")), mount: ns(val.member_of(c, "mount")), r: ns(val.member_of(c, "r")),
+            joints: [J(kind: val.text_value(val.member_of(j, "kind")), axis: val.text_value(val.member_of(j, "axis")), offset: ns(val.member_of(j, "offset")),
+                       zero: n_of(j, "zero"), lo: n_of(j, "lo"), hi: n_of(j, "hi")) for j in val.items_of(val.member_of(c, "joints"))],
+            tool: ns(val.member_of(c, "tool")), iterations: val.q_of(val.member_of(c, "iterations")).i, tolerance: n_of(c, "tolerance"), damping: n_of(c, "damping"));
+    }
+
+    // ---------------------------------------------------------------- the solver's steps (ik_code.py)
+
+    fn mv(r: Array<Scalar>, v: Array<Scalar>) -> Array<Scalar> = [r[3 * i] * v[0] + r[3 * i + 1] * v[1] + r[3 * i + 2] * v[2] for i in 0..3];
+
+    fn mm(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for i in 0..3 { for j in 0..3 { out = out + [a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j]]; } }
+        return out;
+    }
+
+    fn rot(axis: Text, a: Scalar) -> Array<Scalar> {
+        const c = mech.r_cos(a);
+        const s = mech.r_sin(a);
+        return if axis == "x" { [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c] } else if axis == "y" { [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] } else { [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0] };
+    }
+
+    record Fwd { p: Array<Scalar>; axes: Array<Array<Scalar>>; origins: Array<Array<Scalar>>; }
+
+    /// The tool point, and per movable joint its axis and origin in the base frame.
+    fn forward(c: Chain, q: Array<Scalar>) -> Fwd {
+        var o = c.mount;
+        var r = c.r;
+        var axes: Array<Array<Scalar>> = [];
+        var origins: Array<Array<Scalar>> = [];
+        var k = 0;
+        for j in c.joints {
+            const off = mv(r, j.offset);
+            o = [o[0] + off[0], o[1] + off[1], o[2] + off[2]];
+            if j.kind != "fixed" {
+                const v = q[k] + j.zero;
+                k = k + 1;
+                const a = mv(r, mech.axis_n(j.axis));
+                axes = axes + [a];
+                origins = origins + [o];
+                if j.kind == "revolute" { r = mm(r, rot(j.axis, v)); }
+                else { o = [o[0] + a[0] * v, o[1] + a[1] * v, o[2] + a[2] * v]; }
+            }
+        }
+        const t = mv(r, c.tool);
+        return Fwd(p: [o[0] + t[0], o[1] + t[1], o[2] + t[2]], axes: axes, origins: origins);
+    }
+
+    fn clamp(j: J, v: Scalar) -> Scalar = if v < j.lo { j.lo } else if v > j.hi { j.hi } else { v };
+
+    fn det(m: Array<Scalar>) -> Scalar = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+
+    /// Cramer's rule on a 3x3 (row by row).
+    fn solve3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const d = det(a);
+        return [det([if n % 3 == c { b[row(n)] } else { a[n] } for n in 0..9]) / d for c in 0..3];
+    }
+
+    fn row(n: Int) -> Int = if n < 3 { 0 } else if n < 6 { 1 } else { 2 };
+
+    record Answer { q: Array<Scalar>; it: Int; ok: Bool; err: Scalar; }
+
+    fn solve(c: Chain, target: Array<Scalar>, seed: Array<Scalar>) -> Answer {
+        const mov = movable(c);
+        var q = [clamp(mov[k], seed[k]) for k in 0..len(mov)];
+        var answer = Answer(q: [], it: -1, ok: false, err: 0.0);
+        for it in 0..c.iterations + 1 {
+            if answer.it < 0 {
+                const f = forward(c, q);
+                const p = f.p;
+                const e = [target[0] - p[0], target[1] - p[1], target[2] - p[2]];
+                const err = sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+                if err <= c.tolerance { answer = Answer(q: q, it: it, ok: true, err: err); }
+                else if it == c.iterations { answer = Answer(q: q, it: it, ok: false, err: err); }
+                else {
+                    var jac: Array<Array<Scalar>> = [];
+                    for k in 0..len(mov) {
+                        const a = f.axes[k];
+                        const o = f.origins[k];
+                        if mov[k].kind == "revolute" {
+                            const r = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+                            jac = jac + [[a[1] * r[2] - a[2] * r[1], a[2] * r[0] - a[0] * r[2], a[0] * r[1] - a[1] * r[0]]];
+                        } else { jac = jac + [a]; }
+                    }
+                    const lam = c.damping * c.damping;
+                    const am = [sum_col(jac, row(n), n % 3) + (if row(n) == n % 3 { lam } else { 0.0 }) for n in 0..9];
+                    const y = solve3(am, e);
+                    q = [clamp(mov[k], q[k] + capped(jac[k][0] * y[0] + jac[k][1] * y[1] + jac[k][2] * y[2])) for k in 0..len(mov)];
+                }
+            }
+        }
+        return answer;
+    }
+
+    fn capped(d: Scalar) -> Scalar = if d > max_step { max_step } else if d < -max_step { -max_step } else { d };
+
+    fn sum_col(jac: Array<Array<Scalar>>, r: Int, s: Int) -> Scalar {
+        var t = 0.0;
+        for c in jac { t = t + c[r] * c[s]; }
+        return t;
+    }
+
+    // ---------------------------------------------------------------- solve and check
+
+    fn deg(x: Scalar) -> Scalar = mech.degrees_of(x);
+
+    fn midpoint(c: Chain) -> Array<Scalar> = [(j.lo + j.hi) / 2.0 for j in movable(c)];
+
+    fn solve_op(a: Map<Text, val.Value>) -> mech.Out {
+        const s = mech.arg(a, "solver");
+        const c = chain_of(s);
+        const seed = if mech.given(a, "seed") { ns(mech.arg(a, "seed")) } else { midpoint(c) };
+        const count = len(movable(c));
+        const r = if len(seed) == count { solve(c, ns(mech.arg(a, "target")), seed) } else { Answer(q: [], it: 0, ok: false, err: 0.0) };
+        const point = if len(seed) == count { forward(c, r.q).p } else { [] };
+        const state = if r.ok { "reached" } else { "not reached (" + val.g_sig(r.err * 1000.0, 3) + " mm away)" };
+        const shown = "IkResult([" + join([mech.g4(deg(v)) + " deg" for v in r.q], ", ") + "], " + state + " in " + text(r.it) + " iterations)";
+        return if len(seed) != count { mech.fail("IK_INVALID", "seed has " + text(len(seed)) + " angles; " + c.name + " has " + text(count) + " joints" + mech.help_mark + "joints: " + join([val.text_value(x) for x in val.items_of(val.member_of(s, "@names"))], ", ")) }
+            else { mech.gave(val.thing("IkResult", shown, put(put(put(put(put(val.no_values, "q", val.Value.seq(items: [val.number(val.Q(val.scalar(v), kind: "angle")) for v in r.q])),
+                "reached", val.Value.flag(b: r.ok)), "error", val.number(val.Q(val.scalar(r.err), dim: length_dim))), "iterations", val.number(val.int_q(r.it))),
+                "point", val.Value.seq(items: [val.number(val.Q(val.scalar(x), dim: length_dim)) for x in point])))) };
+    }
+
+    fn check_op(a: Map<Text, val.Value>) -> mech.Out {
+        const c = chain_of(mech.arg(a, "solver"));
+        const n = if mech.given(a, "samples") { val.q_of(mech.arg(a, "samples")).i } else { 500 };
+        const spread = mech.q_arg(a, "spread", val.scalar(radians(20 deg))).n;
+        const mov = movable(c);
+        const mid = midpoint(c);
+        var g = rnd.seeded(if mech.given(a, "seed") { val.q_of(mech.arg(a, "seed")).i } else { 1 });
+        var worst = 0;
+        var reached = 0;
+        var home = 0;
+        var missed: Array<Scalar> = [];
+        var missed_err = 0.0;
+        var any_missed = false;
+        if n >= 1 && spread >= 0.0 {
+            for _ in 0..n {
+                var q: Array<Scalar> = [];
+                for j in mov {
+                    const u = rnd.uniform(g, j.lo, j.hi);
+                    g = u.g;
+                    q = q + [u.x];
+                }
+                const p = forward(c, q).p;
+                var start: Array<Scalar> = [];
+                for k in 0..len(mov) {
+                    const u = rnd.uniform(g, -spread, spread);
+                    g = u.g;
+                    start = start + [min(max(q[k] + u.x, mov[k].lo), mov[k].hi)];
+                }
+                const r = solve(c, p, start);
+                if r.ok {
+                    reached = reached + 1;
+                    worst = max(worst, r.it);
+                } else if !any_missed {
+                    any_missed = true;
+                    missed = q;
+                    missed_err = r.err;
+                }
+                if solve(c, p, mid).ok { home = home + 1; }
+            }
+        }
+        const head = text(reached) + "/" + text(n) + " targets reached within " + text(c.iterations) + " iterations from up to " + val.g_sig(deg(spread), 3)
+            + " deg away (worst " + text(worst) + "); " + text(home) + "/" + text(n) + " from the joints' midpoints";
+        const tail = if any_missed { "; first missed: joints [" + join([mech.g4(deg(v)) for v in missed], ", ") + "] deg, " + val.g_sig(missed_err * 1000.0, 3) + " mm short" } else { "" };
+        return if n < 1 || spread < 0.0 { mech.fail("IK_INVALID", "samples must be at least 1, spread not negative") }
+            else { mech.gave(val.Value.verdict(status: if reached == n { "pass" } else { "fail" }, message: head + tail)) };
+    }
+}

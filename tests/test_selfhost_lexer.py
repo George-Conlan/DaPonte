@@ -1,6 +1,6 @@
-"""The lexer written in Veyra (roadmap item 178e, compiler/lexer.vey) against the Python lexer: on every .vey file
+"""The lexer written in Da Ponte (roadmap item 178e, compiler/lexer.dp) against the Python lexer: on every .dp file
 in the repository and on hand-made edge cases, the same tokens (kind, text, place, value, documentation) or the
-same error. The Veyra lexer runs natively, built by the host C++ backend (item 178d); a small file also runs on
+same error. The Da Ponte lexer runs natively, built by the host C++ backend (item 178d); a small file also runs on
 the Python evaluator, so all three agree."""
 
 import contextlib
@@ -14,28 +14,28 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
-from veyra.cpp_host import build_program
-from veyra.diagnostics import VeyraError
-from veyra.driver import check_file
-from veyra.lexer import tokenize
-from veyra.source import SourceFile
+from daponte.cli import main
+from daponte.cpp_host import build_program
+from daponte.diagnostics import DaPonteError
+from daponte.driver import check_file
+from daponte.lexer import tokenize
+from daponte.source import SourceFile
 
 ROOT = Path(__file__).resolve().parents[1]
-LEXER = ROOT / "compiler" / "src" / "lexer.vey"
+LEXER = ROOT / "compiler" / "src" / "lexer.dp"
 HAVE_GXX = shutil.which("g++") is not None
 
 EDGE_CASES = {
-    "numbers.vey": "const a = 1_000 + 2.5e-3 + 7E+2 + 3.x + 1.e5 + 0012 + 12345678901234567890123 + 2.;\n",
-    "texts.vey": 'const s = "tab\\there \\"quoted\\" back\\\\slash \\q odd ± µ°";\nconst e = "";\n',
-    "comments.vey": "/* outer /* inner */ still */ const a = 1; // line\n# hash\n//// not docs\n"
+    "numbers.dp": "const a = 1_000 + 2.5e-3 + 7E+2 + 3.x + 1.e5 + 0012 + 12345678901234567890123 + 2.;\n",
+    "texts.dp": 'const s = "tab\\there \\"quoted\\" back\\\\slash \\q odd ± µ°";\nconst e = "";\n',
+    "comments.dp": "/* outer /* inner */ still */ const a = 1; // line\n# hash\n//// not docs\n"
                     "/// one\n///two\n///  three\r\nconst b = 2;\n/// trailing\n",
-    "punct.vey": "a+/-b ±c -> => == != <= >= && || .. . @x !y %^[]{}();:,<>\n",
-    "unclosed_block.vey": "const a = 1; /* never /* closed */\n",
-    "unclosed_text.vey": 'const a = "no end\nconst b = 2;\n',
-    "odd_char.vey": "const a = 1 $ 2;\n",
-    "crlf.vey": "module m {\r\n    const a = 1;\r\n}\r\n",
-    "bom.vey": "\ufeffmodule m { }\n",
+    "punct.dp": "a+/-b ±c -> => == != <= >= && || .. . @x !y %^[]{}();:,<>\n",
+    "unclosed_block.dp": "const a = 1; /* never /* closed */\n",
+    "unclosed_text.dp": 'const a = "no end\nconst b = 2;\n',
+    "odd_char.dp": "const a = 1 $ 2;\n",
+    "crlf.dp": "module m {\r\n    const a = 1;\r\n}\r\n",
+    "bom.dp": "\ufeffmodule m { }\n",
 }
 
 
@@ -44,12 +44,12 @@ def shown(t: str) -> str:
 
 
 def reference(path: Path) -> list[str]:
-    """The Python lexer's tokens of a file, in the Veyra lexer's line format."""
+    """The Python lexer's tokens of a file, in the Da Ponte lexer's line format."""
     text = path.read_text(encoding="utf-8")  # universal newlines, as the compiler reads a file
     out = [f"FILE\t{path}"]
     try:
         tokens = tokenize(SourceFile(str(path), text))
-    except VeyraError as err:
+    except DaPonteError as err:
         d = err.diagnostic
         return out + [f"ERROR\t{d.span.start}\t{d.span.end}\t{shown(d.message)}"]
     for k in tokens:
@@ -66,11 +66,11 @@ def reference(path: Path) -> list[str]:
 
 def all_vey_files() -> list[Path]:
     skip = {"build", ".git", "node_modules"}
-    return sorted(p for p in ROOT.rglob("*.vey") if not (set(p.relative_to(ROOT).parts) & skip))
+    return sorted(p for p in ROOT.rglob("*.dp") if not (set(p.relative_to(ROOT).parts) & skip))
 
 
 @unittest.skipUnless(HAVE_GXX, "needs g++")
-class LexerInVeyra(unittest.TestCase):
+class LexerInDaPonte(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
@@ -96,7 +96,7 @@ class LexerInVeyra(unittest.TestCase):
         got = self.native(files)
         for k, (a, b) in enumerate(zip(want, got)):
             if a != b:
-                self.fail(f"line {k}: Python {a!r}\n        Veyra  {b!r}")
+                self.fail(f"line {k}: Python {a!r}\n        Da Ponte  {b!r}")
         self.assertEqual(len(got), len(want))
 
     def test_edge_cases(self):

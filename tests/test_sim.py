@@ -8,7 +8,7 @@ from pathlib import Path
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import std_sim
+from daponte import std_sim
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,7 +39,7 @@ def run_errors(src: str) -> list[str]:
 @unittest.skipUnless(std_sim.available(), "MuJoCo is not installed")
 class Sim(unittest.TestCase):
     # covers: B02 (angle-valued fields: MJCF is written in radians and agrees at non-zero angles)
-    def test_B03_simulator_and_veyra_kinematics_agree(self):
+    def test_B03_simulator_and_daponte_kinematics_agree(self):
         v = values(sim("export const e1 = sim.fk_agreement(m.arm, [0 deg, 0 deg]);\n"
                        "export const e2 = sim.fk_agreement(m.arm, [40 deg, -75 deg]);"))
         self.assertLess(v["s.e1"].n, 1e-9)
@@ -78,7 +78,7 @@ class Sim(unittest.TestCase):
         self.assertEqual(codes(wrap("import std.sim as sim;")), ["DOMAIN_CAPABILITY_REQUIRED"])
 
     def test_mjcf_states_conventions(self):
-        from veyra.driver import evaluate as ev_
+        from daponte.driver import evaluate as ev_
         r = check_text(wrap(ROBOT))
         robot = dict((s.qualified, v) for s, v in ev_(r).values)["m.arm"]
         xml = std_sim.mjcf(robot)
@@ -88,9 +88,9 @@ class Sim(unittest.TestCase):
     def test_build_writes_loadable_mjcf(self):
         import mujoco
 
-        from veyra.cli import main
+        from daponte.cli import main
         with tempfile.TemporaryDirectory() as out, contextlib.redirect_stdout(io.StringIO()):
-            rc = main(["build", str(ROOT / "examples/forearm/src/arm.vey"), "--out", out, "--format", "stl"])
+            rc = main(["build", str(ROOT / "examples/forearm/src/arm.dp"), "--out", out, "--format", "stl"])
             self.assertEqual(rc, 0)
             model = mujoco.MjModel.from_xml_path(str(Path(out) / "robot_arm.xml"))
             self.assertEqual(model.njnt, 5)

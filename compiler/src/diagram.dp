@@ -1,0 +1,472 @@
+/// A robot's system diagram worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/system_diagram.py
+/// builds it for sch.system: the robot's board and actuators from its firmware, the remote's board, and from its
+/// power circuit which part each actuator signal goes to, which rail feeds each part, and the power parts. The
+/// circuit's signal wiring is checked against the firmware as it is read: a difference is an error. sch.robot
+/// draws its supply terminals from the same analysis. `sheet` draws the SVG sheet `daponte build` writes.
+module diagram {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.electrical as elec;
+    import self.kicad as kc;
+
+    /// An actuator: its field, GPIO (or driver channel, or bus ID), driver, and from the power circuit the part its
+    /// signal goes to and the part that feeds that part.
+    export record Act { field: Text; gpio: Int; driver: Text; part: Text; rail: Text; }
+
+    /// A power part of the circuit: a source, or a converter (it has an efficiency); its output voltage.
+    export record Node { name: Text; kind: Text; vout: Scalar; known: Bool; }
+
+    export record Diagram { label: Text; acts: Array<Act>; remote: Text; power: Array<Node>; board_rail: Text; driver: Bool; message: Text;
+                            board_part: Text; driver_part: Text; matched: Int; }
+
+    fn hid(v: val.Value, name: Text) -> val.Value = val.member_of(v, "@" + name);
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(hid(v, name));
+
+    fn i_of(v: val.Value, name: Text) -> Int = val.q_of(hid(v, name)).i;
+
+    fn cls_of(v: val.Value) -> Text = match v { val.Value.thing(cls) => cls, _ => "" };
+
+    fn act_of(v: val.Value) -> Act = Act(field: t_of(v, "field"), gpio: i_of(v, "gpio"), driver: t_of(v, "driver"), part: "", rail: "");
+
+    /// Every actuator, as the firmware lists them: a body's bus servos first, then those on its own pins.
+    fn acts_of(robot: val.Value) -> Array<Act> = [act_of(v) for v in servo_values(robot)];
+
+    fn servo_values(robot: val.Value) -> Array<val.Value> {
+        var out: Array<val.Value> = [];
+        if cls_of(robot) == "BodyFirmware" {
+            for b in val.items_of(hid(robot, "buses")) { out = out + val.items_of(hid(b, "servos")); }
+        }
+        return out + val.items_of(hid(robot, "servos"));
+    }
+
+    /// The number in a pin's name after one of the prefixes (case ignored), or -1: "gp12" is GPIO 12, "ch3" channel 3.
+    fn numbered(pin: Text, prefixes: Array<Text>) -> Int {
+        const low = lower(pin);
+        const hits = [p for p in prefixes if starts_with(low, p) && len(low) > len(p) && all_digits(slice(low, len(p), len(low)))];
+        return if len(hits) == 0 { -1 } else { match parse_int(slice(low, len(hits[0]), len(low))) { some(n) => n, none => -1 } };
+    }
+
+    fn lower(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn all_digits(t: Text) -> Bool = all([code(t[k]) >= 48 && code(t[k]) <= 57 for k in 0..len(t)]);
+
+    fn pin_number(pin: Text, driver: Bool) -> Int = if driver { numbered(pin, ["ch", "led", "pwm"]) } else { numbered(pin, ["gpio", "gp", "io", "d"]) };
+
+    fn place(driver: Bool, n: Int) -> Text = if driver { "channel " + text(n) } else { "GPIO" + text(n) };
+
+    fn value_of(p: elec.Pin, key: Text) -> Array<Scalar> = [p.vals[k].n for k in 0..len(p.keys) if p.keys[k] == key];
+
+    record End { x: elec.Ref; y: elec.Ref; }
+
+    /// The diagram of a robot (its firmware value), with its remote's and its power circuit's when given.
+    export fn build(robot: val.Value, remote: Array<val.Value>, power: Array<val.Value>) -> Diagram {
+        const d = Diagram(label: t_of(robot, "label"), acts: acts_of(robot), remote: if len(remote) > 0 { t_of(remote[0], "label") } else { "" }, power: [], board_rail: "",
+                          driver: len(val.items_of(hid(robot, "servo_driver"))) == 3, message: "", board_part: "", driver_part: "", matched: 0);
+        return if len(power) > 0 { powered(d, power[0]) } else { d };
+    }
+
+    fn powered(d0: Diagram, c: val.Value) -> Diagram {
+        var d = d0;
+        const ends = ends_of(c);
+        var source: Array<elec.Part> = [];
+        var matched: Array<Int> = [];
+        var acts = d.acts;
+        for e in ends {
+            const g = pin_number(e.x.pin.name, d.driver);
+            if d.message == "" && g >= 0 && e.x.pin.kind == "signal_out" {
+                if len(source) == 0 { source = [e.x.part]; }
+                if source[0].id != e.x.part.id {
+                    d = Diagram(d, message: "the power circuit drives servo signals from two parts, " + source[0].name + " and " + e.x.part.name + "; the diagram drives them from one");
+                } else {
+                    // the last actuator on that number, as a dictionary keyed by it keeps
+                    const at = [k for k in 0..len(acts) if acts[k].gpio == g];
+                    if len(at) == 0 {
+                        d = Diagram(d, message: "the power circuit wires " + e.x.part.name + "." + e.x.pin.name + " to " + e.y.part.name + ", but the firmware drives nothing on " + place(d.driver, g) + mech.help_mark + "wire the circuit to the pins the firmware uses, or add the actuator to it");
+                    } else {
+                        const k = at[len(at) - 1];
+                        acts = [if j == k { Act(acts[j], part: e.y.part.name) } else { acts[j] } for j in 0..len(acts)];
+                        if !any([m == g for m in matched]) { matched = matched + [g]; }
+                    }
+                }
+            }
+        }
+        const missing = [a for a in acts if a.driver == "pwm" && !any([m == a.gpio for m in matched])];
+        if d.message == "" && len(missing) > 0 {
+            d = Diagram(d, message: "the firmware drives " + join([a.field + " on " + place(d.driver, a.gpio) for a in missing], ", ") + ", which the power circuit does not wire to any part");
+        }
+        var board = source;
+        if d.message == "" && d.driver && len(source) > 0 {
+            var feeding: Array<elec.Part> = [];
+            for e in ends {
+                if e.y.part.id == source[0].id && e.x.pin.kind == "signal_out" && e.y.pin.kind == "signal_in" && !any([f.name == e.x.part.name for f in feeding]) {
+                    feeding = feeding + [e.x.part];
+                }
+            }
+            if len(feeding) != 1 {
+                d = Diagram(d, message: "the firmware drives its servos through a PCA9685, so the circuit must wire its I2C inputs from the board; " + source[0].name + "'s inputs are wired from "
+                                        + (if len(feeding) == 0 { "nothing" } else { join(kc.sorted_texts([f.name for f in feeding]), ", ") }));
+            }
+            board = feeding;
+        }
+        const fed = fed_of(ends);
+        const fed_names = fed.names;
+        const fed_by = fed.by;
+        acts = [Act(a, rail: feeder(fed_names, fed_by, a.part)) for a in acts];
+        var nodes: Array<Node> = [];
+        for p in elec.circuit_parts(c) {
+            const outs = [q for q in p.pins if q.kind == "power_out"];
+            const ins = [q for q in p.pins if q.kind == "power_in"];
+            if len(outs) > 0 && !(len(p.eff) == 0 && len(ins) > 0) {
+                const v = value_of(outs[0], "voltage");
+                nodes = nodes + [Node(name: p.name, kind: if len(p.eff) > 0 { "converter" } else { "source" }, vout: if len(v) > 0 { v[0] } else { 0.0 }, known: len(v) > 0)];
+            }
+        }
+        return Diagram(d, acts: acts, power: nodes, board_rail: if len(board) > 0 { feeder(fed_names, fed_by, board[0].name) } else { "" },
+                       board_part: if len(board) > 0 { board[0].name } else { "" }, driver_part: if d.driver && len(source) > 0 { source[0].name } else { "" },
+                       matched: len(matched));
+    }
+
+    /// Which part feeds each part (in the order first met), by the last power output wired to one of its power
+    /// inputs, and that input.
+    record Fed { names: Array<Text>; by: Array<Text>; pins: Array<elec.Pin>; }
+
+    fn fed_of(ends: Array<End>) -> Fed {
+        var f = Fed(names: [], by: [], pins: []);
+        for e in ends {
+            if e.x.pin.kind == "power_in" && e.y.pin.kind == "power_out" {
+                const at = [k for k in 0..len(f.names) if f.names[k] == e.x.part.name];
+                f = if len(at) == 0 { Fed(names: f.names + [e.x.part.name], by: f.by + [e.y.part.name], pins: f.pins + [e.x.pin]) }
+                    else { Fed(names: f.names, by: [if k == at[0] { e.y.part.name } else { f.by[k] } for k in 0..len(f.by)],
+                               pins: [if k == at[0] { e.x.pin } else { f.pins[k] } for k in 0..len(f.pins)]) };
+            }
+        }
+        return f;
+    }
+
+    fn feeder(names: Array<Text>, by: Array<Text>, part: Text) -> Text {
+        const at = [k for k in 0..len(names) if names[k] == part];
+        return if len(at) > 0 { by[at[0]] } else { "" };
+    }
+
+    /// A power part's rail as sch.robot labels it: its name and output voltage.
+    export fn rail_text(d: Diagram, rail: Text) -> Text {
+        const n = [x for x in d.power if x.name == rail];
+        return if len(n) > 0 && n[0].known { rail + ", " + val.g_text(n[0].vout) + " V" } else { rail };
+    }
+
+    export fn shown(name: Text, d: Diagram) -> Text =
+        "SystemDiagram(" + name + ": " + join([d.label, text(len(d.acts)) + " actuators"] + (if d.remote != "" { ["remote " + d.remote] } else { [] })
+                                               + (if len(d.power) > 0 { [text(len(d.power)) + " power parts"] } else { [] }), ", ") + ")";
+
+    fn bad_file(name: Text) -> Bool = name == "" || any([val.is_found(find(name, ch)) for ch in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", " "]]);
+
+    /// sch.system(robot, name:, title:, remote:, power:).
+    export fn call(a: Map<Text, val.Value>) -> mech.Out {
+        const name = mech.text_arg(a, "name", "");
+        const d = if bad_file(name) { Diagram(label: "", acts: [], remote: "", power: [], board_rail: "", driver: false, message: "", board_part: "", driver_part: "", matched: 0) }
+            else { build(mech.arg(a, "robot"), if mech.given(a, "remote") { [mech.arg(a, "remote")] } else { [] }, if mech.given(a, "power") { [mech.arg(a, "power")] } else { [] }) };
+        const report = shown(name, d);
+        return if bad_file(name) { mech.fail("SCHEMATIC_INVALID", "'" + name + "' cannot be a file name: use letters, digits, - and _") }
+            else if d.message != "" { mech.fail("SCHEMATIC_INVALID", d.message) }
+            else { mech.gave(val.Value.thing(cls: "SystemDiagram", shown: report, names: ["report", "@robot", "@remote", "@power", "@name", "@title"],
+                                             fields: [val.Value.words(t: report), mech.arg(a, "robot"), val.Value.seq(items: if mech.given(a, "remote") { [mech.arg(a, "remote")] } else { [] }),
+                                                      val.Value.seq(items: if mech.given(a, "power") { [mech.arg(a, "power")] } else { [] }),
+                                                      val.Value.words(t: name), val.Value.words(t: mech.text_arg(a, "title", name))])) };
+    }
+
+    // ---------------------------------------------------------------- the sheet (system_diagram.svg)
+
+    /// What `daponte build` writes of a system diagram: its SVG, and the cross-checks it states.
+    export record Sheet { svg: Text; checks: Array<Text>; }
+
+    /// An actuator's row on the sheet: travel and offset in degrees, pulses in microseconds, its supply (min, max)
+    /// and running draw from the pin of its part the power circuit feeds (empty and 0 when not known).
+    record Row { field: Text; gpio: Int; driver: Text; pulse_lo: Scalar; pulse_hi: Scalar; lo: Scalar; hi: Scalar; ratio: Scalar; rate: Scalar;
+                 source: Text; scale: Scalar; offset: Scalar; part: Text; rail: Text; supply: Array<Scalar>; draw: Scalar; roles: Array<Text>; pins: Array<Int>; }
+
+    /// A power part as drawn: its output's voltage and current limit, its efficiency (a converter's), the parts it
+    /// feeds and the part feeding it.
+    record PNode { name: Text; kind: Text; vout: Scalar; imax: Scalar; eff: Array<Scalar>; load: Scalar; feeds: Array<Text>; fed_by: Text; }
+
+    /// A remote's channel and what reads it.
+    record Chan { name: Text; source: Text; }
+
+    fn pn(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(hid(v, name)).n;
+
+    fn texts_of(v: val.Value, name: Text) -> Array<Text> = [val.text_value(x) for x in val.items_of(hid(v, name))];
+
+    fn ints_of(v: val.Value, name: Text) -> Array<Int> = [val.q_of(x).i for x in val.items_of(hid(v, name))];
+
+    /// Python's math.degrees.
+    fn degrees(x: Scalar) -> Scalar = x / (3.141592653589793 / 180.0);
+
+    fn ends_of(c: val.Value) -> Array<End> {
+        const wires = elec.circuit_wires(c);
+        return [End(x: w.a, y: w.b) for w in wires] + [End(x: w.b, y: w.a) for w in wires];
+    }
+
+    fn row_of(s: val.Value, a: Act, fed: Fed) -> Row {
+        const act = hid(s, "act");
+        const d = t_of(s, "driver");
+        const r = n_of(s, "ratio");
+        const at = [k for k in 0..len(fed.names) if fed.names[k] == a.part];
+        const pin = if len(at) > 0 { [fed.pins[at[0]]] } else { [] };
+        const lo = if len(pin) > 0 { value_of(pin[0], "min") } else { [] };
+        const hi = if len(pin) > 0 { value_of(pin[0], "max") } else { [] };
+        const draw = if len(pin) > 0 { value_of(pin[0], "draw") } else { [] };
+        return Row(field: a.field, gpio: a.gpio, driver: d, pulse_lo: if d == "pwm" { pn(act, "pulse_lo") } else { 0.0 }, pulse_hi: if d == "pwm" { pn(act, "pulse_hi") } else { 0.0 },
+                   lo: degrees(pn(act, "lo")), hi: degrees(pn(act, "hi")), ratio: if r == 0.0 { 1.0 } else { r }, rate: pn(act, "rate"), source: t_of(s, "source"),
+                   scale: n_of(s, "scale"), offset: degrees(n_of(s, "offset")), part: a.part, rail: a.rail,
+                   supply: if len(lo) > 0 && len(hi) > 0 { [lo[0], hi[0]] } else { [] }, draw: if len(draw) > 0 { draw[0] } else { 0.0 },
+                   roles: texts_of(s, "roles"), pins: ints_of(s, "pins"));
+    }
+
+    fn pnode(n: Node, c: Array<val.Value>, parts: Array<elec.Part>, fed: Fed) -> PNode {
+        const ps = [p for p in parts if p.name == n.name];
+        const outs = if len(ps) > 0 { [q for q in ps[0].pins if q.kind == "power_out"] } else { [] };
+        const imax = if len(outs) > 0 { value_of(outs[0], "max_current") } else { [] };
+        const load = if len(outs) > 0 && len(c) > 0 { elec.load_of(c[0], outs[0].id) } else { [] };
+        return PNode(name: n.name, kind: n.kind, vout: n.vout, imax: if len(imax) > 0 { imax[0] } else { 0.0 }, eff: if len(ps) > 0 { ps[0].eff } else { [] }, load: if len(load) > 0 { load[0] } else { 0.0 },
+                     feeds: [fed.names[k] for k in 0..len(fed.names) if fed.by[k] == n.name], fed_by: feeder(fed.names, fed.by, n.name));
+    }
+
+    /// The board's lines under its name: the controller and its rate, when input goes stale, the fault policy, the e-stop.
+    fn controller_lines(robot: val.Value) -> Array<Text> {
+        const ctl = hid(robot, "ctl");
+        const age = match hid(ctl, "max_age") { val.Value.opt(present, inner) => if present { [val.q_of(inner[0]).n] } else { [] }, _ => [] };
+        const events = texts_of(robot, "events");
+        const responses = texts_of(robot, "responses");
+        const estop = i_of(robot, "estop");
+        return (if t_of(ctl, "module") != "" { ["controller " + t_of(ctl, "module") + " at " + val.g_text(pn(ctl, "rate")) + " Hz"]
+                                               + ["input older than " + val.g_text(x * 1000.0) + " ms: stale" for x in age] } else { [] })
+            + [event_words(events[k], n_of(robot, "disconnect")) + ": " + responses[k] for k in 0..len(events) if k < len(responses)]
+            + (if estop >= 0 { ["e-stop on GPIO" + text(estop)] } else { [] });
+    }
+
+    fn event_words(e: Text, disconnect: Scalar) -> Text =
+        if e == "disconnected" { "remote lost" + (if disconnect != 0.0 { " > " + val.g_text(disconnect) + " s" } else { "" }) }
+        else if e == "stale" { "stale input" } else if e == "rejected" { "target refused" } else if e == "driver_error" { "driver fault" } else { e };
+
+    fn hex_upper(n: Int) -> Text {
+        const h = "0123456789ABCDEF";
+        return h[shift_right(n, 4) % 16] + h[n % 16];
+    }
+
+    fn chans_of(remote: val.Value) -> Array<Chan> {
+        const names = [val.text_value(val.member_of(c, "name")) for c in val.items_of(val.member_of(hid(remote, "glove"), "channels"))];
+        const kinds = texts_of(remote, "kinds");
+        const whats = texts_of(remote, "whats");
+        const i2c = ints_of(remote, "i2c");
+        const imus = val.items_of(hid(remote, "imus"));
+        return [Chan(name: names[k], source: source_text(kinds[k], whats[k], i2c, imus)) for k in 0..len(names) if k < len(kinds)];
+    }
+
+    fn source_text(kind: Text, what: Text, i2c: Array<Int>, imus: Array<val.Value>) -> Text = match find(what, ".") {
+        some(k) => if kind == "imu" { imu_text(slice(what, 0, k), slice(what, k + 1, len(what)), i2c, imus) } else { "GPIO" + what + " (ADC)" },
+        none => if kind == "imu" { "IMU " + what + " (I2C SDA " + text(i2c[0]) + ", SCL " + text(i2c[1]) + ")" } else { "GPIO" + what + " (ADC)" },
+    };
+
+    fn imu_text(sensor: Text, what: Text, i2c: Array<Int>, imus: Array<val.Value>) -> Text {
+        const rows = [[val.q_of(x).i for x in val.items_of(m)] for m in imus if val.text_value(val.items_of(m)[0]) == sensor];
+        const r = if len(rows) > 0 { rows[len(rows) - 1] } else { [0, 0, 0, 0, 0] };
+        const on_board = r[2] == 0;
+        return "IMU " + sensor + " " + what + " at 0x" + hex_upper(r[1]) + ", I2C " + text(if on_board { i2c[0] } else { r[3] }) + "/" + text(if on_board { i2c[1] } else { r[4] });
+    }
+
+    /// The sheet of a SystemDiagram value (sch.system).
+    export fn sheet(v: val.Value) -> Sheet {
+        const robot = hid(v, "robot");
+        const remotes = val.items_of(hid(v, "remote"));
+        const powers = val.items_of(hid(v, "power"));
+        const d = build(robot, remotes, powers);
+        const ends = if len(powers) > 0 { ends_of(powers[0]) } else { [] };
+        const fed = fed_of(ends);
+        const svs = servo_values(robot);
+        const rows = [row_of(svs[k], d.acts[k], fed) for k in 0..len(svs) if k < len(d.acts)];
+        const parts = if len(powers) > 0 { elec.circuit_parts(powers[0]) } else { [] };
+        const grounded = [e.x.part.name for e in ends if e.x.pin.kind == "ground"];
+        const loose = [p.name for p in parts if any([q.kind == "ground" for q in p.pins]) && !any([g == p.name for g in grounded])];
+        const checks = if len(powers) == 0 { [] } else {
+            ["the power circuit's signal wiring matches the firmware: " + text(d.matched) + " of " + text(len(rows)) + " "
+             + (if d.driver { "servo driver channels" } else { "GPIOs" }) + ", each to its actuator",
+             if len(loose) == 0 { "every ground is wired: one common ground" } else { "ground not wired on " + join(loose, ", ") }] };
+        const chans = if len(remotes) > 0 { chans_of(remotes[0]) } else { [] };
+        return Sheet(svg: drawn(d, t_of(v, "name"), t_of(v, "title"), robot, remotes, chans, rows, [pnode(n, powers, parts, fed) for n in d.power], checks), checks: checks);
+    }
+
+    // colours of the sheet
+    const ink = "#1d1d1f";
+    const muted = "#5f6368";
+    const c_signal = "#1f6fd1";
+    const c_power = "#c62828";
+    const c_radio = "#7b3fb5";
+    const c_mech = "#444";
+
+    fn f1(x: Scalar) -> Text = val.py_fixed(x, 1);
+
+    fn escape(t: Text) -> Text = join(split(join(split(join(split(join(split(join(split(t, "&"), "&amp;"), "<"), "&lt;"), ">"), "&gt;"), "\""), "&quot;"), "'"), "&#x27;");
+
+    fn tx(x: Scalar, y: Scalar, s: Text, size: Int, weight: Text, anchor: Text, fill: Text) -> Text =
+        "<text x=\"" + f1(x) + "\" y=\"" + f1(y) + "\" font-size=\"" + text(size) + "\" font-weight=\"" + weight + "\" text-anchor=\"" + anchor + "\" fill=\"" + fill + "\">" + escape(s) + "</text>";
+
+    fn box(x: Scalar, y: Scalar, w: Scalar, h: Scalar, fill: Text) -> Text =
+        "<rect x=\"" + f1(x) + "\" y=\"" + f1(y) + "\" width=\"" + f1(w) + "\" height=\"" + f1(h) + "\" rx=\"6\" fill=\"" + fill + "\" stroke=\"#5f6368\"/>";
+
+    /// A path through the points (x, y pairs); width as Python writes the number it was given.
+    fn line(pts: Array<Scalar>, color: Text, width: Text, dash: Text, arrow: Bool) -> Text =
+        "<path d=\"" + join([(if k == 0 { "M" } else { "L" }) + f1(pts[2 * k]) + "," + f1(pts[2 * k + 1]) for k in 0..floor(len(pts) / 2)], " ") + "\" fill=\"none\" stroke=\"" + color
+        + "\" stroke-width=\"" + width + "\"" + (if dash != "" { " stroke-dasharray=\"" + dash + "\"" } else { "" })
+        + (if arrow { " marker-end=\"url(#a" + slice(color, 1, len(color)) + ")\"" } else { "" }) + "/>";
+
+    fn deg(lo: Scalar, hi: Scalar) -> Text =
+        if abs(lo + hi) < 0.5 { "±" + val.py_fixed(hi, 0) + "°" } else { val.py_fixed(lo, 0) + "° to " + val.py_fixed(hi, 0) + "°" };
+
+    fn pin_text(a: Row) -> Text =
+        if a.driver == "pwm" { "GPIO" + text(a.gpio) } else if a.driver == "bus" { "bus ID " + text(a.gpio) }
+        else if len(a.roles) > 0 { join([a.roles[k] + " " + text(a.pins[k]) for k in 0..len(a.roles) if k < len(a.pins)], " ") } else { "GPIO" + text(a.gpio) };
+
+    fn bigger(a: Scalar, b: Scalar) -> Scalar = if a > b { a } else { b };
+
+    fn first_word(t: Text) -> Text = split(t, " ")[0];
+
+    fn drawn(d: Diagram, name: Text, title: Text, robot: val.Value, remotes: Array<val.Value>, chans: Array<Chan>, acts: Array<Row>, nodes: Array<PNode>, checks: Array<Text>) -> Text {
+        const n = len(acts);
+        const row_h = 84.0;
+        const top = 120.0;
+        const gx = 30.0;
+        const gw = 270.0;
+        const bx = 390.0;
+        const bw = 280.0;
+        const sx = 870.0;
+        const sw = 250.0;
+        const jx = 1210.0;
+        const jw = 230.0;
+        const rx = sx - 26.0;
+        const w = jx + jw + 30.0;
+        var out: Array<Text> = [];
+        const board_lines = [t_of(robot, "label")] + controller_lines(robot);
+        const board_h = bigger(n * row_h, 40.0 + 18.0 * len(board_lines));
+        const ys = [top + 14.0 + k * row_h for k in 0..n];
+        if len(remotes) > 0 {
+            const rate = n_of(remotes[0], "rate");
+            const gh = 66.0 + 18.0 * len(chans);
+            const my = top + gh / 2.0;
+            out = out + [box(gx, top, gw, gh, "#f3e8fd"), tx(gx + 12.0, top + 22.0, t_of(remotes[0], "label"), 14, "bold", "start", ink),
+                         tx(gx + 12.0, top + 40.0, "sends " + text(len(chans)) + " channels at " + val.g_text(rate) + " Hz", 12, "normal", "start", muted)];
+            for k in 0..len(chans) {
+                out = out + [tx(gx + 12.0, top + 62.0 + 18.0 * k, chans[k].name, 12, "bold", "start", ink), tx(gx + 78.0, top + 62.0 + 18.0 * k, chans[k].source, 12, "normal", "start", ink)];
+            }
+            out = out + [tx(gx + 12.0, top + gh - 8.0, "each reading the mean of " + text(i_of(remotes[0], "samples")), 11, "normal", "start", muted),
+                         line([gx + gw, my, bx - 4.0, my], c_radio, "2", "7 5", true),
+                         tx((gx + gw + bx) / 2.0, my - 8.0, "ESP-NOW", 12, "bold", "middle", c_radio),
+                         tx((gx + gw + bx) / 2.0, my + 18.0, val.g_text(rate) + " Hz", 11, "normal", "middle", c_radio)];
+        }
+        out = out + [box(bx, top, bw, board_h, "#fff6d5"), tx(bx + 12.0, top + 24.0, board_lines[0], 14, "bold", "start", ink)];
+        for k in 1..len(board_lines) {
+            out = out + [tx(bx + 12.0, top + 46.0 + 18.0 * (k - 1), board_lines[k], 12, "normal", "start", if k > 1 { muted } else { ink })];
+        }
+        const dx = bx + bw + 40.0;
+        const dw = 120.0;
+        const drv = ints_of(robot, "servo_driver");
+        if d.driver {
+            const pwm = [a for a in acts if a.driver == "pwm"];
+            out = out + [box(dx, top, dw, board_h, "#fdf0e0"), tx(dx + 10.0, top + 24.0, if d.driver_part != "" { first_word(d.driver_part) } else { "PCA9685" }, 14, "bold", "start", ink),
+                         tx(dx + 10.0, top + 42.0, "I2C 0x" + hex_upper(drv[2]), 12, "normal", "start", ink)];
+            if len(pwm) > 0 {
+                out = out + [tx(dx + 10.0, top + 60.0, "PWM " + val.g_text(pwm[0].rate) + " Hz", 11, "normal", "start", muted)];
+                if all([a.pulse_lo == pwm[0].pulse_lo && a.pulse_hi == pwm[0].pulse_hi for a in pwm]) {
+                    out = out + [tx(dx + 10.0, top + 76.0, val.g_text(pwm[0].pulse_lo) + "–" + val.g_text(pwm[0].pulse_hi) + " µs", 11, "normal", "start", muted)];
+                }
+            }
+            const iy = top + 46.0 + 18.0 * len(board_lines);
+            out = out + [line([bx + bw, iy, dx - 4.0, iy], c_signal, "2.2", "", true), tx(bx + bw - 10.0, iy + 4.0, "SDA " + text(drv[0]) + ", SCL " + text(drv[1]), 12, "bold", "end", c_signal),
+                         tx((bx + bw + dx) / 2.0, iy - 8.0, "I2C", 11, "bold", "middle", c_signal)];
+        }
+        for k in 0..n {
+            const a = acts[k];
+            const y = ys[k];
+            const cy = y + 30.0;
+            const sy = cy - 10.0;
+            out = out + (if d.driver && a.driver == "pwm" { [tx(dx + dw - 10.0, sy + 4.0, "ch" + text(a.gpio), 12, "bold", "end", c_signal), line([dx + dw, sy, sx - 4.0, sy], c_signal, "1.8", "", true)] }
+                else { [tx(bx + bw - 10.0, sy + 4.0, pin_text(a), 12, "bold", "end", c_signal), line([bx + bw, sy, sx - 4.0, sy], c_signal, "1.8", "", true),
+                        tx(bx + bw + 10.0, sy - 6.0, if a.driver == "pwm" { "PWM " + val.g_text(a.rate) + " Hz, " + val.g_text(a.pulse_lo) + "–" + val.g_text(a.pulse_hi) + " µs" }
+                                                 else if a.driver == "bus" { "serial servo bus" } else { a.driver + " driver" }, 11, "normal", "start", c_signal)] });
+            out = out + [box(sx, y, sw, 62.0, "#e8f0fe"), tx(sx + 12.0, y + 20.0, if a.part != "" { a.part } else { a.field + " servo" }, 13, "bold", "start", ink),
+                         tx(sx + 12.0, y + 37.0, "travel " + deg(a.lo, a.hi), 12, "normal", "start", ink)]
+                + (if len(a.supply) == 2 { [tx(sx + 12.0, y + 53.0, val.g_text(a.supply[0]) + "–" + val.g_text(a.supply[1]) + " V" + (if a.draw != 0.0 { ", ~" + val.g_sig(a.draw, 2) + " A running" } else { "" }), 11, "normal", "start", muted)] } else { [] })
+                + [line([sx + sw, cy, jx - 4.0, cy], c_mech, "3", "", true),
+                   tx((sx + sw + jx) / 2.0, cy - 8.0, if abs(a.ratio - 1.0) < 0.000000001 { "direct" } else { val.g_text(a.ratio) + " : 1" }, 11, "bold", "middle", c_mech),
+                   box(jx, y, jw, 62.0, "#e6f4ea")]
+                + (if a.source == "joint" { [tx(jx + 12.0, y + 20.0, a.field + " joint", 13, "bold", "start", ink), tx(jx + 12.0, y + 37.0, "range " + deg(a.lo / a.ratio, a.hi / a.ratio), 12, "normal", "start", ink),
+                                             tx(jx + 12.0, y + 53.0, "target from the teleop map", 11, "normal", "start", muted)] }
+                   else { [tx(jx + 12.0, y + 20.0, a.field, 13, "bold", "start", ink), tx(jx + 12.0, y + 37.0, "follows glove channel " + a.source, 12, "normal", "start", ink),
+                           tx(jx + 12.0, y + 53.0, "scale " + val.g_text(a.scale) + ", offset " + val.g_text(a.offset) + "°", 11, "normal", "start", muted)] });
+        }
+        const py = top + board_h + 70.0;
+        var height = py + 40.0;
+        if len(nodes) > 0 {
+            out = out + [tx(gx, py - 22.0, "Power", 15, "bold", "start", ink)];
+            const srcs = [p for p in nodes if p.kind == "source"];
+            const convs = [p for p in nodes if p.kind == "converter" && feeds_board(p, d)] + [p for p in nodes if p.kind == "converter" && !feeds_board(p, d)];
+            const pw = 250.0;
+            const ph = 66.0;
+            const place_names = [p.name for p in srcs] + [p.name for p in convs];
+            const place_x = [gx for p in srcs] + [if feeds_board(p, d) { bx + 15.0 } else { rx - 24.0 } for p in convs];
+            const place_y = [py + k * (ph + 24.0) for k in 0..len(srcs)] + [py + k * (ph + 24.0) for k in 0..len(convs)];
+            const busx = gx + gw + 50.0;
+            for p in nodes {
+                const at = index_of(place_names, p.name);
+                const x = place_x[at];
+                const y = place_y[at];
+                const sub = [val.py_fixed(e * 100.0, 0) + "% efficient" for e in p.eff] + (if p.load != 0.0 { ["load " + val.g_sig(p.load, 2) + " A"] } else { [] });
+                out = out + [box(x, y, pw, ph, "#fce8e6"), tx(x + 12.0, y + 20.0, p.name, 13, "bold", "start", ink),
+                             tx(x + 12.0, y + 37.0, val.g_text(p.vout) + " V out, " + val.g_text(p.imax) + " A max", 12, "normal", "start", ink)]
+                    + (if len(sub) > 0 { [tx(x + 12.0, y + 53.0, join(sub, ", "), 11, "normal", "start", muted)] } else { [] });
+                height = bigger(height, y + ph + 30.0);
+                const from = index_of(place_names, p.fed_by);
+                if p.fed_by != "" && from >= 0 {
+                    out = out + [line([place_x[from] + pw, place_y[from] + ph / 2.0, busx, place_y[from] + ph / 2.0, busx, y + ph / 2.0, x - 4.0, y + ph / 2.0], c_power, "2", "", true)];
+                }
+                if feeds_board(p, d) {
+                    out = out + [line([x + pw / 2.0, y, x + pw / 2.0, top + board_h + 4.0], c_power, "2", "", true), tx(x + pw / 2.0 + 8.0, y - 12.0, val.g_text(p.vout) + " V", 11, "bold", "start", c_power)];
+                }
+                const fed_rows = [ys[k] for k in 0..n if acts[k].rail == p.name];
+                if len(fed_rows) > 0 {
+                    out = out + [line([rx, y, rx, fed_rows[0] + 44.0], c_power, "2.4", "", false)];
+                    for yy in fed_rows {
+                        out = out + [line([rx, yy + 44.0, sx - 4.0, yy + 44.0], c_power, "1.6", "", true), "<circle cx=\"" + text(floor(rx)) + "\" cy=\"" + text(floor(yy + 44.0)) + "\" r=\"3\" fill=\"" + c_power + "\"/>"];
+                    }
+                    out = out + [tx(rx - 6.0, y - 12.0, val.g_text(p.vout) + " V rail", 11, "bold", "end", c_power)];
+                }
+            }
+        } else {
+            out = out + [tx(gx, py - 22.0, "Power: not given (pass power: an elec.circuit(...) to draw it)", 12, "normal", "start", muted)];
+        }
+        var y = height + 10.0;
+        for s in checks {
+            out = out + [tx(gx, y, "✓ " + s, 12, "normal", "start", ink)];
+            y = y + 18.0;
+        }
+        y = y + 12.0;
+        var lx = gx;
+        for leg in [["signal", c_signal, ""], ["power", c_power, ""], ["radio", c_radio, "7 5"], ["mechanical drive", c_mech, ""]] {
+            out = out + [line([lx, y - 4.0, lx + 36.0, y - 4.0], leg[1], "2.4", leg[2], false), tx(lx + 44.0, y, leg[0], 12, "normal", "start", ink)];
+            lx = lx + 60.0 + 8.0 * len(leg[0]);
+        }
+        out = out + [tx(w - 30.0, y, "Generated by Da Ponte from the robot's own values: " + name, 11, "normal", "end", muted)];
+        const h = val.py_fixed(y + 26.0, 0);
+        const head = ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + text(floor(w)) + "\" height=\"" + h + "\" viewBox=\"0 0 " + text(floor(w)) + " " + h + "\" font-family=\"Segoe UI, Helvetica, Arial, sans-serif\">", "<defs>"]
+            + ["<marker id=\"a" + slice(col, 1, len(col)) + "\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"" + col + "\"/></marker>"
+               for col in [c_signal, c_power, c_radio, c_mech]]
+            + ["</defs>", "<rect width=\"" + text(floor(w)) + "\" height=\"" + h + "\" fill=\"#ffffff\"/>", tx(gx, 44.0, title, 22, "bold", "start", ink),
+               tx(gx, 70.0, "System diagram: what drives what, on which pin, from which supply", 13, "normal", "start", muted)];
+        return join(head + out + ["</svg>"], "\n") + "\n";
+    }
+
+    fn feeds_board(p: PNode, d: Diagram) -> Bool = any([f == d.board_part for f in p.feeds]);
+
+    fn index_of(xs: Array<Text>, x: Text) -> Int = match first([k for k in 0..len(xs) if xs[k] == x]) { some(k) => k, none => -1 };
+}

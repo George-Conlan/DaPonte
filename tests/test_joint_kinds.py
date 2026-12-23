@@ -98,8 +98,8 @@ class JointKinds(unittest.TestCase):
 }""")
         self.assertEqual(check_text(src).diags.codes(), ["TYPE_MISMATCH"])
 
-    def test_mujoco_agrees_with_veyra(self):
-        from veyra import std_sim
+    def test_mujoco_agrees_with_daponte(self):
+        from daponte import std_sim
 
         if not std_sim.available():
             self.skipTest("MuJoCo is not installed")

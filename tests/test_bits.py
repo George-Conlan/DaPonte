@@ -61,7 +61,7 @@ class Backends(unittest.TestCase):
         self.assertEqual(native[2], py[2])
 
     def test_device_cpp(self):
-        from veyra import cpp, ir
+        from daponte import cpp, ir
 
         r = check_text("module t {\n    export fn mix(a: Int, b: Int) -> Int = bit_xor(bit_and(a, b), shift_left(a, 3))"
                        " + shift_right(b, 2) + bit_or(a, 1);\n}")
@@ -69,10 +69,10 @@ class Backends(unittest.TestCase):
         syms = [s for s in r.checker.symbols if s.kind == "fn"]
         header = cpp.generate(ir.lower(r.checker, syms), "t.hpp")
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "veyra_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
+            (Path(d) / "daponte_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
             (Path(d) / "t.hpp").write_text(header, encoding="utf-8")
             (Path(d) / "main.cpp").write_text(
-                '#include <cstdio>\n#include "t.hpp"\nint main() { printf("%lld\\n", (long long)veyra_gen::mix(-77, 300)); }\n',
+                '#include <cstdio>\n#include "t.hpp"\nint main() { printf("%lld\\n", (long long)daponte_gen::mix(-77, 300)); }\n',
                 encoding="utf-8")
             exe = Path(d) / "m.exe"
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Werror", "-I", d, str(Path(d) / "main.cpp"), "-o", str(exe)],

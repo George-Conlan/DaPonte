@@ -1,9 +1,9 @@
-"""SolidWorks in the editing loop (roadmap 191c): `veyra build --format solidworks` writes the file's dimensions into
-the SolidWorks document as global variables, and `veyra pull` writes the values changed there back into the source.
+"""SolidWorks in the editing loop (roadmap 191c): `daponte build --format solidworks` writes the file's dimensions into
+the SolidWorks document as global variables, and `daponte pull` writes the values changed there back into the source.
 
 Checked here: which constants are dimensions and what they are called in SolidWorks; how numbers are written and
 read (units, a document's own length unit, expressions refused); that pulling rewrites only the numbers changed and
-leaves units, tolerances and comments as written; that the compiler written in Veyra does all of it as pull.py
+leaves units, tolerances and comments as written; that the compiler written in Da Ponte does all of it as pull.py
 does, on a made-up source and every example; and, where SolidWorks is installed, the whole loop: build, change two
 dimensions in SolidWorks, pull them back with each compiler, and build again from the new numbers.
 """
@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra import pull
+from daponte import pull
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,7 +86,7 @@ class Dimensions(unittest.TestCase):
 
 
 class EditorCommand(unittest.TestCase):
-    """Veyra: Pull Dimensions from SolidWorks, in VS Code, with stand-ins for VS Code and veyra."""
+    """Da Ponte: Pull Dimensions from SolidWorks, in VS Code, with stand-ins for VS Code and daponte."""
 
     def test_offers_the_files_built_and_pulls_the_one_picked(self):
         if shutil.which("node") is None:
@@ -97,7 +97,7 @@ class EditorCommand(unittest.TestCase):
 
 
 def _native():
-    from veyra import native
+    from daponte import native
 
     try:
         return native.compiler()
@@ -106,7 +106,7 @@ def _native():
 
 
 def _python_pull_dims(text: str, equations: list, unit: int) -> str:
-    """What `veyra --pull-dims` prints, worked out with pull.py."""
+    """What `daponte --pull-dims` prints, worked out with pull.py."""
     ds = pull.dimensions(text)
     r = pull.pulled(text, ds, equations, unit)
     return "".join(f"@@dim {pull.sw_equation(d)}\n" for d in ds) + "".join(f"@@changed {c}\n" for c in r.changed) \
@@ -114,7 +114,7 @@ def _python_pull_dims(text: str, equations: list, unit: int) -> str:
 
 
 class BothCompilers(unittest.TestCase):
-    """The compiler written in Veyra finds the same dimensions, names them the same, and pulls the same."""
+    """The compiler written in Da Ponte finds the same dimensions, names them the same, and pulls the same."""
 
     @classmethod
     def setUpClass(cls):
@@ -122,7 +122,7 @@ class BothCompilers(unittest.TestCase):
 
     def native_pull_dims(self, text: str, equations: list, unit: int) -> str:
         with tempfile.TemporaryDirectory() as tmp:
-            src, eqs = Path(tmp) / "s.vey", Path(tmp) / "e.txt"
+            src, eqs = Path(tmp) / "s.dp", Path(tmp) / "e.txt"
             src.write_text(text, encoding="utf-8", newline="\n")
             eqs.write_text("\n".join(equations) + "\n", encoding="utf-8", newline="\n")
             p = subprocess.run([str(self.exe), "--pull-dims", str(src), str(eqs), str(unit)], capture_output=True)
@@ -135,7 +135,7 @@ class BothCompilers(unittest.TestCase):
             self.assertEqual(self.native_pull_dims(SRC, eqs, unit), _python_pull_dims(SRC, eqs, unit))
 
     def test_every_example(self):
-        files = sorted(p for p in (ROOT / "examples").rglob("*.vey") if "build" not in p.parts)
+        files = sorted(p for p in (ROOT / "examples").rglob("*.dp") if "build" not in p.parts)
         seen = 0
         for f in files:
             text = f.read_text(encoding="utf-8")
@@ -156,7 +156,7 @@ def _edit_in_solidworks(doc: Path, changes: dict) -> None:
     import win32com.client
     from win32com.client import VARIANT
 
-    from veyra import solidworks
+    from daponte import solidworks
 
     def ref():
         return VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
@@ -183,14 +183,14 @@ class InSolidWorks(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from veyra import solidworks
+        from daponte import solidworks
 
         if not solidworks.available():
             raise unittest.SkipTest("SolidWorks is not installed here")
 
-    def veyra(self, *args, cwd):
+    def daponte(self, *args, cwd):
         env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONIOENCODING="utf-8")
-        p = subprocess.run([sys.executable, "-m", "veyra", *args], cwd=cwd, env=env, capture_output=True, timeout=1800)
+        p = subprocess.run([sys.executable, "-m", "daponte", *args], cwd=cwd, env=env, capture_output=True, timeout=1800)
         return p.returncode, p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
 
     def loop(self, python: bool):
@@ -198,15 +198,15 @@ class InSolidWorks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pkg = Path(tmp) / "forearm"
             shutil.copytree(ROOT / "examples" / "forearm", pkg, ignore=shutil.ignore_patterns("build"))
-            source = pkg / "src" / "forearm.vey"
+            source = pkg / "src" / "forearm.dp"
             before = source.read_text(encoding="utf-8")
-            code, out = self.veyra("build", "src/forearm.vey", "--format", "solidworks", "--out", "build", *flag, cwd=pkg)
+            code, out = self.daponte("build", "src/forearm.dp", "--format", "solidworks", "--out", "build", *flag, cwd=pkg)
             self.assertEqual(code, 0, out)
             self.assertIn("4 dimensions as global variables", out)
             self.assertIn('SolidWorks keeps "thickness" for itself, so it is "thickness_" there', out)
             doc = pkg / "build" / "parts_forearm_solidworks" / "parts_forearm.SLDPRT"
             _edit_in_solidworks(doc, {"width": "34mm", "thickness_": "0.375in"})
-            code, out = self.veyra("pull", str(doc), *flag, cwd=pkg)
+            code, out = self.daponte("pull", str(doc), *flag, cwd=pkg)
             self.assertEqual(code, 0, out)
             self.assertIn("pulled 2 value(s)", out)
             self.assertIn("width: 30 -> 34", out)
@@ -214,24 +214,24 @@ class InSolidWorks(unittest.TestCase):
             after = source.read_text(encoding="utf-8")
             self.assertEqual(after, before.replace("width     = 30 mm;", "width     = 34 mm;")
                              .replace("thickness = 8 mm;", "thickness = 9.525 mm;"))
-            code, out = self.veyra("pull", str(doc), *flag, cwd=pkg)  # nothing new: the file stays as it is
+            code, out = self.daponte("pull", str(doc), *flag, cwd=pkg)  # nothing new: the file stays as it is
             self.assertEqual(code, 0, out)
             self.assertIn("already has the values", out)
             self.assertEqual(source.read_text(encoding="utf-8"), after)
-            code, out = self.veyra("build", "src/forearm.vey", "--out", "build", *flag, cwd=pkg)
+            code, out = self.daponte("build", "src/forearm.dp", "--out", "build", *flag, cwd=pkg)
             self.assertEqual(code, 0, out)
             self.assertIn("214 × 34 × 9.525 mm", out)  # built from the numbers pulled (180 between the bores, plus the width)
 
-    def test_with_the_compiler_written_in_veyra(self):
+    def test_with_the_compiler_written_in_daponte(self):
         _native()
         self.loop(python=False)
 
     def test_with_python(self):
         self.loop(python=True)
 
-    def test_a_document_veyra_did_not_build(self):
+    def test_a_document_daponte_did_not_build(self):
         with tempfile.TemporaryDirectory() as tmp:
-            code, out = self.veyra("pull", str(Path(tmp) / "none.SLDPRT"), cwd=tmp)
+            code, out = self.daponte("pull", str(Path(tmp) / "none.SLDPRT"), cwd=tmp)
             self.assertEqual(code, 1)
             self.assertIn("no such file", out)
 

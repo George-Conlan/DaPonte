@@ -1,6 +1,6 @@
 // Checks for the VS Code extension's 2D sketcher (editors/vscode/sketchedit.js and sketchview.js, roadmap item
 // 191b), run by tests/test_sketch_edit.py. Prints "ok" and exits 0, or names the failure and exits 1.
-// With an argument, also writes the outlines it drew into that file, as a Veyra module for the test to evaluate.
+// With an argument, also writes the outlines it drew into that file, as a Da Ponte module for the test to evaluate.
 "use strict";
 const assert = require("assert");
 const fs = require("fs");
@@ -26,7 +26,7 @@ const close = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol, `${what}: $
 }
 
 // ---- reading outlines out of a source: the turbojet's three
-const tj = fs.readFileSync(path.join(__dirname, "..", "examples", "turbojet.vey"), "utf8");
+const tj = fs.readFileSync(path.join(__dirname, "..", "examples", "turbojet.dp"), "utf8");
 {
   const hub = sk.outline(tj, tj.indexOf("const hub") + 40);
   assert.deepStrictEqual(hub.segments.map(s => s.kind), ["line", "line", "spline", "line"]);
@@ -117,8 +117,8 @@ const drawnPts = [[0, 0], [60, 0], [60, 25], [35, 40], [0, 40]];
   const posted = [];
   const panel = { webview: { html: "", postMessage: m => posted.push(m), onDidReceiveMessage: f => { panel.recv = f; } } };
   const doc = { uri: "doc", getText: () => text, offsetAt: () => text.indexOf("cad.outline") + 3, positionAt: o => o,
-                lineAt: () => ({ text: "    " }), fsPath: "m.vey" };
-  doc.uri = { fsPath: "m.vey" };
+                lineAt: () => ({ text: "    " }), fsPath: "m.dp" };
+  doc.uri = { fsPath: "m.dp" };
   const fake = {
     window: { createWebviewPanel: () => panel }, ViewColumn: { Beside: 2 },
     WorkspaceEdit: class { constructor() { this.e = []; } replace(u, r, t) { this.e.push([r.a, r.b, t]); } },
@@ -141,16 +141,16 @@ const drawnPts = [[0, 0], [60, 0], [60, 25], [35, 40], [0, 40]];
   assert.ok(text.includes("cad.line(to: [w, top])") && text.includes("cad.line(to: [0 mm, top])"), text);
   assert.ok(posted.filter(m => m.type === "model").length >= 3, "the page is sent the outline after each edit");
   if (process.argv[2]) {
-    // the outlines as Veyra, extruded, for test_sketch_edit.py to check and evaluate
+    // the outlines as Da Ponte, extruded, for test_sketch_edit.py to check and evaluate
     const drawnSrc = "@cad module drawn {\n    import std.cad as cad;\n    export const block = cad.extrude(" + sk.written_outline(drawnPts, "    ") + ", 5 mm);\n" +
       "    export const vol = cad.volume(block);\n}\n";
     fs.writeFileSync(process.argv[2], drawnSrc);
-    fs.writeFileSync(process.argv[2].replace(/\.vey$/, "_named.vey"), text);
+    fs.writeFileSync(process.argv[2].replace(/\.dp$/, "_named.dp"), text);
     // the area the sketcher draws for it (its arcs as 48 chords each), for the test to hold against the CAD's
     const segs = sk.drawn(sk.outline(text)), pts = [segs[0].pts[0], ...segs.flatMap(d => d.pts.slice(1))];
     let area = 0;
     for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; area += a[0] * b[1] - b[0] * a[1]; }
-    fs.writeFileSync(process.argv[2].replace(/\.vey$/, "_named.area"), String(Math.abs(area) / 2));
+    fs.writeFileSync(process.argv[2].replace(/\.dp$/, "_named.area"), String(Math.abs(area) / 2));
   }
   console.log("ok");
 })().catch(e => { console.error(e.stack || e); process.exit(1); });

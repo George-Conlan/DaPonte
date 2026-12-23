@@ -1,0 +1,159 @@
+/// std.space: orbits, sunlight, radiation pressure and megastructure scaling, written in Da Ponte (roadmap item 168;
+/// first in Python, item 126). Theoretical.
+///
+/// Orbits (two bodies, point masses, no perturbations): circular speed sqrt(GM / r), period 2 pi sqrt(a^3 / GM),
+/// escape speed sqrt(2 GM / r), vis-viva sqrt(GM (2 / r - 1 / a)), and the Hohmann transfer between circular orbits.
+///
+/// Sunlight: flux S = L / (4 pi r^2); a body settles at T = (alpha S / (k eps sigma))^(1/4), with k = 1 for a
+/// sun-facing plate radiating from its sunlit face only, 2 for a plate radiating from both faces, 4 for a sphere.
+///
+/// Radiation pressure: S / c on an absorber, 2 S / c on a perfect mirror facing the sun. Sunlight and gravity both
+/// fall as 1 / r^2, so a sail's lightness beta = light force / gravity is the same at any distance; beta >= 1
+/// hovers (a statite), which needs an areal density at most (1 + reflectivity) L / (4 pi c G M).
+///
+/// Rigid shells: a thin shell held round a star feels its whole weight as membrane compression,
+/// sigma = G M rho / (2 R); it is also neutrally unstable (the shell theorem gives no restoring force).
+///
+/// Swarms: N collectors of area A at radius R intercept a share f = N A / (4 pi R^2) of the star's output; their
+/// mass is N A times the areal density; self-replicating production doubling every period d from a seed of n0
+/// collectors builds them in d log2(N / n0).
+module space {
+    const pi = 3.141592653589793;
+    const c = 299792458 [m/s];
+    const sigma = 5.670374419e-8 [W/m^2/K^4];
+    const au = 1 AU;
+    const sun_luminosity = 3.828e26 W;
+    const source = "IAU / NASA planetary fact sheet constants (GM, mean radius, mass); solar luminosity 3.828e26 W (IAU 2015)";
+
+    fn n4(x: Scalar) -> Text = text(x, significant: 4);
+
+    /// A body: its gravitational parameter GM, mean radius and mass.
+    export record Body { name: Text; mu: GravitationalParameter; radius: Length; mass: Mass; report: Text; }
+
+    export fn body(name: Text) -> Body {
+        require(name == "sun" || name == "mercury" || name == "earth" || name == "moon" || name == "mars"
+                || name == "jupiter", "body is one of sun, mercury, earth, moon, mars, jupiter", code: "SPACE_INVALID");
+        const r = name + " (" + source + ")";
+        return if name == "sun" { Body(name: name, mu: 1.32712440018e20 [m^3/s^2], radius: 6.957e8 m, mass: 1.98847e30 kg, report: r) }
+            else { if name == "mercury" { Body(name: name, mu: 2.2032e13 [m^3/s^2], radius: 2.4397e6 m, mass: 3.3011e23 kg, report: r) }
+            else { if name == "earth" { Body(name: name, mu: 3.986004418e14 [m^3/s^2], radius: 6.371e6 m, mass: 5.9722e24 kg, report: r) }
+            else { if name == "moon" { Body(name: name, mu: 4.9048695e12 [m^3/s^2], radius: 1.7374e6 m, mass: 7.342e22 kg, report: r) }
+            else { if name == "mars" { Body(name: name, mu: 4.282837e13 [m^3/s^2], radius: 3.3895e6 m, mass: 6.4171e23 kg, report: r) }
+            else { Body(name: name, mu: 1.26686534e17 [m^3/s^2], radius: 6.9911e7 m, mass: 1.89813e27 kg, report: r) } } } } };
+    }
+
+    fn circular(mu: GravitationalParameter, r: Length) -> LinearSpeed = sqrt(mu / r);
+    fn period_of(mu: GravitationalParameter, a: Length) -> Time = 2 * pi * sqrt(a * a * a / mu);
+    fn vis_viva(mu: GravitationalParameter, r: Length, a: Length) -> LinearSpeed = sqrt(mu * (2 / r - 1 / a));
+    fn absolute(x: LinearSpeed) -> LinearSpeed = if x < 0 [m/s] { 0 [m/s] - x } else { x };
+
+    export record Orbit { speed: LinearSpeed; period: Time; escape: LinearSpeed; report: Text; }
+
+    /// A circular orbit round `body`, at `altitude` above its surface or `radius` from its centre (one of them).
+    export fn orbit(body: Body, altitude: Option<Length> = none, radius: Option<Length> = none) -> Orbit {
+        const r = match radius { some(x) => x, none => match altitude { some(h) => body.radius + h, none => 0 m } };
+        const given = (match altitude { some(h) => 1, none => 0 }) + (match radius { some(x) => 1, none => 0 });
+        require(given == 1, "give altitude: (above the surface) or radius: (from the centre), one of them",
+                code: "SPACE_INVALID");
+        require(r >= body.radius, "an orbit of radius " + text(r, unit: "km", significant: 4) + " is inside the body ("
+                + text(body.radius, unit: "km", significant: 4) + ")", code: "SPACE_INVALID");
+        const v = circular(body.mu, r);
+        const t = period_of(body.mu, r);
+        const ve = sqrt(2 * body.mu / r);
+        return Orbit(speed: v, period: t, escape: ve,
+                     report: "circular at " + text(r, unit: "km", significant: 6) + " from the centre: "
+                     + text(v, unit: "km/s", significant: 4) + ", period " + text(t, unit: "min", significant: 5)
+                     + ", escape " + text(ve, unit: "km/s", significant: 4) + "; two-body, point masses");
+    }
+
+    export record Transfer { delta_v: LinearSpeed; first: LinearSpeed; second: LinearSpeed; time: Time; report: Text; }
+
+    /// A Hohmann transfer round `body` from a circular orbit of radius `inner` out to one of radius `outer`.
+    export fn hohmann(body: Body, inner: Length, outer: Length) -> Transfer {
+        require(body.radius <= inner && inner < outer, "inner and outer are orbit radii from the centre, inner below "
+                + "outer and above the surface", code: "SPACE_INVALID");
+        const a = (inner + outer) / 2;
+        const d1 = absolute(vis_viva(body.mu, inner, a) - circular(body.mu, inner));
+        const d2 = absolute(circular(body.mu, outer) - vis_viva(body.mu, outer, a));
+        const t = period_of(body.mu, a) / 2;
+        return Transfer(delta_v: d1 + d2, first: d1, second: d2, time: t,
+                        report: "Hohmann transfer: " + text(d1, unit: "km/s", significant: 4) + " + "
+                        + text(d2, unit: "km/s", significant: 4) + " = " + text(d1 + d2, unit: "km/s", significant: 4)
+                        + ", " + text(t, unit: "d", significant: 4) + "; impulsive burns, coplanar circular orbits");
+    }
+
+    fn flux(luminosity: Power, r: Length) -> Irradiance = luminosity / (4 * pi * r * r);
+    fn settles(s: Irradiance, absorptivity: Scalar, emissivity: Scalar, k: Scalar) -> Temperature =
+        0 K + sqrt(sqrt(absorptivity * s / (k * emissivity * sigma)));
+
+    export record Sunlight { flux: Irradiance; temperature: Temperature; report: Text; }
+
+    /// Sunlight at `distance` from the Sun (or a star of `luminosity`), and the temperature a body there settles at:
+    /// geometry "plate" (radiating from its sunlit face), "plate_two_sided" or "sphere".
+    export fn sunlight(distance: Length, absorptivity: Scalar, emissivity: Scalar, geometry: Text = "sphere",
+                       luminosity: Power = 3.828e26 W) -> Sunlight {
+        require(geometry == "plate" || geometry == "plate_two_sided" || geometry == "sphere",
+                "geometry is one of plate, plate_two_sided, sphere", code: "SPACE_INVALID");
+        require(distance > 0 m && absorptivity > 0 && absorptivity <= 1 && emissivity > 0 && emissivity <= 1,
+                "positive distance; absorptivity and emissivity in (0, 1]", code: "SPACE_INVALID");
+        const k = if geometry == "plate" { 1.0 } else { if geometry == "plate_two_sided" { 2.0 } else { 4.0 } };
+        const s = flux(luminosity, distance);
+        const t = settles(s, absorptivity, emissivity, k);
+        return Sunlight(flux: s, temperature: t,
+                        report: text(s, unit: "W/m^2", significant: 5) + " at " + n4(distance / au) + " AU; a "
+                        + geometry + " with absorptivity " + text(absorptivity, significant: 6) + " and emissivity "
+                        + text(emissivity, significant: 6) + " settles at " + text(t, unit: "K", significant: 4) + " ("
+                        + text(t, unit: "degC", significant: 4) + "); radiative balance only");
+    }
+
+    export record Sail { lightness: Scalar; hovers: Bool; statite_limit: ArealDensity; report: Text; }
+
+    /// A sun-facing solar sail of `areal_density` and `reflectivity`: how its light force compares with gravity.
+    export fn sail(areal_density: ArealDensity, reflectivity: Scalar) -> Sail {
+        require(areal_density > 0 [kg/m^2] && reflectivity >= 0 && reflectivity <= 1,
+                "positive areal density and reflectivity in [0, 1]", code: "SPACE_INVALID");
+        const limit = (1 + reflectivity) * sun_luminosity / (4 * pi * c * body("sun").mu);
+        const beta = limit / areal_density;
+        return Sail(lightness: beta, hovers: beta >= 1, statite_limit: limit,
+                    report: "lightness " + text(beta, significant: 3) + " ("
+                    + (if beta >= 1 { "hovers as a statite" } else { "falls: gravity wins" }) + "); hovering needs at most "
+                    + text(limit, unit: "g/m^2", significant: 3) + " at this reflectivity, at any distance from the Sun");
+    }
+
+    /// A rigid shell round the Sun at `radius`: can its material carry its own weight as compression?
+    export fn shell_check(radius: Length, density: Density, strength: Pressure) -> TestResult {
+        const stress = body("sun").mu * density / (2 * radius);
+        return verdict(stress <= strength, "a rigid shell at " + n4(radius / au) + " AU carries "
+                       + text(stress, unit: "GPa", significant: 4) + " of compression against a strength of "
+                       + text(strength, unit: "GPa", significant: 4) + " (and is neutrally unstable: nothing holds it "
+                       + "centred)");
+    }
+
+    export record Swarm { count: Scalar; mass: Mass; power: Power; build_time: Time; mercury_share: Scalar; report: Text; }
+
+    /// A Dyson swarm: collectors of `collector_area` at `radius` intercepting a `fraction` of the Sun's output, built
+    /// by self-replicating production doubling every `doubling` from a `seed` of collectors.
+    export fn swarm(radius: Length, fraction: Scalar, collector_area: Area, areal_density: ArealDensity,
+                    efficiency: Scalar, doubling: Time, seed: Int) -> Swarm {
+        require(radius > 0 m && fraction > 0 && fraction <= 1 && collector_area > 0 [m^2]
+                && areal_density > 0 [kg/m^2] && efficiency > 0 && efficiency <= 1 && doubling > 0 s && seed >= 1,
+                "positive radius, area, density, doubling time and seed; fraction and efficiency in (0, 1]",
+                code: "SPACE_INVALID");
+        const n = fraction * 4 * pi * radius * radius / collector_area;
+        const mass = n * collector_area * areal_density;
+        const power = fraction * sun_luminosity * efficiency;
+        const ratio = n / seed;
+        const build = if ratio > 1 { doubling * ln(ratio) / ln(2.0) } else { 0 s };
+        const share = mass / body("mercury").mass;
+        const hot = settles(flux(sun_luminosity, radius), 0.9, 0.85, 2.0);
+        return Swarm(count: n, mass: mass, power: power, build_time: build, mercury_share: share,
+                     report: text(fraction, significant: 3) + " of the Sun's output at " + n4(radius / au) + " AU: "
+                     + text(n, significant: 3) + " collectors of " + text(collector_area, unit: "km^2", significant: 4)
+                     + ", " + text(mass, unit: "kg", significant: 3) + " (" + text(share, significant: 2)
+                     + " of Mercury), " + text(power, unit: "W", significant: 3) + " delivered at efficiency "
+                     + text(efficiency, significant: 6) + ", built in " + text(build, unit: "yr", significant: 3)
+                     + " by doubling every " + text(doubling, unit: "yr", significant: 3) + " from "
+                     + text(seed, significant: 6) + "; collectors run near " + text(hot, unit: "K", digits: 0)
+                     + "; feasibility scaling only, no orbital traffic, shading or manufacturing logistics");
+    }
+}

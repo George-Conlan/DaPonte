@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.std_vision import CameraVal
+from daponte.std_vision import CameraVal
 
 CAM = dict(name="wrist camera", width=640, height=480, fx=600.0, fy=610.0, cx=322.0, cy=238.0, frame=None,
            k1=-0.08, k2=0.01)

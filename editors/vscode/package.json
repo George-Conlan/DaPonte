@@ -1,18 +1,18 @@
 {
-  "name": "veyra-lang",
-  "displayName": "Veyra Language: Robotics, CAD & Electronics",
-  "description": "A language for robotics and engineering: CAD, electronics, analysis, simulation, manufacturing and firmware in one unit-checked source. Live checking, hover, completion and debugging, with Veyra built in.",
+  "name": "daponte-lang",
+  "displayName": "Da Ponte Language: Robotics, CAD & Electronics",
+  "description": "A language for robotics and engineering: CAD, electronics, analysis, simulation, manufacturing and firmware in one unit-checked source. Live checking, hover, completion and debugging, with Da Ponte built in.",
   "icon": "icon.png",
   "galleryBanner": {
     "color": "#1F2A44",
     "theme": "dark"
   },
-  "homepage": "https://veyra.georgeconlan.com",
+  "homepage": "https://daponte.georgeconlan.com",
   "bugs": {
-    "url": "https://github.com/George-Conlan/Veyra/issues"
+    "url": "https://github.com/George-Conlan/DaPonte/issues"
   },
   "keywords": [
-    "veyra",
+    "daponte",
     "robotics",
     "robot",
     "cad",
@@ -36,7 +36,7 @@
   "publisher": "georgeconlan",
   "repository": {
     "type": "git",
-    "url": "https://github.com/George-Conlan/Veyra"
+    "url": "https://github.com/George-Conlan/DaPonte"
   },
   "license": "Apache-2.0",
   "engines": {
@@ -49,18 +49,18 @@
   "main": "./extension.js",
   "activationEvents": [
     "onDebug",
-    "onDebugResolve:veyra",
-    "onLanguage:veyra",
-    "onCommand:veyra.importCad"
+    "onDebugResolve:daponte",
+    "onLanguage:daponte",
+    "onCommand:daponte.importCad"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "In Restricted Mode Veyra files get highlighting and their icon; the language server and commands (which run Python) start once you trust the folder.",
+      "description": "In Restricted Mode Da Ponte files get highlighting and their icon; the language server and commands (which run Python) start once you trust the folder.",
       "restrictedConfigurations": [
-        "veyra.path",
-        "veyra.pythonPath",
-        "veyra.compilerPath"
+        "daponte.path",
+        "daponte.pythonPath",
+        "daponte.compilerPath"
       ]
     },
     "virtualWorkspaces": {
@@ -71,47 +71,47 @@
   "contributes": {
     "languages": [
       {
-        "id": "veyra",
+        "id": "daponte",
         "aliases": [
-          "Veyra",
-          "veyra"
+          "Da Ponte",
+          "daponte"
         ],
         "extensions": [
-          ".vey"
+          ".dp"
         ],
         "configuration": "./language-configuration.json",
         "icon": {
-          "light": "./icons/veyra-light.svg",
-          "dark": "./icons/veyra-dark.svg"
+          "light": "./icons/daponte-light.svg",
+          "dark": "./icons/daponte-dark.svg"
         }
       }
     ],
     "grammars": [
       {
-        "language": "veyra",
-        "scopeName": "source.veyra",
-        "path": "./syntaxes/veyra.tmLanguage.json"
+        "language": "daponte",
+        "scopeName": "source.daponte",
+        "path": "./syntaxes/daponte.tmLanguage.json"
       }
     ],
     "configuration": {
-      "title": "Veyra",
+      "title": "Da Ponte",
       "properties": {
-        "veyra.path": {
+        "daponte.path": {
           "type": "string",
           "default": "",
-          "description": "The veyra program to run. Empty = the Veyra bundled with this extension, or veyra on the PATH (inside the Veyra repository, its own compiler)."
+          "description": "The daponte program to run. Empty = the Da Ponte bundled with this extension, or daponte on the PATH (inside the Da Ponte repository, its own compiler)."
         },
-        "veyra.pythonPath": {
+        "daponte.pythonPath": {
           "type": "string",
           "default": "python",
-          "description": "Only for working on Veyra's compiler itself: the Python that runs the repository's stage-0 compiler."
+          "description": "Only for working on Da Ponte's compiler itself: the Python that runs the repository's stage-0 compiler."
         },
-        "veyra.compilerPath": {
+        "daponte.compilerPath": {
           "type": "string",
           "default": "",
-          "description": "Only for working on Veyra's compiler itself: the folder holding the repository's src/veyra. Empty = search upward from the open file."
+          "description": "Only for working on Da Ponte's compiler itself: the folder holding the repository's src/daponte. Empty = search upward from the open file."
         },
-        "veyra.checkOnType": {
+        "daponte.checkOnType": {
           "type": "boolean",
           "default": true,
           "description": "Check while typing (debounced). When false, check only on open and save."
@@ -120,53 +120,53 @@
     },
     "commands": [
       {
-        "command": "veyra.eval",
-        "title": "Veyra: Evaluate Current File"
+        "command": "daponte.eval",
+        "title": "Da Ponte: Evaluate Current File"
       },
       {
-        "command": "veyra.check",
-        "title": "Veyra: Check Current File"
+        "command": "daponte.check",
+        "title": "Da Ponte: Check Current File"
       },
       {
-        "command": "veyra.test",
-        "title": "Veyra: Run Tests in Current File"
+        "command": "daponte.test",
+        "title": "Da Ponte: Run Tests in Current File"
       },
       {
-        "command": "veyra.editModel",
-        "title": "Veyra: Edit Model in 3D (drag its dimensions)"
+        "command": "daponte.editModel",
+        "title": "Da Ponte: Edit Model in 3D (drag its dimensions)"
       },
       {
-        "command": "veyra.sketch",
-        "title": "Veyra: Sketch Outline (draw the cad.outline at the cursor)"
+        "command": "daponte.sketch",
+        "title": "Da Ponte: Sketch Outline (draw the cad.outline at the cursor)"
       },
       {
-        "command": "veyra.importCad",
-        "title": "Veyra: Convert CAD File to Veyra Code (STEP part or assembly)"
+        "command": "daponte.importCad",
+        "title": "Da Ponte: Convert CAD File to Da Ponte Code (STEP part or assembly)"
       },
       {
-        "command": "veyra.pullSolidWorks",
-        "title": "Veyra: Pull Dimensions from SolidWorks (the values changed there, into this file)"
+        "command": "daponte.pullSolidWorks",
+        "title": "Da Ponte: Pull Dimensions from SolidWorks (the values changed there, into this file)"
       },
       {
-        "command": "veyra.showImpact",
-        "title": "Veyra: Impact of Constant at Cursor"
+        "command": "daponte.showImpact",
+        "title": "Da Ponte: Impact of Constant at Cursor"
       },
       {
-        "command": "veyra.restartServer",
-        "title": "Veyra: Restart Language Server"
+        "command": "daponte.restartServer",
+        "title": "Da Ponte: Restart Language Server"
       }
     ],
     "breakpoints": [
       {
-        "language": "veyra"
+        "language": "daponte"
       }
     ],
     "debuggers": [
       {
-        "type": "veyra",
-        "label": "Veyra",
+        "type": "daponte",
+        "label": "Da Ponte",
         "languages": [
-          "veyra"
+          "daponte"
         ],
         "configurationAttributes": {
           "launch": {
@@ -176,7 +176,7 @@
             "properties": {
               "program": {
                 "type": "string",
-                "description": "The .vey file to evaluate under the debugger.",
+                "description": "The .dp file to evaluate under the debugger.",
                 "default": "${file}"
               }
             }
@@ -184,9 +184,9 @@
         },
         "initialConfigurations": [
           {
-            "type": "veyra",
+            "type": "daponte",
             "request": "launch",
-            "name": "Debug Veyra file",
+            "name": "Debug Da Ponte file",
             "program": "${file}"
           }
         ]
@@ -195,31 +195,31 @@
     "menus": {
       "editor/title": [
         {
-          "command": "veyra.editModel",
-          "when": "resourceLangId == veyra",
+          "command": "daponte.editModel",
+          "when": "resourceLangId == daponte",
           "group": "navigation"
         }
       ],
       "editor/context": [
         {
-          "command": "veyra.editModel",
-          "when": "resourceLangId == veyra",
+          "command": "daponte.editModel",
+          "when": "resourceLangId == daponte",
           "group": "navigation"
         },
         {
-          "command": "veyra.sketch",
-          "when": "resourceLangId == veyra",
+          "command": "daponte.sketch",
+          "when": "resourceLangId == daponte",
           "group": "navigation"
         },
         {
-          "command": "veyra.pullSolidWorks",
-          "when": "resourceLangId == veyra",
+          "command": "daponte.pullSolidWorks",
+          "when": "resourceLangId == daponte",
           "group": "navigation"
         }
       ],
       "explorer/context": [
         {
-          "command": "veyra.importCad",
+          "command": "daponte.importCad",
           "when": "resourceExtname =~ /^\\.(step|stp|STEP|STP)$/",
           "group": "navigation"
         }

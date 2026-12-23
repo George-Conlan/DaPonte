@@ -7,10 +7,10 @@ from pathlib import Path
 
 from helpers import values
 
-from veyra import std_fea
+from daponte import std_fea
 
 OK, WHY = std_fea.available()
-FILE = Path(__file__).resolve().parents[1] / "examples" / "electric_car.vey"
+FILE = Path(__file__).resolve().parents[1] / "examples" / "electric_car.dp"
 
 
 @unittest.skipUnless(OK, WHY)

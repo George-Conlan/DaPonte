@@ -1,4 +1,4 @@
-// "Veyra: Sketch Outline" (roadmap item 191b): a 2D sketcher beside the source for the `cad.outline(...)` at the
+// "Da Ponte: Sketch Outline" (roadmap item 191b): a 2D sketcher beside the source for the `cad.outline(...)` at the
 // cursor. Drawing edits the source; editing the source redraws the sketch. The source stays the one truth.
 
 "use strict";
@@ -56,7 +56,7 @@ class Sketch {
     this.at = this.doc.offsetAt(editor.selection.active);
     const o = sk.outline(this.doc.getText(), this.at);
     this.which = o ? this.ordinal(o.start) : -1;      // which outline in the file, so edits above it do not lose it
-    this.panel = vscode.window.createWebviewPanel("veyraSketch", "Sketch: " + path.basename(this.doc.uri.fsPath),
+    this.panel = vscode.window.createWebviewPanel("daponteSketch", "Sketch: " + path.basename(this.doc.uri.fsPath),
                                                   vscode.ViewColumn.Beside, { enableScripts: true, retainContextWhenHidden: true });
     this.panel.webview.html = page(dir);
     this.panel.webview.onDidReceiveMessage(m => this.received(m).catch(e => this.say(e.message)));
@@ -121,10 +121,10 @@ class Sketch {
 function register(context) {
   const open = new Set();
   context.subscriptions.push(
-    vscode.commands.registerCommand("veyra.sketch", () => {
+    vscode.commands.registerCommand("daponte.sketch", () => {
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document.languageId !== "veyra") {
-        vscode.window.showInformationMessage("Open a .vey file and put the cursor in a cad.outline(...), or where a new one should go.");
+      if (!editor || editor.document.languageId !== "daponte") {
+        vscode.window.showInformationMessage("Open a .dp file and put the cursor in a cad.outline(...), or where a new one should go.");
         return;
       }
       const s = new Sketch(editor, context.extensionPath);

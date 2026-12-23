@@ -1,0 +1,35 @@
+// The forearm link as a printable, parametric part (milestone M2).
+// Synthetic dimensions (spec 2.1): replace with the real arm's numbers.
+//
+//   python -m daponte eval   examples/forearm/src/forearm.dp
+//   python -m daponte build  examples/forearm/src/forearm.dp      → build/parts_forearm.stl
+//   python -m daponte impact examples/forearm/src/forearm.dp length --to "220 mm ± 0.15 mm"
+
+module forearm {
+    // Design parameters, shared by the geometry and the engineering checks below.
+    export const length    = 180 mm ± 0.15 mm;   // bore-to-bore distance
+    export const width     = 30 mm;
+    export const thickness = 8 mm;
+    export const bore      = 12 mm + 0.018 mm - 0 mm tol;   // bearing fit (H7-like)
+
+    export @cad module parts {
+        import std.cad as cad;
+
+        const bar     = cad.box(size: [length + width, width, thickness]);
+        const rounded = cad.fillet_edges(bar, radius: 14.9 mm);
+
+        const with_shoulder = cad.hole(rounded, x: -length / 2, y: 0 mm, diameter: bore, name: "shoulder_bore");
+        export const forearm = cad.hole(with_shoulder, x: length / 2, y: 0 mm, diameter: bore, name: "elbow_bore");
+
+        // Mass from the actual geometry. PLA density is a typical catalog value, not a measurement.
+        export const pla  = catalog(1240 [kg/m^3], source: "typical PLA filament datasheet");
+        export const mass = cad.mass(forearm, density: pla);
+
+        // The bore spacing comes from the named features, so it can't drift from the geometry.
+        export const pitch = forearm.features.elbow_bore.x - forearm.features.shoulder_bore.x;
+    }
+
+    // An engineering check that uses the part's real mass.
+    export const fits_printer   = nominal(length) + width < 220 mm;   // printer bed limit
+    export const light_enough   = parts.mass < 0.1 kg;
+}

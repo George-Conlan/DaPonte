@@ -1,8 +1,8 @@
-"""`veyra lsp` by the compiler written in Veyra (roadmap item 178m): the server `veyra lsp` runs must answer an
-editor as the Python server (lsp.py, `veyra lsp --python`) answers it, to the byte: diagnostics on open and change
+"""`daponte lsp` by the compiler written in Da Ponte (roadmap item 178m): the server `daponte lsp` runs must answer an
+editor as the Python server (lsp.py, `daponte lsp --python`) answers it, to the byte: diagnostics on open and change
 (checking, then evaluating; a file imported with an error; a syntax error), hover on constants, functions, enums,
 imports and annotations, go to definition across files, completion (members of a module, a standard module after
-the text stopped parsing, the names in scope), references, code lenses and veyra/impact (with a new value for a
+the text stopped parsing, the names in scope), references, code lenses and daponte/impact (with a new value for a
 constant in another file, and the errors it gives)."""
 
 import json
@@ -16,8 +16,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import native, std_cad
-from veyra.lsp import path_to_uri
+from daponte import native, std_cad
+from daponte.lsp import path_to_uri
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,17 +79,17 @@ class NativeLsp(unittest.TestCase):
         try:
             native.compiler()
         except (native.NativeUnavailable, native.NotCompiled) as err:
-            raise unittest.SkipTest(f"the compiler written in Veyra is not built here: {err}")
+            raise unittest.SkipTest(f"the compiler written in Da Ponte is not built here: {err}")
 
     def test_an_editor_is_answered_as_python_answers_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            files = {"parts.vey": PARTS, "main.vey": MAIN, "bad.vey": BAD, "ub.vey": USES_BAD, "ev.vey": EVALS}
+            files = {"parts.dp": PARTS, "main.dp": MAIN, "bad.dp": BAD, "ub.dp": USES_BAD, "ev.dp": EVALS}
             if std_cad.available():
-                files["lens.vey"] = LENS
+                files["lens.dp"] = LENS
             for name, text in files.items():
                 (d / name).write_text(text, encoding="utf-8")
-            uri, ub, ev = (path_to_uri(str(d / n)) for n in ("main.vey", "ub.vey", "ev.vey"))
+            uri, ub, ev = (path_to_uri(str(d / n)) for n in ("main.dp", "ub.dp", "ev.dp"))
             n = [100]
 
             def req(method, params):
@@ -120,17 +120,17 @@ class NativeLsp(unittest.TestCase):
                 msgs.append(req("textDocument/references", at(uri, 4, 26, context={"includeDeclaration": incl})))
             msgs.append(req("textDocument/references", at(uri, 8, 8, context={"includeDeclaration": False})))
             if std_cad.available():
-                lens = path_to_uri(str(d / "lens.vey"))
+                lens = path_to_uri(str(d / "lens.dp"))
                 msgs.append(note("textDocument/didOpen", {"textDocument": {"uri": lens, "text": LENS}}))
                 msgs.append(req("textDocument/codeLens", {"textDocument": {"uri": lens}}))
             msgs.append(req("textDocument/codeLens", {"textDocument": {"uri": uri}}))
-            msgs.append(req("veyra/impact", {"textDocument": {"uri": uri}, "name": "parts.forearm", "to": "200 mm ± 0.1 mm"}))
-            msgs.append(req("veyra/impact", {"textDocument": {"uri": uri}, "name": "y"}))
-            msgs.append(req("veyra/impact", {"textDocument": {"uri": uri}, "name": "nothing"}))
-            msgs.append(req("veyra/impact", {"textDocument": {"uri": uri}, "name": "parts.forearm", "to": "2 s +"}))
-            msgs.append(req("veyra/impact", at(uri, 0, 0)))
+            msgs.append(req("daponte/impact", {"textDocument": {"uri": uri}, "name": "parts.forearm", "to": "200 mm ± 0.1 mm"}))
+            msgs.append(req("daponte/impact", {"textDocument": {"uri": uri}, "name": "y"}))
+            msgs.append(req("daponte/impact", {"textDocument": {"uri": uri}, "name": "nothing"}))
+            msgs.append(req("daponte/impact", {"textDocument": {"uri": uri}, "name": "parts.forearm", "to": "2 s +"}))
+            msgs.append(req("daponte/impact", at(uri, 0, 0)))
             msgs.append(changed(uri, MAIN.replace("parts.forearm * 2", "parts.forearm + 2 s")))
-            msgs.append(req("veyra/impact", {"textDocument": {"uri": uri}, "name": "y"}))
+            msgs.append(req("daponte/impact", {"textDocument": {"uri": uri}, "name": "y"}))
             # positions in UTF-16 units: each emoji before a place is two (item 179h-8)
             wide = 'module main {\n    const s = "\U0001F44D\U0001F44D"; const z = 2 mm; const w = z + 2 s;\n}\n'
             msgs.append(changed(uri, wide))
@@ -148,8 +148,8 @@ class NativeLsp(unittest.TestCase):
             data = b"".join(f"Content-Length: {len(b)}\r\n\r\n".encode() + b
                             for b in (json.dumps(m, ensure_ascii=False).encode("utf-8") for m in msgs))
             env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONIOENCODING="utf-8")
-            env.pop("VEYRA_EVAL", None)
-            ran = [subprocess.run([sys.executable, "-m", "veyra", "lsp"] + extra, input=data, capture_output=True, env=env,
+            env.pop("DAPONTE_EVAL", None)
+            ran = [subprocess.run([sys.executable, "-m", "daponte", "lsp"] + extra, input=data, capture_output=True, env=env,
                                   timeout=900) for extra in ([], ["--python"])]
         vey, py = ran
         self.assertEqual((vey.returncode, py.returncode), (0, 0), vey.stderr.decode("utf-8", "replace")[-2000:])

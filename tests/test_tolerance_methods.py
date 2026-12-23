@@ -8,9 +8,9 @@ from pathlib import Path
 
 from helpers import check_text, values, wrap
 
-from veyra import montecarlo
-from veyra import tolerance as tol
-from veyra.evaluator import hidden_spread, tolerance_lines
+from daponte import montecarlo
+from daponte import tolerance as tol
+from daponte.evaluator import hidden_spread, tolerance_lines
 
 ROOT = Path(__file__).resolve().parents[1]
 MM = 1e-3
@@ -109,10 +109,10 @@ class MonteCarlo(unittest.TestCase):
         self.assertIn("samples failed", "\n".join(tolerance_lines(one("const x = 1 ± 2;\nexport const y = sqrt(x) * 1 mm;", "y"), {}, st)))
 
     def test_cli_reports_every_method(self):
-        from veyra.cli import main
+        from daponte.cli import main
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(main(["eval", str(ROOT / "examples/arm_reach.vey"), "--monte-carlo", "40", "--seed", "5"]), 0)
+            self.assertEqual(main(["eval", str(ROOT / "examples/arm_reach.dp"), "--monte-carlo", "40", "--seed", "5"]), 0)
         text = out.getvalue()
         for method in ("worst_case_linear", "rss", "interval", "monte_carlo"):
             self.assertIn(method, text)

@@ -1,8 +1,8 @@
-"""Mutants of Veyra sources, for comparing two checkers where the test suite's own sources do not reach.
+"""Mutants of Da Ponte sources, for comparing two checkers where the test suite's own sources do not reach.
 
 Each mutant changes one small thing in a source: a unit, an argument's name, a word in quotes, a number, a name
 used, a member asked for, a declared type, an operator between two values, a line left out. Most mutants are wrong
-programs, and a wrong program is where a checker's rules show: the checker written in Veyra must say of each
+programs, and a wrong program is where a checker's rules show: the checker written in Da Ponte must say of each
 exactly what the Python checker says (tests/test_selfhost_checker.py).
 
     mutants(sources, seed, count) -> list of texts, the same for the same seed

@@ -1,0 +1,250 @@
+/// std.frc worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_frc.py works it out: FIRST
+/// Robotics Competition motors (WPILib's DCMotor numbers), arm and elevator feedforward gains from physics,
+/// drivetrains with a sprint from rest and the battery's sag, and the Constants class daponte build writes.
+module frc {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+
+    const g0 = 9.80665;
+    const v_nom = 12.0;
+    const pi = 3.141592653589793;
+    const rpm = 2.0 * pi / 60.0;
+
+    /// WPILib DCMotor (wpimath, 2025): stall torque N m, stall current A, free current A, free speed rpm.
+    record Motor { key: Text; label: Text; stall_torque: Scalar; stall_current: Scalar; free_current: Scalar; free_rpm: Scalar; }
+
+    fn motors() -> Array<Motor> = [
+        Motor(key: "kraken_x60", label: "Kraken X60", stall_torque: 7.09, stall_current: 366.0, free_current: 2.0, free_rpm: 6000.0),
+        Motor(key: "kraken_x60_foc", label: "Kraken X60 (FOC)", stall_torque: 9.37, stall_current: 483.0, free_current: 2.0, free_rpm: 5800.0),
+        Motor(key: "falcon_500", label: "Falcon 500", stall_torque: 4.69, stall_current: 257.0, free_current: 1.5, free_rpm: 6380.0),
+        Motor(key: "neo", label: "REV NEO", stall_torque: 2.6, stall_current: 105.0, free_current: 1.8, free_rpm: 5676.0),
+        Motor(key: "neo_vortex", label: "REV NEO Vortex", stall_torque: 3.6, stall_current: 211.0, free_current: 3.6, free_rpm: 6784.0),
+        Motor(key: "neo_550", label: "REV NEO 550", stall_torque: 0.97, stall_current: 100.0, free_current: 1.4, free_rpm: 11000.0),
+        Motor(key: "cim", label: "CIM", stall_torque: 2.42, stall_current: 133.0, free_current: 2.7, free_rpm: 5310.0),
+        Motor(key: "mini_cim", label: "Mini CIM", stall_torque: 1.41, stall_current: 89.0, free_current: 3.0, free_rpm: 5840.0)];
+
+    fn motor_named(key: Text) -> Motor = match first([m for m in motors() if m.key == key]) { some(m) => m, none => motors()[0] };
+
+    fn free_speed(m: Motor) -> Scalar = m.free_rpm * rpm;
+    fn resistance(m: Motor) -> Scalar = v_nom / m.stall_current;
+    fn kv(m: Motor) -> Scalar = free_speed(m) / (v_nom - resistance(m) * m.free_current);
+    fn kt(m: Motor) -> Scalar = m.stall_torque / m.stall_current;
+
+    /// A mechanism: n motors through ratio g at efficiency e; a, b, c are mass and centre of mass and inertia (arm),
+    /// drum and mass (elevator), or wheel, mass and friction (drivetrain).
+    record Mech { kind: Text; motor: Motor; n: Int; g: Scalar; e: Scalar; limit: Scalar; name: Text; a: Scalar; b: Scalar; c: Scalar; }
+
+    fn per_amp(x: Mech) -> Scalar = x.g * x.e * x.n * kt(x.motor);
+
+    fn arm_kg(x: Mech) -> Scalar = resistance(x.motor) * x.a * g0 * x.b / per_amp(x);
+    fn arm_kv(x: Mech) -> Scalar = x.g / kv(x.motor);
+    fn arm_ka(x: Mech) -> Scalar = resistance(x.motor) * x.c / per_amp(x);
+
+    fn el_kg(x: Mech) -> Scalar = resistance(x.motor) * x.b * g0 * x.a / per_amp(x);
+    fn el_kv(x: Mech) -> Scalar = x.g / (kv(x.motor) * x.a);
+    fn el_ka(x: Mech) -> Scalar = resistance(x.motor) * x.b * x.a / per_amp(x);
+
+    fn drive_free(x: Mech, volts: Scalar) -> Scalar = kv(x.motor) * volts / x.g * x.a;
+    fn drive_accel(x: Mech) -> Scalar = min(per_amp(x) * (if x.limit > 0.0 { x.limit } else { x.motor.stall_current }) / x.a, x.c * x.b * g0) / x.b;
+
+    // ---------------------------------------------------------------- values
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn q(x: Scalar, dim: units.Dim) -> val.Value = val.number(val.Q(val.scalar(x), dim: dim));
+
+    fn motor_shown(m: Motor) -> Text = "FrcMotor(" + m.label + ": " + val.g_text(m.stall_torque) + " N·m stall, " + val.g_text(free_speed(m) / rpm)
+        + " rpm free; R " + mech.g4(resistance(m) * 1000.0) + " mohm, Kt " + mech.g4(kt(m) * 1000.0) + " mN·m/A)";
+
+    fn mech_shown(x: Mech) -> Text =
+        if x.kind == "arm" { "FrcArm(" + x.name + ": kG " + mech.g4(arm_kg(x)) + " V, kV " + mech.g4(arm_kv(x)) + " V·s/rad, kA " + mech.g4(arm_ka(x))
+            + " V·s²/rad; " + text(x.n) + " x " + x.motor.label + " at " + val.g_text(x.g) + ":1)" }
+        else if x.kind == "elevator" { "FrcElevator(" + x.name + ": kG " + mech.g4(el_kg(x)) + " V, kV " + mech.g4(el_kv(x)) + " V·s/m, kA " + mech.g4(el_ka(x))
+            + " V·s²/m; top speed " + val.g_sig(max(0.0, (v_nom - el_kg(x)) / el_kv(x)), 3) + " m/s)" }
+        else { "FrcDrive(" + x.name + ": " + text(x.n) + " x " + x.motor.label + " at " + val.g_text(x.g) + ":1 on " + mech.g4(x.a * 2000.0)
+            + " mm wheels: top speed " + val.g_sig(drive_free(x, v_nom), 3) + " m/s, up to " + val.g_sig(drive_accel(x), 3) + " m/s²)" };
+
+    const volt = val.dm(2, 1, -3, -1, 0);
+
+    fn mech_value(x: Mech) -> val.Value {
+        const shown = mech_shown(x);
+        const base = ["kind": val.Value.words(t: x.kind), "motor": val.Value.words(t: x.motor.key), "n": val.number(val.int_q(x.n)), "g": num(x.g),
+            "e": num(x.e), "limit": num(x.limit), "name": val.Value.words(t: x.name), "a": num(x.a), "b": num(x.b), "c": num(x.c),
+            "report": val.Value.words(t: shown)];
+        const extra = if x.kind == "arm" { ["kG": q(arm_kg(x), volt), "kV": q(arm_kv(x), val.dm(2, 1, -2, -1, 0)), "kA": q(arm_ka(x), val.dm(2, 1, -1, -1, 0))] }
+            else if x.kind == "elevator" { ["kG": q(el_kg(x), volt), "kV": q(el_kv(x), val.dm(1, 1, -2, -1, 0)), "kA": q(el_ka(x), val.dm(1, 1, -1, -1, 0))] }
+            else { ["top_speed": q(drive_free(x, v_nom), val.dm(1, 0, -1, 0, 0)), "max_acceleration": q(drive_accel(x), val.dm(1, 0, -2, 0, 0))] };
+        var m = base;
+        for k in keys(extra) { m = put(m, k, match get(extra, k) { some(v) => v, none => val.Value.empty }); }
+        return val.thing(if x.kind == "arm" { "FrcArm" } else if x.kind == "elevator" { "FrcElevator" } else { "FrcDrive" }, shown, m);
+    }
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn mech_of(v: val.Value) -> Mech = Mech(kind: val.text_value(val.member_of(v, "kind")), motor: motor_named(val.text_value(val.member_of(v, "motor"))),
+        n: val.q_of(val.member_of(v, "n")).i, g: n_of(v, "g"), e: n_of(v, "e"), limit: n_of(v, "limit"), name: val.text_value(val.member_of(v, "name")),
+        a: n_of(v, "a"), b: n_of(v, "b"), c: n_of(v, "c"));
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("FRC_INVALID", message);
+
+    fn n_arg(a: Map<Text, val.Value>, name: Text, otherwise: Scalar) -> Scalar = mech.q_arg(a, name, val.scalar(otherwise)).n;
+
+    fn mechanism(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const cnt = n_arg(a, "count", 1.0);
+        const g = n_arg(a, "ratio", 0.0);
+        const eff = n_arg(a, "efficiency", 1.0);
+        const limit = n_arg(a, "current_limit", 0.0);
+        const name = mech.text_arg(a, "name", op);
+        const motor = motor_named(val.text_value(val.member_of(mech.arg(a, "motor"), "key")));
+        const n = val.whole_part(cnt);
+        const m = n_arg(a, "mass", 0.0);
+        const r = n_arg(a, "com", 0.0);
+        const j = if mech.given(a, "inertia") { n_arg(a, "inertia", 0.0) } else { m * r * r };
+        const d = n_arg(a, "drum", 0.0);
+        const w = n_arg(a, "wheel", 0.0);
+        const mu = n_arg(a, "friction", 1.1);
+        return if cnt != 0.0 + n || cnt < 1.0 || g <= 0.0 || !(0.0 < eff && eff <= 1.0) || (mech.given(a, "current_limit") && limit <= 0.0) {
+                invalid("count is a whole number of motors, the ratio positive, the efficiency in (0, 1], and a current limit positive") }
+            else if op == "arm" { if m <= 0.0 || r <= 0.0 || j < m * r * r - 1e-12 {
+                    invalid("an arm's mass and centre-of-mass distance are positive, and its inertia at least m r^2 (the parallel-axis theorem)") }
+                else { mech.gave(mech_value(Mech(kind: op, motor: motor, n: n, g: g, e: eff, limit: limit, name: name, a: m, b: r, c: j))) } }
+            else if op == "elevator" { if d <= 0.0 || m <= 0.0 { invalid("an elevator's drum radius and mass are positive") }
+                else { mech.gave(mech_value(Mech(kind: op, motor: motor, n: n, g: g, e: eff, limit: limit, name: name, a: d, b: m, c: 0.0))) } }
+            else { if w <= 0.0 || m <= 0.0 || mu <= 0.0 { invalid("a drivetrain's wheel radius, mass and friction are positive") }
+                else { mech.gave(mech_value(Mech(kind: "drivetrain", motor: motor, n: n, g: g, e: eff, limit: limit, name: name, a: w, b: m, c: mu))) } };
+    }
+
+    record Sprint { t: Scalar; v: Scalar; low: Scalar; slip: Scalar; never: Bool; }
+
+    /// From rest over the distance, every motor at full output and the bus sagging; time steps of 0.1 ms.
+    fn sprint(x: Mech, distance: Scalar, v0: Scalar, rb: Scalar) -> Sprint {
+        const dt = 1e-4;
+        const pa = per_amp(x);
+        var pos = 0.0;
+        var v = 0.0;
+        var t = 0.0;
+        var low = v0;
+        var slip = 0.0;
+        var never = false;
+        var done = false;
+        for k in 0..1201000 {
+            if !done && pos < distance {
+                const back = x.g * v / x.a / kv(x.motor);
+                var i = max(0.0, (v0 - back) / (resistance(x.motor) + rb * x.n));
+                if x.limit > 0.0 { i = min(i, x.limit); }
+                var f = pa * i / x.a;
+                if f > x.c * x.b * g0 {
+                    f = x.c * x.b * g0;
+                    i = f * x.a / pa;
+                    slip = slip + dt;
+                }
+                low = min(low, v0 - rb * x.n * i);
+                v = v + f / x.b * dt;
+                pos = pos + v * dt;
+                t = t + dt;
+                if t > 120.0 { never = true; done = true; }
+            }
+        }
+        return Sprint(t: t, v: v, low: low, slip: slip, never: never);
+    }
+
+    fn mark(ok: Bool) -> Text = if ok { "✓" } else { "✗" };
+
+    fn sprint_check(a: Map<Text, val.Value>) -> mech.Out {
+        const x = mech_of(mech.arg(a, "drive"));
+        const v0 = n_arg(a, "battery", 12.5);
+        const rb = n_arg(a, "battery_resistance", 0.020);
+        const brown = n_arg(a, "brownout", 6.8);
+        const dist = n_arg(a, "distance", 0.0);
+        const bad = dist <= 0.0 || v0 <= brown || rb < 0.0;
+        const s = if bad { Sprint(t: 0.0, v: 0.0, low: 0.0, slip: 0.0, never: false) } else { sprint(x, dist, v0, rb) };
+        var lines = [val.g_text(dist) + " m from rest in " + val.g_sig(s.t, 3) + " s, reaching " + val.g_sig(s.v, 3) + " m/s (free speed "
+            + val.g_sig(drive_free(x, v0), 3) + " m/s at " + val.g_text(v0) + " V)"];
+        var ok = true;
+        if mech.given(a, "within") {
+            const within = n_arg(a, "within", 0.0);
+            const good = s.t <= within + 1e-9;
+            ok = ok && good;
+            lines = lines + [mark(good) + " within " + val.g_text(within) + " s"];
+        }
+        const good = s.low > brown;
+        ok = ok && good;
+        lines = lines + [mark(good) + " the battery sags to " + val.g_sig(s.low, 3) + " V (brownout at " + val.g_text(brown) + " V)" + (if good { "" } else { ": set a lower current limit" })];
+        if s.slip > 0.0 {
+            lines = lines + ["- the wheels slip for the first " + val.g_sig(s.slip, 2) + " s (traction, mu " + val.g_text(x.c) + "): more current there is wasted"];
+        }
+        lines = lines + ["(DC motor model, battery " + val.g_text(v0) + " V behind " + val.g_text(rb * 1000.0) + " mohm; no drag, no rolling resistance)"];
+        return if bad { invalid("the distance is positive, the battery above the brownout voltage, its resistance not negative") }
+            else if s.never { invalid("the robot never covers that distance") }
+            else { mech.gave(val.Value.verdict(status: if ok { "pass" } else { "fail" }, message: join(lines, "\n"))) };
+    }
+
+    fn is_class_char(c: Text) -> Bool = (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122) || (code(c) >= 48 && code(c) <= 57) || c == "_";
+
+    fn constants(a: Map<Text, val.Value>) -> mech.Out {
+        const name = mech.text_arg(a, "name", "");
+        const arms = val.items_of(mech.arg(a, "arms"));
+        const els = val.items_of(mech.arg(a, "elevators"));
+        const drives = val.items_of(mech.arg(a, "drives"));
+        const names = [val.text_value(val.member_of(x, "name")) for x in arms + els + drives];
+        const unique = all([len([y for y in names if y == names[k]]) == 1 for k in 0..len(names)]);
+        const class_ok = len(name) > 0 && code(name[0]) >= 65 && code(name[0]) <= 90 && all([is_class_char(name[k]) for k in 0..len(name)]);
+        const shown = "FrcConstants(" + name + ".java: " + text(len(arms)) + " arms, " + text(len(els)) + " elevators, " + text(len(drives)) + " drivetrains)";
+        return if !class_ok { invalid("'" + name + "' is not a Java class name: start with a capital letter, then letters and digits") }
+            else if !unique { invalid("each mechanism needs its own name: give them name: \"...\"") }
+            else { mech.gave(val.thing("FrcConstants", shown, ["report": val.Value.words(t: shown), "@name": val.Value.words(t: name),
+                                                                "@java": val.Value.words(t: java(name, [mech_of(x) for x in arms + els + drives]))])) };
+    }
+
+    fn is_alnum(c: Text) -> Bool = (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122) || (code(c) >= 48 && code(c) <= 57);
+
+    /// A Java class name from a mechanism's name: its runs of letters and digits, each starting with a capital.
+    fn ident(s: Text) -> Text {
+        var out = "";
+        var start = true;
+        for k in 0..len(s) {
+            const c = s[k];
+            if is_alnum(c) {
+                out = out + (if start && code(c) >= 97 && code(c) <= 122 { char(code(c) - 32) } else { c });
+                start = false;
+            } else { start = true; }
+        }
+        return if out == "" { "Mechanism" } else { out };
+    }
+
+    fn ascii(t: Text) -> Text = join(split(join(split(join(split(t, "·"), "*"), "²"), "^2"), "±"), "+/-");
+
+    fn constant(k: Text, x: Scalar) -> Text = "        public static final double " + k + " = " + text(x, exact: true) + ";";
+
+    /// The robot's constants as Java (std_frc.ConstantsVal.java): a class per mechanism, its feedforward gains.
+    fn java(name: Text, xs: Array<Mech>) -> Text {
+        var o = ["// Generated by Da Ponte. SI units: volts, metres, radians, seconds, amps.", "// kS (static friction) is 0 in every feedforward: measure it with SysId and add it.",
+                 "public final class " + name + " {", "    private " + name + "() {}"];
+        for kind in ["arm", "elevator", "drivetrain"] {
+            for x in xs {
+                if x.kind == kind {
+                    o = o + ["", "    /** " + ascii(mech_shown(x)) + " */", "    public static final class " + ident(x.name) + " {",
+                             constant("GEAR_RATIO", x.g), constant("MOTOR_COUNT", 0.0 + x.n)]
+                        + (if x.limit > 0.0 { [constant("CURRENT_LIMIT", x.limit)] } else { [] })
+                        + (if kind == "arm" { [constant("KS", 0.0), constant("KG", arm_kg(x)), constant("KV", arm_kv(x)), constant("KA", arm_ka(x))] }
+                           else if kind == "elevator" { [constant("KS", 0.0), constant("KG", el_kg(x)), constant("KV", el_kv(x)), constant("KA", el_ka(x)), constant("DRUM_RADIUS", x.a)] }
+                           else { [constant("WHEEL_RADIUS", x.a), constant("MAX_SPEED", drive_free(x, v_nom)), constant("MAX_ACCELERATION", drive_accel(x)),
+                                   constant("KV", x.g / (kv(x.motor) * x.a))] })
+                        + ["    }"];
+                }
+            }
+        }
+        return join(o + ["}"], "\n") + "\n";
+    }
+
+    /// One operation of std.frc, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const key = mech.text_arg(a, "name", "");
+        const m = motor_named(key);
+        return if op == "motor" { mech.gave(val.thing("FrcMotor", motor_shown(m), ["key": val.Value.words(t: key), "report": val.Value.words(t: motor_shown(m))])) }
+            else if op == "arm" || op == "elevator" || op == "drivetrain" { mechanism(op, a) }
+            else if op == "sprint_check" { sprint_check(a) }
+            else { constants(a) };
+    }
+}

@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import vehicle as V
+from daponte import vehicle as V
 
 CAR = ('veh.vehicle(name: "hatch", mass: 1500 kg, wheelbase: 2.7 m, cg_height: 0.5 m, front_share: {fs}, '
        'track: 1.55 m, drag_area: 0.65 [m^2], rolling: 0.012, tyre: veh.tyre(), drive: "rear", power: 110 kW)')
@@ -47,7 +47,7 @@ class Vehicle(unittest.TestCase):
         v = 80 / 3.6
         self.assertAlmostEqual(heavy.car.yaw_gain(v), v / (2.7 + heavy.k * v * v), places=12)
         fast = values(model("export const h = veh.handling(car, speed: 250 [km/h]);", "0.4"))["h"]
-        self.assertFalse(fast.veyra_member("stable"), fast.report())
+        self.assertFalse(fast.daponte_member("stable"), fast.report())
 
     def test_quarter_car(self):
         v = values(wrap("""    import std.vehicle as veh;

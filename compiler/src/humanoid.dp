@@ -1,0 +1,379 @@
+/// std.humanoid worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_humanoid.py works it
+/// out: a whole body from height and mass (Winter's segment lengths, masses and radii of gyration), centroidal
+/// dynamics after Orin and Goswami (link velocities from the exact link poses differenced over a tiny step), and
+/// balance by the linear inverted pendulum's capture point against the stance feet's support polygon.
+module humanoid {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.kinematics as kin;
+    import self.units as units;
+    import self.nav as nav;
+
+    const g = 9.80665;
+    const pi = 3.141592653589793;
+    const identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    // Winter table 4.1: length / height, mass / body mass, centre of mass / length from the proximal end, radius of
+    // gyration / length about the centre of mass; the forearm and hand are one segment from the elbow
+    const thigh_w = [0.245, 0.100, 0.433, 0.323];
+    const shank_w = [0.246, 0.0465, 0.433, 0.302];
+    const foot_w = [0.152, 0.0145, 0.50, 0.475];
+    const upper_w = [0.186, 0.028, 0.436, 0.322];
+    const fore_w = [0.254, 0.022, 0.682 * 0.146 / 0.254, 0.468 * 0.146 / 0.254];
+    const trunk_w = [0.288, 0.497, 0.50];
+    const head_w = [0.182, 0.081];
+    const ankle_height = 0.039;
+    const foot_width = 0.055;
+    const shoulder_width = 0.259;
+    const hip_width = 0.191;
+
+    fn dims(m: Int, kg: Int, s: Int) -> units.Dim = units.Dim(m: m, kg: kg, s: s, a: 0, k: 0, mol: 0, cd: 0);
+
+    fn length_q(x: Scalar) -> val.Q = mech.length_q(x);
+
+    fn angle_q(d: Scalar) -> val.Q = val.Q(val.scalar(d * (pi / 180.0)), kind: "angle");
+
+    fn mass_q(x: Scalar) -> val.Q = val.Q(val.scalar(x), dim: dims(0, 1, 0));
+
+    // ---------------------------------------------------------------- the body
+
+    /// Inertia about the centre of mass: k L about the transverse axes, a cylinder L / 10 across about `axis`.
+    fn rod(m: Scalar, length: Scalar, k: Scalar, axis: Text) -> Array<Scalar> {
+        const t = m * ((k * length) * (k * length));
+        const a = 0.5 * m * ((0.05 * length) * (0.05 * length));
+        const d = if axis == "x" { [a, t, t] } else if axis == "y" { [t, a, t] } else { [t, t, a] };
+        return [d[0], 0.0, 0.0, 0.0, d[1], 0.0, 0.0, 0.0, d[2]];
+    }
+
+    fn joint(name: Text, axis: Text, off: Array<Scalar>, lo: Scalar, hi: Scalar, m: Scalar, com: Array<Scalar>, inertia: Array<Scalar>) -> val.Joint =
+        val.Joint(name: name, kind: "revolute", axis: axis, offset: [length_q(x) for x in off], lower: angle_q(lo), upper: angle_q(hi), mass: mass_q(m),
+                  com: [length_q(x) for x in com], radius: 0.0, motor: [], gear: [], inertia: inertia, zero: 0.0);
+
+    fn bare(name: Text, axis: Text, off: Array<Scalar>, lo: Scalar, hi: Scalar) -> val.Joint = joint(name, axis, off, lo, hi, 0.0, [0.0, 0.0, 0.0], []);
+
+    fn leg(side: Text, sy: Scalar, h: Scalar, m: Scalar) -> val.Branch {
+        const thigh = thigh_w[0] * h;
+        const shank = shank_w[0] * h;
+        const foot = foot_w[0] * h;
+        const roll = if side == "left" { [-30.0, 45.0] } else { [-45.0, 30.0] };
+        const joints = [bare("hip_yaw", "z", [0.0, 0.0, 0.0], -45.0, 45.0),
+                        bare("hip_roll", "x", [0.0, 0.0, 0.0], roll[0], roll[1]),
+                        joint("hip_pitch", "y", [0.0, 0.0, 0.0], -120.0, 30.0, thigh_w[1] * m, [0.0, 0.0, -thigh_w[2] * thigh], rod(thigh_w[1] * m, thigh, thigh_w[3], "z")),
+                        joint("knee", "y", [0.0, 0.0, -thigh], 0.0, 150.0, shank_w[1] * m, [0.0, 0.0, -shank_w[2] * shank], rod(shank_w[1] * m, shank, shank_w[3], "z")),
+                        bare("ankle_pitch", "y", [0.0, 0.0, -shank], -30.0, 45.0),
+                        joint("ankle_roll", "x", [0.0, 0.0, 0.0], -25.0, 25.0, foot_w[1] * m, [0.25 * foot, 0.0, -ankle_height * h / 2.0], rod(foot_w[1] * m, foot, foot_w[3], "x"))];
+        return val.Branch(name: side + "_leg", parent: "base", mount: [0.0, sy * hip_width * h / 2.0, 0.0], rotate: identity, joints: joints,
+                          tool: [length_q(0.0), length_q(0.0), length_q(-ankle_height * h)]);
+    }
+
+    fn arm(side: Text, sy: Scalar, h: Scalar, m: Scalar) -> val.Branch {
+        const trunk_h = trunk_w[0] * h;
+        const upper = upper_w[0] * h;
+        const fore = fore_w[0] * h;
+        const roll = if side == "left" { [-10.0, 180.0] } else { [-180.0, 10.0] };
+        const joints = [bare("shoulder_pitch", "y", [0.0, 0.0, 0.0], -180.0, 60.0),
+                        joint("shoulder_roll", "x", [0.0, 0.0, 0.0], roll[0], roll[1], upper_w[1] * m, [0.0, 0.0, -upper_w[2] * upper], rod(upper_w[1] * m, upper, upper_w[3], "z")),
+                        joint("elbow", "y", [0.0, 0.0, -upper], -145.0, 0.0, fore_w[1] * m, [0.0, 0.0, -fore_w[2] * fore], rod(fore_w[1] * m, fore, fore_w[3], "z"))];
+        return val.Branch(name: side + "_arm", parent: "base", mount: [0.0, sy * shoulder_width * h / 2.0, trunk_h], rotate: identity, joints: joints,
+                          tool: [length_q(0.0), length_q(0.0), length_q(-fore)]);
+    }
+
+    fn body(base: val.Value, h: Scalar, m: Scalar) -> val.Tree {
+        const trunk_h = trunk_w[0] * h;
+        const head_l = head_w[0] * h;
+        const head_m = head_w[1] * m;
+        const r = 0.4 * head_l;
+        const s = 0.4 * head_m * r * r;
+        const head = val.Branch(name: "head", parent: "base", mount: [0.0, 0.0, trunk_h], rotate: identity,
+                                joints: [bare("neck_yaw", "z", [0.0, 0.0, 0.0], -80.0, 80.0),
+                                         joint("neck_pitch", "y", [0.0, 0.0, 0.0], -50.0, 60.0, head_m, [0.0, 0.0, 0.5 * head_l], [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s])],
+                                tool: [length_q(0.0), length_q(0.0), length_q(head_l)]);
+        const m_trunk = trunk_w[1] * m;
+        const w = shoulder_width * h;
+        const d = 0.6 * shoulder_width * h;
+        return val.Tree(base: mech.frame_q(base), base_name: mech.frame_name(base),
+                        branches: [leg("left", 1.0, h, m), leg("right", -1.0, h, m), arm("left", 1.0, h, m), arm("right", -1.0, h, m), head],
+                        body_mass: m_trunk, body_com: [0.0, 0.0, trunk_w[2] * trunk_h],
+                        body_inertia: [m_trunk * (w * w + trunk_h * trunk_h) / 12.0, 0.0, 0.0, 0.0, m_trunk * (d * d + trunk_h * trunk_h) / 12.0, 0.0,
+                                       0.0, 0.0, m_trunk * (w * w + d * d) / 12.0],
+                        foot: [foot_w[0] * h, foot_width * h]);
+    }
+
+    // ---------------------------------------------------------------- centroidal dynamics
+
+    /// The row of entry n of a 3 × 3 matrix stored row by row.
+    fn rowi(n: Int) -> Int = if n < 3 { 0 } else if n < 6 { 1 } else { 2 };
+
+    fn row(a: Array<Scalar>, i: Int) -> Array<Scalar> = [a[3 * i], a[3 * i + 1], a[3 * i + 2]];
+
+    /// Python's sum() of the products: compensated, as nav.py_sum.
+    fn dot3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = nav.py_sum([a[0] * b[0], a[1] * b[1], a[2] * b[2]]);
+
+    /// A matrix product as Python's sum() over k works it out (from 0).
+    fn mm(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [dot3(row(a, rowi(n)), [b[n % 3], b[3 + n % 3], b[6 + n % 3]]) for n in 0..9];
+
+    fn mv(a: Array<Scalar>, v: Array<Scalar>) -> Array<Scalar> = [dot3(row(a, i), v) for i in 0..3];
+
+    fn tr(a: Array<Scalar>) -> Array<Scalar> = [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]];
+
+    fn cross(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+    record Link { m: Scalar; c: Array<Scalar>; r: Array<Scalar>; inertia: Array<Scalar>; }
+
+    /// The base body and every link with mass: its mass, centre of mass in the world, rotation and inertia about its
+    /// centre of mass in its own frame (empty when not known).
+    fn links(t: val.Tree, q: Array<Scalar>) -> Array<Link> {
+        var out = [Link(m: t.body_mass, c: t.body_com, r: identity, inertia: t.body_inertia)];
+        for p in kin.frames(t, q) {
+            for s in p.steps {
+                if s.joint.mass.n > 0.0 {
+                    const off = mv(s.r, [x.n for x in s.joint.com]);
+                    out = out + [Link(m: s.joint.mass.n, c: [s.origin[i] + off[i] for i in 0..3], r: s.r, inertia: s.joint.inertia)];
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The angular velocity (world) taking r0 to r1 in time h: the rotation vector of r1 r0' over h.
+    fn rate(r0: Array<Scalar>, r1: Array<Scalar>, h: Scalar) -> Array<Scalar> {
+        const d = mm(r1, tr(r0));
+        const ang = mech.r_acos(max(-1.0, min(1.0, (d[0] + d[4] + d[8] - 1.0) / 2.0)));
+        const s = mech.r_sin(ang);
+        const k = if s > 0.000000000001 { ang / (2.0 * s) } else { 0.5 };
+        return [k * (d[7] - d[5]) / h, k * (d[2] - d[6]) / h, k * (d[3] - d[1]) / h];
+    }
+
+    export record Cd { c: Array<Scalar>; cd: Array<Scalar>; p: Array<Scalar>; k: Array<Scalar>; avg: Array<Scalar>; m: Scalar; }
+
+    fn centroidal(t: val.Tree, q: Array<Scalar>, qd: Array<Scalar>, vb: Array<Scalar>, wb: Array<Scalar>) -> Cd {
+        const h = 0.000001;
+        const now = links(t, q);
+        const plus = links(t, [q[i] + h * qd[i] for i in 0..len(q)]);
+        const minus = links(t, [q[i] - h * qd[i] for i in 0..len(q)]);
+        const m = nav.py_sum([x.m for x in now]);
+        const c = [nav.py_sum([x.m * x.c[i] for x in now]) / m for i in 0..3];
+        var p = [0.0, 0.0, 0.0];
+        var k = [0.0, 0.0, 0.0];
+        var ig = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for n in 0..len(now) {
+            const li = now[n];
+            const lp = plus[n];
+            const lm = minus[n];
+            const v0 = [(lp.c[a] - lm.c[a]) / (2.0 * h) for a in 0..3];
+            const w0 = rate(lm.r, lp.r, 2.0 * h);
+            const r = [li.c[a] - c[a] for a in 0..3];
+            const turn = cross(wb, li.c);
+            const vi = [v0[a] + vb[a] + turn[a] for a in 0..3];
+            const wi = [w0[a] + wb[a] for a in 0..3];
+            p = [p[a] + li.m * vi[a] for a in 0..3];
+            const rx = cross(r, [li.m * x for x in vi]);
+            const iw = if len(li.inertia) == 9 { mm(mm(li.r, li.inertia), tr(li.r)) } else { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+            const spin = mv(iw, wi);
+            k = [k[a] + rx[a] + spin[a] for a in 0..3];
+            const rr = nav.py_sum([r[0] * r[0], r[1] * r[1], r[2] * r[2]]);
+            ig = [ig[e] + (iw[e] + li.m * ((if rowi(e) == e % 3 { rr } else { 0.0 }) - r[rowi(e)] * r[e % 3])) for e in 0..9];
+        }
+        return Cd(c: c, cd: [x / m for x in p], p: p, k: k, avg: solve3(ig, k), m: m);
+    }
+
+    /// A x = b for a 3 × 3 matrix: LU with partial pivoting (as LAPACK's dgesv).
+    fn solve3(a0: Array<Scalar>, b0: Array<Scalar>) -> Array<Scalar> {
+        var a = a0;
+        var b = b0;
+        for j in 0..3 {
+            var piv = j;
+            for i in j + 1..3 { if abs(a[3 * i + j]) > abs(a[3 * piv + j]) { piv = i; } }
+            if piv != j {
+                a = swap_rows(a, j, piv);
+                b = [if i == j { b[piv] } else if i == piv { b[j] } else { b[i] } for i in 0..3];
+            }
+            const d = a[3 * j + j];
+            if d != 0.0 {
+                const inv = 1.0 / d;
+                for i in j + 1..3 {
+                    const l = a[3 * i + j] * inv;
+                    a = [if rowi(r) == i && r % 3 > j { a[r] - l * a[3 * j + r % 3] } else if r == 3 * i + j { l } else { a[r] } for r in 0..9];
+                }
+            }
+        }
+        var y = [0.0, 0.0, 0.0];
+        for i in 0..3 {
+            var s = b[i];
+            for k in 0..i { s = s - a[3 * i + k] * y[k]; }
+            y = [if n == i { s } else { y[n] } for n in 0..3];
+        }
+        var x = [0.0, 0.0, 0.0];
+        for step in 0..3 {
+            const i = 2 - step;
+            var s = y[i];
+            for k in i + 1..3 { s = s - a[3 * i + k] * x[k]; }
+            x = [if n == i { s / a[3 * i + i] } else { x[n] } for n in 0..3];
+        }
+        return x;
+    }
+
+    fn swap_rows(a: Array<Scalar>, i: Int, j: Int) -> Array<Scalar> =
+        [if rowi(r) == i { a[3 * j + r % 3] } else if rowi(r) == j { a[3 * i + r % 3] } else { a[r] } for r in 0..9];
+
+    fn list4(v: Array<Scalar>, s: Scalar) -> Text = "[" + join([val.g_sig(x * s, 4) for x in v], ", ") + "]";
+
+    fn qs(v: Array<Scalar>, d: units.Dim) -> val.Value = val.Value.seq(items: [val.number(val.Q(val.scalar(x), dim: d)) for x in v]);
+
+    fn centroidal_value(r: Cd) -> val.Value {
+        const shown = "Centroidal(" + val.g_text(r.m) + " kg; centre of mass " + list4(r.c, 1000.0) + " mm moving " + list4(r.cd, 1.0) + " m/s; angular momentum "
+            + list4(r.k, 1.0) + " kg·m²/s about it)";
+        return val.thing("Centroidal", shown, put(put(put(put(put(put(val.no_values, "com", qs(r.c, dims(1, 0, 0))), "com_velocity", qs(r.cd, dims(1, 0, -1))),
+            "linear", qs(r.p, dims(1, 1, -1))), "angular", qs(r.k, dims(2, 1, -1))), "average_rate", qs(r.avg, dims(0, 0, -1))), "report", val.Value.words(t: shown)));
+    }
+
+    // ---------------------------------------------------------------- balance
+
+    record Pt { x: Scalar; y: Scalar; }
+
+    record Soles { pts: Array<Pt>; z: Scalar; }
+
+    fn soles(t: val.Tree, q: Array<Scalar>, stance: Array<Text>) -> Soles {
+        const fr = kin.frames(t, q);
+        const length = if len(t.foot) == 2 { t.foot[0] } else { 0.15 };
+        const width = if len(t.foot) == 2 { t.foot[1] } else { 0.06 };
+        var pts: Array<Pt> = [];
+        var zs: Array<Scalar> = [];
+        for name in stance {
+            const p = kin.place_of(fr, name);
+            for c in [[-0.25 * length, -width / 2.0], [0.75 * length, -width / 2.0], [0.75 * length, width / 2.0], [-0.25 * length, width / 2.0]] {
+                const w = mv(p.r, [c[0], c[1], 0.0]);
+                pts = pts + [Pt(x: p.tip[0] + w[0], y: p.tip[1] + w[1])];
+                zs = zs + [p.tip[2] + w[2]];
+            }
+        }
+        return Soles(pts: pts, z: val.lowest(zs));
+    }
+
+    fn before(a: Pt, b: Pt) -> Bool = a.x < b.x || (a.x == b.x && a.y < b.y);
+
+    /// The points sorted, each once (Python's sorted(set(points))).
+    fn sorted_pts(ps: Array<Pt>) -> Array<Pt> {
+        var out: Array<Pt> = [];
+        for p in ps {
+            if !any([o.x == p.x && o.y == p.y for o in out]) {
+                out = [o for o in out if before(o, p)] + [p] + [o for o in out if before(p, o)];
+            }
+        }
+        return out;
+    }
+
+    fn turn(o2: Pt, o1: Pt, p: Pt) -> Scalar = (o1.x - o2.x) * (p.y - o2.y) - (o1.y - o2.y) * (p.x - o2.x);
+
+    fn half(ps: Array<Pt>) -> Array<Pt> {
+        var out: Array<Pt> = [];
+        for p in ps {
+            for _ in 0..len(out) {
+                if len(out) >= 2 && turn(out[len(out) - 2], out[len(out) - 1], p) <= 0.0 { out = [out[k] for k in 0..len(out) - 1]; }
+            }
+            out = out + [p];
+        }
+        return out;
+    }
+
+    /// The convex hull, counter-clockwise (Andrew's monotone chain).
+    fn hull(pts: Array<Pt>) -> Array<Pt> {
+        const ps = sorted_pts(pts);
+        const lo = half(ps);
+        const up = half([ps[len(ps) - 1 - k] for k in 0..len(ps)]);
+        return if len(ps) < 3 { ps } else { [lo[k] for k in 0..len(lo) - 1] + [up[k] for k in 0..len(up) - 1] };
+    }
+
+    /// The distance from p to the polygon's edge: positive inside, negative outside.
+    fn signed_distance(p: Pt, poly: Array<Pt>) -> Scalar {
+        var best = 1.0e308 * 10.0;
+        var inside = true;
+        for n in 0..len(poly) {
+            const a = poly[n];
+            const b = poly[(n + 1) % len(poly)];
+            if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) < 0.0 { inside = false; }
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const t = max(0.0, min(1.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)));
+            best = min(best, nav.py_norm([p.x - a.x - t * dx, p.y - a.y - t * dy]));
+        }
+        return if inside { best } else { -best };
+    }
+
+    fn f0(x: Scalar) -> Text = val.fixed_text(x, 0);
+
+    fn verdict(xi: Pt, poly: Array<Pt>, c: Array<Scalar>, z: Scalar, margin: Scalar, head: Text) -> val.Value {
+        const d = signed_distance(xi, poly);
+        const ok = d >= margin - 0.000000000001;
+        const first = head + ": capture point (" + f0(xi.x * 1000.0) + ", " + f0(xi.y * 1000.0) + ") mm, centre of mass (" + f0(c[0] * 1000.0) + ", "
+            + f0(c[1] * 1000.0) + ") mm at " + f0(z * 1000.0) + " mm over the soles";
+        const second = if ok { "✓ " + f0(d * 1000.0) + " mm inside the support polygon (at least " + val.g_text(margin * 1000.0) + " mm): it can stop without stepping" }
+            else { "✗ " + (if d < 0.0 { "outside" } else { "inside" }) + " the support polygon by " + f0(abs(d) * 1000.0) + " mm: it must step"
+                   + (if d < 0.0 { ", at least " + f0(-d * 1000.0) + " mm beyond its feet" } else { "" }) };
+        const third = "(linear inverted pendulum: constant height, no angular momentum about the centre of mass, so a robot that also bends at the hips can do better)";
+        return val.Value.verdict(status: if ok { "pass" } else { "fail" }, message: first + "\n" + second + "\n" + third);
+    }
+
+    fn fail(message: Text) -> mech.Out = mech.fail("HUMANOID_INVALID", message);
+
+    fn ns(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn tree_of(v: val.Value) -> val.Tree = match v {
+        val.Value.tree(t) => t,
+        _ => val.Tree(base: "", base_name: "", branches: [], body_mass: 0.0, body_com: [0.0, 0.0, 0.0], body_inertia: [], foot: []),
+    };
+
+    fn movable(t: val.Tree) -> Int = val.tree_joints(t);
+
+    /// Balance against the stance feet with the centre of mass moving at `v` (x, y).
+    fn capture(t: val.Tree, q: Array<Scalar>, stance: Array<Text>, v: Array<Scalar>, margin: Scalar, head: Text) -> mech.Out {
+        const cd = centroidal(t, q, [0.0 for x in q], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        const s = soles(t, q, stance);
+        const poly = hull(s.pts);
+        const z = cd.c[2] - s.z;
+        const w = if z > 0.0 { sqrt(g / z) } else { 1.0 };
+        const xi = Pt(x: cd.c[0] + v[0] / w, y: cd.c[1] + v[1] / w);
+        return if z <= 0.0 { fail("the centre of mass is not above the soles") } else { mech.gave(verdict(xi, poly, cd.c, z, margin, head)) };
+    }
+
+    fn push(t: val.Tree, q: Array<Scalar>, stance: Array<Text>, a: Map<Text, val.Value>, margin: Scalar) -> mech.Out {
+        const j = mech.q_arg(a, "impulse", val.zero_q).n;
+        const th = mech.q_arg(a, "direction", val.zero_q).n;
+        const m = centroidal(t, q, [0.0 for x in q], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).m;
+        const dv = [j / m * mech.r_cos(th), j / m * mech.r_sin(th)];
+        return capture(t, q, stance, dv, margin, "a " + val.g_text(j) + " N·s push toward " + val.g_text(mech.degrees_of(th)) + " deg (" + val.g_sig(nav.py_norm(dv), 3) + " m/s)");
+    }
+
+    /// One operation of std.humanoid.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const t = tree_of(mech.arg(a, "robot"));
+        const q = ns(mech.arg(a, "q"));
+        const n = movable(t);
+        const names = [b.name for b in t.branches];
+        const stance = [val.text_value(x) for x in val.items_of(mech.arg(a, "stance"))];
+        const missing = [s for s in stance if !any([x == s for x in names])];
+        const margin = mech.q_arg(a, "margin", val.scalar(0.01)).n;
+        const v = if mech.given(a, "com_velocity") { ns(mech.arg(a, "com_velocity")) } else { [0.0, 0.0] };
+        const qd = if mech.given(a, "rates") { ns(mech.arg(a, "rates")) } else { [0.0 for x in q] };
+        const vb = if mech.given(a, "base_velocity") { ns(mech.arg(a, "base_velocity")) } else { [0.0, 0.0, 0.0] };
+        const wb = if mech.given(a, "base_rate") { ns(mech.arg(a, "base_rate")) } else { [0.0, 0.0, 0.0] };
+        const h = mech.q_arg(a, "height", val.zero_q).n;
+        const m = mech.q_arg(a, "mass", val.zero_q).n;
+        return if op == "humanoid" {
+                if !(0.3 <= h && h <= 3.0) || m <= 0.0 { fail("a humanoid's height is between 0.3 m and 3 m, and its mass positive") }
+                else { mech.gave(val.Value.tree(t: body(mech.arg(a, "base"), h, m))) }
+            }
+            else if len(q) != n { fail("q has " + text(len(q)) + " angles; this robot has " + text(n) + " joints") }
+            else if op == "centroidal" {
+                if len(qd) != n { fail("rates has " + text(len(qd)) + " values; this robot has " + text(n) + " joints") }
+                else if len(vb) != 3 || len(wb) != 3 { fail("base_velocity and base_rate have three components (x, y, z)") }
+                else { mech.gave(centroidal_value(centroidal(t, q, qd, vb, wb))) }
+            }
+            else if len(missing) > 0 { fail("'" + missing[0] + "' is not a branch of this robot (it has " + join(names, ", ") + ")") }
+            else if op == "capture_check" {
+                if len(v) != 2 { fail("com_velocity is two speeds, x and y") }
+                else { capture(t, q, stance, v, margin, "moving at (" + val.g_text(v[0]) + ", " + val.g_text(v[1]) + ") m/s") }
+            }
+            else { push(t, q, stance, a, margin) };
+    }
+}

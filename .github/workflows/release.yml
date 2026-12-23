@@ -1,9 +1,9 @@
-# Publishing a GitHub release builds Veyra on its own for each system (roadmap item 180) and attaches it:
-#   veyra-VERSION-windows-x64.zip, veyra-VERSION-linux-x64.zip, veyra-VERSION-macos-arm64.zip (and each without its
+# Publishing a GitHub release builds Da Ponte on its own for each system (roadmap item 180) and attaches it:
+#   daponte-VERSION-windows-x64.zip, daponte-VERSION-linux-x64.zip, daponte-VERSION-macos-arm64.zip (and each without its
 #   VERSION, for a link that always gives the newest)
-# each the compiler written in Veyra with its standard library, runtime and workers, which runs with no Python; and
-# the VS Code extension for each system with that Veyra inside it; and the plugin for JetBrains IDEs (Android Studio,
-# IntelliJ IDEA, CLion, PyCharm, ...), veyra-jetbrains-VERSION.zip, which uses the Veyra installed beside it.
+# each the compiler written in Da Ponte with its standard library, runtime and workers, which runs with no Python; and
+# the VS Code extension for each system with that Da Ponte inside it; and the plugin for JetBrains IDEs (Android Studio,
+# IntelliJ IDEA, CLion, PyCharm, ...), daponte-jetbrains-VERSION.zip, which uses the Da Ponte installed beside it.
 # JetBrains Marketplace: published when the JETBRAINS_TOKEN secret is set; skipped otherwise.
 # Python is stage 0 here, on the build machine only: it builds the compiler, which then builds itself.
 # VS Code Marketplace: published by Trusted Publishing (the publisher georgeconlan trusts this workflow).
@@ -45,15 +45,15 @@ jobs:
           pip install -e ".[all,dev]"
           # numpy on macOS uses Apple's Accelerate; the numeric worker is built against the OpenBLAS numpy ships elsewhere
           if [ "$RUNNER_OS" = "macOS" ]; then pip install scipy-openblas64; fi
-          for lib in gmsh lapack mujoco occt; do veyra setup $lib --python; done
-      - name: Build Veyra on its own
+          for lib in gmsh lapack mujoco occt; do daponte setup $lib --python; done
+      - name: Build Da Ponte on its own
         shell: bash
-        run: python tools/make_dist.py dist/veyra --zip
+        run: python tools/make_dist.py dist/daponte --zip
       - name: Check it runs with no Python
         env:
           PYTHONIOENCODING: utf-8
         run: python tests/test_standalone.py -v
-      - name: The VS Code extension with this Veyra inside
+      - name: The VS Code extension with this Da Ponte inside
         shell: bash
         run: |
           mkdir -p ext/server
@@ -61,7 +61,7 @@ jobs:
                 editors/vscode/dragpage.js editors/vscode/sketchview.js editors/vscode/sketchedit.js editors/vscode/sketchpage.js \
                 editors/vscode/language-configuration.json \
                 editors/vscode/README.md editors/vscode/icon.png editors/vscode/syntaxes editors/vscode/icons LICENSE ext/
-          cp -r dist/veyra/. ext/server/
+          cp -r dist/daponte/. ext/server/
           (cd ext && npx --yes @vscode/vsce package --no-dependencies --target ${{ matrix.vscode }} --out ../dist/)
       - name: Attach them to the release
         if: github.event_name == 'release'
@@ -69,13 +69,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # and each zip again without its version, so a link to releases/latest/download/veyra-<system>.zip always
+          # and each zip again without its version, so a link to releases/latest/download/daponte-<system>.zip always
           # gives the newest (the installers pick the versioned names)
-          for z in dist/veyra-*.zip; do cp "$z" "dist/$(basename "$z" | sed -E 's/^veyra-[0-9][^-]*-/veyra-/')"; done
+          for z in dist/daponte-*.zip; do cp "$z" "dist/$(basename "$z" | sed -E 's/^daponte-[0-9][^-]*-/daponte-/')"; done
           gh release upload "${{ github.event.release.tag_name }}" dist/*.zip dist/*.vsix --clobber
       - uses: actions/upload-artifact@v4
         with:
-          name: veyra-${{ matrix.vscode }}
+          name: daponte-${{ matrix.vscode }}
           path: |
             dist/*.zip
             dist/*.vsix
@@ -125,7 +125,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: VS Code Marketplace (Trusted Publishing policy for George-Conlan/Veyra, release.yml)
+      - name: VS Code Marketplace (Trusted Publishing policy for George-Conlan/DaPonte, release.yml)
         run: npx --yes @vscode/vsce@latest publish --oidc --packagePath dist/*.vsix
       - name: Open VSX
         env:

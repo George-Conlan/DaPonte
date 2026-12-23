@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, values, wrap
 
-from veyra.fmt import format_source
+from daponte.fmt import format_source
 
 
 class BlockComments(unittest.TestCase):

@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import powertrain as P
+from daponte import powertrain as P
 
 ENGINE = '''eng.engine(name: "2.0 I4", bore: 86 mm, stroke: 86 mm, rod: 145 mm, reciprocating: 500 g,
         banks: [0 deg], spacing: 90 mm,

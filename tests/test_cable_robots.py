@@ -65,7 +65,7 @@ class PointPlatform(unittest.TestCase):
                        "export const outside = cab.tensions(cam, at: [25 m, 7.5 m, 4 m]);"))
         self.assertFalse(v["m.heavy"].feasible)  # nearly level cables cannot hold 2 kN without breaking
         self.assertFalse(v["m.outside"].feasible)  # beyond the anchors one cable would have to push
-        self.assertIn("not feasible", v["m.outside"].veyra_fmt())
+        self.assertIn("not feasible", v["m.outside"].daponte_fmt())
 
     def test_workspace_and_winch(self):
         v = values(src("export const ok = cab.workspace(cam, from: [4 m, 4 m, 1 m], to: [16 m, 11 m, 8 m], samples: 4);\n"

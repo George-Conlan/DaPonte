@@ -13,8 +13,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, wrap
 
-from veyra import body_link, firmware
-from veyra.body_firmware import body_project
+from daponte import body_link, firmware
+from daponte.body_firmware import body_project
 
 
 def model(board="pico", pins="[2, 10]", outputs="[fw.stepper_out(channel: 0, step: 3, dir: 4, enable: 5), "
@@ -99,7 +99,7 @@ class Boards(unittest.TestCase):
             main = files["src/main.cpp"]
             self.assertIn(servo_h, main, kw)
             self.assertIn("#include <AccelStepper.h>", main)
-            self.assertIn("#define VEYRA_LINK_JOINTS 4", main)
+            self.assertIn("#define DAPONTE_LINK_JOINTS 4", main)
             self.assertNotIn("printf", main)  # an AVR's Serial has no printf
             self.assertIn(f"BAUD = {fw.board.link_baud}", files["brain/toy_link.py"])
 
@@ -147,15 +147,15 @@ class LinkOnASixteenBitInt(unittest.TestCase):
         # reads the reference's bytes back on the host, and that the header sizes the link to the robot
         self.assertIn("(uint32_t)p[1] << 8", body_link.HEADER)
         harness = r"""#include <stdio.h>
-#define VEYRA_LINK_JOINTS 3
-#include "veyra_link.hpp"
+#define DAPONTE_LINK_JOINTS 3
+#include "daponte_link.hpp"
 int main() {
     uint8_t b[4] = {0x78, 0xF6, 0x34, 0x92};
-    printf("%u %d %d\n", (unsigned)veyra_link::get32(b), veyra_link::MAX_PAYLOAD, (int)sizeof(veyra_link::Command));
+    printf("%u %d %d\n", (unsigned)daponte_link::get32(b), daponte_link::MAX_PAYLOAD, (int)sizeof(daponte_link::Command));
 }
 """
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "veyra_link.hpp").write_text(body_link.HEADER, encoding="utf-8")
+            Path(d, "daponte_link.hpp").write_text(body_link.HEADER, encoding="utf-8")
             Path(d, "h.cpp").write_text(harness, encoding="utf-8")
             cxx = shutil.which("g++") or shutil.which("clang++")
             subprocess.run([cxx, "-std=c++11", "-o", str(Path(d, "h")), str(Path(d, "h.cpp"))], check=True, cwd=d)

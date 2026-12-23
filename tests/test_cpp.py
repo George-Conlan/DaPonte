@@ -1,4 +1,4 @@
-"""C++ backend: generated code must compile cleanly and compute the same values as Veyra."""
+"""C++ backend: generated code must compile cleanly and compute the same values as Da Ponte."""
 
 import contextlib
 import io
@@ -9,16 +9,16 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 HAVE_CXX = shutil.which("g++") or shutil.which("clang++")
 
 
 def compile_check(src: str) -> tuple[int, str]:
-    """Write src to a temp .vey, run `veyra compile --check`, return (exit code, combined output)."""
+    """Write src to a temp .dp, run `daponte compile --check`, return (exit code, combined output)."""
     with tempfile.TemporaryDirectory() as tmp:
-        f = Path(tmp) / "prog.vey"
+        f = Path(tmp) / "prog.dp"
         f.write_text(src, encoding="utf-8")
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -31,7 +31,7 @@ class Cpp(unittest.TestCase):
     def assert_matches(self, src: str, expect_values: int | None = None):
         rc, text = compile_check(src)
         self.assertEqual(rc, 0, text)
-        self.assertIn("values match Veyra", text)
+        self.assertIn("values match Da Ponte", text)
         if expect_values is not None:
             self.assertIn(f"{expect_values}/{expect_values} values match", text)
         return text
@@ -40,9 +40,9 @@ class Cpp(unittest.TestCase):
         rc, text = 0, ""
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
-            rc = main(["compile", str(ROOT / "examples/controller_math.vey"), "--out", tmp, "--check"])
+            rc = main(["compile", str(ROOT / "examples/controller_math.dp"), "--out", tmp, "--check"])
         self.assertEqual(rc, 0, out.getvalue())
-        self.assertIn("7/7 values match Veyra", out.getvalue())
+        self.assertIn("7/7 values match Da Ponte", out.getvalue())
 
     def test_arithmetic_units_and_builtins(self):
         self.assert_matches("module p {\n"
@@ -67,27 +67,27 @@ class Cpp(unittest.TestCase):
                             "export const d = min(4 deg, 90 deg) + max(-1 deg, 0 deg);\n}", 4)
 
     def test_functions_of_numbers_fault_outside_their_domain(self):
-        # item 179f-1: where the host stops, device code calls veyra::fault and hands on 0, not a NaN or an infinity
+        # item 179f-1: where the host stops, device code calls daponte::fault and hands on 0, not a NaN or an infinity
         import subprocess
 
-        from veyra import cpp
+        from daponte import cpp
 
         src = ("module p {\n"
                "export fn f(x: Scalar) -> Scalar = sqrt(x) + ln(x + 2.0) + x ^ 0.5 + exp(x) + radians(asin(x / 9.0)) + tan(x * 1 rad);\n}")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "prog.vey"
+            f = Path(tmp) / "prog.dp"
             f.write_text(src, encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 rc = main(["compile", str(f), "--out", tmp])
             self.assertEqual(rc, 0)
             header = (Path(tmp) / "prog.hpp").read_text(encoding="utf-8")
-            for fn in ("veyra::fsqrt(", "veyra::fln(", "veyra::fpow(", "veyra::fexp(", "veyra::fasin(", "veyra::ftan("):
+            for fn in ("daponte::fsqrt(", "daponte::fln(", "daponte::fpow(", "daponte::fexp(", "daponte::fasin(", "daponte::ftan("):
                 self.assertIn(fn, header)
-            (Path(tmp) / "veyra_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
+            (Path(tmp) / "daponte_runtime.hpp").write_text(cpp.RUNTIME, encoding="utf-8")
             (Path(tmp) / "main.cpp").write_text(
                 '#include <cstdio>\nint faults = 0;\nvoid on_fault(const char*) { ++faults; }\n'
-                '#define VEYRA_FAULT_HANDLER on_fault\n#include "prog.hpp"\n'
-                'int main() { double a = veyra_gen::f(-1.0); double b = veyra_gen::f(4.0);\n'
+                '#define DAPONTE_FAULT_HANDLER on_fault\n#include "prog.hpp"\n'
+                'int main() { double a = daponte_gen::f(-1.0); double b = daponte_gen::f(4.0);\n'
                 '  std::printf("%g %d %g\\n", a, faults, b); return 0; }\n', encoding="utf-8")
             exe = Path(tmp) / "main.exe"
             subprocess.run([shutil.which("g++") or "clang++", "-std=c++17", "-O1", "-o", str(exe), str(Path(tmp) / "main.cpp")],
@@ -192,13 +192,13 @@ class Cpp(unittest.TestCase):
 
     def test_generated_int_code(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "p.vey"
+            f = Path(tmp) / "p.dp"
             f.write_text("module p {\nexport fn add(a: Int, b: Int) -> Int = a + b;\n}", encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["compile", str(f), "--out", tmp])
             text = (Path(tmp) / "p.hpp").read_text(encoding="utf-8")
         self.assertIn("inline int64_t add(int64_t a, int64_t b)", text)
-        self.assertIn("veyra::iadd(a, b)", text)
+        self.assertIn("daponte::iadd(a, b)", text)
 
     def test_tolerances_compile_to_nominal(self):
         text = self.assert_matches("module p {\nexport const l = 180 mm ± 0.1 mm;\n"
@@ -208,13 +208,13 @@ class Cpp(unittest.TestCase):
     def test_arm_example_compiles_with_host_parts_left_out(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
-            rc = main(["compile", str(ROOT / "examples/arm_reach.vey"), "--out", tmp, "--check"])
+            rc = main(["compile", str(ROOT / "examples/arm_reach.dp"), "--out", tmp, "--check"])
         self.assertEqual(rc, 0, out.getvalue())
         self.assertIn("host only:", out.getvalue())  # upper()/lower() checks stay on the host
 
     def test_generated_code_is_readable(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            main(["compile", str(ROOT / "examples/controller_math.vey"), "--out", tmp])
+            main(["compile", str(ROOT / "examples/controller_math.dp"), "--out", tmp])
             text = (Path(tmp) / "controller_math.hpp").read_text(encoding="utf-8")
         self.assertIn("double target /* Angle, rad */", text)
         self.assertIn("enum class Mode { hold, track, stop };", text)

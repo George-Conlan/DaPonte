@@ -1,0 +1,352 @@
+/// Recorded runs and plots worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/runlog.py,
+/// std_record.py, std_replay.py and std_visualize.py work them out: a run log (daponte.run-log/1, JSON Lines) read
+/// into its streams, a log's or a CSV's joint streams replayed as a trajectory, and plots of joints, sensor
+/// recordings and log streams drawn as SVG with their units, kinds and revisions.
+module replay {
+    import self.values as val;
+    import self.units as units;
+    import self.mechanics as mech;
+    import self.motion as motion;
+    import self.json as json;
+    import self.deploy as deploy;
+    import self.sha256 as sha;
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn nums_v(xs: Array<Scalar>) -> val.Value = val.Value.seq(items: [num(x) for x in xs]);
+
+    fn texts_v(xs: Array<Text>) -> val.Value = val.Value.seq(items: [words(x) for x in xs]);
+
+    fn hid(v: val.Value, name: Text) -> val.Value = val.member_of(v, "@" + name);
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(hid(v, name));
+
+    fn ns_of(v: val.Value, name: Text) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(hid(v, name))];
+
+    fn ts_of(v: val.Value, name: Text) -> Array<Text> = [val.text_value(x) for x in val.items_of(hid(v, name))];
+
+    fn among(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    fn index_of(xs: Array<Text>, x: Text) -> Int = match first([k for k in 0..len(xs) if xs[k] == x]) { some(k) => k, none => -1 };
+
+    // ---------------------------------------------------------------- run logs (runlog.py)
+
+    /// One line of a log after the header: a record of a stream, or a gap in one.
+    record Line { k: Int; ok: Bool; s: Text; gap: Bool; seq: Int; t: Scalar; v: Scalar; t0: Scalar; t1: Scalar; reason: Text; }
+
+    fn number_of(v: json.Value) -> Scalar = match v { json.Value.number(n) => n, _ => 0.0 };
+
+    fn field_n(v: json.Value, name: Text) -> Scalar = match json.field(v, name) { some(x) => number_of(x), none => 0.0 };
+
+    fn field_t(v: json.Value, name: Text) -> Text = match json.field(v, name) { some(x) => json.text_of(x), none => "" };
+
+    fn has(v: json.Value, name: Text) -> Bool = match json.field(v, name) { some(_) => true, none => false };
+
+    fn line_of(k: Int, t: Text) -> Line = match json.parse(t) {
+        some(r) => Line(k: k, ok: true, s: field_t(r, "s"), gap: has(r, "missing_from"), seq: floor(field_n(r, "seq")), t: field_n(r, "t"), v: field_n(r, "v"),
+                        t0: field_n(r, "missing_from"), t1: field_n(r, "missing_to"), reason: field_t(r, "reason")),
+        none => Line(k: k, ok: false, s: "", gap: false, seq: 0, t: 0.0, v: 0.0, t0: 0.0, t1: 0.0, reason: ""),
+    };
+
+    /// A JSON value as Python's str() writes it, for a revision (they are texts in every log Da Ponte writes).
+    fn json_text(v: json.Value) -> Text = match v {
+        json.Value.string(t) => t,
+        json.Value.number(n) => if n == 0.0 + floor(n) && abs(n) < 1.0e15 { text(floor(n)) } else { text(n, exact: true) },
+        json.Value.boolean(b) => if b { "True" } else { "False" },
+        _ => "None",
+    };
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("RECORD_INVALID", message);
+
+    /// A run log's text read into a RunLog (runlog.read): the header's streams, their records in order, the
+    /// records lost (sequence gaps) and the stated gaps; an incomplete last line is ignored and reported.
+    export fn load(content: Text, name: Text) -> mech.Out {
+        const ls = split(content, "\n");
+        const header = json.parse(ls[0]);
+        return match header {
+            none => invalid(name + " does not start with a run-log header"),
+            some(h) => if field_t(h, "schema") != "daponte.run-log/1" { invalid(name + " has schema " + val.py_repr(field_t(h, "schema")) + "; this build reads daponte.run-log/1") }
+                       else if !has(h, "revisions") { invalid(name + " does not record the revisions it ran with") }
+                       else { loaded(h, ls, name) },
+        };
+    }
+
+    fn loaded(h: json.Value, ls: Array<Text>, name: Text) -> mech.Out {
+        const specs = match json.field(h, "streams") { some(x) => json.items_of(x), none => [] };
+        const names = [field_t(s, "name") for s in specs];
+        // the lines after the header; the last has no newline when the file does not end in one
+        const n = len(ls);
+        const last_open = n > 1 && ls[n - 1] != "";
+        const body = [line_of(k + 1, ls[k]) for k in 1..n if trim(ls[k]) != ""];
+        const truncated = last_open && trim(ls[n - 1]) != "" && !body[len(body) - 1].ok;
+        const lines = if truncated { [body[k] for k in 0..len(body) - 1] } else { body };
+        var code = "";
+        var message = "";
+        var lasts = [-1 for s in names];
+        for l in lines {
+            const i = index_of(names, l.s);
+            if code == "" && !l.ok { code = "RECORD_INVALID"; message = name + " line " + text(l.k) + " is not a JSON record"; }
+            else if code == "" && i < 0 { code = "RECORD_INVALID"; message = name + " line " + text(l.k) + ": stream " + val.py_repr(l.s) + " is not in the header"; }
+            else if code == "" && !l.gap && l.seq <= lasts[i] { code = "RECORD_INVALID"; message = name + " line " + text(l.k) + ": " + l.s + " sequence " + text(l.seq) + " goes backwards"; }
+            else if code == "" && !l.gap { lasts = [if j == i { l.seq } else { lasts[j] } for j in 0..len(lasts)]; }
+        }
+        const streams = [stream_v(specs[j], [l for l in lines if l.s == names[j]]) for j in 0..len(specs)];
+        const revs = match json.field(h, "revisions") { some(r) => r, none => json.Value.null_value };
+        const rev_keys = json.keys_of(revs);
+        const rev_vals = [match json.field(revs, k) { some(x) => json_text(x), none => "" } for k in rev_keys];
+        const all_t = flat([ns_of(s, "times") for s in streams]);
+        const duration = if len(all_t) > 0 { max_of(all_t) - min_of(all_t) } else { 0.0 };
+        const run_id = if has(h, "run_id") { match json.field(h, "run_id") { some(x) => json_text(x), none => "?" } } else { "?" };
+        const report = join(["run " + run_id + ": " + join([rev_keys[k] + " " + rev_vals[k] for k in 0..len(rev_keys)], ", ")] + [stream_line(s) for s in streams]
+            + (if truncated { ["  the last line was incomplete (the writer was interrupted); it was ignored"] } else { [] }), "\n");
+        const model = match first([rev_vals[j] for j in 0..len(rev_keys) if rev_keys[j] == "model"]) { some(x) => x, none => "None" };
+        return if code != "" { mech.fail(code, message) }
+            else { mech.gave(val.thing("RunLog", "RunLog(" + name + ": " + text(len(streams)) + " streams over " + val.g_text(duration) + " s, model " + model + ")",
+                ["model_revision": words(rev_of(rev_keys, rev_vals, "model")), "controller_revision": words(rev_of(rev_keys, rev_vals, "controller")), "calibration": words(rev_of(rev_keys, rev_vals, "calibration")),
+                 "duration": val.number(val.Q(val.scalar(duration), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("s"))), "report": words(report),
+                 "@name": words(name), "@rev_keys": texts_v(rev_keys), "@rev_vals": texts_v(rev_vals), "@names": texts_v(names), "@streams": val.Value.seq(items: streams)])) };
+    }
+
+    fn rev_of(keys: Array<Text>, vals: Array<Text>, k: Text) -> Text = match first([vals[j] for j in 0..len(keys) if keys[j] == k]) { some(x) => x, none => "unknown" };
+
+    fn flat(xss: Array<Array<Scalar>>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for xs in xss { out = out + xs; }
+        return out;
+    }
+
+    fn flat_v(xss: Array<Array<val.Value>>) -> Array<val.Value> {
+        var out: Array<val.Value> = [];
+        for xs in xss { out = out + xs; }
+        return out;
+    }
+
+    fn max_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x > m { m = x; } }
+        return m;
+    }
+
+    fn min_of(xs: Array<Scalar>) -> Scalar {
+        var m = xs[0];
+        for x in xs { if x < m { m = x; } }
+        return m;
+    }
+
+    fn stream_v(spec: json.Value, ls: Array<Line>) -> val.Value {
+        const data = [l for l in ls if !l.gap];
+        const gaps = [l for l in ls if l.gap];
+        var last = -1;
+        var lost = 0;
+        for l in data {
+            if l.seq > last { lost = lost + l.seq - last - 1; last = l.seq; }
+        }
+        return val.thing("Stream", "", ["@name": words(field_t(spec, "name")), "@kind": words(field_t(spec, "kind")), "@unit": words(field_t(spec, "unit")),
+            "@clock": words(field_t(spec, "clock")), "@times": nums_v([l.t for l in data]), "@values": nums_v([l.v for l in data]),
+            "@gap_from": nums_v([l.t0 for l in gaps]), "@gap_to": nums_v([l.t1 for l in gaps]), "@gap_why": texts_v([l.reason for l in gaps]), "@lost": val.number(val.int_q(lost))]);
+    }
+
+    fn stream_line(s: val.Value) -> Text {
+        const gaps = len(ns_of(s, "gap_from"));
+        const lost = val.q_of(hid(s, "lost")).i;
+        const extra = (if gaps > 0 { [text(gaps) + " missing interval(s)"] } else { [] }) + (if lost > 0 { [text(lost) + " lost record(s)"] } else { [] });
+        return "  " + t_of(s, "name") + " (" + t_of(s, "kind") + ", " + t_of(s, "unit") + ", clock " + t_of(s, "clock") + "): " + text(len(ns_of(s, "times"))) + " records"
+            + (if len(extra) > 0 { "; " + join(extra, "; ") } else { "" });
+    }
+
+    fn stream_named(log: val.Value, name: Text) -> Array<val.Value> = [s for s in val.items_of(hid(log, "streams")) if t_of(s, "name") == name];
+
+    fn recorded(robot: val.Robot, qs: Array<Array<Scalar>>, times: Array<Scalar>) -> mech.Out {
+        const rel = [t - times[0] for t in times];
+        return mech.gave(val.Value.traj(p: val.Traj(robot: robot, start: qs[0], goal: qs[len(qs) - 1], duration: rel[len(rel) - 1], waypoints: qs, kind: "replay",
+                                                     timing: "recorded", times: rel)));
+    }
+
+    /// record.trajectory: a log's q_<joint> streams as a trajectory; a gap or a lost record is never bridged.
+    export fn trajectory(a: Map<Text, val.Value>) -> mech.Out {
+        const log = mech.arg(a, "log");
+        const robot = mech.robot_of(mech.arg(a, "robot"));
+        const names = [j.name for j in mech.movable(robot)];
+        const file = t_of(log, "name");
+        const missing = [n for n in names if len(stream_named(log, "q_" + n)) == 0];
+        const streams = flat_v([stream_named(log, "q_" + n) for n in names]);
+        var out = mech.gave(val.Value.empty);
+        if len(missing) > 0 { out = mech.fail("REPLAY_STREAM_MISSING", file + " has no stream for joint(s) " + join(["q_" + n for n in missing], ", ")); }
+        for s in streams {
+            const from = ns_of(s, "gap_from");
+            const lost = val.q_of(hid(s, "lost")).i;
+            if out.code == "" && len(from) > 0 {
+                const why = ts_of(s, "gap_why")[0];
+                out = mech.fail("REPLAY_STREAM_MISSING", t_of(s, "name") + " is missing from " + val.g_text(from[0]) + " s to " + val.g_text(ns_of(s, "gap_to")[0]) + " s"
+                    + (if why != "" { " (" + why + ")" } else { "" }) + "; a gap is never bridged");
+            }
+            else if out.code == "" && lost > 0 { out = mech.fail("REPLAY_STREAM_MISSING", t_of(s, "name") + " lost " + text(lost) + " record(s) (sequence gaps)"); }
+            else if out.code == "" && t_of(s, "unit") != "rad" { out = mech.fail("REPLAY_INVALID", t_of(s, "name") + " is in " + t_of(s, "unit") + "; joint streams are in rad"); }
+        }
+        const times = if len(streams) > 0 { ns_of(streams[0], "times") } else { [] };
+        const same = all([same_ns(ns_of(s, "times"), times) for s in streams]);
+        const qs = [[ns_of(s, "values")[k] for s in streams] for k in 0..len(times)];
+        return if out.code != "" { out }
+            else if !same { mech.fail("REPLAY_INVALID", "the joint streams were not sampled at the same times") }
+            else if len(times) < 2 { mech.fail("REPLAY_INVALID", "a trajectory needs at least two samples") }
+            else { recorded(robot, qs, times) };
+    }
+
+    fn same_ns(a: Array<Scalar>, b: Array<Scalar>) -> Bool = len(a) == len(b) && all([a[k] == b[k] for k in 0..len(a)]);
+
+    // ---------------------------------------------------------------- replay.load (std_replay.py)
+
+    const max_rows = 200000;
+
+    /// replay.load: a CSV of t_s and q_<joint>_rad columns as a trajectory starting at 0.
+    export fn csv(a: Map<Text, val.Value>, content: Text, name: Text) -> mech.Out {
+        const robot = mech.robot_of(mech.arg(a, "robot"));
+        const names = [j.name for j in mech.movable(robot)];
+        const lines = [l for l in split(content, "\n") if trim(l) != "" && !starts_with(l, "#")];
+        const header = if len(lines) > 0 { [trim(c) for c in split(lines[0], ",")] } else { [] };
+        const rows = [[trim(c) for c in split(lines[k], ",")] for k in 1..len(lines)];
+        const missing = [n for n in names if !among(header, "q_" + n + "_rad")];
+        const ti = index_of(header, "t_s");
+        const cols = [index_of(header, "q_" + n + "_rad") for n in names];
+        var times: Array<Scalar> = [];
+        var qs: Array<Array<Scalar>> = [];
+        var code = "";
+        var message = "";
+        for k in 0..len(rows) {
+            const r = rows[k];
+            const t = if ti >= 0 && ti < len(r) { parse_number(r[ti]) } else { none };
+            const q = [if c < len(r) { parse_number(r[c]) } else { none } for c in cols];
+            const fine = match t { some(_) => true, none => false } && all([match x { some(_) => true, none => false } for x in q]);
+            const tv = match t { some(x) => x, none => 0.0 };
+            if code == "" && len(missing) == 0 && ti >= 0 {
+                if !fine { code = "REPLAY_INVALID"; message = name + ", data row " + text(k + 1) + ": not a number where one is expected"; }
+                else if len(times) > 0 && tv <= times[len(times) - 1] { code = "REPLAY_INVALID"; message = name + ", data row " + text(k + 1) + ": time " + val.g_text(tv) + " s does not increase"; }
+                else { times = times + [tv]; qs = qs + [[match x { some(v) => v, none => 0.0 } for x in q]]; }
+            }
+        }
+        return if len(rows) > max_rows { mech.fail("EVAL_BUDGET_EXCEEDED", name + " has more than " + text(max_rows) + " rows") }
+            else if ti < 0 { mech.fail("REPLAY_STREAM_MISSING", name + " has no t_s column (recorded time in seconds)") }
+            else if len(missing) > 0 { mech.fail("REPLAY_STREAM_MISSING", name + " has no recorded stream for joint(s) " + join(missing, ", ") + mech.help_mark + "replay needs every joint; a missing stream is not filled in") }
+            else if code != "" { mech.fail(code, message) }
+            else if len(times) < 2 { mech.fail("REPLAY_INVALID", name + " needs at least two samples") }
+            else { recorded(robot, qs, times) };
+    }
+
+    // ---------------------------------------------------------------- plots (std_visualize.py)
+
+    const kinds = ["measured", "commanded", "simulated", "estimated"];
+    const styles = ["", "6 3", "1.5 3", "6 3 1.5 3"];
+    const colors = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b"];
+
+    fn series(label: Text, kind: Text, times: Array<Scalar>, values: Array<Scalar>, revision: Text, planned: Bool) -> mech.Out =
+        mech.gave(val.thing("Series", "Series(" + label + ", " + text(len(times)) + " points)", ["@label": words(label), "@kind": words(kind), "@times": nums_v(times),
+            "@values": nums_v(values), "@revision": words(revision), "@planned": val.Value.flag(b: planned)]));
+
+    fn joint(a: Map<Text, val.Value>) -> mech.Out {
+        const p = motion.traj_of(mech.arg(a, "path"));
+        const name = mech.text_arg(a, "joint", "");
+        const kind = mech.text_arg(a, "kind", "");
+        const names = [j.name for j in mech.movable(p.robot)];
+        const i = index_of(names, name);
+        const times = [p.duration * k / 200 for k in 0..201];
+        return if i < 0 { mech.fail("MEMBER_UNDEFINED", "the robot has no joint " + name + "; joints: " + join(names, ", ")) }
+            else { series(name + " (" + kind + ")", kind, times, [motion.q_at(p, t)[i] for t in times], "robot rev " + slice(sha.hex(deploy.robot_key(p.robot)), 0, 12), kind == "commanded") };
+    }
+
+    fn stream(a: Map<Text, val.Value>) -> mech.Out {
+        const st = mech.arg(a, "stream");
+        const s = hid(st, "sensor");
+        const name = t_of(s, "name");
+        const ts = ns_of(st, "times");
+        const vs = ns_of(st, "values");
+        const present = [match x { val.Value.flag(b) => b, _ => false } for x in val.items_of(hid(st, "present"))];
+        const keep = [k for k in 0..len(ts) if present[k]];
+        return series(name + " (measured)", "measured", [ts[k] for k in keep], [vs[k] for k in keep], name + " calibration " + t_of(s, "calibration"), false);
+    }
+
+    fn log_series(a: Map<Text, val.Value>) -> mech.Out {
+        const lg = mech.arg(a, "log");
+        const name = mech.text_arg(a, "stream", "");
+        const found = stream_named(lg, name);
+        const keys = ts_of(lg, "rev_keys");
+        const vals = ts_of(lg, "rev_vals");
+        const rev = join([keys[k] + " " + vals[k] for k in 0..len(keys)], ", ");
+        return if len(found) == 0 { mech.fail("REPLAY_STREAM_MISSING", t_of(lg, "name") + " has no stream " + name) }
+            else { series(name + " (" + t_of(found[0], "kind") + ", " + t_of(lg, "name") + ")", t_of(found[0], "kind"), ns_of(found[0], "times"), ns_of(found[0], "values"), rev, false) };
+    }
+
+    fn plot(a: Map<Text, val.Value>) -> mech.Out {
+        const ss = val.items_of(mech.arg(a, "series"));
+        const title = mech.text_arg(a, "title", "");
+        const unit = mech.text_arg(a, "unit", "");
+        const odd = [s for s in ss if !among(kinds, t_of(s, "kind"))];
+        const known = match units.parse(unit) { some(_) => true, none => false };
+        return if len(odd) > 0 { mech.fail("PLOT_INVALID", "series " + t_of(odd[0], "label") + " has kind " + val.py_repr(t_of(odd[0], "kind"))) }
+            else if !any([len(ns_of(s, "times")) > 0 for s in ss]) { mech.fail("PLOT_INVALID", "the plot has no data") }
+            else if !known { mech.fail("PLOT_INVALID", "unknown unit " + unit) }
+            else { mech.gave(val.thing("Plot", "Plot(" + title + ": " + text(len(ss)) + " series in " + unit + ")", ["@title": words(title), "@unit": words(unit),
+                                                                                                                       "@series": val.Value.seq(items: ss)])) };
+    }
+
+    /// std.visualize.
+    export fn viz(name: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if name == "joint" { joint(a) } else if name == "stream" { stream(a) } else if name == "log" { log_series(a) } else { plot(a) };
+
+    fn esc(s: Text) -> Text = join(split(join(split(join(split(s, "&"), "&amp;"), "<"), "&lt;"), ">"), "&gt;");
+
+    fn r(x: Scalar) -> Text = text(x, exact: true);
+
+    /// Python's `u and (v / u.scale) or v`: a value scaled into the plot's unit, unless that gives zero.
+    fn scaled(v: Scalar, scale: Scalar) -> Scalar = if v / scale != 0.0 { v / scale } else { v };
+
+    fn xs(t: Scalar, tmin: Scalar, tmax: Scalar) -> Scalar = 70.0 + (t - tmin) / (tmax - tmin) * 630.0;
+
+    fn ys(v: Scalar, vmin: Scalar, vmax: Scalar) -> Scalar = 40.0 + (1.0 - (v - vmin) / (vmax - vmin)) * 260.0;
+
+    /// The plot as a self-contained SVG line chart (std_visualize.svg).
+    export fn svg(p: val.Value) -> Text {
+        const unit = t_of(p, "unit");
+        const scale = match units.parse(unit) { some(u) => u.scale, none => 1.0 };
+        const ss = val.items_of(hid(p, "series"));
+        const ts = flat([ns_of(s, "times") for s in ss]);
+        const vs = [scaled(v, scale) for v in flat([ns_of(s, "values") for s in ss])];
+        const tmin = min_of(ts);
+        const tmax0 = max_of(ts);
+        const vmin0 = min_of(vs);
+        const vmax0 = max_of(vs);
+        const tmax = if tmax0 == tmin { tmin + 1.0 } else { tmax0 };
+        const vmin = if vmax0 == vmin0 { vmin0 - 1.0 } else { vmin0 };
+        const vmax = if vmax0 == vmin0 { vmax0 + 1.0 } else { vmax0 };
+        var out = ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"420\" viewBox=\"0 0 720 420\" font-family=\"sans-serif\" font-size=\"12\">",
+                   "<rect width=\"720\" height=\"420\" fill=\"white\"/>",
+                   "<text x=\"360.0\" y=\"22\" text-anchor=\"middle\" font-size=\"15\">" + esc(t_of(p, "title")) + "</text>",
+                   "<line x1=\"70\" y1=\"300\" x2=\"700\" y2=\"300\" stroke=\"black\"/>", "<line x1=\"70\" y1=\"40\" x2=\"70\" y2=\"300\" stroke=\"black\"/>",
+                   "<text x=\"385.0\" y=\"332\" text-anchor=\"middle\">time (s)</text>",
+                   "<text x=\"18\" y=\"170.0\" text-anchor=\"middle\" transform=\"rotate(-90 18 170.0)\">value (" + esc(unit) + ")</text>"];
+        for k in 0..5 {
+            const tv = tmin + (tmax - tmin) * k / 4;
+            const vv = vmin + (vmax - vmin) * k / 4;
+            out = out + ["<text x=\"" + r(xs(tv, tmin, tmax)) + "\" y=\"316\" text-anchor=\"middle\">" + val.g_sig(tv, 3) + "</text>",
+                         "<text x=\"64\" y=\"" + r(ys(vv, vmin, vmax) + 4.0) + "\" text-anchor=\"end\">" + val.g_sig(vv, 3) + "</text>"];
+        }
+        for i in 0..len(ss) {
+            const s = ss[i];
+            const color = colors[i % len(colors)];
+            const times = ns_of(s, "times");
+            const values = ns_of(s, "values");
+            const d = join([val.py_fixed(xs(times[k], tmin, tmax), 2) + "," + val.py_fixed(ys(scaled(values[k], scale), vmin, vmax), 2) for k in 0..len(times)], " ");
+            const style = styles[index_of(kinds, t_of(s, "kind"))];
+            const dash = if style != "" { " stroke-dasharray=\"" + style + "\"" } else { "" };
+            const ly = 350 + 14 * i;
+            out = out + ["<polyline points=\"" + d + "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"1.6\"" + dash + "><title>" + esc(t_of(s, "label")) + "</title></polyline>",
+                         "<line x1=\"70\" y1=\"" + text(ly - 4) + "\" x2=\"100\" y2=\"" + text(ly - 4) + "\" stroke=\"" + color + "\" stroke-width=\"1.6\"" + dash + "/>",
+                         "<text x=\"106\" y=\"" + text(ly) + "\">" + esc(t_of(s, "label")) + " [" + t_of(s, "kind") + "] — " + esc(t_of(s, "revision")) + "</text>"];
+        }
+        if any([match hid(s, "planned") { val.Value.flag(b) => b, _ => false } for s in ss]) {
+            out = out + ["<text x=\"700\" y=\"414\" text-anchor=\"end\" font-size=\"10\">a drawn plan is not evidence that the motion can be executed</text>"];
+        }
+        return join(out + ["</svg>"], "\n") + "\n";
+    }
+}

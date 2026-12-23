@@ -1,0 +1,5 @@
+// bug: one joint of a pose written without its unit, [0 deg, 30, -60 deg], so the 30 was taken as 30 radians (1719°); found by the mutation benchmark in Da Ponte's own checker, and fixed
+// expect: TYPE_KIND_MISMATCH
+module bug {
+    export const place = [40 deg, 30, -60 deg];
+}

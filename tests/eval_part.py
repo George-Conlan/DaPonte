@@ -4,7 +4,7 @@
     python tests/eval_part.py PACKAGE_ENTRY --rest   # those declared outside the package's source files
 
 A large package is checked as several such jobs side by side; together they evaluate every constant that
-`veyra eval PACKAGE_ENTRY` does, each job also evaluating (again) what its file's constants need.
+`daponte eval PACKAGE_ENTRY` does, each job also evaluating (again) what its file's constants need.
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from veyra.driver import check_file  # noqa: E402
-from veyra.diagnostics import VeyraError  # noqa: E402
-from veyra.evaluator import DependencyFailed, Evaluator  # noqa: E402
+from daponte.driver import check_file  # noqa: E402
+from daponte.diagnostics import DaPonteError  # noqa: E402
+from daponte.evaluator import DependencyFailed, Evaluator  # noqa: E402
 
 
 def file_of(sym) -> Path | None:
@@ -32,7 +32,7 @@ def main(entry: str, which: str) -> int:
     if not r.ok:
         print("\n".join(d.render() for d in r.diags.items))
         return 1
-    sources = {p.resolve() for p in Path(entry).resolve().parent.glob("*.vey")}
+    sources = {p.resolve() for p in Path(entry).resolve().parent.glob("*.dp")}
     want = None if which == "--rest" else Path(which).resolve()
     ev = Evaluator(r.checker)
     n = 0
@@ -44,7 +44,7 @@ def main(entry: str, which: str) -> int:
             if (f == want) if want is not None else (f not in sources):
                 ev.const(s)
                 n += 1
-    except (VeyraError, DependencyFailed) as err:
+    except (DaPonteError, DependencyFailed) as err:
         diag = getattr(err, "diagnostic", None)
         print(diag.render() if diag is not None else f"{type(err).__name__}: {err}")
         return 1

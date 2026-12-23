@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import hot, std_fea
+from daponte import hot, std_fea
 
 OK, WHY = std_fea.available()
 RHO, E = 4430.0, 113.8e9  # Ti-6Al-4V
@@ -64,7 +64,7 @@ class Spinning(unittest.TestCase):
         v = values(model(SPIN.format(rpm=f"{RPM:.10g}")))
         s = v["check.s"]
         tip = RHO * W * W / E * (B * B * (B - A) / 2 - (B ** 3 - A ** 3) / 6)
-        self.assertAlmostEqual(s.veyra_member("max_displacement").n, tip, delta=0.03 * tip, msg=s.report())
+        self.assertAlmostEqual(s.daponte_member("max_displacement").n, tip, delta=0.03 * tip, msg=s.report())
         # the root carries the whole bar's pull: rho w^2 (b^2 - a^2) / 2 on average, more at the clamped edges
         root = RHO * W * W * (B * B - A * A) / 2
         self.assertGreater(s.max_stress(), 0.95 * root)

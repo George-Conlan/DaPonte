@@ -139,7 +139,7 @@ class OnADevice(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from veyra.cli import main
+        from daponte.cli import main
 
         src = wrap("""@control(rate: 500 Hz) module c {
     import std.control as control;
@@ -154,14 +154,14 @@ class OnADevice(unittest.TestCase):
     }
 }""")
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "tick.vey"
+            f = Path(tmp) / "tick.dp"
             f.write_text(src, encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["compile", str(f), "--out", tmp]), 0)
             # the generated header, not the runtime beside it (the folder's order differs between systems)
-            header = next(h for h in sorted(Path(tmp).glob("*.hpp")) if "namespace veyra_gen" in h.read_text(encoding="utf-8"))
+            header = next(h for h in sorted(Path(tmp).glob("*.hpp")) if "namespace daponte_gen" in h.read_text(encoding="utf-8"))
             driver = Path(tmp) / "drive.cpp"
-            driver.write_text(f'#include "{header.name}"\n#include <stdio.h>\nusing namespace veyra_gen;\n'
+            driver.write_text(f'#include "{header.name}"\n#include <stdio.h>\nusing namespace daponte_gen;\n'
                               "int main() {\n    c_controller k;\n    c__Step s = k.step(c__Input{2.0});\n"
                               '    printf("%.17g\\n", s.y);\n    return 0;\n}\n', encoding="utf-8")
             exe = Path(tmp) / "drive.exe"

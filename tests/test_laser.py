@@ -10,8 +10,8 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_cad
-from veyra.cli import main
+from daponte import std_cad
+from daponte.cli import main
 
 PARTS = """export @cad module parts {
     import std.cad as cad;
@@ -119,7 +119,7 @@ class Laser(unittest.TestCase):
 
     def test_build_writes_svg_and_dxf(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "cut.vey"
+            f = Path(tmp) / "cut.dp"
             f.write_text(model("parts.plate, parts.plate"), encoding="utf-8")
             out = Path(tmp) / "out"
             with contextlib.redirect_stdout(io.StringIO()):

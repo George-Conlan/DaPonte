@@ -1,5 +1,5 @@
 # Runs the commit gate (tests/run_all.py) on Linux and Windows.
-# "core" installs Veyra alone: @cad/@sim examples and tests are skipped and say so.
+# "core" installs Da Ponte alone: @cad/@sim examples and tests are skipped and say so.
 # "full" adds CadQuery and MuJoCo so every example builds. It takes longer than one runner may run (6 hours), so it
 # is split into shards of about equal time (tests/run_all.py --shard, by tests/reference_times.json).
 name: ci
@@ -36,20 +36,20 @@ jobs:
       - name: System libraries Gmsh and Open CASCADE need
         if: matrix.backends == 'full' && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libglu1-mesa libxcursor1 libxinerama1 libxft2 libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-foundation-dev libocct-data-exchange-dev
-      - name: Install Veyra
+      - name: Install Da Ponte
         shell: bash
         run: |
           python -m pip install --upgrade pip
           if [ "${{ matrix.backends }}" = "full" ]; then pip install -e ".[all,dev]"; else pip install -e .; fi
-      - name: Set up the C libraries the evaluator in Veyra calls
+      - name: Set up the C libraries the evaluator in Da Ponte calls
         if: matrix.backends == 'full'
         shell: bash
         run: |
-          for lib in gmsh lapack mujoco occt; do veyra setup $lib --python || echo "veyra setup $lib failed: its tests are skipped"; done
+          for lib in gmsh lapack mujoco occt; do daponte setup $lib --python || echo "daponte setup $lib failed: its tests are skipped"; done
       - name: Versions
         shell: bash
         run: |
-          veyra --version
+          daponte --version
           g++ --version || echo "g++ not found: C++ checks are skipped"
       - name: Commit gate
         env:
@@ -72,10 +72,10 @@ jobs:
         run: |
           python -m venv /tmp/v
           /tmp/v/bin/pip install dist/*.whl
-          cd /tmp && /tmp/v/bin/veyra eval "$GITHUB_WORKSPACE/examples/frames.vey"
+          cd /tmp && /tmp/v/bin/daponte eval "$GITHUB_WORKSPACE/examples/frames.dp"
       - uses: actions/upload-artifact@v4
         with:
-          name: veyra-dist
+          name: daponte-dist
           path: |
             dist/*
             editors/vscode/*.vsix

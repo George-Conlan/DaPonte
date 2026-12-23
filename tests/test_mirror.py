@@ -94,7 +94,7 @@ class Symmetry(unittest.TestCase):
             import cadquery as cq
         except ImportError:  # pragma: no cover
             self.skipTest("needs CadQuery")
-        from veyra.std_assembly import _points_agree
+        from daponte.std_assembly import _points_agree
 
         body = cq.Workplane("YZ").rect(17, 17).extrude(42).edges("|X").fillet(4).faces(">X").edges().fillet(2)
         pin = cq.Workplane("XZ").center(8.5, 0).circle(1.6).extrude(30, both=True)

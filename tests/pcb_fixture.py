@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from veyra.std_pcb import source_sha
+from daponte.std_pcb import source_sha
 
 SOURCE = """(kicad_pcb (version 20240108) (generator "fixture")
   (general (thickness 1.6))
@@ -32,9 +32,9 @@ SOURCE = """(kicad_pcb (version 20240108) (generator "fixture")
 
 def manifest(model_digest: str, source_digest: str, holes=None, components=None) -> dict:
     return {
-        "schema": "veyra.board-snapshot/1",
+        "schema": "daponte.board-snapshot/1",
         "board_id": "ctrl-board",
-        "adapter": "veyra-kicad-sexpr/1",
+        "adapter": "daponte-kicad-sexpr/1",
         "variant": "default",
         "source": {"root": "../src", "files": {"ctrl.kicad_pcb": source_digest}},
         "frame": {"units": "mm", "handedness": "right", "origin": "board origin", "top": "+z"},

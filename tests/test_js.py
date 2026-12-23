@@ -1,5 +1,5 @@
 """JavaScript backend: one ES module for web pages and simulators, run with Node and checked value by value against
-Veyra's interpreter; Int is an exact 64-bit BigInt; controllers step like the host; faults never throw."""
+Da Ponte's interpreter; Int is an exact 64-bit BigInt; controllers step like the host; faults never throw."""
 
 import contextlib
 import io
@@ -12,7 +12,7 @@ from pathlib import Path
 
 from helpers import values
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
@@ -20,7 +20,7 @@ NODE = shutil.which("node")
 
 def compile_check(src: str, *extra) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory() as tmp:
-        f = Path(tmp) / "prog.vey"
+        f = Path(tmp) / "prog.dp"
         f.write_text(src, encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -56,7 +56,7 @@ export const h = -7 % 3;
 export const i = max(2, 2.5) + min(3, 4);
 }""", "--check")
         self.assertEqual(rc, 0, text)
-        self.assertIn("11/11 values match Veyra", text)  # lim has two fields
+        self.assertIn("11/11 values match Da Ponte", text)  # lim has two fields
 
     def test_int_is_exact_past_two_to_the_53(self):
         rc, text, _ = compile_check("""module p {
@@ -65,7 +65,7 @@ export const top = 9223372036854775807;
 export const low = -9223372036854775808;
 }""", "--check")
         self.assertEqual(rc, 0, text)
-        self.assertIn("3/3 values match Veyra", text)
+        self.assertIn("3/3 values match Da Ponte", text)
 
     def test_option_result_match_and_generics(self):
         rc, text, src = compile_check("""module p {
@@ -80,23 +80,23 @@ export const c = code(checked(-1 m));
 export const d = pick(3 mm, 4 mm, false);
 }""", "--check")
         self.assertEqual(rc, 0, text)
-        self.assertIn("4/4 values match Veyra", text)
+        self.assertIn("4/4 values match Da Ponte", text)
         self.assertNotIn("not compiled", src)
 
     def test_overflow_and_bad_maths_are_recorded_faults_not_exceptions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "prog.vey"
+            f = Path(tmp) / "prog.dp"
             f.write_text("module p { export fn sq(n: Int) -> Int = n * n; export fn root(x: Scalar) -> Scalar = sqrt(x); }",
                          encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["compile", str(f), "--target", "js", "--out", tmp]), 0)
-            out = run_node(Path(tmp), 'import { sq, root, Veyra } from "./prog.js";\n'
-                                      'const seen = [];\nVeyra.onFault = (w) => seen.push(w);\n'
-                                      'console.log(String(sq(3n)), String(sq(4000000000n)), root(-4), Veyra.faults, seen.join("|"));\n')
+            out = run_node(Path(tmp), 'import { sq, root, Da Ponte } from "./prog.js";\n'
+                                      'const seen = [];\nDaPonte.onFault = (w) => seen.push(w);\n'
+                                      'console.log(String(sq(3n)), String(sq(4000000000n)), root(-4), DaPonte.faults, seen.join("|"));\n')
         self.assertEqual(out.strip(), "9 0 0 2 Int overflow|sqrt of a negative value")
 
     def test_controller_steps_like_the_host(self):
-        example = ROOT / "examples" / "cursor_arm.vey"
+        example = ROOT / "examples" / "cursor_arm.dp"
         host = [s.fields["command"] for s in values(example.read_text(encoding="utf-8"))["follow.trial"]]
         want = [[c.fields[q].n for q in ("q1", "q2", "q3")] for c in host]
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,15 +156,15 @@ export const r = sqrt(2.0) + radians(atan2(1.0, 2.0)) + exp(0.5) + ln(3.0) + 2.0
 
 
 @unittest.skipUnless(shutil.which("g++"), "needs g++")
-class WrittenInVeyra(unittest.TestCase):
+class WrittenInDaPonte(unittest.TestCase):
     def test_written_as_python_writes_it(self):
-        """`veyra compile --target js` in Veyra: the module Python writes, to the character, and what it reports, for
+        """`daponte compile --target js` in Da Ponte: the module Python writes, to the character, and what it reports, for
         records, enums, loops, lists, bits, exact Ints, Option, Result, match, generics, controllers and examples
         with host-only declarations."""
         import os
         from unittest import mock
 
-        from veyra import native
+        from daponte import native
 
         calls, real = [], native.js
 
@@ -175,23 +175,23 @@ class WrittenInVeyra(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "src"
             folder.mkdir()
-            cases = [ROOT / "examples" / f"{n}.vey" for n in ("cursor_arm", "joint_controller", "balancer", "scara_uno")]
+            cases = [ROOT / "examples" / f"{n}.dp" for n in ("cursor_arm", "joint_controller", "balancer", "scara_uno")]
             for name, text in SOURCES.items():
-                (folder / f"{name}.vey").write_text(text, encoding="utf-8")
-                cases.append(folder / f"{name}.vey")
+                (folder / f"{name}.dp").write_text(text, encoding="utf-8")
+                cases.append(folder / f"{name}.dp")
             for src in cases:
                 said = []
                 for side in ("native", "python"):
                     out = Path(tmp) / side / src.stem
                     o, e = io.StringIO(), io.StringIO()
-                    with mock.patch.dict(os.environ, {"VEYRA_EVAL": ""}), mock.patch.object(native, "js", spy), \
+                    with mock.patch.dict(os.environ, {"DAPONTE_EVAL": ""}), mock.patch.object(native, "js", spy), \
                             contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
                         code = main(["compile", str(src), "--target", "js", "--out", str(out)]
                                     + (["--python"] if side == "python" else []))
                     said.append((code, o.getvalue().replace(str(out), "OUT"), e.getvalue(),
                                  {p.name: p.read_bytes() for p in sorted(out.iterdir())}))
                 self.assertEqual(said[0], said[1], src.name)
-        self.assertEqual(calls, [0] * len(cases))  # each written by the compiler written in Veyra
+        self.assertEqual(calls, [0] * len(cases))  # each written by the compiler written in Da Ponte
 
 
 if __name__ == "__main__":

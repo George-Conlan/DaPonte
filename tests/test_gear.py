@@ -1,4 +1,4 @@
-"""Spur, helical, planetary, cycloidal and strain-wave gears (roadmap item 196e; std.gear, written in Veyra). Checked against:
+"""Spur, helical, planetary, cycloidal and strain-wave gears (roadmap item 196e; std.gear, written in Da Ponte). Checked against:
 
 - KHK's gear technical reference worked example (m 3, 12 and 24 teeth, shifts 0.6 and 0.36): working pressure angle
   26.0886 deg, centre distance 56.4999 mm, tip diameters 44.840 and 79.400 mm;
@@ -14,7 +14,7 @@ import unittest
 
 from helpers import check_text, evaluate, values
 
-from veyra.evaluator import OptVal
+from daponte.evaluator import OptVal
 
 
 def src(body: str) -> str:

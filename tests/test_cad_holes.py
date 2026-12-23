@@ -82,7 +82,7 @@ class Holes(unittest.TestCase):
         self.assertNotIn("CAD_INVALID", r.diags.codes())
 
     def test_callouts(self):
-        from veyra import blueprint
+        from daponte import blueprint
 
         labels = lambda name: [rd.label() for rd in blueprint.analyse(self.v[name].shape)["rounds"]]
         self.assertEqual(labels("c.cbore"), ["⌀3.4 THRU, C'BORE ⌀6.5 ↧ 3.4"])
@@ -101,7 +101,7 @@ class Holes(unittest.TestCase):
         self.assertAlmostEqual(self.v["c.fine"].features["f"].diameter.n, 0.007)  # M8x1: 8 - 1
 
     def test_tapped_callouts(self):
-        from veyra import blueprint
+        from daponte import blueprint
 
         def labels(name):
             facts = blueprint.analyse(self.v[name].shape)
@@ -114,7 +114,7 @@ class Holes(unittest.TestCase):
 
     def test_thread_lines(self):
         # ISO 6410 from the side: thin lines at the major diameter as deep as the thread, solid in the section
-        from veyra import blueprint
+        from daponte import blueprint
 
         facts = blueprint.analyse(self.v["c.tapped"].shape)
         blueprint.threads(facts["rounds"], self.v["c.tapped"].features)
@@ -145,7 +145,7 @@ class Holes(unittest.TestCase):
         self.assertAlmostEqual(same(self.v["c.under"].shape.val(), ref), 0.0, places=4)
 
     def test_side_callouts(self):
-        from veyra import blueprint
+        from daponte import blueprint
 
         for name, want in (("c.side", "M3×0.5 ↧ 8, ⌀2.5 ↧ 9.5"), ("c.front", "⌀3.4 THRU, C'BORE ⌀6.5 ↧ 3")):
             facts = blueprint.analyse(self.v[name].shape)
@@ -171,7 +171,7 @@ class Holes(unittest.TestCase):
     def test_centre_lines(self):
         # a bore seen from its side: a chain line along its axis, 2 mm past each end, in the front and right views,
         # and in the section only when the cut runs through its axis
-        from veyra import blueprint
+        from daponte import blueprint
 
         facts = blueprint.analyse(self.v["c.cbore"].shape)
         for at_y, in_section in ((3.0, 1), (0.0, 0)):
@@ -184,7 +184,7 @@ class Holes(unittest.TestCase):
 
     def test_a_cavity_is_not_a_counterbore(self):
         # a cup: a 30 mm cavity from below meeting a 4 mm hole in its top is two callouts, not a counterbore
-        from veyra import blueprint
+        from daponte import blueprint
 
         cup = cq.Solid.makeCylinder(20, 12).cut(cq.Solid.makeCylinder(15, 10)).cut(cq.Solid.makeCylinder(2, 12))
         labels = sorted(rd.label() for rd in blueprint.analyse(cup)["rounds"])

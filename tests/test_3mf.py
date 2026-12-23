@@ -1,4 +1,4 @@
-"""3MF export (roadmap item 41): printable parts with Veyra metadata, reproducible byte for byte.
+"""3MF export (roadmap item 41): printable parts with Da Ponte metadata, reproducible byte for byte.
 Skipped without CadQuery."""
 
 import contextlib
@@ -10,8 +10,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import std_cad
-from veyra.cli import main
+from daponte import std_cad
+from daponte.cli import main
 
 SRC = """module m {
     export @cad module parts {
@@ -26,7 +26,7 @@ SRC = """module m {
 
 
 def build(tmp: Path, *args) -> tuple[int, str]:
-    f = tmp / "m.vey"
+    f = tmp / "m.dp"
     f.write_text(SRC, encoding="utf-8")
     err = io.StringIO()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
@@ -36,7 +36,7 @@ def build(tmp: Path, *args) -> tuple[int, str]:
 
 @unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
 class ThreeMF(unittest.TestCase):
-    def test_3mf_has_veyra_metadata_and_no_timestamp(self):
+    def test_3mf_has_daponte_metadata_and_no_timestamp(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             self.assertEqual(build(tmp, "--format", "3mf")[0], 0)
@@ -46,7 +46,7 @@ class ThreeMF(unittest.TestCase):
                 self.assertTrue(all(i.date_time == (1980, 1, 1, 0, 0, 0) for i in z.infolist()))
             self.assertIn('unit="millimeter"', model)
             self.assertIn('<metadata name="Title">parts.bracket</metadata>', model)
-            self.assertIn("<metadata name=\"Application\">Veyra ", model)
+            self.assertIn("<metadata name=\"Application\">Da Ponte ", model)
             self.assertIn("material PETG (bulk); features mount", model)
             self.assertNotIn("CreationDate", model)
             self.assertFalse((tmp / "out" / "parts_bracket.stl").exists())  # only what was asked for

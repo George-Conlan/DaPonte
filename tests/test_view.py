@@ -1,4 +1,4 @@
-"""`veyra view`: a part or assembly as one self-contained 3D page, from the model itself."""
+"""`daponte view`: a part or assembly as one self-contained 3D page, from the model itself."""
 
 import os
 import subprocess
@@ -19,7 +19,7 @@ except ImportError:
 
 
 def view(*args):
-    return subprocess.run([sys.executable, "-m", "veyra", "view", *args, "--no-open"], capture_output=True, text=True,
+    return subprocess.run([sys.executable, "-m", "daponte", "view", *args, "--no-open"], capture_output=True, text=True,
                           encoding="utf-8", env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
 
 
@@ -43,7 +43,7 @@ class View(unittest.TestCase):
 
 class Page(unittest.TestCase):
     def test_one_mesh_per_instance(self):
-        from veyra import viewer
+        from daponte import viewer
 
         box = ((0.0, 0.0, 0.0), (10.0, 20.0, 30.0))
         parts = [{"name": n, "colour": c, "metal": 0.0, "rough": 0.5, "material": m, "kind": "", "mass": 10.0,
@@ -55,7 +55,7 @@ class Page(unittest.TestCase):
         self.assertIn("20 g", page)  # the parts' total mass
 
     def test_parts_look_like_their_material(self):
-        from veyra import viewer
+        from daponte import viewer
 
         self.assertEqual(viewer.look("aluminum 6061-T6")[3], "aluminium")
         self.assertEqual(viewer.look("servo: black case")[3], "black plastic")
@@ -65,7 +65,7 @@ class Page(unittest.TestCase):
         self.assertEqual(viewer.look("steel 1018, cold drawn")[3], "black-oxide steel")
 
     def test_studio_shading_and_png(self):
-        from veyra import viewer
+        from daponte import viewer
 
         part = {"name": "hub", "colour": "#d2d4d8", "metal": 1.0, "rough": 0.3, "material": "stainless steel 304",
                 "kind": "", "mass": 10.0, "pos": "", "nor": "", "edges": "", "triangles": 2,
@@ -81,7 +81,7 @@ class Page(unittest.TestCase):
         self.assertIn("silhouettes", page)       # a curved face's outline, from steps in the same depth
 
     def test_surface_finishes(self):
-        from veyra import viewer
+        from daponte import viewer
 
         self.assertEqual(viewer.texture_of(viewer.look("PETG (bulk)")[3]), 1)          # print layers
         self.assertEqual(viewer.texture_of(viewer.look("cast aluminium A356")[3]), 2)  # casting grain
@@ -89,8 +89,8 @@ class Page(unittest.TestCase):
         self.assertEqual(viewer.texture_of(viewer.look("aluminum 6061-T6")[3]), 0)     # machined: plain
 
     def test_anodised_and_cast_finishes(self):
-        from veyra import viewer
-        from veyra.std_material import MaterialVal
+        from daponte import viewer
+        from daponte.std_material import MaterialVal
 
         red = MaterialVal("6061, anodised red", None, colour="#A3161B", finish="anodised")
         colour, metal, rough, label = viewer.look_of(red)
@@ -105,7 +105,7 @@ class Page(unittest.TestCase):
         self.assertIn("painted metal: a glossy clear coat", viewer.PAGE)
 
     def test_boards_in_their_solder_mask_colour(self):
-        from veyra import viewer
+        from daponte import viewer
 
         self.assertEqual(viewer.look("circuit board: green solder mask")[0], "#1d5c34")
         self.assertEqual(viewer.look("circuit board: blue solder mask")[0], "#1b3f86")
@@ -123,7 +123,7 @@ class Threads(unittest.TestCase):
 
         sys.path.insert(0, str(ROOT / "tests"))
         from helpers import values
-        from veyra import viewer
+        from daponte import viewer
 
         v = values("""module t { export @cad module c {
     import std.cad as cad;
@@ -153,7 +153,7 @@ class Threads(unittest.TestCase):
     def test_tangent_edges_removed(self):
         # as a CAD tool draws a shaded model: creases only, no seams and no lines where a fillet runs on smoothly
         import cadquery as cq
-        from veyra.viewer import _sharp_edges
+        from daponte.viewer import _sharp_edges
 
         self.assertEqual(len(_sharp_edges(cq.Workplane().box(20, 10, 5).val())), 12)
         rounded = cq.Workplane().box(20, 10, 5).edges("|Z").fillet(2).val()
@@ -162,7 +162,7 @@ class Threads(unittest.TestCase):
         self.assertEqual(_sharp_edges(cq.Workplane().box(20, 10, 5).fillet(1).val()), [])  # all smooth
 
     def test_the_page_draws_threads(self):
-        from veyra import viewer
+        from daponte import viewer
 
         part = {"name": "p", "colour": "#888888", "metal": 0.0, "rough": 0.5, "material": "m", "kind": "", "mass": 1.0,
                 "pos": "", "nor": "", "edges": "", "triangles": 0, "bbox": ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),

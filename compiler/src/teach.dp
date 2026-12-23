@@ -1,0 +1,269 @@
+/// `daponte teach` (spec 11.7) in Da Ponte, as teach.py teaches: a recorded demonstration (a run log with one joint
+/// stream per movable joint, `target_<joint>` or `q_<joint>`) becomes a new, reviewable source file. The
+/// recording is split at pauses, each part fitted with waypoints that linear interpolation keeps within a
+/// tolerance of every sample, every waypoint checked against the joint limits, and the waypoints written as
+/// `measured(...)` data naming the recording.
+module teach {
+    import self.json as json;
+    import self.values as val;
+    import self.trace as trace;
+    import self.mechanics as mech;
+    import self.nav as nav;
+    import self.manifest as manifest;
+    import self.checker as checker;
+
+    /// What teaching gives: the source text and the checks that failed; or what stopped it (code, message, notes
+    /// and help, as a diagnostic says them; code "" when nothing did).
+    export record Taught { text: Text; failures: Array<Text>; code: Text; message: Text; notes: Array<Text>; help: Text; }
+
+    fn stopped(code_name: Text, message: Text, notes: Array<Text>, help: Text) -> Taught =
+        Taught(text: "", failures: [], code: code_name, message: message, notes: notes, help: help);
+
+    /// How teaching is asked for: the robot's name and revision, the recording (as given, and its full path), the
+    /// new file (as given, and the full path of its folder), the tolerance (rad), the pause that splits segments
+    /// (s), and whether a draft or another model revision is accepted.
+    export record Asked { robot_name: Text; revision: Text; log_path: Text; log_full: Text; into: Text; into_folder: Text;
+                          tol: Scalar; dwell: Scalar; draft: Bool; cross: Bool; }
+
+    fn degrees(x: Scalar) -> Scalar = x * 57.29577951308232;
+
+    fn radians(x: Scalar) -> Scalar = x * 0.017453292519943295;
+
+    /// A part of the recording between pauses: its waypoints' times and joint vectors, and how far the fit is
+    /// from the samples (largest and RMS, rad; at the tool, m).
+    record Segment { times: Array<Scalar>; waypoints: Array<Array<Scalar>>; max_dev: Scalar; rms_dev: Scalar; tool_dev: Scalar; }
+
+    /// The joint streams of the demonstration: the retargeted targets if every joint has one, else the joint
+    /// values ("" when neither is complete).
+    fn prefix_of(log: trace.Log, names: Array<Text>) -> Text =
+        if all([has(log.streams, "target_" + n) for n in names]) { "target_" }
+        else if all([has(log.streams, "q_" + n) for n in names]) { "q_" } else { "" };
+
+    fn stream_of(log: trace.Log, name: Text) -> trace.Stream = match get(log.streams, name) {
+        some(s) => s,
+        none => trace.Stream(name: name, times: [], values: [], gaps: [], lost: 0, last_seq: 0),
+    };
+
+    /// The first joint's times, and every joint's value at each of them.
+    record Samples { times: Array<Scalar>; qs: Array<Array<Scalar>>; }
+
+    fn samples(log: trace.Log, prefix: Text, names: Array<Text>) -> Samples {
+        const streams = [stream_of(log, prefix + n) for n in names];
+        const times = streams[0].times;
+        return Samples(times: times, qs: [[trace.interp(s.times, s.values, t) for s in streams] for t in times]);
+    }
+
+    fn largest_step(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = max([abs(a[k] - b[k]) for k in 0..len(a)]);
+
+    /// Index ranges [from, to] of the moving parts between pauses of at least `dwell` seconds.
+    fn segments(times: Array<Scalar>, qs: Array<Array<Scalar>>, dwell: Scalar) -> Array<Array<Int>> {
+        const n = len(times);
+        const still_speed = radians(1.0);
+        const slow = [i >= 1 && times[i] - times[i - 1] > 0.0 && largest_step(qs[i], qs[i - 1]) / (times[i] - times[i - 1]) < still_speed for i in 0..n];
+        const still = [slow[k] || (k + 1 < n && slow[k + 1]) for k in 0..n];
+        var pauses: Array<Array<Int>> = [];
+        var i = 0;
+        for guard in 0..n + 1 {
+            if i < n {
+                if still[i] {
+                    var j = i;
+                    for k in i + 1..n { if j == k - 1 && still[k] { j = k; } }
+                    if times[j] - times[i] >= dwell { pauses = pauses + [[i, j]]; }
+                    i = j + 1;
+                } else { i = i + 1; }
+            }
+        }
+        var out: Array<Array<Int>> = [];
+        var start = 0;
+        for p in pauses {
+            if p[0] > start { out = out + [[start, p[0]]]; }
+            start = p[1];
+        }
+        if start < n - 1 { out = out + [[start, n - 1]]; }
+        return if len(out) == 0 { [[0, n - 1]] } else { out };
+    }
+
+    /// Where linear interpolation in time between samples a and b is at sample i.
+    fn fraction(times: Array<Scalar>, a: Int, b: Int, i: Int) -> Scalar =
+        if times[b] > times[a] { (times[i] - times[a]) / (times[b] - times[a]) } else { 0.0 };
+
+    fn between(qa: Array<Scalar>, qb: Array<Scalar>, f: Scalar) -> Array<Scalar> = [qa[k] + f * (qb[k] - qa[k]) for k in 0..len(qa)];
+
+    /// The samples kept as waypoints, so that linear interpolation between them stays within tol of every sample.
+    fn fit(times: Array<Scalar>, qs: Array<Array<Scalar>>, tol: Scalar) -> Array<Int> {
+        const last = len(times) - 1;
+        var keep = [k == 0 || k == last for k in 0..len(times)];
+        var stack = [[0, last]];
+        for guard in 0..2 * len(times) + 2 {
+            if len(stack) > 0 {
+                const top = stack[len(stack) - 1];
+                stack = [stack[k] for k in 0..len(stack) - 1];
+                const a = top[0];
+                const b = top[1];
+                var worst = 0.0;
+                var at = -1;
+                for i in a + 1..b {
+                    const d = largest_step(between(qs[a], qs[b], fraction(times, a, b, i)), qs[i]);
+                    if d > worst { worst = d; at = i; }
+                }
+                if at >= 0 && worst > tol {
+                    keep = [keep[k] || k == at for k in 0..len(times)];
+                    stack = stack + [[a, at], [at, b]];
+                }
+            }
+        }
+        return [k for k in 0..len(times) if keep[k]];
+    }
+
+    fn distance(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = nav.py_norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]]);
+
+    /// A segment fitted: its waypoints, and how far the fit is from every sample, in the joints and at the tool.
+    fn fitted(robot: val.Robot, times: Array<Scalar>, qs: Array<Array<Scalar>>, tol: Scalar) -> Segment {
+        const idx = fit(times, qs, tol);
+        var devs: Array<Scalar> = [];
+        var tool = 0.0;
+        for s in 0..len(idx) - 1 {
+            const a = idx[s];
+            const b = idx[s + 1];
+            for i in a..b + 1 {
+                const q_fit = between(qs[a], qs[b], fraction(times, a, b, i));
+                devs = devs + [largest_step(q_fit, qs[i])];
+                tool = max(tool, distance(mech.pose(robot, q_fit).tip, mech.pose(robot, qs[i]).tip));
+            }
+        }
+        const rms = if len(devs) > 0 { sqrt(nav.py_sum([d * d for d in devs]) / (0.0 + len(devs))) } else { 0.0 };
+        return Segment(times: [times[i] for i in idx], waypoints: [qs[i] for i in idx], max_dev: if len(devs) > 0 { max(devs) } else { 0.0 },
+                       rms_dev: rms, tool_dev: tool);
+    }
+
+    fn times_in(xs: Array<Scalar>, a: Int, b: Int) -> Array<Scalar> = [xs[k] for k in a..b + 1];
+
+    fn qs_in(xs: Array<Array<Scalar>>, a: Int, b: Int) -> Array<Array<Scalar>> = [xs[k] for k in a..b + 1];
+
+    /// Every waypoint outside its joint's limits, as the checks say it.
+    fn limit_failures(robot: val.Robot, segs: Array<Segment>) -> Array<Text> {
+        const joints = mech.movable(robot);
+        var out: Array<Text> = [];
+        for si in 0..len(segs) {
+            const s = segs[si];
+            for wi in 0..len(s.waypoints) {
+                const w = s.waypoints[wi];
+                for k in 0..min(len(joints), len(w)) {
+                    const j = joints[k];
+                    if !(j.lower.n - 0.000000001 <= w[k] && w[k] <= j.upper.n + 0.000000001) {
+                        out = out + ["segment " + text(si + 1) + " waypoint " + text(wi + 1) + " (t = " + val.py_fixed(s.times[wi], 3) + " s): " + j.name + " "
+                                     + val.g_sig(degrees(w[k]), 4) + " deg is outside " + val.g_text(degrees(j.lower.n)) + ".." + val.g_text(degrees(j.upper.n)) + " deg"];
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The source a demonstration becomes, and the checks that failed; or what stopped it.
+    export fn taught(robot: val.Robot, asked: Asked) -> Taught = match trace.read(asked.log_path) {
+        err(p) => stopped(p.code, p.message, [], ""),
+        ok(log) => taught_log(robot, asked, log),
+    };
+
+    fn taught_log(robot: val.Robot, asked: Asked, log: trace.Log) -> Taught {
+        const rec_rev = match json.path(log.header, ["revisions", "model"]) { some(v) => match v { json.Value.null_value => "", _ => manifest.py_str(v) }, none => "" };
+        const names = [j.name for j in mech.movable(robot)];
+        const prefix = prefix_of(log, names);
+        const name = trace.file_name(asked.log_path);
+        return if rec_rev != "" && rec_rev != asked.revision && !asked.cross {
+                stopped("MODEL_REVISION_MISMATCH", "the demonstration was recorded with model revision " + rec_rev + ", but " + asked.robot_name + " is now revision " + asked.revision,
+                        [], "record it again on this revision, or pass --cross-revision to fit it anyway (labelled)") }
+            else if prefix == "" {
+                stopped("TEACH_INPUT_INVALID", name + " has no complete set of joint streams for " + join(names, ", "),
+                        ["streams in the log: " + (if len(log.streams) == 0 { "none" } else { join(checker.sorted_texts(keys(log.streams)), ", ") })],
+                        "record target_<joint> (retargeted targets) or q_<joint> for every joint") }
+            else { sampled(robot, asked, log, prefix, names, rec_rev, samples(log, prefix, names)) };
+    }
+
+    fn sampled(robot: val.Robot, asked: Asked, log: trace.Log, prefix: Text, names: Array<Text>, rec_rev: Text, sm: Samples) -> Taught {
+        const parts = if len(sm.times) < 2 { [] } else { segments(sm.times, sm.qs, asked.dwell) };
+        const segs = [fitted(robot, times_in(sm.times, p[0], p[1]), qs_in(sm.qs, p[0], p[1]), asked.tol) for p in parts];
+        const failures = limit_failures(robot, segs);
+        return if len(sm.times) < 2 { stopped("TEACH_INPUT_INVALID", trace.file_name(asked.log_path) + " has fewer than two samples", [], "") }
+            else if len(failures) > 0 && !asked.draft { Taught(text: "", failures: failures, code: "", message: "", notes: [], help: "") }
+            else { Taught(text: source_of(asked, log, prefix, rec_rev, segs, failures, names), failures: failures, code: "", message: "", notes: [], help: "") };
+    }
+
+    // ------------------------------------------------------------------ the new file
+
+    fn is_letter(c: Text) -> Bool = (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122) || code(c) > 127;
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    /// A file's name without its last suffix (Path.stem).
+    fn stem(path: Text) -> Text {
+        const name = trace.file_name(path);
+        var dot = -1;
+        for k in 1..len(name) { if name[k] == "." { dot = k; } }
+        return if dot > 0 { slice(name, 0, dot) } else { name };
+    }
+
+    /// The module's name: the new file's stem, each character that is not a letter, digit or _ made _.
+    fn module_name(path: Text) -> Text {
+        const s = stem(path);
+        const mod = join([if is_letter(s[k]) || is_digit(s[k]) || s[k] == "_" { s[k] } else { "_" } for k in 0..len(s)], "");
+        return if len(mod) > 0 && (is_letter(mod[0]) || mod[0] == "_") { mod } else { "taught_" + mod };
+    }
+
+    fn parts_of(path: Text) -> Array<Text> = [p for p in split(join(split(path, "\\"), "/"), "/") if p != ""];
+
+    /// The recording as seen from the new file's folder (os.path.relpath), so the pair can move together; as
+    /// given, with forward slashes, when they are on different drives.
+    fn relative(log_full: Text, folder: Text, given: Text) -> Text {
+        const a = parts_of(log_full);
+        const b = parts_of(folder);
+        var common = 0;
+        for k in 0..min(len(a), len(b)) { if common == k && lowered(a[k]) == lowered(b[k]) { common = k + 1; } }
+        const ups = [".." for k in common..len(b)];
+        const rest = [a[k] for k in common..len(a)];
+        return if common == 0 { join(split(given, "\\"), "/") } else if len(ups) + len(rest) == 0 { "." } else { join(ups + rest, "/") };
+    }
+
+    fn lowered(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    fn deg(v: Scalar) -> Text {
+        const d = degrees(v);
+        return val.py_fixed(if abs(d) < 0.00005 { 0.0 } else { d }, 4) + " deg";
+    }
+
+    fn small(v: Scalar) -> Text = if abs(v) < 0.000000001 { "0" } else { val.g_sig(v, 3) };
+
+    fn source_of(asked: Asked, log: trace.Log, prefix: Text, rec_rev: Text, segs: Array<Segment>, failures: Array<Text>, names: Array<Text>) -> Text {
+        const mod = module_name(asked.into);
+        const src = relative(asked.log_full, asked.into_folder, asked.log_path);
+        const run_id = match json.field(log.header, "run_id") { some(v) => manifest.py_str(v), none => "?" };
+        const cross = asked.cross && rec_rev != "" && rec_rev != asked.revision;
+        var lines: Array<Text> = [];
+        if len(failures) > 0 {
+            lines = lines + ["// DRAFT: generated with failed checks (daponte teach --draft). Do not run this on hardware", "// until every waypoint below passes:"]
+                    + ["//   " + f for f in failures];
+        }
+        lines = lines + ["// Generated by daponte teach from " + src + " (run " + run_id + ", streams " + prefix + "<joint>)",
+                         "// Robot: " + asked.robot_name + " rev " + asked.revision + (if cross { "; CROSS-REVISION: recorded with rev " + rec_rev } else { "" }),
+                         "// Fit: joint space, tolerance " + val.g_text(degrees(asked.tol)) + " deg; pauses over " + val.g_text(asked.dwell) + " s split segments"];
+        for i in 0..len(segs) {
+            const s = segs[i];
+            lines = lines + ["//   segment " + text(i + 1) + ": " + text(len(s.waypoints)) + " waypoints, max deviation " + small(degrees(s.max_dev)) + " deg, RMS "
+                             + small(degrees(s.rms_dev)) + " deg (tool within " + small(s.tool_dev * 1000.0) + " mm)"];
+        }
+        lines = lines + ["// Checks: joint limits " + (if len(failures) > 0 { "FAILED (see above)" } else { "pass" })
+                         + "; speed, keep-out and collision checks belong to the path you build from these waypoints",
+                         "// Use: motion.joint_waypoints(robot: <the robot>, waypoints: " + mod + ".segment_1, times: " + mod + ".segment_1_times)",
+                         "@motion module " + mod + " {"];
+        for i in 0..len(segs) {
+            const s = segs[i];
+            const n = text(i + 1);
+            const rows = join(["[" + join([deg(v) for v in w], ", ") + "]" for w in s.waypoints], ",\n        ");
+            lines = lines + ["    /// Segment " + n + " of the demonstration: [" + join(names, ", ") + "] at each waypoint.",
+                             "    export const segment_" + n + " = measured([\n        " + rows + "\n    ], source: \"" + src + " segment " + n + "\");",
+                             "    export const segment_" + n + "_times = [" + join([val.py_fixed(t - s.times[0], 4) + " s" for t in s.times], ", ") + "];"];
+        }
+        return join(lines + ["}"], "\n") + "\n";
+    }
+}

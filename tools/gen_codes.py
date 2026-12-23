@@ -1,13 +1,13 @@
-"""Write compiler/src/codes.vey (the diagnostic code registry and worked errors, item 177) from the Python tables.
+"""Write compiler/src/codes.dp (the diagnostic code registry and worked errors, item 177) from the Python tables.
 
-python tools/gen_codes.py   (rewrites compiler/src/codes.vey)
+python tools/gen_codes.py   (rewrites compiler/src/codes.dp)
 """
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from veyra.diagnostic_codes import CODES, PLANNED  # noqa: E402
-from veyra.worked_errors import COMMANDS, EXAMPLES, RESOLVED  # noqa: E402
+from daponte.diagnostic_codes import CODES, PLANNED  # noqa: E402
+from daponte.worked_errors import COMMANDS, EXAMPLES, RESOLVED  # noqa: E402
 
 
 def q(t: str) -> str:
@@ -20,16 +20,16 @@ def files(x) -> str:
     return f"[File(path: \"\", text: {q(x)})]"
 
 
-out = ["/// Every diagnostic code Veyra can report, with its plain-English meaning (spec 17.1), and for most a worked",
+out = ["/// Every diagnostic code Da Ponte can report, with its plain-English meaning (spec 17.1), and for most a worked",
        "/// error (roadmap item 177): a short program that raises it and the same program fixed, shown by",
-       "/// `veyra explain CODE`. Codes are stable: once released, a code keeps its meaning.",
+       "/// `daponte explain CODE`. Codes are stable: once released, a code keeps its meaning.",
        "module codes {",
        "    /// A file of a worked example: `path` is \"\" for a module body (shown as written), or the file's path in a",
-       "    /// project (veyra.toml, src/main.vey, ...).",
+       "    /// project (daponte.toml, src/main.dp, ...).",
        "    export record File { path: Text; text: Text; }",
        "",
-       "    /// A worked error: what the fix does, the broken and fixed programs, whether it is met after `veyra resolve`,",
-       "    /// and the commands that find it and fix it (\"\" when `veyra check` finds it).",
+       "    /// A worked error: what the fix does, the broken and fixed programs, whether it is met after `daponte resolve`,",
+       "    /// and the commands that find it and fix it (\"\" when `daponte check` finds it).",
        "    export record Worked { fix: Text; broken: Array<File>; fixed: Array<File>; resolved: Bool; finds: Text; fixes: Text; }",
        "",
        "    /// What each code means.",
@@ -70,13 +70,13 @@ out += ["    ];", "", '''    fn block(fs: Array<File>) -> Array<Text> {
         return slice(t, first, last);
     }
 
-    /// What `veyra explain CODE` writes, or none when CODE is not a Veyra diagnostic code.
+    /// What `daponte explain CODE` writes, or none when CODE is not a Da Ponte diagnostic code.
     export fn explained(code: Text) -> Option<Array<Text>> {
         const shown = match get(worked, code) {
-            some(w) => ["", "Broken:"] + block(w.broken) + ["", "Fixed (" + w.fix + (if w.resolved { ", after `veyra resolve`" } else { "" }) + "):"]
+            some(w) => ["", "Broken:"] + block(w.broken) + ["", "Fixed (" + w.fix + (if w.resolved { ", after `daponte resolve`" } else { "" }) + "):"]
                        + block(w.fixed)
-                       + (if w.finds == "" { [] } else { ["", "Found by: veyra " + w.finds]
-                          + (if w.fixes == "" { [] } else { ["Fixed by: veyra " + join(split(w.fixes, " && "), ", then veyra ")] }) }),
+                       + (if w.finds == "" { [] } else { ["", "Found by: daponte " + w.finds]
+                          + (if w.fixes == "" { [] } else { ["Fixed by: daponte " + join(split(w.fixes, " && "), ", then daponte ")] }) }),
             none => []
         };
         return match get(meanings, code) {
@@ -89,5 +89,5 @@ out += ["    ];", "", '''    fn block(fs: Array<File>) -> Array<Text> {
     }
 }
 ''']
-(Path(__file__).resolve().parents[1] / "compiler" / "src" / "codes.vey").write_text("\n".join(out), encoding="utf-8", newline="\n")
+(Path(__file__).resolve().parents[1] / "compiler" / "src" / "codes.dp").write_text("\n".join(out), encoding="utf-8", newline="\n")
 print(len(CODES), len(EXAMPLES))

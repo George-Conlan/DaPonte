@@ -1,0 +1,39 @@
+// A collaborative arm working beside people (roadmap item 159): how fast it may move where a hand or a forearm could
+// be in the way, checked against ISO/TS 15066's power and force limits.
+//
+//   python -m daponte eval examples/cobot_cell.dp
+//
+// These are engineering checks for a risk assessment; they are not one, and they certify nothing. Contact pressure
+// (which depends on the exact spot and the contact area) is not checked. On the robot's board, wire a normally-closed
+// emergency-stop button with fw.body(..., estop: fw.estop(pin: ...)).
+
+module cobot_cell {
+    frame base;
+
+    export @mechanics module arm {
+        import std.mechanics as mech;
+        import std.safety as safe;
+
+        export const robot = mech.chain(base: base, joints: [
+            mech.revolute("base", axis: "z", offset: [0 mm, 0 mm, 150 mm], lower: -170 deg, upper: 170 deg),
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 0 mm], lower: -110 deg, upper: 110 deg),
+            mech.revolute("elbow", axis: "y", offset: [400 mm, 0 mm, 0 mm], lower: -150 deg, upper: 150 deg)
+        ], tool: [350 mm, 0 mm, 0 mm]);
+        /// The arm's moving parts weigh about 14 kg; it carries a 1.5 kg part.
+        const moving = synthetic(14 kg);
+
+        export const hand_limit = safe.speed_limit(region: "hand", robot_mass: moving, payload: 1.5 kg);
+        export const arm_limit = safe.speed_limit(region: "lower_arm", robot_mass: moving, payload: 1.5 kg);
+        export const chest_limit = safe.speed_limit(region: "chest", robot_mass: moving, payload: 1.5 kg);
+
+        /// Swinging a part across the shared bench: in 2.5 s it is gentle enough for a hand in the way; in 1 s it is not.
+        const pick = [-40 deg, 30 deg, -60 deg];
+        const place = [40 deg, 30 deg, -60 deg];
+        export const gentle = safe.move_check(robot, poses: [pick, place], time: 2.5 s, region: "hand",
+                                              robot_mass: moving, payload: 1.5 kg);
+        export const hurried = safe.move_check(robot, poses: [pick, place], time: 1 s, region: "hand",
+                                               robot_mass: moving, payload: 1.5 kg);
+        /// If it closes on a hand against the bench, its joint torque limits must keep the squeeze under 140 N.
+        export const squeeze = safe.clamp_check(region: "hand", force: 110 N);
+    }
+}

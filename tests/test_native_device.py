@@ -1,9 +1,9 @@
-"""The device back end written in Veyra (compiler/src/device.vey; roadmap item 178l, its device half).
+"""The device back end written in Da Ponte (compiler/src/device.dp; roadmap item 178l, its device half).
 
-`veyra compile` writes a source's device code with the compiler written in Veyra: the header, the runtime it
+`daponte compile` writes a source's device code with the compiler written in Da Ponte: the header, the runtime it
 includes and the messages, the same as the Python back end (ir.py + cpp.py) writes them, byte for byte. What it
-cannot compile yet is refused by name (NOT_COMPILED), and `veyra compile` then uses the Python back end: a
-constant only the host can work out (the evaluator in Veyra is still to come), a generic function, a function that
+cannot compile yet is refused by name (NOT_COMPILED), and `daponte compile` then uses the Python back end: a
+constant only the host can work out (the evaluator in Da Ponte is still to come), a generic function, a function that
 declares local functions."""
 
 import contextlib
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -108,7 +108,7 @@ HOST_VALUE = """module t {
 
 
 def compiled(f: Path, out: Path, *flags) -> tuple[int, str, dict]:
-    """`veyra compile` of a source file: exit code, what it wrote out, and the files (line ends as the platform's)."""
+    """`daponte compile` of a source file: exit code, what it wrote out, and the files (line ends as the platform's)."""
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         rc = main(["compile", str(f), "--out", str(out), *flags])
@@ -120,7 +120,7 @@ def compiled(f: Path, out: Path, *flags) -> tuple[int, str, dict]:
 class NativeDevice(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from veyra import native
+        from daponte import native
 
         try:
             native.compiler()
@@ -129,7 +129,7 @@ class NativeDevice(unittest.TestCase):
 
     def assert_same(self, src: str):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "prog.vey"
+            f = Path(tmp) / "prog.dp"
             f.write_text(src, encoding="utf-8")
             rc, said, mine = compiled(f, Path(tmp) / "native")
             prc, psaid, theirs = compiled(f, Path(tmp) / "python", "--python")
@@ -145,7 +145,7 @@ class NativeDevice(unittest.TestCase):
     def test_every_form_the_same_as_python(self):
         files = self.assert_same(EVERYTHING)
         header = files["prog.hpp"].decode("utf-8")
-        self.assertIn("veyra_match", header)  # a match outside a function: a named helper
+        self.assertIn("daponte_match", header)  # a match outside a function: a named helper
         self.assertIn("// not compiled (host only): words:", header)
         self.assertIn('"running \\"fast\\""', files["prog.messages.json"].decode("utf-8"))
 
@@ -154,13 +154,13 @@ class NativeDevice(unittest.TestCase):
         self.assertIn("struct loop_controller {", files["prog.hpp"].decode("utf-8"))
 
     def test_examples_the_same_as_python(self):
-        for name in ("controller_math.vey", "quadcopter.vey", "scara_uno.vey", "cobot_cell.vey"):
+        for name in ("controller_math.dp", "quadcopter.dp", "scara_uno.dp", "cobot_cell.dp"):
             with self.subTest(name):
                 self.assert_same((ROOT / "examples" / name).read_text(encoding="utf-8"))
 
     def test_a_value_only_the_host_works_out(self):
         """A constant the device code reads but only the host can work out (a balancing robot's LQR gain): the
-        evaluator written in Veyra works it out and the header is Python's, to the character."""
+        evaluator written in Da Ponte works it out and the header is Python's, to the character."""
         files = self.assert_same(HOST_VALUE)
         self.assertIn("static const double drive__kx", files["prog.hpp"].decode("utf-8"))
 

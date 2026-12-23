@@ -7,7 +7,7 @@ import unittest
 
 from helpers import check_text, evaluate
 
-from veyra import std_fea as F
+from daponte import std_fea as F
 
 OK, WHY = F.available()
 

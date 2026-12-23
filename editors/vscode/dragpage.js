@@ -1,11 +1,11 @@
-// Drag to edit (roadmap item 191a): handles over a Veyra view page, run inside VS Code's webview.
+// Drag to edit (roadmap item 191a): handles over a Da Ponte view page, run inside VS Code's webview.
 // The page draws the model; this script adds an arrow per dimension at the place it moves the model. Dragging the
 // arrow's knob sends the new value to the extension, which rewrites that number in the source and builds again.
 // It reads the page's own camera (camera(), th, ph, dist, ctr, rad), so it must run after the page's script.
 (function () {
   "use strict";
   const vs = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
-  const G = window.VEYRA_DRAG || { handles: [], idle: [], note: "" };
+  const G = window.DAPONTE_DRAG || { handles: [], idle: [], note: "" };
   const NS = "http://www.w3.org/2000/svg";
 
   // the camera as it was before the model was built again

@@ -1,0 +1,2296 @@
+/// The CAD worker of the evaluator written in Da Ponte (roadmap item 178k): the shapes std.cad makes, worked out by
+/// OpenCascade through Gmsh's C API, as std.cad's CadQuery works them out. A program of its own, built once beside
+/// the compiler, so the compiler itself does not link Gmsh (GPL software Da Ponte calls and does not include).
+///
+///     cadwork REQUEST
+///
+/// REQUEST is statements separated by ";", each a question about a shape written as a nested expression (sizes in
+/// mm, angles in radians); a request too long for a command line comes as "@" and the file holding it. Each
+/// statement prints one line, its answer, or "fail CODE message". A box is CadQuery's, Open CASCADE's optimal box;
+/// its curved faces are boxed by Open CASCADE itself (through runtime/vy_occt.h, so the worker is built when `daponte
+/// setup occt` has been run):
+///
+///     measure SHAPE           -> measure VOLUME XMIN YMIN ZMIN XMAX YMAX ZMAX     (mm^3, mm)
+///     inside SHAPE N X Y Z ...-> inside 1 0 ...                                   (each point inside the solid?)
+///     faces SHAPE TOOL        -> faces AREA PIECES     (the faces on the tool's surface: their area, connected pieces)
+///     edges SHAPE SELECTION   -> edges COUNT           (the edges a selection chooses)
+///     inertia SHAPE           -> inertia VOLUME CX CY CZ I11 I12 ... I33   (mm^3, mm, mm^5: about the centre, by volume)
+///     brep PATH SHAPE         -> brep PATH         (the shape written to PATH in Open CASCADE's format, for the mesh worker)
+///     overhang SHAPE LIMIT    -> overhang AREA   (mm^2 of faces turned down more than acos(LIMIT) from vertical, off the bed)
+///     flat SHAPE              -> flat XMIN YMIN ZMIN XMAX YMAX ZMAX N, then for each face: TYPE NZ CZ AREA LOOPS, and
+///                                for each loop of a face square to z its edges: COUNT, then KIND SX SY MX MY EX EY each
+///                                (the face's kind, the z of its normal at its centre, its centre's z, its area; each edge's
+///                                kind and its start, middle and end)
+///     bores X Y Z SHAPE       -> bores N, then 8 numbers for each hole surface (a point of its axis, its direction, its
+///                                radius, its distance from the point): see vy_occt_bores
+///     outline OFFSET SHAPE    -> outline N, then for each edge COUNT and its numbers (the lowest face's outer wire offset
+///                                with arc joins, as std_cnc reads it: see vy_occt_outline)
+///     motor PATH SIZE ANGLE POLE_PAIRS SLOTS OUTER BORE SLOT_DEPTH SLOT_WIDTH AIRGAP MAGNET ARC SLOTLESS
+///                             -> motor NODES TRIANGLES   (a motor's cross-section meshed as magnetics.py meshes it,
+///                                written to PATH for the numeric worker; lengths in m)
+///     motor_part PATH SIZE SIDE NODES POLE_PAIRS ...  -> motor NODES TRIANGLES   (one side of the moving band, SIDE 1
+///                                inside and 0 outside, its circle in NODES pieces, meshed once with the rotor at
+///                                angle 0: magnetics.py's _part_mesh)
+///
+/// Shapes: rootfillet R BASE WALLS (the walls filleted to the base, as cad.root_fillet), step PATH (the solids of a STEP file), cylaxis R X Y Z DX DY DZ (from the point along D, as long as D),
+/// box X Y Z (centred), cyl R H (centred, about Z), sphere R, cylat R H X Y Z (up Z from the point),
+/// cyldown R H X Y Z (down Z from the point, as CadQuery drills a hole), cone R1 R2 H X Y Z, move DX DY DZ S, union A B, cut A B, common A B, extrude Z0 H PROFILE (up Z from the plane
+/// z = Z0), revolve ANGLE PROFILE (on the XZ plane, about Z), fillet R SELECTION S, chamfer D SELECTION S.
+/// prism OX OY OZ XX XY XZ YX YY YZ DX DY DZ PROFILE (the profile on the plane through O whose x and y run as
+/// given, pushed along D), rotate OX OY OZ AX AY AZ ANGLE S (about the axis through O), mirror A B C D S (in the
+/// plane ax + by + cz + d = 0).
+/// Profiles: rect CX CY W H, circle CX CY R, poly N X1 Y1 ..., slot CX CY LENGTH WIDTH ANGLE, path N X0 Y0 and N
+/// segments (L X Y a line, A MX MY X Y an arc through the middle point, S K and K points a spline through them,
+/// T X Y an arc on from the last curve's tangent), offset D PROFILE (the outline offset by D, arcs at its corners).
+/// Selections: all, top, bottom, vertical, |x, |y, |z, +x, -x, +y, -y, +z, -z, circular, straight, or tool SHAPE
+/// (the edges on that shape's surface).
+module cadwork {
+    import std.io as io;
+
+    /// CadQuery's bounding box of the curved faces of the model's solids (BRepBndLib::AddOptimal), through
+    /// runtime/vy_occt.h.
+    @native(header: "<vy_occt.h>", libraries: ["gmsh", "vyocct"])
+    module occt {
+        export record Solids { solids: Int; box: Array<Scalar>; }
+
+        export fn vy_occt_curved_bounds() -> Solids;
+        export fn vy_occt_offset(back: Text, d: Scalar, ok: Int) -> Int;
+        export fn vy_occt_round(back: Text, r: Scalar, ok: Int) -> Int;
+        export fn vy_occt_offset_join(back: Text, d: Scalar, ok: Int, arc: Int) -> Int;
+        export fn vy_occt_keep(k: Int) -> Int;
+        export fn vy_occt_loft(count: Int, ruled: Int) -> Int;
+        export record Numbers { count: Int; nums: Array<Scalar>; counts: Array<Int>; }
+
+        export fn vy_occt_outline(offset: Scalar) -> Numbers;
+        export record Hollowed { count: Int; tags: Array<Int>; }
+
+        export fn vy_occt_hollow(volume: Scalar, cx: Scalar, cy: Scalar, cz: Scalar, th: Scalar, axis: Int, sign: Int) -> Hollowed;
+        export record Bores { count: Int; nums: Array<Scalar>; }
+
+        export fn vy_occt_bores(x: Scalar, y: Scalar, z: Scalar) -> Bores;
+        export fn vy_occt_props() -> Bores;
+        export fn vy_occt_root_fillet(r: Scalar, solids: Array<Scalar>, nbase: Int) -> Hollowed;
+        export fn vy_occt_import_faces() -> Bores;
+        export fn vy_occt_import_loops(kind: Int, a: Scalar, x0: Scalar, y0: Scalar) -> Numbers;
+        export fn vy_occt_import_differ(a: Text, b: Text) -> Bores;
+        export fn vy_occt_import_extents() -> Bores;
+        export fn vy_occt_import_defeatured(path: Text, faces: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_states(points: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_edge_points(base: Text, groups: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_facets(points: Int) -> Bores;
+        export fn vy_occt_import_floors(walls: Array<Scalar>) -> Bores;
+        export fn vy_occt_import_pieces(a: Text, b: Text, prefix: Text, fuzzy: Scalar) -> Bores;
+        export fn vy_occt_import_topo() -> Bores;
+        export fn vy_occt_import_areas(a: Scalar) -> Bores;
+        export fn vy_occt_import_assembly(step: Text, prefix: Text) -> Int;
+    }
+
+    @native(header: "<gmshc.h>", libraries: ["gmsh"], free: "gmshFree")
+    module occ {
+        export record Started { argv: Text; ierr: Int; }
+        export record Tagged { tag: Int; ierr: Int; }
+        export record Flag { on: Int; ierr: Int; }
+        export record Shapes { dim_tags: Array<Int>; ierr: Int; }
+        export record Booled { dim_tags: Array<Int>; map: Array<Array<Int>>; ierr: Int; }
+        export record Amount { value: Scalar; ierr: Int; }
+        export record Box { x0: Scalar; y0: Scalar; z0: Scalar; x1: Scalar; y1: Scalar; z1: Scalar; ierr: Int; }
+        export record Kind { name: Text; ierr: Int; }
+        export record Closest { coord: Array<Scalar>; parametric: Array<Scalar>; ierr: Int; }
+        export record Bounds { low: Array<Scalar>; high: Array<Scalar>; ierr: Int; }
+        export record Spot { coord: Array<Scalar>; ierr: Int; }
+        export record Centre { x: Scalar; y: Scalar; z: Scalar; ierr: Int; }
+        export record Matrix { values: Array<Scalar>; ierr: Int; }
+
+        export fn gmshInitialize(argc: Int, read_config: Int, run: Int) -> Started;
+        export fn gmshFinalize() -> Int;
+        export fn gmshClear() -> Int;
+        export fn gmshOptionSetNumber(name: Text, value: Scalar) -> Int;
+        export fn gmshModelAdd(name: Text) -> Int;
+        export fn gmshModelSetCurrent(name: Text) -> Int;
+        export fn gmshModelRemove() -> Int;
+        export fn gmshModelOccAddBox(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, dz: Scalar, tag: Int) -> Tagged;
+        export fn gmshModelOccAddCylinder(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, dz: Scalar, r: Scalar,
+                                          tag: Int, angle: Scalar) -> Tagged;
+        export fn gmshModelOccAddCone(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, dz: Scalar, r1: Scalar, r2: Scalar,
+                                      tag: Int, angle: Scalar) -> Tagged;
+        export fn gmshModelOccAddSphere(x: Scalar, y: Scalar, z: Scalar, r: Scalar, tag: Int, angle1: Scalar, angle2: Scalar,
+                                        angle3: Scalar) -> Tagged;
+        export fn gmshModelOccAddPoint(x: Scalar, y: Scalar, z: Scalar, size: Scalar, tag: Int) -> Tagged;
+        export fn gmshModelOccAddLine(start: Int, end: Int, tag: Int) -> Tagged;
+        export fn gmshModelOccAddCircleArc(start: Int, middle: Int, end: Int, tag: Int, center: Int) -> Tagged;
+        export fn gmshModelOccAddCircle(x: Scalar, y: Scalar, z: Scalar, r: Scalar, tag: Int, angle1: Scalar, angle2: Scalar,
+                                        z_axis: Array<Scalar>, x_axis: Array<Scalar>) -> Tagged;
+        export fn gmshModelOccAddSpline(points: Array<Int>, tag: Int, tangents: Array<Scalar>) -> Tagged;
+        export fn gmshModelOccAddCurveLoop(curves: Array<Int>, tag: Int) -> Tagged;
+        export fn gmshModelOccAddPlaneSurface(wires: Array<Int>, tag: Int) -> Tagged;
+        export fn gmshModelOccExtrude(dim_tags: Array<Int>, dx: Scalar, dy: Scalar, dz: Scalar, elements: Array<Int>,
+                                      heights: Array<Scalar>, recombine: Int) -> Shapes;
+        export fn gmshModelOccRevolve(dim_tags: Array<Int>, x: Scalar, y: Scalar, z: Scalar, ax: Scalar, ay: Scalar, az: Scalar,
+                                      angle: Scalar, elements: Array<Int>, heights: Array<Scalar>, recombine: Int) -> Shapes;
+        export fn gmshModelOccTranslate(dim_tags: Array<Int>, dx: Scalar, dy: Scalar, dz: Scalar) -> Int;
+        export fn gmshModelOccRotate(dim_tags: Array<Int>, x: Scalar, y: Scalar, z: Scalar, ax: Scalar, ay: Scalar, az: Scalar, angle: Scalar) -> Int;
+        export fn gmshModelOccMirror(dim_tags: Array<Int>, a: Scalar, b: Scalar, c: Scalar, d: Scalar) -> Int;
+        export fn gmshModelOccAffineTransform(dim_tags: Array<Int>, affine: Array<Scalar>) -> Int;
+        export fn gmshModelOccFuse(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelOccCut(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelOccIntersect(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelOccFillet(volumes: Array<Int>, curves: Array<Int>, radii: Array<Scalar>, remove: Int) -> Shapes;
+        export fn gmshModelOccChamfer(volumes: Array<Int>, curves: Array<Int>, surfaces: Array<Int>, distances: Array<Scalar>,
+                                      remove: Int) -> Shapes;
+        export fn gmshModelOccSynchronize() -> Int;
+        export fn gmshModelGetBoundary(dim_tags: Array<Int>, combined: Int, oriented: Int, recursive: Int) -> Shapes;
+        export record Near { upward: Array<Int>; downward: Array<Int>; ierr: Int; }
+        export fn gmshModelGetAdjacencies(dim: Int, tag: Int) -> Near;
+        export fn gmshModelOccGetMass(dim: Int, tag: Int) -> Amount;
+        export fn gmshModelOccGetBoundingBox(dim: Int, tag: Int) -> Box;
+        export fn gmshModelOccGetCenterOfMass(dim: Int, tag: Int) -> Centre;
+        export fn gmshModelOccGetMatrixOfInertia(dim: Int, tag: Int) -> Matrix;
+        export fn gmshModelGetType(dim: Int, tag: Int) -> Kind;
+        export fn gmshModelIsInside(dim: Int, tag: Int, coord: Array<Scalar>, parametric: Int) -> Flag;
+        export fn gmshModelGetClosestPoint(dim: Int, tag: Int, coord: Array<Scalar>) -> Closest;
+        export fn gmshModelGetParametrizationBounds(dim: Int, tag: Int) -> Bounds;
+        export fn gmshModelGetValue(dim: Int, tag: Int, parametric: Array<Scalar>) -> Spot;
+        export fn gmshModelMeshGenerate(dim: Int) -> Int;
+        export record Elements { types: Array<Int>; tags: Array<Array<Int>>; nodes: Array<Array<Int>>; ierr: Int; }
+        export fn gmshModelMeshGetElements(dim: Int, tag: Int) -> Elements;
+        export record Nodes { tags: Array<Int>; coord: Array<Scalar>; parametric: Array<Scalar>; ierr: Int; }
+        export fn gmshModelMeshGetNodes(dim: Int, tag: Int, include_boundary: Int, return_parametric: Int) -> Nodes;
+        export record Normals { values: Array<Scalar>; ierr: Int; }
+        export fn gmshModelGetNormal(tag: Int, parametric: Array<Scalar>) -> Normals;
+        export record Loops { loops: Array<Int>; curves: Array<Array<Int>>; ierr: Int; }
+        export fn gmshModelOccGetCurveLoops(surface: Int) -> Loops;
+        export fn gmshModelOccAddWire(curves: Array<Int>, tag: Int, check_closed: Int) -> Tagged;
+        export fn gmshModelOccAddThruSections(wires: Array<Int>, tag: Int, make_solid: Int, make_ruled: Int, max_degree: Int,
+                                              continuity: Text, parametrization: Text, smoothing: Int) -> Shapes;
+        export fn gmshModelOccAddThickSolid(volume: Int, exclude: Array<Int>, offset: Scalar, tag: Int) -> Shapes;
+        export fn gmshModelOccAddPipe(dim_tags: Array<Int>, wire: Int, trihedron: Text) -> Shapes;
+        export fn gmshModelGetDerivative(dim: Int, tag: Int, parametric: Array<Scalar>) -> Normals;
+        export fn gmshModelOccRemove(dim_tags: Array<Int>, recursive: Int) -> Int;
+        export fn gmshWrite(file: Text) -> Int;
+        export fn gmshModelOccImportShapes(file: Text, highest_only: Int, format: Text) -> Shapes;
+        export fn gmshModelGetEntities(dim: Int) -> Shapes;
+        export fn gmshModelGetBoundingBox(dim: Int, tag: Int) -> Box;
+        export fn gmshOptionGetString(name: Text) -> Kind;
+        export fn gmshLoggerGetLastError() -> Kind;
+        export fn gmshModelOccAddDisk(xc: Scalar, yc: Scalar, zc: Scalar, rx: Scalar, ry: Scalar, tag: Int, z_axis: Array<Scalar>, x_axis: Array<Scalar>) -> Tagged;
+        export fn gmshModelOccAddRectangle(x: Scalar, y: Scalar, z: Scalar, dx: Scalar, dy: Scalar, tag: Int, rounded: Scalar) -> Tagged;
+        export fn gmshModelOccFragment(object: Array<Int>, tool: Array<Int>, tag: Int, remove_object: Int, remove_tool: Int) -> Booled;
+        export fn gmshModelMeshFieldAdd(kind: Text, tag: Int) -> Tagged;
+        export fn gmshModelMeshFieldSetNumber(tag: Int, option: Text, value: Scalar) -> Int;
+        export fn gmshModelMeshFieldSetNumbers(tag: Int, option: Text, values: Array<Scalar>) -> Int;
+        export fn gmshModelMeshFieldSetAsBackgroundMesh(tag: Int) -> Int;
+        export fn gmshModelMeshSetTransfiniteCurve(tag: Int, num_nodes: Int, mesh_type: Text, coef: Scalar) -> Int;
+    }
+
+    const pi = 3.141592653589793;
+
+    /// What was made: the volumes' tags (or a face's, for a profile), where the expression ends, and the errors met:
+    /// Gmsh's codes summed, or a failure's code and message.
+    record Built { tags: Array<Int>; next: Int; ierr: Int; fail: Text; }
+
+    fn num(t: Array<Text>, k: Int) -> Scalar = if k < len(t) { match parse_number(t[k]) { some(x) => x, none => 0.0 } } else { 0.0 };
+
+    fn pairs(dim: Int, tags: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for t in tags { out = out + [dim, t]; }
+        return out;
+    }
+
+    fn volumes(dim_tags: Array<Int>) -> Array<Int> = [dim_tags[2 * k + 1] for k in 0..floor(len(dim_tags) / 2) if dim_tags[2 * k] == 3];
+
+    fn tags_of(dim_tags: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for k in 0..floor(len(dim_tags) / 2) {
+            const t = dim_tags[2 * k + 1];
+            const c = if t < 0 { -t } else { t };
+            if !any([x == c for x in out]) { out = out + [c]; }
+        }
+        return out;
+    }
+
+    fn one(t: occ.Tagged, next: Int) -> Built = Built(tags: [t.tag], next: next, ierr: t.ierr, fail: "");
+
+    fn failed(b: Built) -> Bool = b.fail != "";
+
+    // ---------------------------------------------------------------- profiles
+
+    /// A sketch's plane: its origin, and the directions of the sketch's x and y (mm).
+    record Frame { o: Array<Scalar>; x: Array<Scalar>; y: Array<Scalar>; }
+
+    const flat = Frame(o: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0]);
+    /// The XZ plane (x the radius, y the height), where a revolved profile is drawn.
+    const upright = Frame(o: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 0.0, 1.0]);
+
+    fn at(f: Frame, u: Scalar, v: Scalar) -> Array<Scalar> = [f.o[k] + u * f.x[k] + v * f.y[k] for k in 0..3];
+
+    fn normal_of(f: Frame) -> Array<Scalar> =
+        [f.x[1] * f.y[2] - f.x[2] * f.y[1], f.x[2] * f.y[0] - f.x[0] * f.y[2], f.x[0] * f.y[1] - f.x[1] * f.y[0]];
+
+    fn point(f: Frame, u: Scalar, v: Scalar) -> occ.Tagged {
+        const p = at(f, u, v);
+        return occ.gmshModelOccAddPoint(p[0], p[1], p[2], 0.0, -1);
+    }
+
+    fn polygon_face(xs: Array<Scalar>, ys: Array<Scalar>, f: Frame) -> occ.Tagged {
+        var corners: Array<Int> = [];
+        var ierr = 0;
+        for k in 0..len(xs) {
+            const p = point(f, xs[k], ys[k]);
+            corners = corners + [p.tag];
+            ierr = ierr + p.ierr;
+        }
+        var sides: Array<Int> = [];
+        for k in 0..len(corners) {
+            const side = occ.gmshModelOccAddLine(corners[k], corners[(k + 1) % len(corners)], -1);
+            sides = sides + [side.tag];
+            ierr = ierr + side.ierr;
+        }
+        return loop_face(sides, ierr);
+    }
+
+    fn loop_face(curves: Array<Int>, ierr: Int) -> occ.Tagged {
+        const loop = occ.gmshModelOccAddCurveLoop(curves, -1);
+        const f = occ.gmshModelOccAddPlaneSurface([loop.tag], -1);
+        return occ.Tagged(tag: f.tag, ierr: ierr + loop.ierr + f.ierr);
+    }
+
+    fn circle_face(x: Scalar, y: Scalar, r: Scalar, f: Frame) -> occ.Tagged {
+        const c = at(f, x, y);
+        const curve = occ.gmshModelOccAddCircle(c[0], c[1], c[2], r, -1, 0.0, 2.0 * pi, normal_of(f), f.x);
+        return loop_face([curve.tag], curve.ierr);
+    }
+
+    /// A slot (CadQuery's slot2D): two half circles of the width joined by straight sides, `length` end to end,
+    /// its length turned `angle` from +X.
+    fn slot_face(cx: Scalar, cy: Scalar, length: Scalar, width: Scalar, angle: Scalar, f: Frame) -> occ.Tagged {
+        const r = width / 2.0;
+        const half = length / 2.0 - r;
+        const ux = cos(angle * 1 rad);
+        const uy = sin(angle * 1 rad);
+        return if half <= 0.0 { circle_face(cx, cy, r, f) } else { slot_sides(cx, cy, half, r, ux, uy, -uy, ux, f) };
+    }
+
+    fn slot_sides(cx: Scalar, cy: Scalar, half: Scalar, r: Scalar, ux: Scalar, uy: Scalar, nx: Scalar, ny: Scalar, f: Frame) -> occ.Tagged {
+        const a = point(f, cx + half * ux - r * nx, cy + half * uy - r * ny);
+        const tip_a = point(f, cx + (half + r) * ux, cy + (half + r) * uy);
+        const b = point(f, cx + half * ux + r * nx, cy + half * uy + r * ny);
+        const c = point(f, cx - half * ux + r * nx, cy - half * uy + r * ny);
+        const tip_c = point(f, cx - (half + r) * ux, cy - (half + r) * uy);
+        const d = point(f, cx - half * ux - r * nx, cy - half * uy - r * ny);
+        const end_a = occ.gmshModelOccAddCircleArc(a.tag, tip_a.tag, b.tag, -1, 0);
+        const side_b = occ.gmshModelOccAddLine(b.tag, c.tag, -1);
+        const end_c = occ.gmshModelOccAddCircleArc(c.tag, tip_c.tag, d.tag, -1, 0);
+        const side_d = occ.gmshModelOccAddLine(d.tag, a.tag, -1);
+        return loop_face([end_a.tag, side_b.tag, end_c.tag, side_d.tag], a.ierr + tip_a.ierr + b.ierr + c.ierr + tip_c.ierr + d.ierr
+            + end_a.ierr + side_b.ierr + end_c.ierr + side_d.ierr);
+    }
+
+    /// An outline: from its start, N segments (L x y a line, A mx my x y an arc through the middle point, S k and k
+    /// points a spline through them), closed back to the start.
+    fn path_face(t: Array<Text>, at0: Int, f: Frame) -> Built {
+        const count = floor(num(t, at0 + 1));
+        const sx = num(t, at0 + 2);
+        const sy = num(t, at0 + 3);
+        const first = point(f, sx, sy);
+        var cur = first.tag;
+        var cx = sx;
+        var cy = sy;
+        var k = at0 + 4;
+        var curves: Array<Int> = [];
+        var ierr = first.ierr;
+        for s in 0..count {
+            const w = if k < len(t) { t[k] } else { "" };
+            const ex = if w == "L" || w == "T" { num(t, k + 1) } else if w == "A" { num(t, k + 3) } else { num(t, k + 2 * floor(num(t, k + 1))) };
+            const ey = if w == "L" || w == "T" { num(t, k + 2) } else if w == "A" { num(t, k + 4) } else { num(t, k + 1 + 2 * floor(num(t, k + 1))) };
+            const closes = abs(ex - sx) <= 1.0e-9 && abs(ey - sy) <= 1.0e-9;
+            const end = if closes { occ.Tagged(tag: first.tag, ierr: 0) } else { point(f, ex, ey) };
+            if w == "L" {
+                const c = occ.gmshModelOccAddLine(cur, end.tag, -1);
+                curves = curves + [c.tag];
+                ierr = ierr + c.ierr;
+                k = k + 3;
+            } else if w == "A" {
+                const mid = point(f, num(t, k + 1), num(t, k + 2));
+                const c = occ.gmshModelOccAddCircleArc(cur, mid.tag, end.tag, -1, 0);
+                curves = curves + [c.tag];
+                ierr = ierr + c.ierr + mid.ierr;
+                k = k + 5;
+            } else if w == "T" {
+                // an arc tangent to the curve before it (CadQuery's tangentArcPoint): that curve's end tangent, in the plane
+                const prev = if len(curves) > 0 { curves[len(curves) - 1] } else { -1 };
+                const synced = occ.gmshModelOccSynchronize();
+                const bounds = occ.gmshModelGetParametrizationBounds(1, prev);
+                const d = occ.gmshModelGetDerivative(1, prev, if len(bounds.high) > 0 { [bounds.high[0]] } else { [0.0] });
+                const dv = if len(d.values) >= 3 { d.values } else { [1.0, 0.0, 0.0] };
+                const m = tangent_middle([cx, cy], [dv[0] * f.x[0] + dv[1] * f.x[1] + dv[2] * f.x[2], dv[0] * f.y[0] + dv[1] * f.y[1] + dv[2] * f.y[2]], [ex, ey]);
+                const mid = point(f, m[0], m[1]);
+                const c = occ.gmshModelOccAddCircleArc(cur, mid.tag, end.tag, -1, 0);
+                curves = curves + [c.tag];
+                ierr = ierr + c.ierr + mid.ierr + synced + bounds.ierr + d.ierr;
+                k = k + 3;
+            } else {
+                const n = floor(num(t, k + 1));
+                var through: Array<Int> = [cur];
+                for j in 0..n - 1 {
+                    const p = point(f, num(t, k + 2 + 2 * j), num(t, k + 3 + 2 * j));
+                    through = through + [p.tag];
+                    ierr = ierr + p.ierr;
+                }
+                const c = occ.gmshModelOccAddSpline(through + [end.tag], -1, []);
+                curves = curves + [c.tag];
+                ierr = ierr + c.ierr;
+                k = k + 2 + 2 * n;
+            }
+            ierr = ierr + end.ierr;
+            cur = end.tag;
+            cx = ex;
+            cy = ey;
+        }
+        const closing = if cur != first.tag { occ.gmshModelOccAddLine(cur, first.tag, -1) } else { occ.Tagged(tag: 0, ierr: 0) };
+        const face = loop_face(curves + (if cur != first.tag { [closing.tag] } else { [] }), ierr + closing.ierr);
+        return Built(tags: [face.tag], next: k, ierr: face.ierr, fail: "");
+    }
+
+    fn involute(t: Scalar) -> Scalar = tan(t * 1 rad) - t;
+
+    /// An involute spur gear's outline (mm), tooth by tooth, as std.cad draws it (20 degree pressure angle, 10 steps
+    /// a flank): the root circle, each flank's involute from the base circle (or the root, if larger) to the tip.
+    fn gear_face(m: Scalar, z: Int, f: Frame, next: Int) -> Built {
+        const steps = 10;
+        const a = 20.0 * (pi / 180.0);
+        const r = m * z / 2.0;
+        const rb = r * cos(a * 1 rad);
+        const ra = r + m;
+        const rf = r - 1.25 * m;
+        const half_pitch = pi / (2.0 * z) + involute(a);
+        const r0 = max(rb, rf);
+        var xs: Array<Scalar> = [];
+        var ys: Array<Scalar> = [];
+        for k in 0..z {
+            const c = 2.0 * pi * k / z;
+            const rrs = [r0 + (ra - r0) * i / steps for i in 0..steps + 1];
+            const ths = [half_pitch - involute(acos(min(1.0, rb / rr)) / 1 rad) for rr in rrs];
+            if rf < r0 {
+                xs = xs + [rf * cos((c - ths[0]) * 1 rad)];
+                ys = ys + [rf * sin((c - ths[0]) * 1 rad)];
+            }
+            for i in 0..steps + 1 {
+                xs = xs + [rrs[i] * cos((c - ths[i]) * 1 rad)];
+                ys = ys + [rrs[i] * sin((c - ths[i]) * 1 rad)];
+            }
+            for j in 0..steps + 1 {
+                const i = steps - j;
+                xs = xs + [rrs[i] * cos((c + ths[i]) * 1 rad)];
+                ys = ys + [rrs[i] * sin((c + ths[i]) * 1 rad)];
+            }
+            if rf < r0 {
+                xs = xs + [rf * cos((c + ths[0]) * 1 rad)];
+                ys = ys + [rf * sin((c + ths[0]) * 1 rad)];
+            }
+        }
+        return one(polygon_face(xs, ys, f), next);
+    }
+
+    /// The face of the profile starting at t[at], and where it ends.
+    fn profile(t: Array<Text>, at0: Int, f: Frame) -> Built {
+        const w = if at0 < len(t) { t[at0] } else { "" };
+        return if w == "rect" { rect_profile(t, at0, f) }
+            else if w == "circle" { one(circle_face(num(t, at0 + 1), num(t, at0 + 2), num(t, at0 + 3), f), at0 + 4) }
+            else if w == "slot" { one(slot_face(num(t, at0 + 1), num(t, at0 + 2), num(t, at0 + 3), num(t, at0 + 4), num(t, at0 + 5), f), at0 + 6) }
+            else if w == "poly" { poly_profile(t, at0, f) }
+            else if w == "path" { path_face(t, at0, f) }
+            else if w == "gear" { gear_face(num(t, at0 + 1), floor(num(t, at0 + 2)), f, at0 + 3) }
+            else if w == "offset" || w == "inset" { offset_profile(t, at0, f) }
+            else if w == "rounded" { rounded_profile(t, at0, f) }
+            else { Built(tags: [], next: at0 + 1, ierr: 0, fail: "CAD_INVALID unknown profile " + w) };
+    }
+
+    /// "offset D PROFILE" ("inset D PROFILE": the sides run on to meet, the top of a drafted extrude, as Open CASCADE's
+    /// drafted prism makes it): the profile drawn in a scratch model and its outline offset by D there, as CadQuery's
+    /// offset2D with arc joins offsets it (through runtime/vy_occt.h), the face then handed back to the model.
+    fn offset_profile(t: Array<Text>, at0: Int, f: Frame) -> Built {
+        const added = occ.gmshModelAdd("daponte-offset");
+        const inner = profile(t, at0 + 2, f);
+        const synced = occ.gmshModelOccSynchronize();
+        const ok = !failed(inner) && inner.ierr + added + synced == 0 && len(inner.tags) > 0;
+        const tag = occt.vy_occt_offset_join(model_name, num(t, at0 + 1), if ok { 1 } else { 0 }, if t[at0] == "offset" { 1 } else { 0 });
+        return if failed(inner) { inner }
+            else if tag < 0 { Built(tags: [], next: inner.next, ierr: 0, fail: "CAD_OPERATION_FAILED the outline offset by " + g_text(num(t, at0 + 1)) + " mm closes up") }
+            else { Built(tags: [tag], next: inner.next, ierr: 0, fail: "") };
+    }
+
+    /// "rounded R KIND PROFILE": the profile drawn in a scratch model and each sharp corner of its outline rounded to
+    /// radius R there, as cad_shapes._round_corners rounds it (through runtime/vy_occt.h), the face handed back.
+    fn rounded_profile(t: Array<Text>, at0: Int, f: Frame) -> Built {
+        const added = occ.gmshModelAdd("daponte-round");
+        const inner = profile(t, at0 + 3, f);
+        const synced = occ.gmshModelOccSynchronize();
+        const ok = !failed(inner) && inner.ierr + added + synced == 0 && len(inner.tags) > 0;
+        const tag = occt.vy_occt_round(model_name, num(t, at0 + 1), if ok { 1 } else { 0 });
+        return if failed(inner) { inner }
+            else if tag >= 0 { Built(tags: [tag], next: inner.next, ierr: 0, fail: "") }
+            else { Built(tags: [], next: inner.next, ierr: 0, fail: round_fail(tag, num(t, at0 + 1), t[at0 + 2])) };
+    }
+
+    /// What vy_occt_round's code says went wrong, as cad_shapes._round_corners says it.
+    fn round_fail(code: Int, r: Scalar, kind: Text) -> Text =
+        if code == -2 { "CAD_INVALID this " + kind + " has no sharp corners to round" }
+        else if code <= -2000 { "CAD_OPERATION_FAILED rounding " + text(-code - 2000) + " corner(s) to " + g_text(r) + " mm failed (invalid face)" }
+        else if code <= -1000 { "CAD_OPERATION_FAILED rounding " + text(-code - 1000) + " corner(s) to " + g_text(r) + " mm failed (BRep_API: command not done)" }
+        else { "CAD_INVALID only a single closed outline can have its corners rounded" };
+
+    fn rect_profile(t: Array<Text>, at0: Int, f: Frame) -> Built {
+        const cx = num(t, at0 + 1);
+        const cy = num(t, at0 + 2);
+        const w = num(t, at0 + 3) / 2.0;
+        const h = num(t, at0 + 4) / 2.0;
+        return one(polygon_face([cx - w, cx + w, cx + w, cx - w], [cy - h, cy - h, cy + h, cy + h], f), at0 + 5);
+    }
+
+    fn poly_profile(t: Array<Text>, at0: Int, f: Frame) -> Built {
+        const n = floor(num(t, at0 + 1));
+        return one(polygon_face([num(t, at0 + 2 + 2 * k) for k in 0..n], [num(t, at0 + 3 + 2 * k) for k in 0..n], f), at0 + 2 + 2 * n);
+    }
+
+    // ---------------------------------------------------------------- shapes
+
+    /// The shape starting at t[at]: its volumes, and where it ends.
+    fn build(t: Array<Text>, at: Int) -> Built {
+        const w = if at < len(t) { t[at] } else { "" };
+        return if w == "box" { one(occ.gmshModelOccAddBox(-num(t, at + 1) / 2.0, -num(t, at + 2) / 2.0, -num(t, at + 3) / 2.0,
+                                                          num(t, at + 1), num(t, at + 2), num(t, at + 3), -1), at + 4) }
+            else if w == "cyl" { one(occ.gmshModelOccAddCylinder(0.0, 0.0, -num(t, at + 2) / 2.0, 0.0, 0.0, num(t, at + 2), num(t, at + 1), -1, 2.0 * pi), at + 3) }
+            else if w == "sphere" { one(occ.gmshModelOccAddSphere(0.0, 0.0, 0.0, num(t, at + 1), -1, -pi / 2.0, pi / 2.0, 2.0 * pi), at + 2) }
+            else if w == "cylat" { one(occ.gmshModelOccAddCylinder(num(t, at + 3), num(t, at + 4), num(t, at + 5), 0.0, 0.0, num(t, at + 2),
+                                                                   num(t, at + 1), -1, 2.0 * pi), at + 6) }
+            else if w == "cyldown" { one(occ.gmshModelOccAddCylinder(num(t, at + 3), num(t, at + 4), num(t, at + 5), 0.0, 0.0, -num(t, at + 2),
+                                                                     num(t, at + 1), -1, 2.0 * pi), at + 6) }
+            else if w == "cone" { one(occ.gmshModelOccAddCone(num(t, at + 4), num(t, at + 5), num(t, at + 6), 0.0, 0.0, num(t, at + 3),
+                                                               num(t, at + 1), num(t, at + 2), -1, 2.0 * pi), at + 7) }
+            else if w == "move" { moved(build(t, at + 4), num(t, at + 1), num(t, at + 2), num(t, at + 3)) }
+            else if w == "union" || w == "cut" || w == "common" { two(t, at, w) }
+            else if w == "extrude" { swept(profile(t, at + 3, Frame(flat, o: [0.0, 0.0, num(t, at + 1)])), [0.0, 0.0, num(t, at + 2)], 0.0) }
+            else if w == "prism" { swept(profile(t, at + 13, Frame(o: [num(t, at + 1), num(t, at + 2), num(t, at + 3)], x: [num(t, at + 4), num(t, at + 5), num(t, at + 6)],
+                                                                   y: [num(t, at + 7), num(t, at + 8), num(t, at + 9)])),
+                                         [num(t, at + 10), num(t, at + 11), num(t, at + 12)], 0.0) }
+            else if w == "revolve" { swept(profile(t, at + 2, upright), [0.0, 0.0, 0.0], num(t, at + 1)) }
+            else if w == "rotate" { turned(build(t, at + 8), [num(t, at + 1), num(t, at + 2), num(t, at + 3), num(t, at + 4), num(t, at + 5), num(t, at + 6), num(t, at + 7)]) }
+            else if w == "mirror" { mirrored(build(t, at + 5), [num(t, at + 1), num(t, at + 2), num(t, at + 3), num(t, at + 4)]) }
+            else if w == "affine" { placed(build(t, at + 13), [num(t, at + k) for k in 1..13]) }
+            else if w == "fillet" || w == "chamfer" { edged(t, at, w == "fillet") }
+            else if w == "upto" { up_to(t, at) }
+            else if w == "cylaxis" { one(occ.gmshModelOccAddCylinder(num(t, at + 2), num(t, at + 3), num(t, at + 4), num(t, at + 5), num(t, at + 6), num(t, at + 7),
+                                                                     num(t, at + 1), -1, 2.0 * pi), at + 8) }
+            else if w == "step" { step_file(unescaped(if at + 1 < len(t) { t[at + 1] } else { "" }), at + 2) }
+            else if w == "loft" { lofted(t, at) } else if w == "sweep" { swept_along(t, at) } else if w == "tube" { tubed(t, at) } else if w == "shell" { shelled(t, at) }
+            else if w == "rootfillet" { root_filleted(t, at) }
+            else { Built(tags: [], next: at + 1, ierr: 0, fail: "CAD_INVALID unknown shape " + w) };
+    }
+
+    /// The solids of a STEP file (Open CASCADE's reader through Gmsh, as CadQuery's importStep reads it).
+    fn step_file(path: Text, next: Int) -> Built {
+        const read = occ.gmshModelOccImportShapes(path, 1, "");
+        const solids = [read.dim_tags[2 * k + 1] for k in 0..floor(len(read.dim_tags) / 2) if read.dim_tags[2 * k] == 3];
+        return if read.ierr != 0 { Built(tags: [], next: next, ierr: 0, fail: "CAD_IMPORT_FAILED unreadable") }
+            else if len(solids) == 0 { Built(tags: [], next: next, ierr: 0, fail: "CAD_IMPORT_FAILED no solid") }
+            else { Built(tags: solids, next: next, ierr: 0, fail: "") };
+    }
+
+    fn moved(b: Built, x: Scalar, y: Scalar, z: Scalar) -> Built =
+        if failed(b) { b } else { Built(b, ierr: b.ierr + occ.gmshModelOccTranslate(pairs(3, b.tags), x, y, z)) };
+
+    fn two(t: Array<Text>, at: Int, how: Text) -> Built {
+        const a = build(t, at + 1);
+        const b = if failed(a) { a } else { build(t, a.next) };
+        return if failed(b) { b } else { booled(a, b, how) };
+    }
+
+    fn booled(a: Built, b: Built, how: Text) -> Built {
+        const out = if how == "union" { occ.gmshModelOccFuse(pairs(3, a.tags), pairs(3, b.tags), -1, 1, 1) }
+                    else if how == "cut" { occ.gmshModelOccCut(pairs(3, a.tags), pairs(3, b.tags), -1, 1, 1) }
+                    else { occ.gmshModelOccIntersect(pairs(3, a.tags), pairs(3, b.tags), -1, 1, 1) };
+        return Built(tags: volumes(out.dim_tags), next: b.next, ierr: a.ierr + b.ierr + out.ierr, fail: "");
+    }
+
+    fn turned(b: Built, r: Array<Scalar>) -> Built =
+        if failed(b) { b } else { Built(b, ierr: b.ierr + occ.gmshModelOccRotate(pairs(3, b.tags), r[0], r[1], r[2], r[3], r[4], r[5], r[6])) };
+
+    /// A shape placed by a 3x4 transform, row by row (an assembly's instance). A rigid motion is applied as one turn
+    /// about an axis through the origin and a move, which OpenCascade keeps exact; a general transform turns the
+    /// faces into splines, and booleans on them are no longer exact.
+    fn placed(b: Built, m: Array<Scalar>) -> Built {
+        const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+        const c = max(-1.0, min(1.0, (m[0] + m[5] + m[10] - 1.0) / 2.0));
+        const angle = acos(c) / 1 rad;
+        const axis = rotation_axis(m, angle);
+        const turned_ierr = if failed(b) || abs(det - 1.0) > 1e-9 || angle < 1e-12 { 0 }
+            else { occ.gmshModelOccRotate(pairs(3, b.tags), 0.0, 0.0, 0.0, axis[0], axis[1], axis[2], angle) };
+        return if failed(b) { b }
+            else if abs(det - 1.0) > 1e-9 { Built(b, ierr: b.ierr + occ.gmshModelOccAffineTransform(pairs(3, b.tags), m)) }
+            else { Built(b, ierr: b.ierr + turned_ierr + occ.gmshModelOccTranslate(pairs(3, b.tags), m[3], m[7], m[11])) };
+    }
+
+    /// The axis of a rotation matrix (the 3x3 of a 3x4, rows) that turns by `angle`.
+    fn rotation_axis(m: Array<Scalar>, angle: Scalar) -> Array<Scalar> {
+        const s = sin(angle * 1 rad);
+        const half = [sqrt(max(0.0, (m[0] + 1.0) / 2.0)), sqrt(max(0.0, (m[5] + 1.0) / 2.0)), sqrt(max(0.0, (m[10] + 1.0) / 2.0))];
+        // near a half turn the skew part vanishes: the axis comes from the diagonal, signs from the largest part
+        const big = if half[0] >= half[1] && half[0] >= half[2] { 0 } else if half[1] >= half[2] { 1 } else { 2 };
+        const flipped = if big == 0 { [half[0], if m[1] + m[4] < 0.0 { -half[1] } else { half[1] }, if m[2] + m[8] < 0.0 { -half[2] } else { half[2] }] }
+            else if big == 1 { [if m[1] + m[4] < 0.0 { -half[0] } else { half[0] }, half[1], if m[6] + m[9] < 0.0 { -half[2] } else { half[2] }] }
+            else { [if m[2] + m[8] < 0.0 { -half[0] } else { half[0] }, if m[6] + m[9] < 0.0 { -half[1] } else { half[1] }, half[2]] };
+        return if s > 1e-6 { [(m[9] - m[6]) / (2.0 * s), (m[2] - m[8]) / (2.0 * s), (m[4] - m[1]) / (2.0 * s)] } else { flipped };
+    }
+
+    fn mirrored(b: Built, p: Array<Scalar>) -> Built =
+        if failed(b) { b } else { Built(b, ierr: b.ierr + occ.gmshModelOccMirror(pairs(3, b.tags), p[0], p[1], p[2], p[3])) };
+
+    fn swept(f: Built, d: Array<Scalar>, angle: Scalar) -> Built {
+        const out = if failed(f) { occ.Shapes(dim_tags: [], ierr: 0) }
+                    else if angle > 0.0 { occ.gmshModelOccRevolve([2, f.tags[0]], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, angle, [], [], 0) }
+                    else { occ.gmshModelOccExtrude([2, f.tags[0]], d[0], d[1], d[2], [], [], 0) };
+        return if failed(f) { f } else { Built(tags: volumes(out.dim_tags), next: f.next, ierr: f.ierr + out.ierr, fail: "") };
+    }
+
+    // ---------------------------------------------------------------- lofts, sweeps and shells
+
+    fn frame_at(t: Array<Text>, k: Int) -> Frame =
+        Frame(o: [num(t, k), num(t, k + 1), num(t, k + 2)], x: [num(t, k + 3), num(t, k + 4), num(t, k + 5)], y: [num(t, k + 6), num(t, k + 7), num(t, k + 8)]);
+
+    /// "loft RULED N", then N sections, each its plane (origin, x and y) and a profile: a solid through the
+    /// profiles' outlines in order, as CadQuery's makeLoft makes it. Always through runtime/vy_occt.h: Gmsh's
+    /// ThruSections leaves out Open CASCADE's check of the wires' compatibility, which also lines up where each
+    /// outline starts, so two circles whose seams are turned apart came out twisted here and as a cone in CadQuery.
+    fn lofted(t: Array<Text>, at: Int) -> Built = loft_apart(t, at);
+
+    /// A loft: each section drawn in a scratch model and kept, and runtime/vy_occt.h lofts them as CadQuery's makeLoft
+    /// does (with Open CASCADE's check of the wires' compatibility, which splits edges to match and lines up starts).
+    fn loft_apart(t: Array<Text>, at: Int) -> Built {
+        const count = floor(num(t, at + 2));
+        var next = at + 3;
+        var ierr = 0;
+        var fail = "";
+        for k in 0..count {
+            const added = occ.gmshModelAdd("daponte-loft");
+            const f = profile(t, next + 9, frame_at(t, next));
+            const synced = occ.gmshModelOccSynchronize();
+            const kept = if failed(f) { 0 } else { occt.vy_occt_keep(k) };
+            // Gmsh reports removing the scratch model and making the model current again as errors though both are
+            // done (vy_occt_offset meets the same), so their codes are not counted
+            occ.gmshModelRemove();
+            occ.gmshModelSetCurrent(model_name);
+            if failed(f) && fail == "" { fail = f.fail; }
+            ierr = ierr + added + f.ierr + synced + kept;
+            next = f.next;
+        }
+        const tag = if fail == "" && ierr == 0 { occt.vy_occt_loft(count, floor(num(t, at + 1))) } else { -1 };
+        return Built(tags: if tag >= 0 { [tag] } else { [] }, next: next, ierr: 0,
+                     fail: if fail != "" { fail } else if tag < 0 { "CAD_OPERATION_FAILED the loft failed" } else { "" });
+    }
+
+    /// "upto PLANE profile shape" (the plane its origin, x and y): the shape with the profile pushed along the plane's
+    /// normal until it meets it (CadQuery's extrude "next", up to the first face the line from the profile's centre
+    /// along the normal crosses): a long prism less the shape, the piece of it at the profile, joined to the shape.
+    fn up_to(t: Array<Text>, at: Int) -> Built {
+        const fr = frame_at(t, at + 1);
+        const f = profile(t, at + 10, fr);
+        const part = if failed(f) { f } else { build(t, f.next) };
+        return if failed(part) { part } else if len(part.tags) != 1 { Built(part, fail: "CAD_OPERATION_FAILED extruding up to the part failed (the result is not one solid)") }
+            else { pushed_to(f, part, normal_of(fr)) };
+    }
+
+    fn pushed_to(f: Built, part: Built, n: Array<Scalar>) -> Built {
+        const synced = occ.gmshModelOccSynchronize();
+        const c0 = occ.gmshModelOccGetCenterOfMass(2, f.tags[0]);
+        const c = [c0.x, c0.y, c0.z];
+        const bb = occ.gmshModelOccGetBoundingBox(3, part.tags[0]);
+        const far = 2.0 * (dist([bb.x0, bb.y0, bb.z0], [bb.x1, bb.y1, bb.z1]) + dist(c, [bb.x0, bb.y0, bb.z0])) + 1.0;
+        const a = occ.gmshModelOccAddPoint(c[0], c[1], c[2], 0.0, -1);
+        const b = occ.gmshModelOccAddPoint(c[0] + far * n[0], c[1] + far * n[1], c[2] + far * n[2], 0.0, -1);
+        const ray = occ.gmshModelOccAddLine(a.tag, b.tag, -1);
+        const hit = occ.gmshModelOccIntersect([1, ray.tag], [3, part.tags[0]], -1, 1, 0);
+        const crossed = len([k for k in 0..floor(len(hit.dim_tags) / 2) if hit.dim_tags[2 * k] == 1]) > 0;
+        const long = occ.gmshModelOccExtrude([2, f.tags[0]], far * n[0], far * n[1], far * n[2], [], [], 0);
+        const pieces = if crossed { occ.gmshModelOccCut(pairs(3, volumes(long.dim_tags)), [3, part.tags[0]], -1, 1, 0) } else { occ.Booled(dim_tags: [], map: [], ierr: 0) };
+        const resynced = occ.gmshModelOccSynchronize();
+        const inside = [c[j] + 0.001 * n[j] for j in 0..3];
+        const near = [v for v in volumes(pieces.dim_tags) if occ.gmshModelIsInside(3, v, inside, 0).on > 0];
+        const joined_up = if len(near) == 1 { occ.gmshModelOccFuse([3, part.tags[0]], [3, near[0]], -1, 1, 1) } else { occ.Booled(dim_tags: [], map: [], ierr: 0) };
+        const ierr = f.ierr + part.ierr + synced + bb.ierr + a.ierr + b.ierr + ray.ierr + hit.ierr + long.ierr + pieces.ierr + resynced + joined_up.ierr;
+        return if !crossed { Built(part, fail: "CAD_OPERATION_FAILED extruding up to the part failed (Couldn't find a face to extrude/cut to. Check your workplane orientation.)") }
+            else if len(near) != 1 || len(volumes(joined_up.dim_tags)) != 1 { Built(part, fail: "CAD_OPERATION_FAILED extruding up to the part failed (the result is not one solid)") }
+            else { Built(tags: volumes(joined_up.dim_tags), next: part.next, ierr: ierr, fail: "") };
+    }
+
+    fn skip_sections(t: Array<Text>, at: Int, count: Int) -> Int {
+        var next = at;
+        for k in 0..count { next = skip_profile(t, next + 9); }
+        return next;
+    }
+
+    fn unit(v: Array<Scalar>) -> Array<Scalar> {
+        const l = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        return [v[0] / l, v[1] / l, v[2] / l];
+    }
+
+    /// "sweep N", N points, a profile: the profile drawn across the path's start (its x the reference direction,
+    /// Z, or X where the path starts nearly along Z, crossed with the path's direction) swept along a line
+    /// through two points or a spline through more, with a Frenet frame (as CadQuery's sweep, isFrenet).
+    fn swept_along(t: Array<Text>, at: Int) -> Built {
+        const count = floor(num(t, at + 1));
+        var ierr = 0;
+        var points: Array<Int> = [];
+        for k in 0..count {
+            const p = occ.gmshModelOccAddPoint(num(t, at + 2 + 3 * k), num(t, at + 3 + 3 * k), num(t, at + 4 + 3 * k), 0.0, -1);
+            points = points + [p.tag];
+            ierr = ierr + p.ierr;
+        }
+        const edge = if count == 2 { occ.gmshModelOccAddLine(points[0], points[1], -1) } else { occ.gmshModelOccAddSpline(points, -1, []) };
+        const synced = occ.gmshModelOccSynchronize();
+        const span = occ.gmshModelGetParametrizationBounds(1, edge.tag);
+        const d = occ.gmshModelGetDerivative(1, edge.tag, [span.low[0]]);
+        const tangent = unit([d.values[0], d.values[1], d.values[2]]);
+        const ref = if abs(tangent[2]) < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        const xdir = unit(cross3(ref, tangent));
+        const start = Frame(o: [num(t, at + 2), num(t, at + 3), num(t, at + 4)], x: xdir, y: cross3(tangent, xdir));
+        const f = profile(t, at + 2 + 3 * count, start);
+        const wire = occ.gmshModelOccAddWire([edge.tag], -1, 0);
+        const out = if failed(f) { occ.Shapes(dim_tags: [], ierr: 0) } else { occ.gmshModelOccAddPipe([2, f.tags[0]], wire.tag, "Frenet") };
+        const cleared = if failed(f) { 0 } else { occ.gmshModelOccRemove([2, f.tags[0], 1, edge.tag], 1) };  // only the solid stays in the model
+        const total = ierr + edge.ierr + synced + span.ierr + d.ierr + wire.ierr + out.ierr + cleared;
+        return if failed(f) { f }
+            else { Built(tags: volumes(out.dim_tags), next: f.next, ierr: total,
+                         fail: if out.ierr != 0 || len(volumes(out.dim_tags)) != 1 { "CAD_OPERATION_FAILED the sweep failed" } else { "" }) };
+    }
+
+    /// "tube N EDGES PROFILE" (cad.tube): PROFILE swept along a path of N edges joined end to end, each
+    /// "L ax ay az bx by bz" (a line) or "A ax ay az mx my mz bx by bz" (an arc from a through m to b), the profile
+    /// started square to the path at its first point (x across, from (0, 0, 1) or (1, 0, 0) crossed with the
+    /// tangent, as CadQuery's Plane takes it).
+    fn tubed(t: Array<Text>, at: Int) -> Built {
+        const count = floor(num(t, at + 1));
+        var ierr = 0;
+        var edges: Array<Int> = [];
+        var middles: Array<Int> = [];
+        var k = at + 2;
+        var last = -1;
+        var first = [0.0, 0.0, 0.0];
+        for e in 0..count {
+            const arc = k < len(t) && t[k] == "A";
+            const pa = if last < 0 { occ.gmshModelOccAddPoint(num(t, k + 1), num(t, k + 2), num(t, k + 3), 0.0, -1) } else { occ.Tagged(tag: last, ierr: 0) };
+            if e == 0 { first = [num(t, k + 1), num(t, k + 2), num(t, k + 3)]; }
+            const off = if arc { 7 } else { 4 };
+            const pm = if arc { occ.gmshModelOccAddPoint(num(t, k + 4), num(t, k + 5), num(t, k + 6), 0.0, -1) } else { occ.Tagged(tag: 0, ierr: 0) };
+            const pb = occ.gmshModelOccAddPoint(num(t, k + off), num(t, k + off + 1), num(t, k + off + 2), 0.0, -1);
+            const edge = if arc { occ.gmshModelOccAddCircleArc(pa.tag, pm.tag, pb.tag, -1, 0) } else { occ.gmshModelOccAddLine(pa.tag, pb.tag, -1) };
+            edges = edges + [edge.tag];
+            if arc { middles = middles + [0, pm.tag]; }  // an arc's middle point only places it
+            ierr = ierr + pa.ierr + pm.ierr + pb.ierr + edge.ierr;
+            last = pb.tag;
+            k = k + off + 3;
+        }
+        const synced = occ.gmshModelOccSynchronize();
+        const span = occ.gmshModelGetParametrizationBounds(1, edges[0]);
+        const d = occ.gmshModelGetDerivative(1, edges[0], [span.low[0]]);
+        const tangent = unit([d.values[0], d.values[1], d.values[2]]);
+        const ref = if abs(tangent[2]) < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        const xdir = unit(cross3(ref, tangent));
+        const start = Frame(o: first, x: xdir, y: cross3(tangent, xdir));
+        const f = profile(t, k, start);
+        const wire = occ.gmshModelOccAddWire(edges, -1, 0);
+        const out = if failed(f) { occ.Shapes(dim_tags: [], ierr: 0) } else { occ.gmshModelOccAddPipe([2, f.tags[0]], wire.tag, "Frenet") };
+        var path: Array<Int> = [];
+        for e in edges { path = path + [1, e]; }
+        const cleared = if failed(f) { 0 } else { occ.gmshModelOccRemove([2, f.tags[0]] + path + middles, 1) };  // only the solid stays in the model
+        const total = ierr + synced + span.ierr + d.ierr + wire.ierr + out.ierr + cleared;
+        return if failed(f) { f }
+            else { Built(tags: volumes(out.dim_tags), next: f.next, ierr: total,
+                         fail: if out.ierr != 0 || len(volumes(out.dim_tags)) != 1 { "CAD_OPERATION_FAILED the tube could not be made" } else { "" }) };
+    }
+
+    /// "rootfillet R BASE WALLS": the walls joined to the base with a fillet of radius R on both sides of each wall's
+    /// root, built as cad_shapes.root_fillet builds it (runtime/vy_occt.h, which finds the base's and the walls'
+    /// solids in the model by their volumes and centres). A failure says what Python says of it.
+    fn root_filleted(t: Array<Text>, at: Int) -> Built {
+        const r = num(t, at + 1);
+        const base = build(t, at + 2);
+        const walls = if failed(base) { base } else { build(t, base.next) };
+        const synced = if failed(walls) { 0 } else { occ.gmshModelOccSynchronize() };
+        const tags = if failed(walls) { [] } else { base.tags + walls.tags };
+        const masses = [occ.gmshModelOccGetMass(3, g) for g in tags];
+        const centres = [occ.gmshModelOccGetCenterOfMass(3, g) for g in tags];
+        var solids: Array<Scalar> = [];
+        for k in 0..len(tags) { solids = solids + [masses[k].value, centres[k].x, centres[k].y, centres[k].z]; }
+        const got = if failed(walls) { occt.Hollowed(count: -1, tags: []) } else { occt.vy_occt_root_fillet(r, solids, len(base.tags)) };
+        const dropped = if got.count > 0 { occ.gmshModelOccRemove(pairs(3, tags), 1) } else { 0 };
+        const code = got.count;
+        const wall = text(floor(-code / 10));
+        const why = if code > 0 { "" }
+            else if code <= -10 && -code % 10 == 4 { "wall " + wall + " has no two parallel flat sides (a blade, rib or fin of even thickness)" }
+            else if code <= -10 && -code % 10 == 5 { "wall " + wall + " does not meet the base" }
+            else if code <= -10 && -code % 10 == 6 { "the fillet along wall " + wall + "'s root could not be swept" }
+            else if code == -2 { "joining the fillets to the walls and the base gave an invalid solid" }
+            else if code == -7 { "Cannot build face(s): wires not planar" }
+            else if code == -8 { "max() iterable argument is empty" }
+            else { "the fillets could not be joined to the walls and the base as one solid" };
+        return if failed(walls) { walls }
+            else if code <= 0 { Built(walls, fail: "CAD_OPERATION_FAILED root_fillet: " + why) }
+            else { Built(tags: got.tags, next: walls.next, ierr: base.ierr + walls.ierr + synced + dropped
+                         + sum([m.ierr for m in masses]) + sum([c.ierr for c in centres]), fail: "") };
+    }
+
+    /// "shell THICKNESS SIDE shape": the shape hollowed to walls THICKNESS thick, open through its faces furthest
+    /// along SIDE (+x ... -z, as CadQuery's >X ... <Z: those whose centres are within 1e-4 mm of the furthest), or
+    /// closed (SIDE none).
+    fn shelled(t: Array<Text>, at: Int) -> Built {
+        const th = num(t, at + 1);
+        const side = if at + 2 < len(t) { t[at + 2] } else { "none" };
+        const shape = build(t, at + 3);
+        const synced = if failed(shape) { 0 } else { occ.gmshModelOccSynchronize() };
+        const faces = if failed(shape) || len(shape.tags) != 1 { occ.Shapes(dim_tags: [], ierr: 0) } else { occ.gmshModelGetBoundary([3, shape.tags[0]], 0, 0, 0) };
+        const open = if side == "none" { no_faces() } else { furthest(tags_of(faces.dim_tags), side) };
+        const thick = if failed(shape) || len(shape.tags) != 1 { occ.Shapes(dim_tags: [], ierr: 0) }
+                      else { occ.gmshModelOccAddThickSolid(shape.tags[0], open, -th, -1) };
+        const made_one = !failed(shape) && len(shape.tags) == 1 && thick.ierr == 0 && len(volumes(thick.dim_tags)) == 1;
+        // closed, the thick solid is the part's inward offset alone: the shell is the part less it
+        const hollow = if made_one && side == "none" { occ.gmshModelOccCut([3, shape.tags[0]], thick.dim_tags, -1, 1, 1) }
+                       else { occ.Booled(dim_tags: thick.dim_tags, map: [], ierr: 0) };
+        // where the thick solid cannot be made, CadQuery hollows the part by its inward offset (cad_shapes._hollow)
+        const other = !failed(shape) && len(shape.tags) == 1 && !made_one;
+        const mass = if other { occ.gmshModelOccGetMass(3, shape.tags[0]) } else { occ.Amount(value: 0.0, ierr: 0) };
+        const c = if other { occ.gmshModelOccGetCenterOfMass(3, shape.tags[0]) } else { occ.Centre(x: 0.0, y: 0.0, z: 0.0, ierr: 0) };
+        const axis = if side == "none" { -1 } else if slice(side, 1, 2) == "x" { 0 } else if slice(side, 1, 2) == "y" { 1 } else { 2 };
+        const hollowed = if other { occt.vy_occt_hollow(mass.value, c.x, c.y, c.z, th, axis, if slice(side, 0, 1) == "-" { -1 } else { 1 }) }
+                         else { occt.Hollowed(count: -1, tags: []) };
+        const dropped = if hollowed.count > 0 { occ.gmshModelOccRemove([3, shape.tags[0]], 1) } else { 0 };
+        return if failed(shape) { shape }
+            else if other && hollowed.count > 0 { Built(tags: hollowed.tags, next: shape.next, ierr: shape.ierr + synced + faces.ierr + mass.ierr + c.ierr + dropped, fail: "") }
+            else if !made_one || hollow.ierr != 0 || len(volumes(hollow.dim_tags)) != 1
+                { Built(shape, fail: "CAD_OPERATION_FAILED shelling to a " + g_text(th) + " mm wall failed (BRep_API: command not done)") }
+            else { Built(tags: volumes(hollow.dim_tags), next: shape.next, ierr: shape.ierr + synced + faces.ierr, fail: "") };
+    }
+
+    fn furthest(faces: Array<Int>, side: Text) -> Array<Int> {
+        const k = if slice(side, 1, 2) == "x" { 0 } else if slice(side, 1, 2) == "y" { 1 } else { 2 };
+        const sign = if slice(side, 0, 1) == "-" { -1.0 } else { 1.0 };
+        const along = [sign * centre_coord(occ.gmshModelOccGetCenterOfMass(2, f), k) for f in faces];
+        const top = max_of(along);
+        return [faces[j] for j in 0..len(faces) if along[j] >= top - 1.0e-4];
+    }
+
+    fn no_faces() -> Array<Int> = [];
+
+    fn centre_coord(c: occ.Centre, k: Int) -> Scalar = if k == 0 { c.x } else if k == 1 { c.y } else { c.z };
+
+    fn max_of(xs: Array<Scalar>) -> Scalar {
+        var m = -1.0e30;
+        for x in xs { m = max(m, x); }
+        return m;
+    }
+
+    // ---------------------------------------------------------------- edges
+
+    record Chosen { tags: Array<Int>; next: Int; ierr: Int; fail: Text; what: Text; }
+
+    fn synced_bounds(tags: Array<Int>) -> occ.Box {
+        var b = occ.Box(x0: 1.0e30, y0: 1.0e30, z0: 1.0e30, x1: -1.0e30, y1: -1.0e30, z1: -1.0e30, ierr: 0);
+        for v in tags {
+            const c = occ.gmshModelOccGetBoundingBox(3, v);
+            b = occ.Box(x0: min(b.x0, c.x0), y0: min(b.y0, c.y0), z0: min(b.z0, c.z0), x1: max(b.x1, c.x1), y1: max(b.y1, c.y1),
+                        z1: max(b.z1, c.z1), ierr: b.ierr + c.ierr);
+        }
+        return b;
+    }
+
+    /// The volumes' bounding box as CadQuery measures it (OpenCascade's optimal box, without its tolerance gap):
+    /// Gmsh's box bounds a B-spline by its control points, so each edge and face is bounded by itself. Lines,
+    /// circles and the analytic surfaces have exact boxes (less the 1e-7 mm gap); other edges are sampled and each
+    /// extreme refined by golden section; other faces' insides are sampled on a grid, where they are inside.
+    fn tight_bounds(tags: Array<Int>) -> occ.Box {
+        const synced = occ.gmshModelOccSynchronize();
+        const curved = occt.vy_occt_curved_bounds();
+        return edge_face_bounds(tags, synced, len(tags) > 0 && curved.solids == len(tags), curved.box);
+    }
+
+    /// The box of the edges as Open CASCADE's optimal box evaluates them, joined with the curved faces' (`box`, from
+    /// Open CASCADE itself when `exact`, with the edges that are not lines; else as Gmsh boxes them, when
+    /// the model holds other solids than the part's).
+    fn edge_face_bounds(tags: Array<Int>, synced: Int, exact: Bool, box: Array<Scalar>) -> occ.Box {
+        const faces = tags_of(occ.gmshModelGetBoundary(pairs(3, tags), 0, 0, 0).dim_tags);
+        const curves = tags_of(occ.gmshModelGetBoundary(pairs(2, faces), 0, 0, 0).dim_tags);
+        var b = occ.Box(x0: 1.0e30, y0: 1.0e30, z0: 1.0e30, x1: -1.0e30, y1: -1.0e30, z1: -1.0e30, ierr: synced);
+        for c in curves {
+            const kind = occ.gmshModelGetType(1, c).name;
+            b = if kind == "Line" { joined_box(b, line_box(c)) }
+                else if exact { b }
+                else if kind == "Circle" || kind == "Ellipse" { joined_box(b, shrunk(occ.gmshModelOccGetBoundingBox(1, c))) } else { joined_box(b, curve_box(c)) };
+        }
+        if exact && len(box) == 6 { b = joined_box(b, occ.Box(x0: box[0], y0: box[1], z0: box[2], x1: box[3], y1: box[4], z1: box[5], ierr: 0)); }
+        for f in if exact { [] } else { faces } {
+            const kind = occ.gmshModelGetType(2, f).name;
+            b = if kind == "Plane" { b }
+                else if kind == "Cylinder" || kind == "Cone" || kind == "Sphere" || kind == "Torus" { joined_box(b, shrunk(occ.gmshModelOccGetBoundingBox(2, f))) }
+                else { joined_box(b, face_box(f)) };
+        }
+        return if len(curves) == 0 { synced_bounds(tags) } else { b };
+    }
+
+    /// A line's extent: its two ends, as Open CASCADE's optimal box evaluates them (exactly, with no gap).
+    fn line_box(c: Int) -> occ.Box {
+        const pb = occ.gmshModelGetParametrizationBounds(1, c);
+        const lo = if len(pb.low) > 0 { pb.low[0] } else { 0.0 };
+        const hi = if len(pb.high) > 0 { pb.high[0] } else { 0.0 };
+        return box_of_points(occ.gmshModelGetValue(1, c, [lo, hi]).coord);
+    }
+
+    fn shrunk(b: occ.Box) -> occ.Box = occ.Box(x0: b.x0 + 1.0e-7, y0: b.y0 + 1.0e-7, z0: b.z0 + 1.0e-7, x1: b.x1 - 1.0e-7, y1: b.y1 - 1.0e-7, z1: b.z1 - 1.0e-7, ierr: b.ierr);
+
+    fn joined_box(b: occ.Box, c: occ.Box) -> occ.Box =
+        occ.Box(x0: min(b.x0, c.x0), y0: min(b.y0, c.y0), z0: min(b.z0, c.z0), x1: max(b.x1, c.x1), y1: max(b.y1, c.y1), z1: max(b.z1, c.z1), ierr: b.ierr + c.ierr);
+
+    fn box_of_points(p: Array<Scalar>) -> occ.Box {
+        var b = occ.Box(x0: 1.0e30, y0: 1.0e30, z0: 1.0e30, x1: -1.0e30, y1: -1.0e30, z1: -1.0e30, ierr: 0);
+        for k in 0..floor(len(p) / 3) {
+            b = occ.Box(x0: min(b.x0, p[3 * k]), y0: min(b.y0, p[3 * k + 1]), z0: min(b.z0, p[3 * k + 2]), x1: max(b.x1, p[3 * k]),
+                        y1: max(b.y1, p[3 * k + 1]), z1: max(b.z1, p[3 * k + 2]), ierr: 0);
+        }
+        return b;
+    }
+
+    /// A curve's extent: 64 samples, then each coordinate's least and greatest refined between its neighbours.
+    fn curve_box(c: Int) -> occ.Box {
+        const pb = occ.gmshModelGetParametrizationBounds(1, c);
+        const lo = if len(pb.low) > 0 { pb.low[0] } else { 0.0 };
+        const hi = if len(pb.high) > 0 { pb.high[0] } else { 0.0 };
+        const n = 64;
+        const us = [lo + (hi - lo) * k / n for k in 0..n + 1];
+        const p = occ.gmshModelGetValue(1, c, us).coord;
+        var b = box_of_points(p);
+        for axis in 0..3 {
+            for sign in [-1.0, 1.0] {
+                var best = 0;
+                for k in 0..n + 1 {
+                    if sign * p[3 * k + axis] > sign * p[3 * best + axis] { best = k; }
+                }
+                const u = refined(c, axis, sign, us[max(best - 1, 0)], us[min(best + 1, n)]);
+                b = joined_box(b, box_of_points(occ.gmshModelGetValue(1, c, [u]).coord));
+            }
+        }
+        return b;
+    }
+
+    /// The parameter in [a, b] where the curve's coordinate is greatest (sign 1) or least (sign -1), by golden section.
+    fn refined(c: Int, axis: Int, sign: Scalar, a0: Scalar, b0: Scalar) -> Scalar {
+        const g = 0.6180339887498949;
+        var a = a0;
+        var b = b0;
+        for step in 0..60 {
+            const x1 = b - g * (b - a);
+            const x2 = a + g * (b - a);
+            const p = occ.gmshModelGetValue(1, c, [x1, x2]).coord;
+            if sign * p[axis] > sign * p[3 + axis] { b = x2; } else { a = x1; }
+        }
+        return (a + b) / 2.0;
+    }
+
+    /// A free-form face's inside, sampled on a 24 x 24 grid of its parameters where the point is on the face.
+    fn face_box(f: Int) -> occ.Box {
+        const pb = occ.gmshModelGetParametrizationBounds(2, f);
+        const n = 24;
+        var uv: Array<Scalar> = [];
+        if len(pb.low) >= 2 && len(pb.high) >= 2 {
+            for i in 0..n + 1 {
+                for j in 0..n + 1 {
+                    const u = pb.low[0] + (pb.high[0] - pb.low[0]) * i / n;
+                    const v = pb.low[1] + (pb.high[1] - pb.low[1]) * j / n;
+                    if occ.gmshModelIsInside(2, f, [u, v], 1).on > 0 { uv = uv + [u, v]; }
+                }
+            }
+        }
+        return box_of_points(if len(uv) > 0 { occ.gmshModelGetValue(2, f, uv).coord } else { [] });
+    }
+
+    /// The edges of the volumes.
+    fn edges_of(tags: Array<Int>) -> occ.Shapes {
+        const faces = occ.gmshModelGetBoundary(pairs(3, tags), 0, 0, 0);
+        const curves = occ.gmshModelGetBoundary(pairs(2, tags_of(faces.dim_tags)), 0, 0, 0);
+        return occ.Shapes(dim_tags: tags_of(curves.dim_tags), ierr: faces.ierr + curves.ierr);
+    }
+
+    /// An edge's start, middle and end points (x, y, z each).
+    fn edge_points(c: Int) -> Array<Scalar> {
+        const b = occ.gmshModelGetParametrizationBounds(1, c);
+        const lo = if len(b.low) > 0 { b.low[0] } else { 0.0 };
+        const hi = if len(b.high) > 0 { b.high[0] } else { 0.0 };
+        const p = occ.gmshModelGetValue(1, c, [lo, (lo + hi) / 2.0, hi]);
+        return p.coord;
+    }
+
+    /// The edges of the shape that a selection starting at t[at] chooses (the shape already built).
+    fn choose_edges(t: Array<Text>, at: Int, shape: Array<Int>) -> Chosen {
+        const w = if at < len(t) { t[at] } else { "" };
+        const synced = occ.gmshModelOccSynchronize();
+        const all = edges_of(shape);
+        // the sides' edges are those at the part's extreme, measured exactly as std_cad measures it (OpenCascade's
+        // optimal box): Gmsh's box bounds a B-spline by its control points, so after a fillet along a spline edge it
+        // stood off the part and the other side's edges were not found
+        const sided = w == "top" || w == "bottom" || w == "+x" || w == "-x" || w == "+y" || w == "-y" || w == "+z" || w == "-z";
+        const bb = if sided { tight_bounds(shape) } else { synced_bounds(shape) };
+        const faces = if w == "convex" || w == "concave" { tags_of(occ.gmshModelGetBoundary(pairs(3, shape), 0, 0, 0).dim_tags) } else { [] };
+        return if w == "tool" { tool_edges(t, at + 1, all.dim_tags, synced + all.ierr + bb.ierr) }
+            else if w == "at" { at_edges(t, at, all.dim_tags, synced + all.ierr + bb.ierr) }
+            else if w == "convex" || w == "concave" {
+                Chosen(tags: [c for c in all.dim_tags if corner_of(c, shape, faces) == w], next: at + 1, ierr: synced + all.ierr + bb.ierr, fail: "",
+                       what: "the part (" + w + " edges)") }
+            else { Chosen(tags: [c for c in all.dim_tags if wanted(w, c, bb)], next: at + 1, ierr: synced + all.ierr + bb.ierr, fail: "",
+                          what: chosen_what(w)) };
+    }
+
+    /// cad.edges_at: "at N x y z ..." in mm; each point must be within 1e-4 mm of exactly one edge (std_cad._select_edges).
+    fn at_edges(t: Array<Text>, at: Int, edges: Array<Int>, ierr: Int) -> Chosen {
+        const count = floor(num(t, at + 1));
+        var out: Array<Int> = [];
+        var why = "";
+        for k in 0..count {
+            const p = [num(t, at + 2 + 3 * k), num(t, at + 3 + 3 * k), num(t, at + 4 + 3 * k)];
+            const on = [c for c in edges if dist(occ.gmshModelGetClosestPoint(1, c, p).coord, p) < 1.0e-4];
+            const where = "[" + join([g_text(x) for x in p], ", ") + "]";
+            if why == "" && len(on) == 0 { why = "EDGE_SELECTION_INVALID the point " + where + " mm is on no edge of the part"; }
+            else if why == "" && len(on) > 1 { why = "EDGE_SELECTION_INVALID the point " + where + " mm is on " + text(len(on)) + " edges of the part, not one"; }
+            for c in on { if !any([d == c for d in out]) { out = out + [c]; } }
+        }
+        return Chosen(tags: out, next: at + 2 + 3 * count, ierr: ierr, fail: why, what: "the given points");
+    }
+
+    fn chosen_what(w: Text) -> Text =
+        if w == "all" { "the part" } else if w == "top" || w == "bottom" { "the " + w + " face" }
+        else if w == "vertical" || w == "|z" { "the part (edges along z)" } else if w == "|x" { "the part (edges along x)" }
+        else if w == "|y" { "the part (edges along y)" } else if w == "circular" { "the part (round edges)" }
+        else if w == "straight" { "the part (straight edges)" } else { "the " + w + " side" };
+
+    fn axis_of(w: Text) -> Int = if w == "|x" || w == "+x" || w == "-x" { 0 } else if w == "|y" || w == "+y" || w == "-y" { 1 } else { 2 };
+
+    fn wanted(w: Text, c: Int, bb: occ.Box) -> Bool {
+        const kind = occ.gmshModelGetType(1, c).name;
+        const p = edge_points(c);
+        const k = axis_of(w);
+        const lows = [bb.x0, bb.y0, bb.z0];
+        const highs = [bb.x1, bb.y1, bb.z1];
+        return if len(p) < 9 { false }
+            else if w == "all" { true }
+            else if w == "top" { all([abs(p[3 * j + 2] - bb.z1) < 1.0e-6 for j in 0..3]) }
+            else if w == "bottom" { all([abs(p[3 * j + 2] - bb.z0) < 1.0e-6 for j in 0..3]) }
+            else if w == "vertical" || w == "|x" || w == "|y" || w == "|z" { kind == "Line" && along(p, k) }
+            else if w == "+x" || w == "+y" || w == "+z" { all([abs(p[3 * j + k] - highs[k]) < 1.0e-6 for j in 0..3]) }
+            else if w == "-x" || w == "-y" || w == "-z" { all([abs(p[3 * j + k] - lows[k]) < 1.0e-6 for j in 0..3]) }
+            else if w == "circular" { kind == "Circle" }
+            else if w == "straight" { kind == "Line" }
+            else { false };
+    }
+
+    /// A face's normal at the point of it nearest p, turned to point out of the volumes: Gmsh gives each face's
+    /// normal as its surface runs, so the side is found once, just off the face at the point nearest its centre.
+    fn out_normal(vols: Array<Int>, f: Int, p: Array<Scalar>) -> Array<Scalar> {
+        const c = occ.gmshModelOccGetCenterOfMass(2, f);
+        const mid = occ.gmshModelGetClosestPoint(2, f, [c.x, c.y, c.z]);
+        const m = occ.gmshModelGetNormal(f, mid.parametric).values;
+        const off = if len(m) >= 3 && len(mid.coord) >= 3 { [mid.coord[j] + 0.001 * m[j] for j in 0..3] } else { [c.x, c.y, c.z] };
+        const flip = any([occ.gmshModelIsInside(3, v, off, 0).on > 0 for v in vols]);
+        const near = occ.gmshModelGetClosestPoint(2, f, p);
+        const got = occ.gmshModelGetNormal(f, near.parametric).values;
+        const n = if len(got) >= 3 { [got[0], got[1], got[2]] } else { [0.0, 0.0, 0.0] };
+        return if flip { [-n[0], -n[1], -n[2]] } else { n };
+    }
+
+    /// An edge between two faces as "convex" (the material's corner less than 180 degrees, as on a box) or
+    /// "concave" (an inside corner); "" where the faces meet smoothly or the edge is not between two faces
+    /// (cad_shapes.convexity): a point 0.02 mm from the edge's middle along one face's outward normal and against
+    /// the other's is outside the solid at a convex edge, inside it at a concave one.
+    fn corner_of(c: Int, vols: Array<Int>, faces: Array<Int>) -> Text {
+        const up = occ.gmshModelGetAdjacencies(1, c).upward;
+        var two: Array<Int> = [];
+        for f in up { if any([g == f for g in faces]) && !any([g == f for g in two]) { two = two + [f]; } }
+        const p = edge_points(c);
+        const mid = if len(p) >= 6 { [p[3], p[4], p[5]] } else { [] };
+        const n1 = if len(two) == 2 && len(mid) == 3 { out_normal(vols, two[0], mid) } else { [0.0, 0.0, 1.0] };
+        const n2 = if len(two) == 2 && len(mid) == 3 { out_normal(vols, two[1], mid) } else { [0.0, 0.0, 1.0] };
+        const l1 = sqrt(n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]);
+        const l2 = sqrt(n2[0] * n2[0] + n2[1] * n2[1] + n2[2] * n2[2]);
+        const cosine = if l1 > 0.0 && l2 > 0.0 { (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]) / (l1 * l2) } else { 1.0 };
+        const d = [n1[0] - n2[0], n1[1] - n2[1], n1[2] - n2[2]];
+        const dl = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const q = if dl > 0.0 && len(mid) == 3 { [mid[0] + d[0] / dl * 0.02, mid[1] + d[1] / dl * 0.02, mid[2] + d[2] / dl * 0.02] } else { [] };
+        return if len(two) != 2 || len(mid) != 3 || len(q) != 3 || cosine > cos(5 deg) { "" }
+            else if any([occ.gmshModelIsInside(3, v, q, 0).on > 0 for v in vols]) { "concave" } else { "convex" };
+    }
+
+    fn along(p: Array<Scalar>, k: Int) -> Bool {
+        const d = [p[6] - p[0], p[7] - p[1], p[8] - p[2]];
+        return abs(d[k]) > 1.0e-6 && all([abs(d[i]) < 1.0e-6 for i in 0..3 if i != k]);
+    }
+
+    /// The edges whose middle lies on the surface of the tool shape starting at t[at] (built here, after the part).
+    fn tool_edges(t: Array<Text>, at: Int, edges: Array<Int>, ierr: Int) -> Chosen {
+        const tool = build(t, at);
+        const synced = occ.gmshModelOccSynchronize();
+        const faces = occ.gmshModelGetBoundary(pairs(3, tool.tags), 0, 0, 0);
+        const surface = tags_of(faces.dim_tags);
+        var out: Array<Int> = [];
+        for c in edges {
+            const p = edge_points(c);
+            if len(p) >= 6 && on_surface(surface, [p[3], p[4], p[5]]) { out = out + [c]; }
+        }
+        return Chosen(tags: out, next: tool.next, ierr: ierr + tool.ierr + synced + faces.ierr, fail: tool.fail, what: "the feature");
+    }
+
+    /// Within 1e-4 mm of one of the faces (trimmed: off a face's own area, the distance is to its edges).
+    fn on_surface(faces: Array<Int>, p: Array<Scalar>) -> Bool = any([near_face(f, p) for f in faces]);
+
+    fn dist(a: Array<Scalar>, b: Array<Scalar>) -> Scalar =
+        if len(a) < 3 || len(b) < 3 { 1.0e30 } else { sqrt((a[0] - b[0]) ^ 2 + (a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2) };
+
+    fn near_face(f: Int, p: Array<Scalar>) -> Bool {
+        const c = occ.gmshModelGetClosestPoint(2, f, p);
+        const on = len(c.coord) >= 3 && dist(c.coord, p) < 1.0e-4;
+        return on && (occ.gmshModelIsInside(2, f, c.parametric, 1).on > 0 || near_edges(f, p));
+    }
+
+    fn near_edges(f: Int, p: Array<Scalar>) -> Bool {
+        const curves = occ.gmshModelGetBoundary([2, f], 0, 0, 0);
+        return any([dist(occ.gmshModelGetClosestPoint(1, c, p).coord, p) < 1.0e-4 for c in tags_of(curves.dim_tags)]);
+    }
+
+    fn edged(t: Array<Text>, at: Int, round: Bool) -> Built {
+        const size = num(t, at + 1);
+        const sel_at = at + 2;
+        const skip = selection_end(t, sel_at);
+        const shape = build(t, skip);
+        const chosen = if failed(shape) { Chosen(tags: [], next: shape.next, ierr: 0, fail: shape.fail, what: "") } else { choose_edges(t, sel_at, shape.tags) };
+        const op = if round { "fillet" } else { "chamfer" };
+        return if failed(shape) { shape }
+            else if chosen.fail != "" { Built(shape, fail: chosen.fail) }
+            else if len(chosen.tags) == 0 { Built(shape, fail: "CAD_INVALID no edges found on " + chosen.what) }
+            else { treated(shape, chosen.tags, size, round, op) };
+    }
+
+    /// Where a selection starting at t[at] ends: a word, or "tool" and a shape (skipped by parsing it as text).
+    fn selection_end(t: Array<Text>, at: Int) -> Int =
+        if at < len(t) && t[at] == "tool" { skip_shape(t, at + 1) } else if at < len(t) && t[at] == "at" { at + 2 + 3 * floor(num(t, at + 1)) } else { at + 1 };
+
+    /// Where the shape starting at t[at] ends, without building it.
+    fn skip_shape(t: Array<Text>, at: Int) -> Int {
+        const w = if at < len(t) { t[at] } else { "" };
+        return if w == "box" { at + 4 } else if w == "cyl" { at + 3 } else if w == "sphere" { at + 2 } else if w == "cylat" || w == "cyldown" { at + 6 }
+            else if w == "cone" { at + 7 } else if w == "move" { skip_shape(t, at + 4) }
+            else if w == "union" || w == "cut" || w == "common" { skip_shape(t, skip_shape(t, at + 1)) }
+            else if w == "extrude" { skip_profile(t, at + 3) } else if w == "revolve" { skip_profile(t, at + 2) }
+            else if w == "prism" { skip_profile(t, at + 13) } else if w == "rotate" { skip_shape(t, at + 8) } else if w == "mirror" { skip_shape(t, at + 5) }
+            else if w == "affine" { skip_shape(t, at + 13) }
+            else if w == "loft" { skip_sections(t, at + 3, floor(num(t, at + 2))) }
+            else if w == "upto" { skip_shape(t, skip_profile(t, at + 10)) }
+            else if w == "sweep" { skip_profile(t, at + 2 + 3 * floor(num(t, at + 1))) } else if w == "shell" { skip_shape(t, at + 3) }
+            else if w == "tube" { skip_profile(t, skip_edges(t, at + 2, floor(num(t, at + 1)))) }
+            else if w == "fillet" || w == "chamfer" { skip_shape(t, selection_end(t, at + 2)) }
+            else if w == "cylaxis" { at + 8 } else if w == "step" { at + 2 } else if w == "rootfillet" { skip_shape(t, skip_shape(t, at + 2)) }
+            else { at + 1 };
+    }
+
+    /// Where a tube's n edges starting at t[at] end.
+    fn skip_edges(t: Array<Text>, at: Int, n: Int) -> Int {
+        var k = at;
+        for e in 0..n { k = k + (if k < len(t) && t[k] == "A" { 10 } else { 7 }); }
+        return k;
+    }
+
+    fn skip_profile(t: Array<Text>, at: Int) -> Int {
+        const w = if at < len(t) { t[at] } else { "" };
+        return if w == "rect" { at + 5 } else if w == "circle" { at + 4 } else if w == "slot" { at + 6 }
+            else if w == "poly" { at + 2 + 2 * floor(num(t, at + 1)) } else if w == "path" { skip_path(t, at) } else if w == "gear" { at + 3 }
+            else if w == "offset" || w == "inset" { skip_profile(t, at + 2) } else if w == "rounded" { skip_profile(t, at + 3) } else { at + 1 };
+    }
+
+    fn skip_path(t: Array<Text>, at: Int) -> Int {
+        var k = at + 4;
+        for s in 0..floor(num(t, at + 1)) {
+            const w = if k < len(t) { t[k] } else { "" };
+            k = if w == "L" || w == "T" { k + 3 } else if w == "A" { k + 5 } else { k + 2 + 2 * floor(num(t, k + 1)) };
+        }
+        return k;
+    }
+
+    fn treated(shape: Built, edges: Array<Int>, size: Scalar, round: Bool, op: Text) -> Built {
+        var beside: Array<Int> = [];
+        var ierr = 0;
+        if !round {
+            for c in edges {
+                const near = occ.gmshModelGetAdjacencies(1, c);
+                beside = beside + [if len(near.upward) > 0 { near.upward[0] } else { 0 }];
+                ierr = ierr + near.ierr;
+            }
+        }
+        const out = if round { occ.gmshModelOccFillet(shape.tags, edges, [size], 1) }
+                    else { occ.gmshModelOccChamfer(shape.tags, edges, beside, [size for c in edges], 1) };
+        const made = volumes(out.dim_tags);
+        return if out.ierr + ierr != 0 || len(made) == 0 {
+                Built(shape, fail: "CAD_OPERATION_FAILED " + op + " of " + text(size) + " mm failed on " + text(len(edges)) + " edge(s)") }
+            else { Built(tags: made, next: shape.next, ierr: shape.ierr, fail: "") };
+    }
+
+    // ---------------------------------------------------------------- answers
+
+    /// The model each question's shapes are made in (a profile's offset and a loft's sections are drawn in scratch
+    /// models beside it, and it is made current again after).
+    const model_name = "daponte";
+
+    fn fresh() -> Int = occ.gmshClear() + occ.gmshModelAdd(model_name);
+
+    /// The model's stray entities removed (dimension 2, then 1, then 0): a surface, curve or point that bounds nothing
+    /// higher, such as a spline's through-points, which Gmsh keeps after the faces they drew are gone. Left in, they
+    /// were written into the part's file beside the solid (a lofted blade's STEP carried 240 loose points) and meshed.
+    fn strays_removed() -> Int {
+        var ierr = 0;
+        const solids = len(occ.gmshModelGetEntities(3).dim_tags) > 0;  // a part with no solid keeps everything
+        const dims: Array<Int> = if solids { [2, 1, 0] } else { [] };
+        for d in dims {
+            const all = occ.gmshModelGetEntities(d);
+            for k in 0..floor(len(all.dim_tags) / 2) {
+                const tag = all.dim_tags[2 * k + 1];
+                if len(occ.gmshModelGetAdjacencies(d, tag).upward) == 0 { ierr = ierr + occ.gmshModelOccRemove([d, tag], 1); }
+            }
+            ierr = ierr + all.ierr + occ.gmshModelOccSynchronize();
+        }
+        return ierr;
+    }
+
+    fn kernel_failure(b: Built) -> Text =
+        if failed(b) { "fail " + b.fail } else if b.ierr != 0 || len(b.tags) == 0 { "fail CAD_OPERATION_FAILED OpenCascade (through Gmsh) could not make the shape" } else { "" };
+
+    /// A solid's volume, its centre and its matrix of inertia about the centre (mm^3, mm, mm^5).
+    record Props { v: Scalar; c: Array<Scalar>; m: Array<Scalar>; ierr: Int; }
+
+    /// The solids' volume properties as std_cad.volume_props measures them, by adaptive integration (see
+    /// vy_occt_props): each tag is matched by Gmsh's own volume and centre, which are Open CASCADE's plain ones;
+    /// Gmsh's own are kept for a tag no solid matches and when the plain rule is the one kept.
+    fn props_of(tags: Array<Int>) -> Array<Props> {
+        const got = if len(tags) > 0 { occt.vy_occt_props() } else { occt.Bores(count: 0, nums: []) };
+        return [props_one(tag, got) for tag in tags];
+    }
+
+    fn props_one(tag: Int, got: occt.Bores) -> Props {
+        const m = occ.gmshModelOccGetMass(3, tag);
+        const c = occ.gmshModelOccGetCenterOfMass(3, tag);
+        const i = occ.gmshModelOccGetMatrixOfInertia(3, tag);
+        const scale = max(1.0, abs(m.value));
+        const near = max(1.0, abs(c.x) + abs(c.y) + abs(c.z)) * 1.0e-6;
+        const hits = [k for k in 0..max(got.count, 0) if len(got.nums) >= 17 * (k + 1) && abs(got.nums[17 * k] - m.value) <= 1.0e-6 * scale
+                      && dist([got.nums[17 * k + 1], got.nums[17 * k + 2], got.nums[17 * k + 3]], [c.x, c.y, c.z]) <= near];
+        const b = if len(hits) > 0 { 17 * hits[0] } else { -1 };
+        // the plain rule kept (the three measurements agree): Gmsh's own numbers, which are Python's to the last digit
+        // (the worker's are of a copy read back from a file, a rounding step apart)
+        const plain = b >= 0 && abs(got.nums[b + 4] - got.nums[b]) <= 1.0e-9 * scale;
+        return if b < 0 || plain { Props(v: m.value, c: [c.x, c.y, c.z], m: i.values, ierr: m.ierr + c.ierr + i.ierr) }
+            else { Props(v: got.nums[b + 4], c: [got.nums[b + 5], got.nums[b + 6], got.nums[b + 7]], m: [got.nums[b + 8 + k] for k in 0..9],
+                         ierr: m.ierr + c.ierr + i.ierr) };
+    }
+
+    fn measure(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        var v = 0.0;
+        var ierr = cleared + synced;
+        for p in props_of(b.tags) {
+            v = v + p.v;
+            ierr = ierr + p.ierr;
+        }
+        const bb = tight_bounds(b.tags);
+        const why = kernel_failure(Built(b, ierr: b.ierr + ierr + bb.ierr));
+        return if why != "" { why } else { "measure " + join([text(x, exact: true) for x in [v, bb.x0, bb.y0, bb.z0, bb.x1, bb.y1, bb.z1]], " ") };
+    }
+
+    /// A shape's volume, 0 when it is empty (two parts that do not meet have an empty common part).
+    fn volume(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        var v = 0.0;
+        for p in props_of(b.tags) { v = v + p.v; }
+        return if failed(b) { "fail " + b.fail } else if len(b.tags) == 0 { "volume 0" }
+            else if b.ierr + cleared + synced != 0 { "fail CAD_OPERATION_FAILED OpenCascade (through Gmsh) could not make the shape" }
+            else { "volume " + text(v, exact: true) };
+    }
+
+    fn inside(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const n = floor(num(t, b.next));
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        var marks: Array<Text> = [];
+        if why == "" {
+            for k in 0..n {
+                const p = [num(t, b.next + 1 + 3 * k), num(t, b.next + 2 + 3 * k), num(t, b.next + 3 + 3 * k)];
+                marks = marks + [if any([occ.gmshModelIsInside(3, v, p, 0).on > 0 for v in b.tags]) { "1" } else { "0" }];
+            }
+        }
+        return if why != "" { why } else { "inside " + join(marks, " ") };
+    }
+
+    /// The faces of the shape lying on the tool's surface (three points of each, at a quarter, a half and three
+    /// quarters of its parameters, within 1e-4 mm): their area and how many connected pieces they make.
+    fn faces(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const tool = if failed(b) { b } else { build(t, b.next) };
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced + (if failed(tool) { 0 } else { tool.ierr })));
+        const surface = tags_of(occ.gmshModelGetBoundary(pairs(3, tool.tags), 0, 0, 0).dim_tags);
+        const own = tags_of(occ.gmshModelGetBoundary(pairs(3, b.tags), 0, 0, 0).dim_tags);
+        const on = if why != "" || failed(tool) { [] } else { [f for f in own if face_on(f, surface)] };
+        var area = 0.0;
+        for f in on { area = area + occ.gmshModelOccGetMass(2, f).value; }
+        return if why != "" { why } else if failed(tool) { "fail " + tool.fail } else { "faces " + text(area, exact: true) + " " + text(pieces(on)) };
+    }
+
+    /// Whether a face lies on a feature's surface, tested as Python's CadQuery does: at the surface's own
+    /// parameters (0.5, 0.5), (0.25, 0.25) and (0.75, 0.75), not scaled to the face's bounds.
+    fn face_on(f: Int, surface: Array<Int>) -> Bool =
+        all([on_surface(surface, occ.gmshModelGetValue(2, f, [s, s]).coord) for s in [0.5, 0.25, 0.75]]);
+
+    /// How many connected pieces the faces make (faces sharing an edge are one piece).
+    fn pieces(fs: Array<Int>) -> Int {
+        const edges = [tags_of(occ.gmshModelGetBoundary([2, f], 0, 0, 0).dim_tags) for f in fs];
+        var group = [k for k in 0..len(fs)];
+        for sweep in 0..len(fs) {
+            for i in 0..len(fs) {
+                for j in 0..len(fs) {
+                    if group[j] < group[i] && any([any([e == x for x in edges[j]]) for e in edges[i]]) {
+                        group = [if g == group[i] { group[j] } else { g } for g in group];
+                    }
+                }
+            }
+        }
+        var seen: Array<Int> = [];
+        for g in group { if !any([x == g for x in seen]) { seen = seen + [g]; } }
+        return len(seen);
+    }
+
+    fn edges(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared));
+        const chosen = if why != "" { Chosen(tags: [], next: 0, ierr: 0, fail: "", what: "") } else { choose_edges(t, b.next, b.tags) };
+        return if why != "" { why } else if chosen.fail != "" { "fail " + chosen.fail } else { "edges " + text(len(chosen.tags)) };
+    }
+
+    /// The volume, its centre and its matrix of inertia about the centre (OpenCascade's, per unit density: products
+    /// of inertia as -integral of xy), the volumes' own combined by the parallel axis theorem.
+    fn inertia(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        var ierr = cleared + synced;
+        var vols: Array<Scalar> = [];
+        var cs: Array<Array<Scalar>> = [];
+        var ms: Array<Array<Scalar>> = [];
+        for p in props_of(b.tags) {
+            vols = vols + [p.v];
+            cs = cs + [p.c];
+            ms = ms + [p.m];
+            ierr = ierr + p.ierr;
+        }
+        var v = 0.0;
+        for x in vols { v = v + x; }
+        const centre = [if v > 0.0 { sum_of([vols[k] * cs[k][j] for k in 0..len(vols)]) / v } else { 0.0 } for j in 0..3];
+        var total = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for k in 0..len(vols) {
+            const d = [cs[k][j] - centre[j] for j in 0..3];
+            const d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            var next: Array<Scalar> = [];
+            for i in 0..3 {
+                for j in 0..3 {
+                    next = next + [total[3 * i + j] + (if len(ms[k]) == 9 { ms[k][3 * i + j] } else { 0.0 })
+                                   + vols[k] * (if i == j { d2 - d[i] * d[j] } else { -d[i] * d[j] })];
+                }
+            }
+            total = next;
+        }
+        const why = kernel_failure(Built(b, ierr: b.ierr + ierr));
+        return if why != "" { why } else { "inertia " + join([text(x, exact: true) for x in [v] + centre + total], " ") };
+    }
+
+    /// The area of the downward faces steeper than allowed (their normal within acos(LIMIT) of straight down) that do
+    /// not rest on the bed (the lowest z), from a mesh of the faces as std.print3d's tessellation: each face's
+    /// triangles turned outward by asking whether a point just off one of them is inside the solid.
+    fn overhang(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const limit = num(t, b.next);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const sized = occ.gmshOptionSetNumber("Mesh.MeshSizeFromCurvature", 32.0) + occ.gmshOptionSetNumber("Mesh.Algorithm", 6.0);
+        const meshed = if why == "" { occ.gmshModelMeshGenerate(2) } else { 0 };
+        const nodes = occ.gmshModelMeshGetNodes(-1, -1, 0, 0);
+        var at: Map<Int, Int> = [:];
+        for k in 0..len(nodes.tags) { at = put(at, nodes.tags[k], k); }
+        var zmin = 0.0;
+        for k in 0..len(nodes.tags) { if k == 0 || nodes.coord[3 * k + 2] < zmin { zmin = nodes.coord[3 * k + 2]; } }
+        var area = 0.0;
+        if why == "" && meshed + sized == 0 {
+            for f in tags_of(occ.gmshModelGetBoundary(pairs(3, b.tags), 0, 0, 0).dim_tags) {
+                const e = occ.gmshModelMeshGetElements(2, f);
+                var tris: Array<Array<Array<Scalar>>> = [];
+                for i in 0..len(e.types) {
+                    if e.types[i] == 2 {
+                        const ns = e.nodes[i];
+                        for k in 0..floor(len(ns) / 3) {
+                            tris = tris + [[corner(nodes, at, ns[3 * k]), corner(nodes, at, ns[3 * k + 1]), corner(nodes, at, ns[3 * k + 2])]];
+                        }
+                    }
+                }
+                const sign = outward(b.tags, tris);
+                for tri in tris {
+                    const n = cross3(minus3(tri[1], tri[0]), minus3(tri[2], tri[0]));
+                    const len_n = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    const on_bed = max(tri[0][2], max(tri[1][2], tri[2][2])) < zmin + 0.001;
+                    if len_n / 2.0 >= 1e-12 && sign * n[2] / len_n < 0.0 - limit && !on_bed { area = area + len_n / 2.0; }
+                }
+            }
+        }
+        return if why != "" { why } else if meshed + sized != 0 { "fail CAD_OPERATION_FAILED Gmsh could not mesh the part's faces" }
+            else { "overhang " + text(area, exact: true) };
+    }
+
+    fn joined(name: Text) -> Text = join([w for w in split(name, " ") if w != ""], "_");
+
+    /// An edge: its kind, then its start, middle and end (x and y).
+    fn edge_text(c: Int) -> Text {
+        const tag = if c < 0 { -c } else { c };
+        const bounds = occ.gmshModelGetParametrizationBounds(1, tag);
+        const lo = if len(bounds.low) > 0 { bounds.low[0] } else { 0.0 };
+        const hi = if len(bounds.high) > 0 { bounds.high[0] } else { 0.0 };
+        const at = [occ.gmshModelGetValue(1, tag, [u]).coord for u in [lo, (lo + hi) / 2.0, hi]];
+        var xy: Array<Text> = [];
+        for p in at { if len(p) == 3 { xy = xy + [text(p[0], exact: true), text(p[1], exact: true)]; } }
+        const kind = joined(occ.gmshModelGetType(1, tag).name);
+        const quarter = occ.gmshModelGetValue(1, tag, [lo + (hi - lo) / 4.0]).coord;
+        const round = kind == "TrimmedCurve" && len(at) == 3 && len(quarter) == 3 && on_one_circle(at[0], at[1], at[2], quarter);
+        return (if round { "Circle" } else { kind }) + " " + join(xy, " ");
+    }
+
+    /// Whether a fourth point lies on the circle through three others (a trimmed curve that is a circle's arc, which
+    /// Open CASCADE's adaptor calls a circle).
+    fn on_one_circle(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>, q: Array<Scalar>) -> Bool {
+        const ab = minus3(b, a);
+        const ac = minus3(c, a);
+        const n = cross3(ab, ac);
+        const nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        const ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        const ac2 = ac[0] * ac[0] + ac[1] * ac[1] + ac[2] * ac[2];
+        const u = cross3(n, ab);
+        const v = cross3(ac, n);
+        const centre = [a[k] + (ac2 * u[k] + ab2 * v[k]) / (2.0 * nn) for k in 0..3];
+        const r = dist(a, centre);
+        return nn > 1.0e-18 && abs(dist(q, centre) - r) <= 1.0e-7 * max(r, 1.0) && abs(dot3(minus3(q, a), n)) <= 1.0e-7 * sqrt(nn);
+    }
+
+    fn dot3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+    /// "outline OFFSET SHAPE": the shape's lowest face's outer wire offset with arc joins, as std_cnc._outline reads
+    /// it (runtime/vy_occt.h): "outline N", then each edge's numbers (its kind, its ends, a circle's centre and
+    /// middle, another curve's points along it).
+    /// The part's hole surfaces as std_cad._find_bore reads them (see vy_occt_bores): eight numbers for each.
+    fn bores(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 4);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_bores(num(t, 1), num(t, 2), num(t, 3)) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED Open CASCADE could not read the part's faces" }
+            else { "bores " + text(got.count) + join([" " + text(x, exact: true) for x in got.nums], "") };
+    }
+
+    fn outline(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_outline(num(t, 1)) } else { occt.Numbers(count: -1, nums: [], counts: []) };
+        var at = 0;
+        var parts: Array<Text> = [];
+        for c in got.counts {
+            parts = parts + [text(c) + " " + join([text(got.nums[k], exact: true) for k in at..at + c], " ")];
+            at = at + c;
+        }
+        return if why != "" { why } else if got.count < 1 { "fail CAD_OPERATION_FAILED Open CASCADE could not offset the part's outline" }
+            else { "outline " + text(got.count) + " " + join(parts, " ") };
+    }
+
+    /// The faces of a shape as a laser sees them: each face's kind, the z of its normal and of its centre, its area,
+    /// and for a face square to z the loops of its edges.
+    fn flat_faces(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const bb = tight_bounds(b.tags);
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced + bb.ierr));
+        var out: Array<Text> = [];
+        const faces = if why == "" { tags_of(occ.gmshModelGetBoundary(pairs(3, b.tags), 0, 0, 0).dim_tags) } else { [] };
+        for f in faces {
+            const c = occ.gmshModelOccGetCenterOfMass(2, f);
+            const near = occ.gmshModelGetClosestPoint(2, f, [c.x, c.y, c.z]);
+            const n = occ.gmshModelGetNormal(f, near.parametric);
+            const nz = if len(n.values) >= 3 { n.values[2] } else { 0.0 };
+            const kind = joined(occ.gmshModelGetType(2, f).name);
+            const square = kind == "Plane" && abs(abs(nz) - 1.0) < 1e-6;
+            const loops = if square { occ.gmshModelOccGetCurveLoops(f).curves } else { [] };
+            out = out + [kind + " " + text(nz, exact: true) + " " + text(c.z, exact: true) + " " + text(occ.gmshModelOccGetMass(2, f).value, exact: true) + " " + text(len(loops))];
+            for l in loops { out = out + [text(len(l))] + [edge_text(e) for e in l]; }
+        }
+        return if why != "" { why }
+            else { "flat " + join([text(x, exact: true) for x in [bb.x0, bb.y0, bb.z0, bb.x1, bb.y1, bb.z1]], " ") + " " + text(len(faces)) + " " + join(out, " ") };
+    }
+
+    /// "facing SIDE shape" (SIDE +x ... -z): "facing N D", the shape's N flat faces whose outward normal is SIDE's
+    /// direction (within 1e-9), D the furthest of their centres along it (CadQuery's face centres).
+    fn facing(t: Array<Text>) -> Text {
+        const side = if len(t) > 1 { t[1] } else { "+z" };
+        const k = if slice(side, 1, 2) == "x" { 0 } else if slice(side, 1, 2) == "y" { 1 } else { 2 };
+        const sign = if slice(side, 0, 1) == "-" { -1.0 } else { 1.0 };
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const faces = if why == "" { tags_of(occ.gmshModelGetBoundary(pairs(3, b.tags), 0, 0, 0).dim_tags) } else { [] };
+        var count = 0;
+        var best = -1.0e30;
+        for f in faces {
+            const c = occ.gmshModelOccGetCenterOfMass(2, f);
+            const kind = joined(occ.gmshModelGetType(2, f).name);
+            const n = if kind == "Plane" { outward_normal(b.tags, f, [c.x, c.y, c.z]) } else { [0.0, 0.0, 0.0] };
+            if n[k] * sign >= 1.0 - 1.0e-9 {
+                count = count + 1;
+                best = max(best, centre_coord(c, k) * sign);
+            }
+        }
+        return if why != "" { why } else { "facing " + text(count) + " " + text(best, exact: true) };
+    }
+
+    // ---------------------------------------------------------------- mold checks
+
+    /// Where a ray from `o` along unit `d` crosses the volume's surface, farther than `eps` (Open CASCADE's
+    /// IntCurvesFace_ShapeIntersector): the ends of the pieces of a long line inside the volume, by their lengths
+    /// and middles (the nearest is first_of them).
+    fn ray_hits(v: Int, o: Array<Scalar>, d: Array<Scalar>, far: Scalar, eps: Scalar) -> Array<Scalar> {
+        const a = occ.gmshModelOccAddPoint(o[0], o[1], o[2], 0.0, -1);
+        const b = occ.gmshModelOccAddPoint(o[0] + far * d[0], o[1] + far * d[1], o[2] + far * d[2], 0.0, -1);
+        const ray = occ.gmshModelOccAddLine(a.tag, b.tag, -1);
+        const cut = occ.gmshModelOccIntersect([1, ray.tag], [3, v], -1, 1, 0);
+        var ws: Array<Scalar> = [];
+        var pieces: Array<Int> = [];
+        for k in 0..floor(len(cut.dim_tags) / 2) {
+            if cut.dim_tags[2 * k] == 1 {
+                const c = cut.dim_tags[2 * k + 1];
+                const half = occ.gmshModelOccGetMass(1, c).value / 2.0;
+                const m = occ.gmshModelOccGetCenterOfMass(1, c);
+                const w = (m.x - o[0]) * d[0] + (m.y - o[1]) * d[1] + (m.z - o[2]) * d[2];
+                ws = ws + [w - half, w + half];
+                pieces = pieces + [1, c];
+            }
+        }
+        const removed = occ.gmshModelOccRemove(pieces + [0, a.tag, 0, b.tag], 1);
+        return [w for w in ws if w >= eps];
+    }
+
+    fn first_of(ws: Array<Scalar>) -> Scalar = -max_of([-w for w in ws]);
+
+    fn inside_of(v: Int, p: Array<Scalar>) -> Bool = occ.gmshModelIsInside(3, v, p, 0).on > 0;
+
+    fn stepped(p: Array<Scalar>, d: Array<Scalar>, t: Scalar) -> Array<Scalar> = [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t];
+
+    /// The local wall thickness at a surface point (Python's product._thickness): the shortest chord through the
+    /// material along the inward normal or across it both ways in two directions; -1 where there is none.
+    fn thickness_at(v: Int, p: Array<Scalar>, nrm: Array<Scalar>, far: Scalar) -> Scalar {
+        const eps = 0.01;
+        const back = [-nrm[0], -nrm[1], -nrm[2]];
+        const inward = if inside_of(v, stepped(p, back, eps)) { back } else { nrm };
+        const ok = inside_of(v, stepped(p, inward, eps));
+        const q = stepped(p, inward, eps);
+        const hits = if ok { ray_hits(v, q, inward, far, 1.0e-9) } else { [] };
+        var best = if len(hits) > 0 { first_of(hits) + eps } else { -1.0 };
+        const a = if abs(inward[0]) < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        const t0 = cross3(inward, a);
+        const ln = sqrt(t0[0] * t0[0] + t0[1] * t0[1] + t0[2] * t0[2]);
+        const t1 = [t0[0] / ln, t0[1] / ln, t0[2] / ln];
+        const t2 = cross3(inward, t1);
+        if ok {
+            for t in [t1, t2] {
+                const fw = ray_hits(v, q, t, far, 1.0e-9);
+                const bw = ray_hits(v, q, [-t[0], -t[1], -t[2]], far, 1.0e-9);
+                if len(fw) > 0 && len(bw) > 0 {
+                    const chord = first_of(fw) + first_of(bw);
+                    best = if best < 0.0 { chord } else { min(best, chord) };
+                }
+            }
+        }
+        return if ok { best } else { -1.0 };
+    }
+
+    /// "mold PX PY PZ MIN_DRAFT N shape": draft, wall and undercut samples on an N x N grid over each face's
+    /// parameters (Python's product.mold_checks): "mold SAMPLES LOW WORST UNDERCUTS WALLS THINNEST THICKEST".
+    fn mold(t: Array<Text>) -> Text {
+        const pl = sqrt(num(t, 1) * num(t, 1) + num(t, 2) * num(t, 2) + num(t, 3) * num(t, 3));
+        const pull = [num(t, 1) / pl, num(t, 2) / pl, num(t, 3) / pl];
+        const min_draft = num(t, 4);
+        const n = floor(num(t, 5));
+        const cleared = fresh();
+        const b = build(t, 6);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const v = if why == "" && len(b.tags) == 1 { b.tags[0] } else { -1 };
+        const bb = if v > 0 { occ.gmshModelOccGetBoundingBox(3, v) } else { occ.Box(x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0, ierr: 0) };
+        const far = 2.0 * dist([bb.x0, bb.y0, bb.z0], [bb.x1, bb.y1, bb.z1]) + 10.0;
+        const faces = if v > 0 { tags_of(occ.gmshModelGetBoundary([3, v], 0, 0, 0).dim_tags) } else { [] };
+        const limit = min_draft * (180.0 / pi) - 1.0e-9;
+        const steep = sin(89.9 * (pi / 180.0) * 1 rad);
+        var total = 0;
+        var low = 0;
+        var worst = 1.0e300;
+        var under = 0;
+        var walls: Array<Scalar> = [];
+        for f in faces {
+            const pb = occ.gmshModelGetParametrizationBounds(2, f);
+            for i in 0..n {
+                for j in 0..n {
+                    const u = pb.low[0] + (pb.high[0] - pb.low[0]) * (0.0 + i + 0.5) / (0.0 + n);
+                    const w = pb.low[1] + (pb.high[1] - pb.low[1]) * (0.0 + j + 0.5) / (0.0 + n);
+                    if occ.gmshModelIsInside(2, f, [u, w], 1).on > 0 {
+                        const p = occ.gmshModelGetValue(2, f, [u, w]).coord;
+                        const got = occ.gmshModelGetNormal(f, [u, w]).values;
+                        const n0 = [got[0], got[1], got[2]];
+                        const nrm = if inside_of(v, stepped(p, n0, 0.001)) { [-n0[0], -n0[1], -n0[2]] } else { n0 };
+                        total = total + 1;
+                        const dot = nrm[0] * pull[0] + nrm[1] * pull[1] + nrm[2] * pull[2];
+                        const draft = asin(max(-1.0, min(1.0, abs(dot)))) / (1 rad) * (180.0 / pi);
+                        if draft < limit && abs(dot) < steep {
+                            low = low + 1;
+                            worst = min(worst, draft);
+                        }
+                        const th = thickness_at(v, p, nrm, far);
+                        if th >= 0.0 { walls = walls + [th]; }
+                        const side = if dot > 1.0e-9 { pull } else { [-pull[0], -pull[1], -pull[2]] };
+                        if abs(dot) > 1.0e-9 && len(ray_hits(v, stepped(p, nrm, 0.001), side, far, 0.001)) > 0 { under = under + 1; }
+                    }
+                }
+            }
+        }
+        const thin = if len(walls) > 0 { -max_of([-x for x in walls]) } else { 0.0 };
+        const thick = if len(walls) > 0 { max_of(walls) } else { 0.0 };
+        return if why != "" { why } else if v < 0 { "fail CAD_INVALID a mold check needs one solid" }
+            else { "mold " + join([text(total), text(low), text(worst, exact: true), text(under), text(len(walls)), text(thin, exact: true), text(thick, exact: true)], " ") };
+    }
+
+    /// A flat face's normal pointing out of the volumes: Gmsh's, turned round where a point just off the face along
+    /// it is inside them.
+    fn outward_normal(vols: Array<Int>, f: Int, c: Array<Scalar>) -> Array<Scalar> {
+        const near = occ.gmshModelGetClosestPoint(2, f, c);
+        const got = occ.gmshModelGetNormal(f, near.parametric).values;
+        const n = if len(got) >= 3 { [got[0], got[1], got[2]] } else { [0.0, 0.0, 0.0] };
+        const p = [c[j] + 0.001 * n[j] for j in 0..3];
+        const inward = any([occ.gmshModelIsInside(3, v, p, 0).on > 0 for v in vols]);
+        return if inward { [-n[0], -n[1], -n[2]] } else { n };
+    }
+
+    fn corner(nodes: occ.Nodes, at: Map<Int, Int>, tag: Int) -> Array<Scalar> {
+        const k = match get(at, tag) { some(x) => x, none => 0 };
+        return [nodes.coord[3 * k], nodes.coord[3 * k + 1], nodes.coord[3 * k + 2]];
+    }
+
+    fn minus3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+    fn cross3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+    /// 1 when the face's triangles turn outward, -1 when inward: a point just off the largest one, along its normal,
+    /// is outside the solid when they turn outward.
+    fn outward(vols: Array<Int>, tris: Array<Array<Array<Scalar>>>) -> Scalar {
+        var best = -1;
+        var best_area = 0.0;
+        for k in 0..len(tris) {
+            const n = cross3(minus3(tris[k][1], tris[k][0]), minus3(tris[k][2], tris[k][0]));
+            const a = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if a > best_area { best = k; best_area = a; }
+        }
+        return if best < 0 { 1.0 } else { side(vols, tris[best], best_area) };
+    }
+
+    /// A flat triangle's centre lies off a curved face by the mesh's sag, inside the solid where the face bulges out
+    /// and outside where it curves in, often by more than a micrometre: so both sides are probed, 0.001 mm out and
+    /// then 10 and 100 times further, until one point is inside the solid and the other is not.
+    fn side(vols: Array<Int>, tri: Array<Array<Scalar>>, len_n: Scalar) -> Scalar {
+        const n = cross3(minus3(tri[1], tri[0]), minus3(tri[2], tri[0]));
+        const c = [(tri[0][k] + tri[1][k] + tri[2][k]) / 3.0 for k in 0..3];
+        var got = 0.0;
+        for h in [0.001, 0.01, 0.1] {
+            const fwd = any([occ.gmshModelIsInside(3, v, [c[k] + h * n[k] / len_n for k in 0..3], 0).on > 0 for v in vols]);
+            const back = any([occ.gmshModelIsInside(3, v, [c[k] - h * n[k] / len_n for k in 0..3], 0).on > 0 for v in vols]);
+            if got == 0.0 && fwd != back { got = if fwd { -1.0 } else { 1.0 }; }
+        }
+        return if got == 0.0 { 1.0 } else { got };
+    }
+
+    fn sum_of(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    // ---------------------------------------------------------------- std.fea's mesh
+
+    /// A path as the request carries it: "%20" for a space, "%3B" for ";" and "%25" for "%".
+    fn unescaped(p: Text) -> Text = join(split(join(split(join(split(p, "%20"), " "), "%3B"), ";"), "%25"), "%");
+
+    /// "fea PATH SIZE NF (NAME TOOL)... SHAPE": the part meshed as std.fea meshes it (std_fea._mesh): the shape is
+    /// written to PATH as STEP and read back by a fresh Gmsh, as CadQuery's export is, then meshed with second-order
+    /// tetrahedra between SIZE/4 and SIZE mm (and, when that fails, with sizes following curvature too). The answer,
+    /// one item a line: "fea VERSION NODES TETS FACES"; each node "TAG X Y Z"; each tetrahedron its 10 node tags;
+    /// each face "f TAG XMIN YMIN ZMIN XMAX YMAX ZMAX TRIANGLES" and its 6-node triangles; and for each named
+    /// feature's tool "t NAME FACE..." the faces whose sampled nodes all lie within 1e-3 mm of the tool.
+    fn fea(t: Array<Text>) -> Text {
+        const path = unescaped(if len(t) > 1 { t[1] } else { "" });
+        const size = num(t, 2);
+        const nf = floor(num(t, 3));
+        var at = 4;
+        var names: Array<Text> = [];
+        var tools: Array<Int> = [];
+        for k in 0..nf {
+            names = names + [if at < len(t) { t[at] } else { "" }];
+            tools = tools + [at + 1];
+            at = skip_shape(t, at + 1);
+        }
+        const cleared = fresh();
+        const b = build(t, at);
+        const synced = occ.gmshModelOccSynchronize();
+        const bare = if failed(b) { 0 } else { strays_removed() };
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced + bare));
+        const wrote = if why == "" { occ.gmshWrite(path) } else { 0 };
+        const first = if why == "" && wrote == 0 { meshed(path, size, 0.0) } else { 1 };
+        const second = if why == "" && wrote == 0 && first != 0 { meshed(path, size, 12.0) } else { 0 };
+        const error = if first != 0 && second != 0 { occ.gmshLoggerGetLastError().name } else { "" };
+        return if why != "" { why } else if wrote != 0 { "fail FEA_SOLVER_FAILED could not write the part for Gmsh to " + path }
+            else if first != 0 && second != 0 { "fail FEA_SOLVER_FAILED Gmsh could not mesh the part at " + g_text(size) + " mm: " + error }
+            else { mesh_text(t, names, tools) };
+    }
+
+    /// brep PATH SHAPE: the shape written to PATH in Open CASCADE's own format, for the mesh worker to triangulate.
+    fn brep(t: Array<Text>) -> Text {
+        const path = unescaped(if len(t) > 1 { t[1] } else { "" });
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const bare = if failed(b) { 0 } else { strays_removed() };
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced + bare));
+        const wrote = if why == "" { occ.gmshWrite(path) } else { 0 };
+        return if why != "" { why } else if wrote != 0 { "fail CAD_OPERATION_FAILED could not write the part to " + path } else { "brep " + path };
+    }
+
+    /// daponte import (cad_import.py): `described SHAPE`, the shape's solids, its first solid's box and each face's
+    /// kind, direction, point and size (vy_occt_import_faces): "described N" and the numbers.
+    fn described(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_faces() } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["described", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `loops KIND A X0 Y0 SHAPE`: the shape's first solid cut by a level plane (KIND 0, at z = A) or the half plane
+    /// from the axis through (X0, Y0) (KIND 1), its section's faces as loops (vy_occt_import_loops): "loops", the
+    /// counts, "|" and the numbers.
+    fn loops(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 5);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_loops(floor(num(t, 1)), num(t, 2), num(t, 3), num(t, 4)) } else { occt.Numbers(count: -1, nums: [], counts: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED the section through the part failed" }
+            else { join(["loops"] + [text(c) for c in got.counts] + ["|"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `differ A B`: two BREP files' first solids compared (vy_occt_import_differ): "differ" and their volumes, what
+    /// each has that the other has not, their boxes' gap and the points that disagree.
+    fn differ(t: Array<Text>) -> Text {
+        const got = occt.vy_occt_import_differ(unescaped(if len(t) > 1 { t[1] } else { "" }), unescaped(if len(t) > 2 { t[2] } else { "" }));
+        return if got.count < 0 { "fail CAD_IMPORT_FAILED a part to compare could not be read" }
+            else { join(["differ"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `extents SHAPE`: for each face of the shape's first solid its box (x0 y0 z0 x1 y1 z1) and a torus's minor or a
+    /// cone's reference radius (vy_occt_import_extents): "extents" and the numbers.
+    fn extents(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_extents() } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["extents"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `defeature PATH N F1 .. FN SHAPE`: the shape's first solid with faces F1 .. FN (from 1) removed, written to
+    /// PATH (vy_occt_import_defeatured): "defeature", the solids the result holds, the part's volume and the result's.
+    fn defeature(t: Array<Text>) -> Text {
+        const n = floor(num(t, 2));
+        const faces = [num(t, 3 + k) for k in 0..n];
+        const cleared = fresh();
+        const b = build(t, 3 + n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_defeatured(unescaped(if len(t) > 1 { t[1] } else { "" }), faces) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED the part without those faces could not be made" }
+            else { join(["defeature", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `states N X1 Y1 Z1 .. SHAPE`: where each of N points lies against the shape's first solid, to 1e-6
+    /// (vy_occt_import_states): "states" and 0 inside, 1 outside, 2 on it, 3 unknown for each.
+    fn states(t: Array<Text>) -> Text {
+        const n = floor(num(t, 1));
+        const pts = [num(t, 2 + k) for k in 0..3 * n];
+        const cleared = fresh();
+        const b = build(t, 2 + 3 * n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_states(pts) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["states"] + [text(floor(x + 0.5)) for x in got.nums], " ") };
+    }
+
+    /// `edgepoints BASE N G1 .. GN SHAPE`: the edges of the solid in BASE not on the shape's first solid, each by
+    /// its middle and the group (G, one for each face of the shape) nearest it (vy_occt_import_edge_points).
+    fn edgepoints(t: Array<Text>) -> Text {
+        const n = floor(num(t, 2));
+        const groups = [num(t, 3 + k) for k in 0..n];
+        const cleared = fresh();
+        const b = build(t, 3 + n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_edge_points(unescaped(if len(t) > 1 { t[1] } else { "" }), groups) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part without its fillets and chamfers could not be read" }
+            else { join(["edgepoints"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `facets P SHAPE`: the shape's first solid's volume and centre of mass, then for each face whether it is
+    /// reversed, whether a round face is a hole's, its span of U, its area, a cone's or torus's second radius and (P
+    /// 1) 65 points along each of its edges (vy_occt_import_facets): "facets" and the numbers.
+    fn facets(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_facets(floor(num(t, 1))) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["facets"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `floors N W1 .. WN SHAPE`: the faces of the shape's first solid every edge of which is an edge of faces W1 ..
+    /// WN (from 1) (vy_occt_import_floors): "floors" and their numbers.
+    fn floors(t: Array<Text>) -> Text {
+        const n = floor(num(t, 1));
+        const walls = [num(t, 2 + k) for k in 0..n];
+        const cleared = fresh();
+        const b = build(t, 2 + n);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_floors(walls) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["floors"] + [text(floor(x + 0.5)) for x in got.nums], " ") };
+    }
+
+    /// `pieces A B PREFIX [FUZZY]`: what the solid in BREP file A has that B's has not (faces within FUZZY of each
+    /// other as one, 1e-4 when not given), each solid of it written to PREFIX and its number (vy_occt_import_pieces):
+    /// "pieces", how many and their volumes.
+    fn cut_pieces(t: Array<Text>) -> Text {
+        const got = occt.vy_occt_import_pieces(unescaped(if len(t) > 1 { t[1] } else { "" }), unescaped(if len(t) > 2 { t[2] } else { "" }),
+                                               unescaped(if len(t) > 3 { t[3] } else { "" }), if len(t) > 4 { num(t, 4) } else { 1.0e-4 });
+        return if got.count < 0 { "fail CAD_OPERATION_FAILED the boolean between the turned body and the part failed" }
+            else { join(["pieces", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `topo SHAPE`: how the faces of the shape's first solid meet and their outer wires (vy_occt_import_topo): "topo"
+    /// and the numbers.
+    fn topo(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 1);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_topo() } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_IMPORT_FAILED the part could not be read back" }
+            else { join(["topo"] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `areas A SHAPE`: the area of each face of the shape's first solid's section at z = A (vy_occt_import_areas).
+    fn areas(t: Array<Text>) -> Text {
+        const cleared = fresh();
+        const b = build(t, 2);
+        const synced = occ.gmshModelOccSynchronize();
+        const why = kernel_failure(Built(b, ierr: b.ierr + cleared + synced));
+        const got = if why == "" { occt.vy_occt_import_areas(num(t, 1)) } else { occt.Bores(count: -1, nums: []) };
+        return if why != "" { why } else if got.count < 0 { "fail CAD_OPERATION_FAILED the section through the part failed" }
+            else { join(["areas", text(got.count)] + [text(x, exact: true) for x in got.nums], " ") };
+    }
+
+    /// `assembly STEP PREFIX`: the STEP file's product tree, its parts written beside PREFIX and the list of them
+    /// and their instances to PREFIX + "assembly.txt" (vy_occt_import_assembly): "assembly" and how many instances.
+    fn assembly(t: Array<Text>) -> Text {
+        const n = occt.vy_occt_import_assembly(unescaped(if len(t) > 1 { t[1] } else { "" }), unescaped(if len(t) > 2 { t[2] } else { "" }));
+        return if n < 0 { "fail CAD_IMPORT_FAILED the STEP file could not be read" } else { "assembly " + text(n) };
+    }
+
+    /// Python's format(x, "g").
+    fn g_text(x: Scalar) -> Text {
+        const s = text(x, significant: 6);
+        return match find(s, "e") {
+            none => s,
+            some(k) => g_exponent(slice(s, 0, k), slice(s, k + 1, len(s))),
+        };
+    }
+
+    fn g_exponent(mant: Text, ex: Text) -> Text {
+        const neg = starts_with(ex, "-");
+        const digits = if neg { slice(ex, 1, len(ex)) } else { ex };
+        return mant + "e" + (if neg { "-" } else { "+" }) + (if len(digits) < 2 { "0" + digits } else { digits });
+    }
+
+    /// A fresh Gmsh (std.fea starts one for each mesh) reads the STEP file and meshes it: 0 when it did.
+    fn meshed(path: Text, size: Scalar, curvature: Scalar) -> Int {
+        const stopped = occ.gmshFinalize();
+        const started = occ.gmshInitialize(0, 0, 0);
+        const quiet = occ.gmshOptionSetNumber("General.Terminal", 0.0) + occ.gmshModelAdd("part");
+        const read = occ.gmshModelOccImportShapes(path, 1, "");
+        const synced = occ.gmshModelOccSynchronize();
+        const set = occ.gmshOptionSetNumber("Mesh.MeshSizeMax", size) + occ.gmshOptionSetNumber("Mesh.MeshSizeMin", size / 4.0)
+            + (if curvature > 0.0 { occ.gmshOptionSetNumber("Mesh.MeshSizeFromCurvature", curvature) } else { 0 })
+            + occ.gmshOptionSetNumber("Mesh.ElementOrder", 2.0) + occ.gmshOptionSetNumber("Mesh.SecondOrderLinear", 1.0) + occ.gmshOptionSetNumber("Mesh.HighOrderOptimize", 0.0);
+        const made = if read.ierr == 0 { occ.gmshModelMeshGenerate(3) } else { 1 };
+        return stopped + started.ierr + quiet + read.ierr + synced + set + made;
+    }
+
+    fn mesh_text(t: Array<Text>, names: Array<Text>, tools: Array<Int>) -> Text {
+        const version = occ.gmshOptionGetString("General.Version").name;
+        const nodes = occ.gmshModelMeshGetNodes(-1, -1, 0, 0);
+        const vols = occ.gmshModelMeshGetElements(3, -1);
+        const other = [k for k in 0..len(vols.types) if vols.types[k] != 11];
+        const tets = join([join([text(e) for e in elements_at(vols.nodes[k], 10)], "\n") for k in 0..len(vols.types) if vols.types[k] == 11], "\n");
+        const count = sum_ints([floor(len(vols.nodes[k]) / 10) for k in 0..len(vols.types) if vols.types[k] == 11]);
+        const surfaces = tags_of(occ.gmshModelGetEntities(2).dim_tags);
+        const faces = [face_text(s) for s in surfaces];
+        const at = node_index(nodes);
+        const picked = [picked_text(t, names[k], tools[k], surfaces, nodes, at) for k in 0..len(names)];
+        const lines = ["fea " + version + " " + text(len(nodes.tags)) + " " + text(count) + " " + text(len(surfaces))]
+            + [text(nodes.tags[k]) + " " + text(nodes.coord[3 * k], exact: true) + " " + text(nodes.coord[3 * k + 1], exact: true) + " " + text(nodes.coord[3 * k + 2], exact: true)
+               for k in 0..len(nodes.tags)]
+            + (if count > 0 { [tets] } else { [] }) + faces + picked;
+        return if len(other) > 0 { "fail FEA_SOLVER_FAILED Gmsh made element type " + text(vols.types[other[0]]) + ", expected 10-node tetrahedra" }
+            else if count == 0 { "fail FEA_SOLVER_FAILED Gmsh produced no volume elements for this part" }
+            else { join(lines, "\n") };
+    }
+
+    fn sum_ints(xs: Array<Int>) -> Int {
+        var s = 0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    /// The elements of a flat list of node tags, `per` to an element, each as its tags written out.
+    fn elements_at(flat: Array<Int>, per: Int) -> Array<Text> =
+        [join([text(flat[per * e + j]) for j in 0..per], " ") for e in 0..floor(len(flat) / per)];
+
+    fn face_tris(s: Int) -> Array<Int> {
+        const got = occ.gmshModelMeshGetElements(2, s);
+        var out: Array<Int> = [];
+        for k in 0..len(got.types) { if got.types[k] == 9 { out = out + got.nodes[k]; } }
+        return out;
+    }
+
+    fn face_text(s: Int) -> Text {
+        const bb = occ.gmshModelGetBoundingBox(2, s);
+        const tris = face_tris(s);
+        const head = "f " + text(s) + " " + join([text(x, exact: true) for x in [bb.x0, bb.y0, bb.z0, bb.x1, bb.y1, bb.z1]], " ") + " " + text(floor(len(tris) / 6));
+        return if len(tris) == 0 { head } else { head + "\n" + join(elements_at(tris, 6), "\n") };
+    }
+
+    fn node_index(nodes: occ.Nodes) -> Map<Int, Int> {
+        var at: Map<Int, Int> = [:];
+        for k in 0..len(nodes.tags) { at = put(at, nodes.tags[k], k); }
+        return at;
+    }
+
+    /// The faces a feature's tool touches (std_fea._select): each face's nodes, sorted, sampled every
+    /// len/24th, all within 1e-3 mm of the tool (on its surface, or inside it).
+    fn picked_text(t: Array<Text>, name: Text, tool_at: Int, surfaces: Array<Int>, nodes: occ.Nodes, at: Map<Int, Int>) -> Text {
+        const tool = build(t, tool_at);
+        const synced = occ.gmshModelOccSynchronize();
+        const shell = tags_of(occ.gmshModelGetBoundary(pairs(3, tool.tags), 0, 0, 0).dim_tags);
+        var out: Array<Text> = [];
+        for s in surfaces {
+            const ids = sorted_unique(face_tris(s));
+            const step = max(1, floor(len(ids) / 24));
+            var ok = len(ids) > 0;
+            for k in 0..len(ids) {
+                if ok && k % step == 0 { ok = touches(tool.tags, shell, corner(nodes, at, ids[k])); }
+            }
+            if ok { out = out + [text(s)]; }
+        }
+        return "t " + name + join([" " + x for x in out], "");
+    }
+
+    fn touches(vols: Array<Int>, shell: Array<Int>, p: Array<Scalar>) -> Bool =
+        any([occ.gmshModelIsInside(3, v, p, 0).on > 0 for v in vols]) || any([within(f, p, 1.0e-3) for f in shell]);
+
+    /// Within `tol` of a face (trimmed: off its own area, the distance is to its edges).
+    fn within(f: Int, p: Array<Scalar>, tol: Scalar) -> Bool {
+        const c = occ.gmshModelGetClosestPoint(2, f, p);
+        const on = len(c.coord) >= 3 && dist(c.coord, p) <= tol;
+        return on && (occ.gmshModelIsInside(2, f, c.parametric, 1).on > 0
+                      || any([dist(occ.gmshModelGetClosestPoint(1, e, p).coord, p) <= tol for e in tags_of(occ.gmshModelGetBoundary([2, f], 0, 0, 0).dim_tags)]));
+    }
+
+    fn sorted_unique(xs: Array<Int>) -> Array<Int> {
+        var seen: Map<Int, Bool> = [:];
+        for x in xs { seen = put(seen, x, true); }
+        return sorted_ints(keys(seen));
+    }
+
+    /// Ascending, by merging halves.
+    fn sorted_ints(xs: Array<Int>) -> Array<Int> {
+        const n = len(xs);
+        const h = floor(n / 2);
+        return if n < 2 { xs } else { merged(sorted_ints([xs[k] for k in 0..h]), sorted_ints([xs[k] for k in h..n])) };
+    }
+
+    fn merged(a: Array<Int>, b: Array<Int>) -> Array<Int> {
+        var out: Array<Int> = [];
+        var i = 0;
+        var j = 0;
+        for k in 0..len(a) + len(b) {
+            const take_a = j >= len(b) || (i < len(a) && a[i] <= b[j]);
+            out = out + [if take_a { a[i] } else { b[j] }];
+            if take_a { i = i + 1; } else { j = j + 1; }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- a motor's cross-section (magnetics.py)
+
+    /// A motor's section as the requests give it (lengths in m): magnetics.py's Machine.
+    record Section {
+        pp: Int; slots: Int; r_so: Scalar; r_b: Scalar; depth: Scalar; width: Scalar; airgap: Scalar; out: Bool;
+        r_y: Scalar; r_mo: Scalar; r_out: Scalar; arc: Scalar; opening: Scalar; tip: Scalar; tooth: Scalar;
+    }
+
+    /// The section from a motor request's words, from POLE_PAIRS (t[4]) on.
+    fn section_of(t: Array<Text>) -> Section {
+        const out = num(t, 14) != 0.0;
+        const r_so = num(t, 6);
+        const r_b = num(t, 7);
+        const airgap = num(t, 10);
+        // the magnets run from r_y to r_mo: inside the gap for an inner rotor, outside it for an outer one
+        const r_mo = if out { r_so + airgap + num(t, 11) } else { r_b - airgap };
+        return Section(pp: floor(num(t, 4)), slots: if num(t, 13) != 0.0 { 0 } else { floor(num(t, 5)) }, r_so: r_so, r_b: r_b, depth: num(t, 8),
+                       width: num(t, 9), airgap: airgap, out: out, r_y: if out { r_so + airgap } else { r_mo - num(t, 11) }, r_mo: r_mo,
+                       r_out: if out { r_mo + num(t, 15) } else { r_so }, arc: num(t, 12), opening: num(t, 16), tip: num(t, 17), tooth: num(t, 18));
+    }
+
+    /// The band in the middle of the gap, from a quarter of it to three quarters (magnetics.py's _gap_radii).
+    fn gap_radii(m: Section) -> Array<Scalar> {
+        const g0 = if m.out { m.r_so } else { m.r_mo };
+        return [g0 + m.airgap * 0.25, g0 + m.airgap * 0.75];
+    }
+
+    /// Pieces of a section in Gmsh: the dim-tags the fragment takes (the ring's apart, as it goes last), Gmsh's
+    /// errors summed.
+    record Pieces { tools: Array<Int>; ring: Array<Int>; ierr: Int; }
+
+    /// The stator's ring, its slots and their coil layers (magnetics.py's _stator_geometry, in its order).
+    fn stator_pieces(m: Section) -> Pieces {
+        const s0 = if m.out { m.r_so - m.depth } else { m.r_b };
+        // tooth tips: the slot narrows to opening over tip at the gap; the coil fills the body from c0 to c1
+        const c0 = if m.out { s0 } else { s0 + m.tip };
+        const c1 = if m.out { m.r_so - m.tip } else { s0 + m.depth };
+        const half = (c1 - c0) / 2.0;
+        const stator = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_so, m.r_so, -1, [], []);
+        const bore_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_b, m.r_b, -1, [], []);
+        const ring = occ.gmshModelOccCut([2, stator.tag], [2, bore_hole.tag], -1, 1, 1);
+        var ierr = stator.ierr + bore_hole.ierr + ring.ierr;
+        var tools: Array<Int> = [];
+        for k in 0..m.slots {
+            if m.tooth > 0.0 {
+                // a trapezoid between parallel-sided teeth
+                const lo = if m.tip > 0.0 { c0 } else if m.out { s0 } else { s0 - 1.0e-4 };
+                const hi = if m.tip > 0.0 { c1 } else if m.out { m.r_so + 1.0e-4 } else { s0 + m.depth };
+                const body = quad(m.tooth, m.slots, lo, hi);
+                ierr = ierr + body.ierr + occ.gmshModelOccRotate([2, body.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                tools = tools + [2, body.tag];
+                if m.tip > 0.0 {
+                    const t0 = if m.out { m.r_so - m.tip } else { m.r_b };
+                    const t1 = if m.out { m.r_so } else { m.r_b + m.tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
+                    const mouth = occ.gmshModelOccAddRectangle(if m.out { t0 } else { t0 - 1.0e-4 }, -m.opening / 2.0, 0.0, t1 - t0 + 1.0e-4, m.opening, -1, 0.0);
+                    ierr = ierr + mouth.ierr + occ.gmshModelOccRotate([2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                    tools = tools + [2, mouth.tag];
+                }
+            } else if m.tip > 0.0 {
+                const body = occ.gmshModelOccAddRectangle(c0, -m.width / 2.0, 0.0, c1 - c0, m.width, -1, 0.0);
+                const t0 = if m.out { m.r_so - m.tip } else { m.r_b };
+                const t1 = if m.out { m.r_so } else { m.r_b + m.tip };  // the mouth (t1 - t0) + 0.1 mm long, as magnetics.py has it: OCC splits the slot at the coil's end by this length's last bit
+                const mouth = occ.gmshModelOccAddRectangle(if m.out { t0 } else { t0 - 1.0e-4 }, -m.opening / 2.0, 0.0, t1 - t0 + 1.0e-4, m.opening, -1, 0.0);
+                ierr = ierr + body.ierr + mouth.ierr + occ.gmshModelOccRotate([2, body.tag, 2, mouth.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                tools = tools + [2, body.tag, 2, mouth.tag];
+            } else {
+                const rect = occ.gmshModelOccAddRectangle(if m.out { s0 } else { s0 - 1.0e-4 }, -m.width / 2.0, 0.0, m.depth + 1.0e-4, m.width, -1, 0.0);
+                ierr = ierr + rect.ierr + occ.gmshModelOccRotate([2, rect.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+                tools = tools + [2, rect.tag];
+            }
+        }
+        for k in 0..m.slots {
+            const inner = if m.tooth > 0.0 { quad(m.tooth, m.slots, c0, c0 + half) } else { slot_rect(c0, -m.width / 2.0, half, m.width) };
+            const outer = if m.tooth > 0.0 { quad(m.tooth, m.slots, c0 + half, c1) } else { slot_rect(c0 + half, -m.width / 2.0, half, m.width) };
+            ierr = ierr + inner.ierr + outer.ierr + occ.gmshModelOccRotate([2, inner.tag, 2, outer.tag], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0 * pi * k / m.slots);
+            tools = tools + [2, inner.tag, 2, outer.tag];
+        }
+        return Pieces(tools: tools, ring: ring.dim_tags, ierr: ierr);
+    }
+
+    /// The rotor's steel and its magnets turned to angle (magnetics.py's _rotor_geometry).
+    fn rotor_pieces(m: Section, angle: Scalar) -> Pieces {
+        var ierr = 0;
+        var tools: Array<Int> = [];
+        if m.out {
+            const rim = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_out, m.r_out, -1, [], []);
+            const rim_hole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_mo, m.r_mo, -1, [], []);
+            const rotor_ring = occ.gmshModelOccCut([2, rim.tag], [2, rim_hole.tag], -1, 1, 1);
+            ierr = ierr + rim.ierr + rim_hole.ierr + rotor_ring.ierr;
+            tools = tools + rotor_ring.dim_tags;
+        } else {
+            const rotor = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_y, m.r_y, -1, [], []);
+            ierr = ierr + rotor.ierr;
+            tools = tools + [2, rotor.tag];
+        }
+        const pole = pi / m.pp;
+        const span = pole * m.arc;
+        for j in 0..2 * m.pp {
+            const c = angle + j * pole;
+            const s = sector(m.r_y, m.r_mo, c - span / 2.0, c + span / 2.0);
+            ierr = ierr + s.ierr;
+            tools = tools + [2, s.tag];
+        }
+        return Pieces(tools: tools, ring: [], ierr: ierr);
+    }
+
+    /// A curve's middle point's distance from the centre.
+    fn curve_radius(c: Int) -> Scalar {
+        const c_span = occ.gmshModelGetParametrizationBounds(1, c);
+        const c_at = occ.gmshModelGetValue(1, c, [(c_span.low[0] + c_span.high[0]) / 2.0]);
+        return sqrt(c_at.coord[0] * c_at.coord[0] + c_at.coord[1] * c_at.coord[1]);
+    }
+
+    /// The mesh's sizes (magnetics.py's _size_fields): at most size, a third of the gap at the gap's curves, half
+    /// of it at the magnets'.
+    fn size_fields(m: Section, size: Scalar) -> Int {
+        // the gap's own size, a third of it, is never held back by the mesh's smallest (magnetics.py's solve)
+        var ierr = occ.gmshOptionSetNumber("Mesh.MeshSizeMax", size) + occ.gmshOptionSetNumber("Mesh.MeshSizeMin", min(size / 6.0, m.airgap / 3.0));
+        const distance = occ.gmshModelMeshFieldAdd("Distance", 1);
+        // the curves in the gap (the bore's arcs, the magnets' faces, the gap band), by their middle point's radius
+        const curves = occ.gmshModelGetEntities(1).dim_tags;
+        const g = gap_radii(m);
+        const mid_gap = (g[0] + g[1]) / 2.0;
+        // and, at half the gap, the magnets' own curves (sides and backs): left coarse, the magnets' sampled field
+        // was noisy and a slotless machine showed eddy loss it does not have (magnetics.py's solve)
+        var gap_curves: Array<Scalar> = [];
+        var magnet_curves: Array<Scalar> = [];
+        for k in 0..floor(len(curves) / 2) {
+            const c_r = curve_radius(curves[2 * k + 1]);
+            if abs(c_r - mid_gap) <= 0.6 * m.airgap { gap_curves = gap_curves + [0.0 + curves[2 * k + 1]]; }
+            else if c_r >= m.r_y - 1.0e-9 && c_r <= m.r_mo + 1.0e-9 { magnet_curves = magnet_curves + [0.0 + curves[2 * k + 1]]; }
+        }
+        ierr = ierr + distance.ierr + occ.gmshModelMeshFieldSetNumbers(1, "CurvesList", gap_curves);
+        const threshold = occ.gmshModelMeshFieldAdd("Threshold", 2);
+        ierr = ierr + threshold.ierr + occ.gmshModelMeshFieldSetNumber(2, "InField", 1.0) + occ.gmshModelMeshFieldSetNumber(2, "SizeMin", m.airgap / 3.0)
+            + occ.gmshModelMeshFieldSetNumber(2, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(2, "DistMin", m.airgap)
+            + occ.gmshModelMeshFieldSetNumber(2, "DistMax", 6.0 * m.airgap);
+        const magnet_distance = occ.gmshModelMeshFieldAdd("Distance", 3);
+        ierr = ierr + magnet_distance.ierr + occ.gmshModelMeshFieldSetNumbers(3, "CurvesList", magnet_curves);
+        const magnet_threshold = occ.gmshModelMeshFieldAdd("Threshold", 4);
+        ierr = ierr + magnet_threshold.ierr + occ.gmshModelMeshFieldSetNumber(4, "InField", 3.0) + occ.gmshModelMeshFieldSetNumber(4, "SizeMin", m.airgap / 2.0)
+            + occ.gmshModelMeshFieldSetNumber(4, "SizeMax", size) + occ.gmshModelMeshFieldSetNumber(4, "DistMin", m.airgap)
+            + occ.gmshModelMeshFieldSetNumber(4, "DistMax", 6.0 * m.airgap);
+        const smallest = occ.gmshModelMeshFieldAdd("Min", 5);
+        return ierr + smallest.ierr + occ.gmshModelMeshFieldSetNumbers(5, "FieldsList", [2.0, 4.0]) + occ.gmshModelMeshFieldSetAsBackgroundMesh(5);
+    }
+
+    /// motor PATH SIZE ANGLE POLE_PAIRS SLOTS OUTER BORE SLOT_DEPTH SLOT_WIDTH AIRGAP MAGNET ARC SLOTLESS OUTER_ROTOR
+    /// BACK_IRON: the section of a surface permanent-magnet motor meshed in triangles as magnetics.py's _mesh meshes it
+    /// (lengths in m, the rotor turned ANGLE rad), written to PATH as the node count, each node's x and y, the triangle
+    /// count and each triangle's three node indices. An outer rotor's stator is inside, its slots opening outwards.
+    fn motor(t: Array<Text>) -> Text {
+        const path = unescaped(if len(t) > 1 { t[1] } else { "" });
+        const size = num(t, 2);
+        const angle = num(t, 3);
+        const m = section_of(t);
+        const g = gap_radii(m);
+        const stopped = occ.gmshFinalize();
+        const started = occ.gmshInitialize(0, 0, 0);
+        const ierr0 = started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0);
+        const st = stator_pieces(m);
+        const ro = rotor_pieces(m, angle);
+        const gap_inner = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, g[0], g[0], -1, [], []);
+        const gap_outer = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, g[1], g[1], -1, [], []);
+        const band = occ.gmshModelOccCut([2, gap_outer.tag], [2, gap_inner.tag], -1, 1, 1);
+        const domain = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, m.r_out, m.r_out, -1, [], []);
+        var ierr = ierr0 + st.ierr + ro.ierr + gap_inner.ierr + gap_outer.ierr + band.ierr + domain.ierr + occ.gmshModelOccSynchronize();
+        const pieces = occ.gmshModelOccFragment([2, domain.tag], st.tools + ro.tools + band.dim_tags + st.ring, -1, 1, 1);
+        ierr = ierr + pieces.ierr + occ.gmshModelOccSynchronize();
+        ierr = ierr + size_fields(m, size);
+        const meshed = if ierr == 0 { occ.gmshModelMeshGenerate(2) } else { 1 };
+        const error = if ierr != 0 || meshed != 0 { occ.gmshLoggerGetLastError().name } else { "" };
+        return if ierr != 0 || meshed != 0 { "fail MOTOR_INVALID Gmsh could not mesh the motor's section: " + error } else { motor_written(path) };
+    }
+
+    /// motor_part PATH SIZE SIDE NODES POLE_PAIRS ... (as motor, SIDE in ANGLE's place, 1 the inside and 0 the
+    /// outside, and NODES before the section): one side of the moving band, meshed once with the rotor at angle 0
+    /// (magnetics.py's _part_mesh), its circle at the band cut into NODES equal pieces; written as motor writes.
+    fn motor_part(t: Array<Text>) -> Text {
+        const path = unescaped(if len(t) > 1 { t[1] } else { "" });
+        const size = num(t, 2);
+        const inner = num(t, 3) != 0.0;
+        const nodes = floor(num(t, 4));
+        const m = section_of([t[k] for k in 0..4] + [t[k] for k in 5..len(t)]);
+        const g = gap_radii(m);
+        const ring = if inner { g[0] } else { g[1] };
+        const stopped = occ.gmshFinalize();
+        const started = occ.gmshInitialize(0, 0, 0);
+        const ierr0 = started.ierr + occ.gmshOptionSetNumber("General.Terminal", 0.0);
+        const side = if inner == m.out { stator_pieces(m) } else { rotor_pieces(m, 0.0) };
+        const whole = occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, if inner { g[0] } else { m.r_out }, if inner { g[0] } else { m.r_out }, -1, [], []);
+        const hole = if inner { occ.Tagged(tag: 0, ierr: 0) } else { occ.gmshModelOccAddDisk(0.0, 0.0, 0.0, g[1], g[1], -1, [], []) };
+        const cut = if inner { occ.Booled(dim_tags: [2, whole.tag], map: [], ierr: 0) } else { occ.gmshModelOccCut([2, whole.tag], [2, hole.tag], -1, 1, 1) };
+        var ierr = ierr0 + side.ierr + whole.ierr + hole.ierr + cut.ierr + occ.gmshModelOccSynchronize();
+        const pieces = occ.gmshModelOccFragment(cut.dim_tags, side.tools + side.ring, -1, 1, 1);
+        ierr = ierr + pieces.ierr + occ.gmshModelOccSynchronize();
+        ierr = ierr + size_fields(m, size);
+        const curves = occ.gmshModelGetEntities(1).dim_tags;
+        for k in 0..floor(len(curves) / 2) {
+            if abs(curve_radius(curves[2 * k + 1]) - ring) <= 1.0e-9 * ring {
+                ierr = ierr + occ.gmshModelMeshSetTransfiniteCurve(curves[2 * k + 1], nodes + 1, "Progression", 1.0);
+            }
+        }
+        const meshed = if ierr == 0 { occ.gmshModelMeshGenerate(2) } else { 1 };
+        const error = if ierr != 0 || meshed != 0 { occ.gmshLoggerGetLastError().name } else { "" };
+        return if ierr != 0 || meshed != 0 { "fail MOTOR_INVALID Gmsh could not mesh the motor's section: " + error } else { motor_written(path) };
+    }
+
+    /// The middle of the arc from p, leaving along t, to q (as cad.dp's tangent_middle).
+    fn tangent_middle(p: Array<Scalar>, t: Array<Scalar>, q: Array<Scalar>) -> Array<Scalar> {
+        const len_t = sqrt(t[0] * t[0] + t[1] * t[1]);
+        const nx = -t[1] / len_t;
+        const ny = t[0] / len_t;
+        const dx = q[0] - p[0];
+        const dy = q[1] - p[1];
+        const s = (dx * dx + dy * dy) / (2.0 * (nx * dx + ny * dy));
+        const c = [p[0] + nx * s, p[1] + ny * s];
+        const r = abs(s);
+        const a0 = radians(atan2(p[1] - c[1], p[0] - c[0]));
+        const a1 = radians(atan2(q[1] - c[1], q[0] - c[0]));
+        const ccw = s > 0.0;
+        const sweep0 = if ccw { a1 - a0 } else { a0 - a1 };
+        const sweep = if sweep0 <= 0.0 { sweep0 + 2.0 * pi } else { sweep0 };
+        const mid = if ccw { a0 + sweep / 2.0 } else { a0 - sweep / 2.0 };
+        return [c[0] + r * cos(mid * 1 rad), c[1] + r * sin(mid * 1 rad)];
+    }
+
+    /// An annular sector between radii r1..r2 and angles a0..a1, as a surface (magnetics.py's _sector).
+    /// A slot between parallel-sided teeth from x0 to x1 along its centre line (slot 0's frame): a trapezoid
+    /// (magnetics.py's _quad).
+    /// A rectangle in the plane, with its error count.
+    fn slot_rect(x: Scalar, y: Scalar, dx: Scalar, dy: Scalar) -> occ.Tagged = occ.gmshModelOccAddRectangle(x, y, 0.0, dx, dy, -1, 0.0);
+
+    fn quad(tooth: Scalar, slots: Int, x0: Scalar, x1: Scalar) -> occ.Tagged {
+        const phi = pi / slots;
+        const h0 = (x0 * sin(phi * 1 rad) - tooth / 2.0) / cos(phi * 1 rad);
+        const h1 = (x1 * sin(phi * 1 rad) - tooth / 2.0) / cos(phi * 1 rad);
+        const p1 = occ.gmshModelOccAddPoint(x0, -h0, 0.0, 0.0, -1);
+        const p2 = occ.gmshModelOccAddPoint(x1, -h1, 0.0, 0.0, -1);
+        const p3 = occ.gmshModelOccAddPoint(x1, h1, 0.0, 0.0, -1);
+        const p4 = occ.gmshModelOccAddPoint(x0, h0, 0.0, 0.0, -1);
+        const l1 = occ.gmshModelOccAddLine(p1.tag, p2.tag, -1);
+        const l2 = occ.gmshModelOccAddLine(p2.tag, p3.tag, -1);
+        const l3 = occ.gmshModelOccAddLine(p3.tag, p4.tag, -1);
+        const l4 = occ.gmshModelOccAddLine(p4.tag, p1.tag, -1);
+        const loop = occ.gmshModelOccAddCurveLoop([l1.tag, l2.tag, l3.tag, l4.tag], -1);
+        const s = occ.gmshModelOccAddPlaneSurface([loop.tag], -1);
+        return occ.Tagged(tag: s.tag, ierr: p1.ierr + p2.ierr + p3.ierr + p4.ierr + l1.ierr + l2.ierr + l3.ierr + l4.ierr + loop.ierr + s.ierr);
+    }
+
+    fn sector(r1: Scalar, r2: Scalar, a0: Scalar, a1: Scalar) -> occ.Tagged {
+        const c = occ.gmshModelOccAddPoint(0.0, 0.0, 0.0, 0.0, -1);
+        const p1 = occ.gmshModelOccAddPoint(r1 * cos(a0 * 1 rad), r1 * sin(a0 * 1 rad), 0.0, 0.0, -1);
+        const p2 = occ.gmshModelOccAddPoint(r2 * cos(a0 * 1 rad), r2 * sin(a0 * 1 rad), 0.0, 0.0, -1);
+        const p3 = occ.gmshModelOccAddPoint(r2 * cos(a1 * 1 rad), r2 * sin(a1 * 1 rad), 0.0, 0.0, -1);
+        const p4 = occ.gmshModelOccAddPoint(r1 * cos(a1 * 1 rad), r1 * sin(a1 * 1 rad), 0.0, 0.0, -1);
+        const l1 = occ.gmshModelOccAddLine(p1.tag, p2.tag, -1);
+        const arc_o = occ.gmshModelOccAddCircleArc(p2.tag, c.tag, p3.tag, -1, 1);
+        const l2 = occ.gmshModelOccAddLine(p3.tag, p4.tag, -1);
+        const arc_i = occ.gmshModelOccAddCircleArc(p4.tag, c.tag, p1.tag, -1, 1);
+        const loop = occ.gmshModelOccAddCurveLoop([l1.tag, arc_o.tag, l2.tag, arc_i.tag], -1);
+        const s = occ.gmshModelOccAddPlaneSurface([loop.tag], -1);
+        return occ.Tagged(tag: s.tag, ierr: c.ierr + p1.ierr + p2.ierr + p3.ierr + p4.ierr + l1.ierr + arc_o.ierr + l2.ierr + arc_i.ierr + loop.ierr + s.ierr);
+    }
+
+    /// The mesh written: every node (Gmsh's order) and the 3-node triangles of each surface in turn.
+    fn motor_written(path: Text) -> Text {
+        const nodes = occ.gmshModelMeshGetNodes(-1, -1, 0, 0);
+        var at: Map<Int, Int> = [:];
+        for k in 0..len(nodes.tags) { at = put(at, nodes.tags[k], k); }
+        const surfaces = occ.gmshModelGetEntities(2).dim_tags;
+        var tris: Array<Text> = [];
+        for k in 0..floor(len(surfaces) / 2) {
+            const e = occ.gmshModelMeshGetElements(2, surfaces[2 * k + 1]);
+            for i in 0..len(e.types) {
+                if e.types[i] == 2 {
+                    const ns = e.nodes[i];
+                    tris = tris + [join([text(match get(at, ns[3 * m + c]) { some(x) => x, none => 0 }) for c in 0..3], " ") for m in 0..floor(len(ns) / 3)];
+                }
+            }
+        }
+        const xy = [text(nodes.coord[3 * k], exact: true) + " " + text(nodes.coord[3 * k + 1], exact: true) for k in 0..len(nodes.tags)];
+        const wrote = io.write_text(path, text(len(xy)) + "\n" + join(xy, "\n") + "\n" + text(len(tris)) + "\n" + join(tris, "\n") + "\n");
+        return match wrote {
+            ok(_) => "motor " + text(len(xy)) + " " + text(len(tris)),
+            err(why) => "fail MOTOR_INVALID could not write the motor's mesh to " + path + ": " + why,
+        };
+    }
+
+    fn answer(statement: Text) -> Text {
+        const t = [w for w in split(trim(statement), " ") if w != ""];
+        const w = if len(t) > 0 { t[0] } else { "" };
+        return if w == "measure" { measure(t) } else if w == "volume" { volume(t) } else if w == "inside" { inside(t) } else if w == "faces" { faces(t) }
+            else if w == "edges" { edges(t) } else if w == "inertia" { inertia(t) } else if w == "overhang" { overhang(t) } else if w == "flat" { flat_faces(t) }
+            else if w == "facing" { facing(t) } else if w == "mold" { mold(t) } else if w == "fea" { fea(t) } else if w == "brep" { brep(t) } else if w == "bores" { bores(t) } else if w == "motor" { motor(t) } else if w == "motor_part" { motor_part(t) }
+            else if w == "outline" { outline(t) } else if w == "described" { described(t) } else if w == "loops" { loops(t) }
+            else if w == "differ" { differ(t) } else if w == "extents" { extents(t) } else if w == "defeature" { defeature(t) }
+            else if w == "edgepoints" { edgepoints(t) } else if w == "states" { states(t) } else if w == "facets" { facets(t) } else if w == "floors" { floors(t) }
+            else if w == "pieces" { cut_pieces(t) } else if w == "areas" { areas(t) } else if w == "assembly" { assembly(t) } else if w == "topo" { topo(t) } else { "fail CAD_INVALID unknown question " + w };
+    }
+
+    export fn main(args: Array<Text>) -> Int {
+        const started = occ.gmshInitialize(0, 0, 0);
+        const quiet = occ.gmshOptionSetNumber("General.Terminal", 0.0) + occ.gmshOptionSetNumber("General.Verbosity", 0.0);
+        // a request too long for a command line comes as "@" and the file it was written to
+        const request = if len(args) == 0 { "" } else if starts_with(args[0], "@") { match io.read_text(slice(args[0], 1, len(args[0]))) { ok(t) => t, err(_) => "" } } else { args[0] };
+        for statement in split(request, ";") {
+            if trim(statement) != "" { io.print(answer(statement)); }
+        }
+        const done = occ.gmshFinalize();
+        return started.ierr + quiet;
+    }
+}

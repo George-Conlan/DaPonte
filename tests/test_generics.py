@@ -4,7 +4,7 @@ import unittest
 
 from helpers import check_text, codes, values, wrap
 
-from veyra import tolerance as tol
+from daponte import tolerance as tol
 
 FNS = """
 frame base;

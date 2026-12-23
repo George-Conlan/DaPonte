@@ -1,0 +1,178 @@
+/// SolidWorks, when it is installed (solidworks.py): a STEP Da Ponte wrote is opened in SolidWorks itself and saved as
+/// native files (.SLDASM, .SLDPRT) beside it, with mates for an assembly's joints. SolidWorks' automation is COM,
+/// which only a Windows program reaches: `daponte_solidworks.cs` (in the runtime folder) is that program, compiled
+/// here by the .NET Framework's C# compiler and run with a plan this module is given; it prints what SolidWorks did,
+/// one "@@" line a fact, and the report is written from those as solidworks.py writes it.
+module sworks {
+    import std.io as io;
+    import self.sha256 as sha;
+    import self.sheetout as so;
+
+    /// What building for SolidWorks says (each line as printed, indented) and the files SolidWorks wrote.
+    export record Reply { lines: Array<Text>; files: Array<Text>; }
+
+    const csc_paths = ["C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe", "C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe"];
+
+    fn csc() -> Text = match first([p for p in csc_paths if io.exists(p)]) { some(p) => p, none => "" };
+
+    /// Whether SolidWorks' automation is registered here (and a C# compiler is there to reach it).
+    fn available() -> Bool {
+        const ran = if csc() == "" { err("no C# compiler") } else { io.run("reg", args: ["query", "HKCR\\SldWorks.Application"], limit: 30 s) };
+        return match ran { ok(r) => r.status == 0, err(_) => false };
+    }
+
+    fn windows_path(p: Text) -> Text = join(split(p, "/"), "\\");
+
+    fn words_after(line: Text, k: Int) -> Text = slice(line, k, len(line));
+
+    /// The STEP at `step` saved natively in `out` by SolidWorks: `plan` the assembly's lines for the driver (its
+    /// instances, joint sketches and mates; [] for a part). `runtime` holds daponte_solidworks.cs; `work` is a folder
+    /// for the compiled driver and its plan.
+    export fn convert(step: Text, out: Text, plan: Array<Text>, runtime: Text, work: Text) -> Reply {
+        return if !available() { Reply(lines: ["  SolidWorks is not installed here: the STEP is written; open it in SolidWorks yourself"], files: []) }
+            else { converted(step, out, plan, runtime, work) };
+    }
+
+    /// The driver compiled from runtime/daponte_solidworks.cs into `work` (named by the source's hash, so a changed
+    /// source is compiled again), or "" when it cannot be.
+    fn driver(runtime: Text, work: Text) -> Text {
+        const source = windows_path(runtime + "/daponte_solidworks.cs");  // csc reads a "/" in a path as an option
+        const got = match io.read_text(source) { ok(t) => t, err(_) => "" };
+        const exe = windows_path(work + "/daponte_solidworks_" + slice(sha.hex(got), 0, 12) + ".exe");
+        const built = got != "" && (io.exists(exe) || match io.run(csc(), args: ["-nologo", "-out:" + exe, source], limit: 300 s) { ok(r) => r.status == 0 && io.exists(exe), err(_) => false });
+        return if built { exe } else { "" };
+    }
+
+    /// The "@@" lines the driver prints for a plan.
+    fn drive(plan: Array<Text>, runtime: Text, work: Text) -> Array<Text> {
+        const exe = driver(runtime, work);
+        const plan_file = work + "/solidworks_plan.txt";
+        const wrote = exe != "" && match io.write_text(plan_file, join(plan, "\n") + "\n") { ok(_) => true, err(_) => false };
+        const ran = if exe == "" { err("could not build the SolidWorks driver from " + windows_path(runtime + "/daponte_solidworks.cs")) }
+                    else if !wrote { err("could not write " + plan_file) } else { io.run(exe, args: [plan_file], limit: 1800 s) };
+        return match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if starts_with(trim(x), "@@")], err(why) => ["@@fail " + why] };
+    }
+
+    fn converted(step: Text, out: Text, plan: Array<Text>, runtime: Text, work: Text) -> Reply {
+        const said = drive(["convert\t" + step + "\t" + out] + plan, runtime, work);
+        const fails = [words_after(x, 7) for x in said if starts_with(x, "@@fail ")];
+        const revision = [words_after(x, 11) for x in said if starts_with(x, "@@revision ")];
+        const errors = [words_after(x, 9) for x in said if starts_with(x, "@@errors ")];
+        const assembly = any([x == "@@kind assembly" for x in said]);
+        const components = [words_after(x, 12) for x in said if starts_with(x, "@@component ")];
+        const parts = [words_after(x, 7) for x in said if starts_with(x, "@@part ")];
+        const mates = [words_after(x, 8) for x in said if starts_with(x, "@@mates ")];
+        const unmated = [words_after(x, 12) for x in said if starts_with(x, "@@not_mated ")];
+        const files = [words_after(x, 8) for x in said if starts_with(x, "@@wrote ")];
+        const globals = [words_after(x, 10) for x in said if starts_with(x, "@@globals ")];
+        const tagged = (if len(globals) > 0 { [globals[0] + " dimensions as global variables: change them in Tools > Equations, save, then daponte pull brings them back into the source"] } else { [] })
+                       + ["SolidWorks keeps \"" + words_after(x, 10) + "\" for itself, so it is \"" + words_after(x, 10) + "_\" there" for x in said if starts_with(x, "@@renamed ")];
+        const distinct = sorted_texts(unique(parts));
+        const counted = [p + (if len([x for x in parts if x == p]) > 1 { " x" + text(len([x for x in parts if x == p])) } else { "" }) for p in distinct];
+        const head = ["SolidWorks " + (if len(revision) > 0 { revision[0] } else { "" }) + " opened it with " + (if len(errors) > 0 { errors[0] } else { "0" }) + " errors and 0 warnings"];
+        const listed = if assembly { [text(len(components)) + " components, " + text(len(distinct)) + " distinct parts: " + join(counted, ", ")] } else { [] };
+        const mate_count = if len(mates) > 0 { mates[0] } else { "0" };
+        const mated = if mate_count != "0" || len(unmated) > 0 {
+            [mate_count + " mates from the joints, so it moves in SolidWorks" + (if len(unmated) > 0 { "; not mated: " + join([unmated[k] for k in 0..min(5, len(unmated))], "; ") } else { "" })] } else { [] };
+        return if len(fails) > 0 { Reply(lines: ["  SolidWorks: " + fails[0]], files: []) }
+            else { Reply(lines: ["  " + x for x in head + listed + mated + tagged] + ["  wrote " + out + " (native .SLDASM / .SLDPRT, saved by SolidWorks)"], files: files) };
+    }
+
+    /// What `daponte pull` reads from a SolidWorks document: its global variables' equations, its length unit, the
+    /// file it was built from (its "Da Ponte source" property), or why it could not be read.
+    export record Read { equations: Array<Text>; length_unit: Int; source: Text; problem: Text; }
+
+    export fn read(doc: Text, runtime: Text, work: Text) -> Read {
+        const said = if !available() { ["@@fail SolidWorks is not installed here"] } else { drive(["pull\t" + doc + "\t" + doc], runtime, work) };
+        const fails = [words_after(x, 7) for x in said if starts_with(x, "@@fail ")];
+        const units = [words_after(x, 13) for x in said if starts_with(x, "@@lengthunit ")];
+        const sources = [words_after(x, 9) for x in said if starts_with(x, "@@source ")];
+        return Read(equations: [words_after(x, 9) for x in said if starts_with(x, "@@global ")],
+                    length_unit: if len(units) > 0 { match parse_int(units[0]) { some(u) => u, none => 0 } } else { 0 },
+                    source: if len(sources) > 0 { sources[0] } else { "" }, problem: if len(fails) > 0 { fails[0] } else { "" });
+    }
+
+    /// A drawing's sheets as a native SolidWorks .SLDDRW in `out` (solidworks.drawing): written to NAME.sheets.dxf,
+    /// one layout a sheet, which SolidWorks imports as the drawing's sheets; each takes its drawing's scale (`scales`,
+    /// [a, c] for a:c) and is read back against what Da Ponte drew before the drawing is saved. SolidWorks' import puts
+    /// a sheet at a scale of its own with its lines scaled and its notes not, so the lines are written pre-scaled for
+    /// it; should it take another than the one written for, the DXF is written again for that one.
+    export fn drawing(pages: Array<so.Page>, scales: Array<Array<Int>>, names: Array<Text>, out: Text, name: Text, runtime: Text, work: Text) -> Reply {
+        return if !available() { Reply(lines: ["  SolidWorks is not installed here: the PDF and DXF are written; open the DXF in SolidWorks yourself"], files: []) }
+            else { drew(pages, scales, so.sheet_names(names), out, name, runtime, work) };
+    }
+
+    fn fixed6(x: Scalar) -> Text = text(x);
+
+    fn drawing_plan(pages: Array<so.Page>, scales: Array<Array<Int>>, names: Array<Text>, dxf: Text, target: Text, imported: Scalar) -> Array<Text> {
+        var plan = ["drawing\t" + dxf + "\t" + target + "\t" + text(imported)];
+        for k in 0..len(pages) {
+            const e = so.dxf_extent(pages[k]);
+            plan = plan + ["sheet\t" + names[k] + "\t" + fixed6(pages[k].w) + "\t" + fixed6(pages[k].h) + "\t" + text(scales[k][0]) + "\t" + text(scales[k][1])
+                           + "\t" + join([fixed6(x) for x in e], "\t")];
+        }
+        for k in 0..len(pages) {
+            for t in so.dxf_texts(pages[k]) { plan = plan + ["text\t" + text(k) + "\t" + fixed6(t.x) + "\t" + fixed6(t.y) + "\t" + t.words]; }
+        }
+        return plan;
+    }
+
+    fn drew(pages: Array<so.Page>, scales: Array<Array<Int>>, names: Array<Text>, out: Text, name: Text, runtime: Text, work: Text) -> Reply {
+        const target = out + "/" + name + ".SLDDRW";
+        const dxf = out + "/" + name + ".sheets.dxf";
+        var imported = 100.0;  // the 1:100 at which SolidWorks 2026 imports a DXF sheet (read back from each import)
+        var said: Array<Text> = [];
+        var settled = false;
+        for attempt in 0..2 {
+            if !settled {
+                const geometry = [(1.0 * s[1] / s[0]) / imported for s in scales];
+                const wrote = match io.write_text(dxf, so.dxf_sheets(pages, names, geometry)) { ok(_) => true, err(_) => false };
+                said = if wrote { drive(drawing_plan(pages, scales, names, dxf, target, imported), runtime, work) } else { ["@@fail could not write " + dxf] };
+                const again = [words_after(x, 10) for x in said if starts_with(x, "@@rescale ")];
+                if len(again) == 0 { settled = true; }
+                else { imported = match parse_number(again[0]) { some(x) => x, none => imported }; }
+            }
+        }
+        const removed = match io.remove(dxf) { ok(_) => true, err(_) => false };
+        const fails = [words_after(x, 7) for x in said if starts_with(x, "@@fail ")];
+        const revision = [words_after(x, 11) for x in said if starts_with(x, "@@revision ")];
+        const sheets = [split(words_after(x, 8), "\t") for x in said if starts_with(x, "@@sheet ")];
+        const files = [words_after(x, 8) for x in said if starts_with(x, "@@wrote ")];
+        var notes = 0;
+        for sh in sheets { notes = notes + match parse_int(sh[3]) { some(n) => n, none => 0 }; }
+        const n = len(sheets);
+        const head = "SolidWorks " + (if len(revision) > 0 { revision[0] } else { "" }) + " read back " + text(n) + " sheet" + (if n != 1 { "s" } else { "" })
+            + " (" + join([sh[0] + " " + sh[1] + "x" + sh[2] for sh in sheets], ", ") + ") and " + text(notes) + " notes, each where Da Ponte drew it";
+        return if len(fails) > 0 { Reply(lines: ["  SolidWorks: " + fails[0]], files: []) }
+            else if !settled { Reply(lines: ["  SolidWorks: SolidWorks imports " + name + ".sheets.dxf at a scale that keeps changing"], files: []) }
+            else { Reply(lines: ["  " + head, "  wrote " + target + " (a native drawing, saved by SolidWorks)"], files: files) };
+    }
+
+    /// An FEA result's band STLs imported into SolidWorks, each coloured and saved as a part, and placed in one
+    /// assembly at `asm_path` with a picture of it (fea_solidworks.to_solidworks): the "@@" lines the driver printed.
+    /// `stls` are the plan's lines for them ("stl", the path, red, green, blue, the centre of its box).
+    export fn bands_driven(asm_path: Text, picture: Text, stls: Array<Text>, runtime: Text, work: Text) -> Array<Text> =
+        if !available() { ["@@fail SolidWorks is not installed here: the band STLs are written"] }
+        else { drive(["bands\t" + asm_path + "\t" + picture] + stls, runtime, work) };
+
+    fn unique(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !any([y == x for y in out]) { out = out + [x]; } }
+        return out;
+    }
+
+    /// Texts in code-point order, as Python sorts them.
+    fn sorted_texts(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const at = len([y for y in out if !before(x, y)]);
+            out = [out[k] for k in 0..at] + [x] + [out[k] for k in at..len(out)];
+        }
+        return out;
+    }
+
+    fn before(a: Text, b: Text) -> Bool {
+        const diff = [k for k in 0..min(len(a), len(b)) if a[k] != b[k]];
+        return if len(diff) > 0 { code(a[diff[0]]) < code(b[diff[0]]) } else { len(a) < len(b) };
+    }
+}

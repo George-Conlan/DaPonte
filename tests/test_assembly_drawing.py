@@ -14,7 +14,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_CQ = False
 
-from veyra import assembly_drawing as A
+from daponte import assembly_drawing as A
 
 PARTS = """
     import std.cad as cad;
@@ -52,7 +52,7 @@ class AssemblyDrawing(unittest.TestCase):
     def test_items(self):
         got = [(num, name, len(insts)) for num, name, insts, _ in self.ad.items]
         self.assertEqual(got, [(1, "plate", 1), (2, "post", 2), (3, "cap", 1)])  # the two posts are one item
-        self.assertEqual(self.v["s.ad"].veyra_member("parts"), 4.0)
+        self.assertEqual(self.v["s.ad"].daponte_member("parts"), 4.0)
 
     def test_balloons(self):
         nums = sorted(n for n, _, _ in self.ad.balloons)
@@ -76,7 +76,7 @@ class AssemblyDrawing(unittest.TestCase):
         for want in ("ITEM", "PART", "QTY", "MATERIAL", "post", "ASSEMBLY"):
             self.assertIn(want, svg)
         self.assertIn("EXPLODED VIEW", self.pages[1].svg())
-        self.assertEqual(self.v["s.set"].veyra_member("pages"), 3.0)  # two for the assembly, one blueprint
+        self.assertEqual(self.v["s.set"].daponte_member("pages"), 3.0)  # two for the assembly, one blueprint
         self.assertEqual(self.v["s.set"].styles, ["blue", "blue", "white"])
 
     def test_errors(self):

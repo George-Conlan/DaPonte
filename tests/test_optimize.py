@@ -10,7 +10,7 @@ from pathlib import Path
 
 from helpers import check_text
 
-from veyra.cli import main
+from daponte.cli import main
 
 SRC = """@optimize module design {
     export const length: Length = choose in 100 mm .. 300 mm
@@ -23,12 +23,12 @@ SRC = """@optimize module design {
 
 def resolve(method: str, constraint: str = "length >= 100 mm") -> tuple[int, str, dict]:
     with tempfile.TemporaryDirectory() as tmp:
-        f = Path(tmp) / "design.vey"
+        f = Path(tmp) / "design.dp"
         f.write_text(SRC.replace("METHOD", method).replace("CONSTRAINT", constraint), encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = main(["resolve", str(f)])
-        choices = Path(tmp) / "veyra.choices"
+        choices = Path(tmp) / "daponte.choices"
         data = json.loads(choices.read_text(encoding="utf-8")) if choices.exists() else {}
         return code, out.getvalue(), data
 

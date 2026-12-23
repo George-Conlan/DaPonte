@@ -7,7 +7,7 @@ import unittest
 
 from helpers import codes, values, wrap
 
-from veyra import tolerance as tol
+from daponte import tolerance as tol
 
 
 def v(src):
@@ -65,7 +65,7 @@ class Errors(unittest.TestCase):
 
 
 class LibraryStatements(unittest.TestCase):
-    """require and verdict, which the standard library written in Veyra uses (and anyone may)."""
+    """require and verdict, which the standard library written in Da Ponte uses (and anyone may)."""
 
     def run_codes(self, src):
         from helpers import check_text, evaluate

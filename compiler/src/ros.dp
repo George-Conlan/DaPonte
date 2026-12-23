@@ -1,0 +1,179 @@
+/// ROS 2 description packages of a robot or kinematic tree (std.system's ros2, roadmap item 120), worked out by
+/// the evaluator in Da Ponte (item 178i) as src/daponte/ros2.py writes them: package.xml, CMakeLists.txt, the URDF with
+/// its ros2_control block, the SRDF, the controllers' YAML and the launch file. Joint names in ROS are
+/// "<branch>_<joint>" for trees and the joint's own name for serial robots; units are metres, kilograms, radians.
+module ros {
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.sim as sim;
+    import self.nav as nav;
+
+    /// A file of the package: its path inside the package folder and its text.
+    export record File { path: Text; body: Text; }
+
+    fn g9(x: Scalar) -> Text = val.g_sig(x, 9);
+
+    fn v3(c: Array<val.Q>) -> Text = join([g9(x.n) for x in c], " ");
+
+    fn q(t: Text) -> Text = sim.quoteattr(t);
+
+    /// A name ROS accepts: what is not a letter, a digit or "_" becomes "_".
+    export fn ros_name(t: Text) -> Text = join([if ok_char(t[i]) { t[i] } else { "_" } for i in 0..len(t)], "");
+
+    fn ok_char(c: Text) -> Bool {
+        const n = code(c);
+        return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95 || n >= 128;
+    }
+
+    /// Roll, pitch, yaw (fixed axes) of a rotation given row by row, parent <- child.
+    fn rpy(r: Array<Scalar>) -> Array<Scalar> =
+        [val.r_atan2(r[7], r[8]), val.r_atan2(-r[6], sqrt(r[7] * r[7] + r[8] * r[8])), val.r_atan2(r[3], r[0])];
+
+    /// The movable joints in joint-vector order with their ROS names.
+    record Named { name: Text; joint: val.Joint; }
+
+    fn joints_of(m: val.Value) -> Array<Named> = match m {
+        val.Value.tree(t) => tree_joints(t),
+        val.Value.robot(r) => [Named(name: ros_name(j.name), joint: j) for j in mech.movable(r)],
+        _ => [],
+    };
+
+    fn tree_joints(t: val.Tree) -> Array<Named> {
+        var out: Array<Named> = [];
+        for b in t.branches { out = out + [Named(name: ros_name(b.name + "_" + j.name), joint: j) for j in b.joints if j.kind != "fixed"]; }
+        return out;
+    }
+
+    export fn joint_count(m: val.Value) -> Int = len(joints_of(m));
+
+    fn link(name: Text, j: val.Joint) -> Array<Text> {
+        const t = j.inertia;
+        const i = if len(t) == 9 { [t[0], t[4], t[8], t[1], t[2], t[5]] } else { [0.000000001, 0.000000001, 0.000000001, 0.0, 0.0, 0.0] };
+        return ["  <link name=" + q(name) + ">", "    <inertial>", "      <origin xyz=\"" + v3(j.com) + "\" rpy=\"0 0 0\"/>",
+                "      <mass value=\"" + g9(max(j.mass.n, 0.000001)) + "\"/>",
+                "      <inertia ixx=\"" + g9(i[0]) + "\" ixy=\"" + g9(i[3]) + "\" ixz=\"" + g9(i[4]) + "\" iyy=\"" + g9(i[1]) + "\" iyz=\"" + g9(i[5]) + "\" izz=\"" + g9(i[2]) + "\"/>",
+                "    </inertial>", "  </link>"];
+    }
+
+    fn axis_text(a: Text) -> Text = if a == "x" { "1 0 0" } else if a == "y" { "0 1 0" } else { "0 0 1" };
+
+    fn joint(name: Text, j: val.Joint, parent: Text, child: Text, xyz: Text) -> Array<Text> {
+        var out = ["  <joint name=" + q(name) + " type=\"" + j.kind + "\">", "    <parent link=" + q(parent) + "/>", "    <child link=" + q(child) + "/>",
+                   "    <origin xyz=\"" + xyz + "\" rpy=\"0 0 0\"/>"];
+        if j.kind != "fixed" {
+            const ratio = if len(j.gear) > 0 { j.gear[0].ratio } else { 1.0 };
+            const eff = if len(j.gear) > 0 { j.gear[0].efficiency } else { 1.0 };
+            const effort = if len(j.motor) > 0 { j.motor[0].continuous.n * ratio * eff } else { 0.0 };
+            const velocity = if len(j.motor) > 0 && len(j.motor[0].max_speed) > 0 { j.motor[0].max_speed[0].n / ratio } else { 0.0 };
+            out = out + ["    <axis xyz=\"" + axis_text(j.axis) + "\"/>"]
+                + (if effort == 0.0 || velocity == 0.0 { ["    <!-- effort/velocity 0: not known (no motor model, or no max_speed) -->"] } else { [] })
+                + ["    <limit lower=\"" + g9(j.lower.n) + "\" upper=\"" + g9(j.upper.n) + "\" effort=\"" + g9(effort) + "\" velocity=\"" + g9(velocity) + "\"/>"];
+        }
+        return out + ["  </joint>"];
+    }
+
+    fn fixed(name: Text, parent: Text, child: Text, xyz: Text, angles: Text) -> Array<Text> =
+        ["  <link name=" + q(child) + "/>", "  <joint name=" + q(name) + " type=\"fixed\">", "    <parent link=" + q(parent) + "/>", "    <child link=" + q(child) + "/>",
+         "    <origin xyz=\"" + xyz + "\" rpy=\"" + angles + "\"/>", "  </joint>"];
+
+    fn tool_of(names: Array<Text>, tools: Array<Text>, b: Text) -> Text = tools[match first([k for k in 0..len(names) if names[k] == b]) { some(k) => k, none => 0 }];
+
+    fn tree_links(t: val.Tree) -> Array<Text> {
+        var lines: Array<Text> = [];
+        var names = ["base"];
+        var tools = ["base_link"];
+        for b in t.branches {
+            const mount = ros_name(b.name + "_mount");
+            lines = lines + fixed(mount + "_joint", tool_of(names, tools, b.parent), mount, join([g9(x) for x in b.mount], " "), join([g9(a) for a in rpy(b.rotate)], " "));
+            var prev = mount;
+            for j in b.joints {
+                const l = ros_name(b.name + "_" + j.name + "_link");
+                lines = lines + link(l, j) + joint(ros_name(b.name + "_" + j.name), j, prev, l, v3(j.offset));
+                prev = l;
+            }
+            const tool = ros_name(b.name + "_tool");
+            lines = lines + fixed(tool + "_joint", prev, tool, v3(b.tool), "0 0 0");
+            names = names + [b.name];
+            tools = tools + [tool];
+        }
+        return lines;
+    }
+
+    fn robot_links(r: val.Robot) -> Array<Text> {
+        var lines: Array<Text> = [];
+        var prev = "base_link";
+        for j in r.joints {
+            const l = ros_name(j.name + "_link");
+            lines = lines + link(l, j) + joint(ros_name(j.name), j, prev, l, v3(j.offset));
+            prev = l;
+        }
+        return lines + fixed("tool_joint", prev, "tool", v3(r.tool), "0 0 0");
+    }
+
+    export fn urdf(m: val.Value, name: Text) -> Text {
+        var lines = ["<?xml version=\"1.0\"?>", "<robot name=" + q(name) + ">", "  <!-- Generated by Da Ponte. Units: SI (m, kg, s); angles in radians. -->", "  <link name=\"base_link\"/>"];
+        lines = lines + match m { val.Value.tree(t) => tree_links(t), val.Value.robot(r) => robot_links(r), _ => [] };
+        lines = lines + ["  <ros2_control name=" + q(name + "_system") + " type=\"system\">", "    <hardware>", "      <!-- mock hardware: replace with the real driver's plugin -->",
+                         "      <plugin>mock_components/GenericSystem</plugin>", "    </hardware>"];
+        for n in joints_of(m) {
+            lines = lines + ["    <joint name=" + q(n.name) + ">",
+                             "      <command_interface name=\"position\"><param name=\"min\">" + g9(n.joint.lower.n) + "</param><param name=\"max\">" + g9(n.joint.upper.n)
+                             + "</param></command_interface>",
+                             "      <state_interface name=\"position\"><param name=\"initial_value\">0.0</param></state_interface>", "      <state_interface name=\"velocity\"/>", "    </joint>"];
+        }
+        return join(lines + ["  </ros2_control>", "</robot>"], "\n") + "\n";
+    }
+
+    fn tree_groups(t: val.Tree) -> Array<Text> {
+        var lines: Array<Text> = [];
+        var names = ["base"];
+        var tools = ["base_link"];
+        for b in t.branches {
+            names = names + [b.name];
+            tools = tools + [ros_name(b.name + "_tool")];
+            if any([j.kind != "fixed" for j in b.joints]) {
+                lines = lines + ["  <group name=" + q(ros_name(b.name)) + ">", "    <chain base_link=" + q(tool_of(names, tools, b.parent)) + " tip_link=" + q(tool_of(names, tools, b.name)) + "/>",
+                                 "  </group>"];
+            }
+        }
+        return lines;
+    }
+
+    export fn srdf(m: val.Value, name: Text) -> Text {
+        var lines = ["<?xml version=\"1.0\"?>", "<robot name=" + q(name) + ">"];
+        lines = lines + match m { val.Value.tree(t) => tree_groups(t), _ => ["  <group name=\"arm\">", "    <chain base_link=\"base_link\" tip_link=\"tool\"/>", "  </group>"] };
+        return join(lines + ["  <virtual_joint name=\"world_fixed\" type=\"fixed\" parent_frame=\"world\" child_link=\"base_link\"/>", "</robot>"], "\n") + "\n";
+    }
+
+    export fn controllers_yaml(m: val.Value, rate: Scalar) -> Text =
+        "# Generated by Da Ponte. Controller rate " + val.g_text(rate) + " Hz (declared; measure it on the target).\ncontroller_manager:\n  ros__parameters:\n    update_rate: "
+        + text(nav.py_round(rate)) + "\n    joint_state_broadcaster:\n      type: joint_state_broadcaster/JointStateBroadcaster\n    joint_trajectory_controller:\n"
+        + "      type: joint_trajectory_controller/JointTrajectoryController\n\njoint_trajectory_controller:\n  ros__parameters:\n    joints:\n"
+        + join(["      - " + n.name for n in joints_of(m)], "\n") + "\n    command_interfaces:\n      - position\n    state_interfaces:\n      - position\n      - velocity\n";
+
+    export fn launch_py(name: Text) -> Text =
+        "\"\"\"Generated by Da Ponte: robot_state_publisher, ros2_control with mock hardware, and the controller spawners.\"\"\"\nimport os\n\n"
+        + "from ament_index_python.packages import get_package_share_directory\nfrom launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n\n"
+        + "def generate_launch_description():\n    share = get_package_share_directory(\"" + name + "\")\n"
+        + "    with open(os.path.join(share, \"urdf\", \"" + name + ".urdf\"), encoding=\"utf-8\") as f:\n        description = f.read()\n"
+        + "    controllers = os.path.join(share, \"config\", \"controllers.yaml\")\n    return LaunchDescription([\n"
+        + "        Node(package=\"robot_state_publisher\", executable=\"robot_state_publisher\",\n             parameters=[{\"robot_description\": description}]),\n"
+        + "        Node(package=\"controller_manager\", executable=\"ros2_control_node\",\n             parameters=[{\"robot_description\": description}, controllers]),\n"
+        + "        Node(package=\"controller_manager\", executable=\"spawner\", arguments=[\"joint_state_broadcaster\"]),\n"
+        + "        Node(package=\"controller_manager\", executable=\"spawner\", arguments=[\"joint_trajectory_controller\"]),\n    ])\n";
+
+    export fn package_xml(name: Text) -> Text =
+        "<?xml version=\"1.0\"?>\n<package format=\"3\">\n  <name>" + name + "</name>\n  <version>0.1.0</version>\n  <description>Robot description generated by Da Ponte.</description>\n"
+        + "  <maintainer email=\"maintainer@example.com\">Maintainer</maintainer>\n  <license>TODO</license>\n  <buildtool_depend>ament_cmake</buildtool_depend>\n"
+        + "  <exec_depend>robot_state_publisher</exec_depend>\n  <exec_depend>controller_manager</exec_depend>\n  <exec_depend>joint_state_broadcaster</exec_depend>\n"
+        + "  <exec_depend>joint_trajectory_controller</exec_depend>\n  <exec_depend>ros2_control</exec_depend>\n  <export>\n    <build_type>ament_cmake</build_type>\n  </export>\n</package>\n";
+
+    export fn cmakelists(name: Text) -> Text =
+        "cmake_minimum_required(VERSION 3.8)\nproject(" + name + ")\nfind_package(ament_cmake REQUIRED)\ninstall(DIRECTORY urdf srdf config launch DESTINATION share/${PROJECT_NAME})\nament_package()\n";
+
+    /// Every file of the package.
+    export fn files(m: val.Value, name: Text, rate: Scalar) -> Array<File> =
+        [File(path: "package.xml", body: package_xml(name)), File(path: "CMakeLists.txt", body: cmakelists(name)), File(path: "urdf/" + name + ".urdf", body: urdf(m, name)),
+         File(path: "srdf/" + name + ".srdf", body: srdf(m, name)), File(path: "config/controllers.yaml", body: controllers_yaml(m, rate)),
+         File(path: "launch/" + name + ".launch.py", body: launch_py(name))];
+}

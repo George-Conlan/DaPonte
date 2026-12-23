@@ -1,0 +1,43 @@
+// A joint controller under the real-time profile (spec 11.2): explicit state, a tick at a declared
+// rate, a stated response to stale input, and a trial run on the host.
+//
+//   python -m daponte eval examples/joint_controller.dp
+//   python -m daponte compile examples/joint_controller.dp --out build   (C++ with a shoulder_controller struct)
+
+module joint_controller {
+    export @control(rate: 500 Hz, max_input_age: 20 ms) module shoulder {
+        import std.control as control;
+
+        export record State { command: Angle; }
+        export record Input { target: Angle; age: Time; }
+        export record Step { state: State; command: Angle; stale: Bool; }
+
+        const max_speed = 120 [deg/s];
+        const period = 2 ms;
+
+        export const initial = State(command: 0 deg);
+
+        /// Move the command toward the target, never faster than max_speed.
+        export fn tick(state: State, input: Input) -> Step {
+            const max_step = max_speed * period;
+            var next = input.target;
+            if input.target - state.command > max_step { next = state.command + max_step; }
+            if state.command - input.target > max_step { next = state.command - max_step; }
+            return Step(state: State(command: next), command: next, stale: false);
+        }
+
+        /// Input too old: hold the last command rather than act on old data.
+        export fn on_stale(state: State) -> Step = Step(state: state, command: state.command, stale: true);
+
+        export const trial = control.run(inputs: [
+            Input(target: 10 deg, age: 1 ms),
+            Input(target: 10 deg, age: 1 ms),
+            Input(target: 10 deg, age: 45 ms),
+            Input(target: 10 deg, age: 2 ms),
+        ]);
+        export const final_command = trial[3].command;
+        export const artifact = control.controller();
+        export const rev = artifact.revision;
+        export const hz = artifact.rate;
+    }
+}

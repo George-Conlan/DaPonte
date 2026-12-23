@@ -1,0 +1,2837 @@
+/// daponte import in the native compiler (roadmap items 180 and 191): a part from another CAD program (a STEP file)
+/// written as Da Ponte source, as src/daponte/cad_import.py writes it, so the Da Ponte people download converts a part
+/// with no Python. The CAD worker reads the file and answers what the converter asks of it (each face's kind and
+/// axis, a section's outlines, two solids compared: cadwork.dp's described, loops and differ); the rest is here.
+///
+/// This version writes the forms the commonest parts take: a turned part (its half profile revolved), a 2.5D part
+/// (plates, brackets, stepped blocks with holes, pockets and slots cut straight down) and such a part with its
+/// level edges filleted or chamfered and its holes countersunk, each in any of the
+/// three directions a part can lie along. The written source is built by this compiler and compared with the file's
+/// solid, and kept only when nothing one has the other has not, to a millionth of the part's volume; otherwise the
+/// part is kept as its STEP solid (cad.import_step), which still joins the design, with a comment saying why. It
+/// also writes holes drilled from the side along X or Y, holes, countersinks and bosses at any angle, flat cuts on
+/// tilted planes, rounds along tilted edges, the sloped walls of grooves, pockets and bevels, turned parts with
+/// features turning cannot make (bolt holes, cross holes, flats, keyways), whole assemblies (a file per distinct part
+/// and one placing every instance) and, with --cnc, a milling job for each part: every form the Python converter
+/// writes.
+module cadimport {
+    import std.io as io;
+    import self.values as val;
+    import self.cad as cad;
+    import self.checker as checker;
+    import self.lexer as lexer;
+    import self.parser as parser;
+    import self.eval as eval;
+    import self.schematic as sch;
+    import self.kicad as kc;
+    import self.json as json;
+    import self.sha256 as sha;
+    import self.syntax as ast;
+    import self.cadsync as cs;
+    import self.asm as asm;
+
+    const tol = 1.0e-6;
+    const pi = 3.141592653589793;
+
+    // ---------------------------------------------------------------- outlines
+
+    /// A segment of an outline: "line" to a point, "arc" to a point through another, or "other" (a spline or
+    /// ellipse, which no outline here writes).
+    export record Seg { kind: Text; to: Array<Scalar>; through: Array<Scalar>; }
+
+    /// A closed outline in a section: a whole circle (x, y, r), or segments from a start point.
+    export record Loop { circle: Array<Scalar>; start: Array<Scalar>; segs: Array<Seg>; }
+
+    /// A face of a section: its outer outline and its holes.
+    record Sect { outer: Loop; inner: Array<Loop>; }
+
+    record Layer { z0: Scalar; z1: Scalar; faces: Array<Sect>; }
+
+    /// A face of the part: its kind (0 a plane, 1 a cylinder, 2 a cone, 3 a sphere, 4 a torus, 5 freeform, 6 other),
+    /// a direction, a point and a size, as vy_occt_import_faces gives them.
+    record Face { kind: Int; dir: Array<Scalar>; at: Array<Scalar>; size: Scalar; }
+
+    /// The part as the worker read it: how many solids the file holds, the first one's box and its faces.
+    record Solid { solids: Int; box: Array<Scalar>; faces: Array<Face>; }
+
+    /// A way of writing the part: its lines and how it was written.
+    record Form { lines: Array<Text>; how: Text; }
+
+    /// The ways a part can be written, most readable first, and why none of the 2.5D ones applies.
+    record Forms { forms: Array<Form>; why: Text; }
+
+    /// A rebuilt part compared with the file's: their volumes (mm^3), what each has that the other has not (1e300
+    /// when the boolean failed), how far apart their boxes' sides are (mm) and, when counted, how many of 20,000
+    /// points one holds and the other not (-1 when not counted). why: why it could not be compared ("" when it was).
+    export record Compared { volume: Scalar; rebuilt: Scalar; extra: Scalar; missing: Scalar; box: Scalar; disagree: Scalar; why: Text; }
+
+    /// What `daponte import` did: the source written, whether it is features (true) or the STEP solid kept, and the
+    /// sentence saying so.
+    export record Converted { source: Text; features: Bool; said: Text; }
+
+    fn r6(x: Scalar) -> Int = floor(x / tol + 0.5);
+
+    const no_sects: Array<Sect> = [];
+    const no_layers: Array<Layer> = [];
+    const no_numbers: Array<Scalar> = [];
+    const no_lines: Array<Text> = [];
+    const no_sinks: Array<Array<Scalar>> = [];
+    const no_points: Array<Array<Scalar>> = [];
+    const empty_solid = Solid(solids: 0, box: [], faces: []);
+
+    /// A length in mm as written in the source: up to six decimals, no trailing zeros, no -0 (cad_import._num).
+    export fn num(x: Scalar) -> Text {
+        var s = val.py_fixed(x, 6);
+        for k in 0..7 { if ends_with(s, "0") { s = slice(s, 0, len(s) - 1); } }
+        if ends_with(s, ".") { s = slice(s, 0, len(s) - 1); }
+        return if abs(x) <= 5.0e-7 || s == "-0" || s == "" { "0" } else { s };
+    }
+
+    fn mm(x: Scalar) -> Text = num(x) + " mm";
+
+    fn pt(p: Array<Scalar>) -> Text = "[" + mm(p[0]) + ", " + mm(p[1]) + "]";
+
+    fn is_circle(l: Loop) -> Bool = len(l.circle) == 3;
+
+    fn texts_sorted(xs: Array<Text>) -> Array<Text> = checker.sorted_texts(xs);
+
+    /// What makes two outlines the same, to TOL: the circle, or the set of its points.
+    fn loop_key(l: Loop) -> Text {
+        var pts: Array<Array<Scalar>> = [];
+        if !is_circle(l) {
+            pts = [l.start];
+            for s in l.segs { pts = pts + [s.to] + (if s.kind == "arc" { [s.through] } else { [] }); }
+        }
+        return if is_circle(l) { "c " + text(r6(l.circle[0])) + " " + text(r6(l.circle[1])) + " " + text(r6(l.circle[2])) }
+            else { "o " + join(texts_sorted([text(r6(p[0])) + "," + text(r6(p[1])) for p in pts]), " ") };
+    }
+
+    fn layer_key(L: Layer) -> Text =
+        join(texts_sorted([loop_key(f.outer) + "{" + join(texts_sorted([loop_key(i) for i in f.inner]), ";") + "}" for f in L.faces]), "|");
+
+    /// The same outline from its lowest corner (least y, then least x), counter-clockwise (Loop.canonical).
+    fn canonical(l: Loop) -> Loop {
+        var verts = [l.start] + [s.to for s in l.segs];
+        var pts: Array<Array<Scalar>> = [];
+        for i in 0..len(l.segs) { pts = pts + [verts[i]] + (if l.segs[i].kind == "arc" { [l.segs[i].through] } else { [] }); }
+        var area = 0.0;
+        for i in 0..len(pts) {
+            const a = pts[i];
+            const b = pts[(i + 1) % len(pts)];
+            area = area + (a[0] * b[1] - b[0] * a[1]);
+        }
+        var segs = l.segs;
+        if area < 0.0 {
+            const n0 = len(l.segs);
+            segs = [if l.segs[n0 - 1 - j].kind == "line" { Seg(kind: "line", to: verts[n0 - 1 - j], through: []) }
+                    else { Seg(kind: "arc", to: verts[n0 - 1 - j], through: l.segs[n0 - 1 - j].through) } for j in 0..n0];
+            verts = [verts[len(verts) - 1]] + [s.to for s in segs];
+        }
+        const n = len(segs);
+        var k = 0;
+        for i in 1..n {
+            const yi = r6(verts[i][1]);
+            const yk = r6(verts[k][1]);
+            if yi < yk || (yi == yk && r6(verts[i][0]) < r6(verts[k][0])) { k = i; }
+        }
+        return Loop(circle: [], start: verts[k], segs: [segs[(k + j) % n] for j in 0..n]);
+    }
+
+    fn path_sketch(l: Loop) -> Text {
+        const c = canonical(l);
+        const segs = [if s.kind == "line" { "cad.line(to: " + pt(s.to) + ")" } else { "cad.arc(to: " + pt(s.to) + ", through: " + pt(s.through) + ")" } for s in c.segs];
+        return "cad.outline(start: " + pt(c.start) + ", segments: [\n    " + join(segs, ",\n    ") + "])";
+    }
+
+    /// The outline as a sketch (Loop.sketch).
+    fn sketch(l: Loop) -> Text =
+        if is_circle(l) { "cad.circle(radius: " + mm(l.circle[2]) + ", x: " + mm(l.circle[0]) + ", y: " + mm(l.circle[1]) + ")" } else { path_sketch(l) };
+
+    /// What a void of this outline is called: a hole, a slot (two lines, two arcs) or a pocket.
+    fn kind_of(l: Loop) -> Text =
+        if is_circle(l) { "hole" }
+        else if len(l.segs) == 4 && len([s for s in l.segs if s.kind == "line"]) == 2 && len([s for s in l.segs if s.kind == "arc"]) == 2 { "slot" }
+        else { "pocket" };
+
+    fn path_contains(l: Loop, x: Scalar, y: Scalar) -> Bool {
+        var pts = [l.start];
+        for s in l.segs { pts = pts + (if s.kind == "arc" { [s.through, s.to] } else { [s.to] }); }
+        var inside = false;
+        for i in 0..len(pts) {
+            const a = pts[i];
+            const b = pts[(i + 1) % len(pts)];
+            if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) { inside = !inside; }
+        }
+        return inside;
+    }
+
+    /// Whether a point is inside the outline (crossings of it drawn through its arcs' middle points).
+    fn contains(l: Loop, x: Scalar, y: Scalar) -> Bool =
+        if is_circle(l) { sqrt((x - l.circle[0]) * (x - l.circle[0]) + (y - l.circle[1]) * (y - l.circle[1])) < l.circle[2] } else { path_contains(l, x, y) };
+
+    fn path_centre(l: Loop) -> Array<Scalar> {
+        const pts = [l.start] + [s.to for s in l.segs];
+        var sx = 0.0;
+        var sy = 0.0;
+        for p in pts { sx = sx + p[0]; sy = sy + p[1]; }
+        return [sx / len(pts), sy / len(pts)];
+    }
+
+    fn centre(l: Loop) -> Array<Scalar> = if is_circle(l) { [l.circle[0], l.circle[1]] } else { path_centre(l) };
+
+    fn path_joined(l: Loop) -> Loop {
+        var segs: Array<Seg> = [];
+        for s in l.segs {
+            var merged = false;
+            if s.kind == "line" && len(segs) > 0 && segs[len(segs) - 1].kind == "line" {
+                const a = if len(segs) > 1 { segs[len(segs) - 2].to } else { l.start };
+                const b = segs[len(segs) - 1].to;
+                const c = s.to;
+                const d = sqrt((c[0] - a[0]) * (c[0] - a[0]) + (c[1] - a[1]) * (c[1] - a[1]));
+                if abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) < tol * max(1.0, d) {
+                    segs = [segs[k] for k in 0..len(segs) - 1] + [Seg(kind: "line", to: c, through: [])];
+                    merged = true;
+                }
+            }
+            if !merged { segs = segs + [s]; }
+        }
+        return Loop(circle: [], start: l.start, segs: segs);
+    }
+
+    /// Consecutive straight segments on one line made one (_join_lines).
+    fn joined_lines(l: Loop) -> Loop = if is_circle(l) { l } else { path_joined(l) };
+
+    // ---------------------------------------------------------------- what the worker says of the part
+
+    fn words(line: Text) -> Array<Text> = [w for w in split(trim(line), " ") if w != ""];
+
+    fn number(w: Text) -> Scalar = match parse_number(w) { some(x) => x, none => 0.0 };
+
+    fn whole(w: Text) -> Int = match parse_int(w) { some(x) => x, none => 0 };
+
+    /// "fail CODE what" as what failed.
+    fn failure_text(line: Text) -> Text {
+        const w = words(line);
+        return join([w[k] for k in 2..len(w)], " ");
+    }
+
+    /// One answer of the worker: its line, or an err saying what failed.
+    fn asked(worker: Text, statement: Text) -> Result<Text, Text> {
+        const a = cad.ask(worker, [statement]);
+        return if a.code != "" { err(a.message) }
+            else if len(a.lines) == 0 { err("the CAD worker gave no answer") }
+            else if starts_with(a.lines[0], "fail ") { err(failure_text(a.lines[0])) }
+            else { ok(a.lines[0]) };
+    }
+
+    fn solid_from(w: Array<Text>) -> Solid {
+        const ns = [number(w[k]) for k in 2..len(w)];
+        const nf = if len(ns) >= 6 { floor((len(ns) - 6) / 8) } else { 0 };
+        const faces = [Face(kind: floor(ns[6 + 8 * k] + 0.5), dir: [ns[7 + 8 * k], ns[8 + 8 * k], ns[9 + 8 * k]],
+                            at: [ns[10 + 8 * k], ns[11 + 8 * k], ns[12 + 8 * k]], size: ns[13 + 8 * k]) for k in 0..nf];
+        return Solid(solids: whole(w[1]), box: if len(ns) >= 6 { [ns[k] for k in 0..6] } else { [] }, faces: faces);
+    }
+
+    fn solid_of(worker: Text, shape: Text) -> Result<Solid, Text> =
+        match asked(worker, "described " + shape) { err(e) => err(e), ok(line) => ok(solid_from(words(line))) };
+
+    fn sections_from(w: Array<Text>) -> Result<Array<Sect>, Text> {
+        var bar = 0;
+        for k in 0..len(w) { if w[k] == "|" { bar = k; } }
+        return read_sections([whole(w[k]) for k in 1..bar], [number(w[k]) for k in bar + 1..len(w)]);
+    }
+
+    /// A section's faces as the worker gives them (cadwork.loops); an outline that is neither lines nor arcs is an err.
+    fn sections(worker: Text, kind: Int, a: Scalar, x0: Scalar, y0: Scalar, shape: Text) -> Result<Array<Sect>, Text> =
+        match asked(worker, "loops " + text(kind) + " " + text(a, exact: true) + " " + text(x0, exact: true) + " " + text(y0, exact: true) + " " + shape) {
+            err(e) => err(e),
+            ok(line) => sections_from(words(line)),
+        };
+
+    fn read_sections_all(cs: Array<Int>, ns: Array<Scalar>) -> Sects {
+        var ci = 1;
+        var ni = 0;
+        var out: Array<Sect> = [];
+        var other = false;
+        const nfaces = if len(cs) > 0 { cs[0] } else { 0 };
+        for f in 0..nfaces {
+            const nloops = cs[ci];
+            ci = ci + 1;
+            var loops: Array<Loop> = [];
+            for l in 0..nloops {
+                if cs[ci] == 0 {
+                    loops = loops + [Loop(circle: [ns[ni], ns[ni + 1], ns[ni + 2]], start: [], segs: [])];
+                    ci = ci + 1;
+                    ni = ni + 3;
+                } else {
+                    const nsegs = cs[ci + 1];
+                    ci = ci + 2;
+                    const start = [ns[ni], ns[ni + 1]];
+                    ni = ni + 2;
+                    var segs: Array<Seg> = [];
+                    for s in 0..nsegs {
+                        const k = floor(ns[ni] + 0.5);
+                        segs = segs + [Seg(kind: if k == 0 { "line" } else if k == 1 { "arc" } else { "other" }, to: [ns[ni + 1], ns[ni + 2]],
+                                           through: if k == 1 { [ns[ni + 3], ns[ni + 4]] } else { [] })];
+                        ni = ni + 5;
+                    }
+                    if any([s.kind == "other" for s in segs]) { other = true; }
+                    loops = loops + [Loop(circle: [], start: start, segs: segs)];
+                }
+            }
+            out = out + [Sect(outer: loops[0], inner: [loops[k] for k in 1..len(loops)])];
+        }
+        return Sects(faces: out, other: other);
+    }
+
+    fn read_sections(cs: Array<Int>, ns: Array<Scalar>) -> Result<Array<Sect>, Text> {
+        const r = read_sections_all(cs, ns);
+        return if r.other { err("an outline has a curve other than a line or an arc (a spline or ellipse)") } else { ok(r.faces) };
+    }
+
+    fn sects_why(r: Result<Array<Sect>, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    fn sects_of(r: Result<Array<Sect>, Text>) -> Array<Sect> = match r { ok(x) => x, err(_) => no_sects };
+
+    // ---------------------------------------------------------------- the forms
+
+    fn sorted_numbers(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in xs { out = [y for y in out if y <= x] + [x] + [y for y in out if y > x]; }
+        return out;
+    }
+
+    /// The heights of the level faces, when every face is level, or a wall (flat or round) along Z (_check_25d).
+    fn heights(s: Solid) -> Result<Array<Scalar>, Text> {
+        var hs: Array<Scalar> = [];
+        var why = "";
+        for f in s.faces {
+            if why == "" {
+                if f.kind == 0 {
+                    if abs(abs(f.dir[2]) - 1.0) < 1.0e-9 { hs = hs + [f.at[2]]; }
+                    else if abs(f.dir[2]) > 1.0e-9 { why = "a flat face is tilted (neither level nor upright): not a 2.5D part"; }
+                } else if f.kind == 1 {
+                    if abs(abs(f.dir[2]) - 1.0) > 1.0e-9 { why = "a round face's axis is not along Z: not a 2.5D part"; }
+                } else { why = "a face is curved other than round (a fillet, chamfer cone or freeform surface)"; }
+            }
+        }
+        var zs: Array<Scalar> = [];
+        for z in sorted_numbers(hs) { if len(zs) == 0 || z - zs[len(zs) - 1] > tol { zs = zs + [z]; } }
+        return if why != "" { err(why) } else if len(zs) < 2 { err("the part has no top and bottom faces") } else { ok(zs) };
+    }
+
+    /// The part cut into layers at each height of a level face, consecutive layers that are the same made one (_layers).
+    fn layers(worker: Text, shape: Text, zs: Array<Scalar>) -> Result<Array<Layer>, Text> {
+        var got: Array<Layer> = [];
+        var why = "";
+        for k in 0..len(zs) - 1 {
+            if why == "" {
+                const r = sections(worker, 0, (zs[k] + zs[k + 1]) / 2.0, 0.0, 0.0, shape);
+                why = sects_why(r);
+                const faces = sects_of(r);
+                if len(faces) > 0 { got = got + [Layer(z0: zs[k], z1: zs[k + 1], faces: faces)]; }
+            }
+        }
+        var merged: Array<Layer> = [];
+        for L in got {
+            const n = len(merged);
+            if n > 0 && abs(merged[n - 1].z1 - L.z0) < tol && layer_key(merged[n - 1]) == layer_key(L) {
+                merged = [merged[k] for k in 0..n - 1] + [Layer(merged[n - 1], z1: L.z1)];
+            } else { merged = merged + [L]; }
+        }
+        return if why != "" { err(why) } else { ok(merged) };
+    }
+
+    /// The countersink's diameter at the top face for the hole at (x, y) of radius r, 0 when it has none: sinks
+    /// holds [x, y, r, diameter] for each (cad_import._sink).
+    fn sink_of(sinks: Array<Array<Scalar>>, x: Scalar, y: Scalar, r: Scalar) -> Scalar {
+        const at = [s[3] for s in sinks if r6(s[0]) == r6(x) && r6(s[1]) == r6(y) && r6(s[2]) == r6(r)];
+        return if len(at) > 0 { at[0] } else { 0.0 };
+    }
+
+    /// cad.hole or cad.holes for round holes of one size (and one countersink) at the circles' centres.
+    fn hole_call(cur: Text, circles: Array<Array<Scalar>>, label: Text, sinks: Array<Array<Scalar>>) -> Text {
+        const c = circles[0];
+        const sink = sink_of(sinks, c[0], c[1], c[2]);
+        const extra = if sink != 0.0 { ", countersink: " + mm(sink) } else { "" };
+        return if len(circles) == 1 { "cad.hole(" + cur + ", x: " + mm(c[0]) + ", y: " + mm(c[1]) + ", diameter: " + mm(2.0 * c[2]) + extra + ", name: \"" + label + "\")" }
+            else { "cad.holes(" + cur + ", at: [" + join([pt([q[0], q[1]]) for q in circles], ", ") + "], diameter: " + mm(2.0 * c[2]) + extra + ", name: \"" + label + "\")" };
+    }
+
+    /// Circles grouped by radius (to TOL), the groups smallest first, each in the order met.
+    fn by_size(circles: Array<Array<Scalar>>) -> Array<Array<Array<Scalar>>> {
+        var sizes: Array<Int> = [];
+        for c in circles { if !any([s == r6(c[2]) for s in sizes]) { sizes = sizes + [r6(c[2])]; } }
+        var order: Array<Int> = [];
+        for s in sizes { order = [x for x in order if x <= s] + [s] + [x for x in order if x > s]; }
+        return [[c for c in circles if r6(c[2]) == s] for s in order];
+    }
+
+    /// The written line that makes `whole` renamed to the part, or a line naming it (the last of _features, _readable).
+    fn named_last(lines: Array<Text>, whole: Text, name: Text) -> Array<Text> {
+        const n = len(lines);
+        const head = "const " + whole + " = ";
+        return if n > 0 && starts_with(lines[n - 1], head) { [lines[k] for k in 0..n - 1] + ["export const " + name + " = " + slice(lines[n - 1], len(head), len(lines[n - 1]))] }
+            else { lines + ["export const " + name + " = " + whole + ";"] };
+    }
+
+    /// Each layer extruded, its voids cut (a single layer's round holes as holes), the layers unioned (_features).
+    fn layered(ls: Array<Layer>, name: Text, sinks: Array<Array<Scalar>>) -> Array<Text> {
+        var lines: Array<Text> = [];
+        const single = len(ls) == 1 && len(ls[0].faces) == 1;
+        var solids: Array<Text> = [];
+        for k in 0..len(ls) {
+            const L = ls[k];
+            const h = L.z1 - L.z0;
+            for j in 0..len(L.faces) {
+                const f = L.faces[j];
+                var body = "cad.extrude(" + sketch(f.outer) + ", height: " + mm(h) + ")";
+                if abs(L.z0) > tol { body = "cad.translate(" + body + ", z: " + mm(L.z0) + ")"; }
+                const tag = "layer_" + text(k + 1) + (if len(L.faces) > 1 { "_" + text(j + 1) } else { "" });
+                const holes = if single { [i for i in f.inner if is_circle(i)] } else { [] };
+                const cuts = if single { [i for i in f.inner if !is_circle(i)] } else { f.inner };
+                lines = lines + ["const " + tag + " = " + body + ";"];
+                var cur = tag;
+                for m in 0..len(cuts) {
+                    const tool = "cad.translate(cad.extrude(" + sketch(cuts[m]) + ", height: " + mm(h + 2.0) + "), z: " + mm(L.z0 - 1.0) + ")";
+                    lines = lines + ["const " + tag + "_cut_" + text(m + 1) + " = cad.cut(" + cur + ", " + tool + ");"];
+                    cur = tag + "_cut_" + text(m + 1);
+                }
+                if len(holes) > 0 {
+                    const groups = by_size([i.circle for i in holes]);
+                    for g in 0..len(groups) {
+                        const label = if len(groups) == 1 { "hole" } else { "hole_" + text(g + 1) };
+                        lines = lines + ["const " + tag + "_" + label + " = " + hole_call(cur, groups[g], label, sinks) + ";"];
+                        cur = tag + "_" + label;
+                    }
+                }
+                solids = solids + [cur];
+            }
+        }
+        var whole = solids[0];
+        for k in 1..len(solids) { whole = "cad.union(" + whole + ", " + solids[k] + ")"; }
+        return named_last(lines, whole, name);
+    }
+
+    /// An outline over the heights it runs (_columns).
+    record Column { loop: Loop; z0: Scalar; z1: Scalar; }
+
+    fn columns(items: Array<Column>) -> Array<Column> {
+        var cols: Array<Column> = [];
+        for it in items {
+            var found = false;
+            var next: Array<Column> = [];
+            for c in cols {
+                if !found && loop_key(c.loop) == loop_key(it.loop) && abs(c.z1 - it.z0) < tol { next = next + [Column(c, z1: it.z1)]; found = true; }
+                else { next = next + [c]; }
+            }
+            cols = if found { next } else { cols + [it] };
+        }
+        return cols;
+    }
+
+    /// The part as a person would model it: each body extruded over its full height, unioned, then each hole, slot
+    /// and pocket cut once (_readable). An island inside a void is an err (left to the layered form).
+    fn readable(ls: Array<Layer>, name: Text, sinks: Array<Array<Scalar>>) -> Result<Array<Text>, Text> {
+        var island = false;
+        for L in ls {
+            for a in 0..len(L.faces) {
+                for b in 0..len(L.faces) {
+                    const c = centre(L.faces[b].outer);
+                    if a != b && any([contains(i, c[0], c[1]) for i in L.faces[a].inner]) { island = true; }
+                }
+            }
+        }
+        return if island { err("an island inside a void") } else { ok(readable_lines(ls, name, sinks)) };
+    }
+
+    fn readable_lines(ls: Array<Layer>, name: Text, sinks: Array<Array<Scalar>>) -> Array<Text> {
+        var bitems: Array<Column> = [];
+        var vitems: Array<Column> = [];
+        for L in ls {
+            for f in L.faces {
+                bitems = bitems + [Column(loop: f.outer, z0: L.z0, z1: L.z1)];
+                for i in f.inner { vitems = vitems + [Column(loop: i, z0: L.z0, z1: L.z1)]; }
+            }
+        }
+        const bodies = columns(bitems);
+        const voids = columns(vitems);
+        var lines: Array<Text> = [];
+        var names: Array<Text> = [];
+        for k in 0..len(bodies) {
+            const b = bodies[k];
+            var body = "cad.extrude(" + sketch(b.loop) + ", height: " + mm(b.z1 - b.z0) + ")";
+            if abs(b.z0) > tol { body = "cad.translate(" + body + ", z: " + mm(b.z0) + ")"; }
+            const tag = if len(bodies) == 1 { "blank" } else { "body_" + text(k + 1) };
+            lines = lines + ["const " + tag + " = " + body + ";"];
+            names = names + [tag];
+        }
+        var cur = names[0];
+        if len(names) > 1 {
+            var whole = names[0];
+            for k in 1..len(names) { whole = "cad.union(" + whole + ", " + names[k] + ")"; }
+            lines = lines + ["const joined = " + whole + ";"];
+            cur = "joined";
+        }
+        var top = bodies[0].z1;
+        for b in bodies { top = max(top, b.z1); }
+        var through_flags: Array<Bool> = [];
+        for v in voids {
+            var flag = false;
+            if is_circle(v.loop) {
+                const around = [b for b in bodies if contains(b.loop, v.loop.circle[0], v.loop.circle[1])];
+                var high = -1.0e300;
+                for b in around { high = max(high, b.z1); }
+                flag = len(around) > 0 && all([b.z0 >= v.z0 - tol && b.z1 <= v.z1 + tol for b in around]) && abs(high - top) < tol;
+            }
+            through_flags = through_flags + [flag];
+        }
+        const holes = [voids[k] for k in 0..len(voids) if through_flags[k]];
+        const groups = by_size([h.loop.circle for h in holes]);
+        for g in 0..len(groups) {
+            const label = if len(groups) == 1 { "hole" } else { "hole_" + text(g + 1) };
+            lines = lines + ["const with_" + label + " = " + hole_call(cur, groups[g], label, sinks) + ";"];
+            cur = "with_" + label;
+        }
+        var kinds: Array<Text> = [];
+        for k in 0..len(voids) {
+            if !through_flags[k] {
+                const v = voids[k];
+                const kind = kind_of(v.loop);
+                kinds = kinds + [kind];
+                const tag = kind + "_" + text(len([x for x in kinds if x == kind]));
+                const c = centre(v.loop);
+                const inside = [b for b in bodies if contains(b.loop, c[0], c[1])];
+                const around = if len(inside) > 0 { inside } else { bodies };
+                var hi = around[0].z1;
+                var lo = around[0].z0;
+                for b in around { hi = max(hi, b.z1); lo = min(lo, b.z0); }
+                const reach = if v.z1 >= hi - tol { v.z1 + 1.0 } else { v.z1 };
+                const low = if v.z0 <= lo + tol { v.z0 - 1.0 } else { v.z0 };
+                var tool = "cad.extrude(" + sketch(v.loop) + ", height: " + mm(reach - low) + ")";
+                if abs(low) > tol { tool = "cad.translate(" + tool + ", z: " + mm(low) + ")"; }
+                lines = lines + ["const " + tag + " = " + tool + ";", "const with_" + tag + " = cad.cut(" + cur + ", " + tag + ");"];
+                cur = "with_" + tag;
+            }
+        }
+        return named_last(lines, cur, name);
+    }
+
+    /// (x, y) of the line along Z every round face turns about, when the part is turned (_turned_axis).
+    fn turned_axis(s: Solid) -> Result<Array<Scalar>, Text> {
+        var centres: Array<Array<Scalar>> = [];
+        var why = "";
+        for f in s.faces {
+            if why == "" {
+                if f.kind == 0 {
+                    if abs(abs(f.dir[2]) - 1.0) > 1.0e-9 { why = "a flat face is not square to the axis: not a turned part"; }
+                } else if f.kind == 3 { centres = centres + [[f.at[0], f.at[1]]]; }
+                else if f.kind == 1 || f.kind == 2 || f.kind == 4 {
+                    if abs(abs(f.dir[2]) - 1.0) > 1.0e-9 { why = "a round face's axis is not along Z: not a turned part"; }
+                    else { centres = centres + [[f.at[0], f.at[1]]]; }
+                } else { why = "a face is not flat, round, conical or toroidal: not a turned part"; }
+            }
+        }
+        const c0 = if len(centres) > 0 { centres[0] } else { [0.0, 0.0] };
+        const apart = any([sqrt((c[0] - c0[0]) * (c[0] - c0[0]) + (c[1] - c0[1]) * (c[1] - c0[1])) > tol for c in centres]);
+        return if why != "" { err(why) } else if len(centres) == 0 { err("no round faces: not a turned part") }
+            else if apart { err("the round faces are not on one axis: not a turned part") } else { ok(c0) };
+    }
+
+    /// The turned part's half profile revolved about Z, grooves revolved and cut, moved onto its axis (_turned).
+    fn turned(faces: Array<Sect>, name: Text, x0: Scalar, y0: Scalar) -> Array<Text> {
+        var lines: Array<Text> = [];
+        var names: Array<Text> = [];
+        for k in 0..len(faces) {
+            const tag = if len(faces) == 1 { "" } else { "_" + text(k + 1) };
+            lines = lines + ["const profile" + tag + " = " + sketch(faces[k].outer) + ";", "const revolved" + tag + " = cad.revolve(profile" + tag + ");"];
+            var cur = "revolved" + tag;
+            for m in 0..len(faces[k].inner) {
+                const ring = "ring" + tag + "_" + text(m + 1);
+                lines = lines + ["const " + ring + " = cad.revolve(" + sketch(faces[k].inner[m]) + ");", "const " + cur + "_less_" + text(m + 1) + " = cad.cut(" + cur + ", " + ring + ");"];
+                cur = cur + "_less_" + text(m + 1);
+            }
+            names = names + [cur];
+        }
+        var whole = names[0];
+        for k in 1..len(names) { whole = "cad.union(" + whole + ", " + names[k] + ")"; }
+        if abs(x0) > tol || abs(y0) > tol { whole = "cad.translate(" + whole + ", x: " + mm(x0) + ", y: " + mm(y0) + ")"; }
+        return named_last(lines, whole, name);
+    }
+
+    fn axis_why(r: Result<Array<Scalar>, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    fn axis_of(r: Result<Array<Scalar>, Text>) -> Array<Scalar> = match r { ok(c) => c, err(_) => no_numbers };
+
+    fn heights_why(r: Result<Array<Scalar>, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    fn layers_why(r: Result<Array<Layer>, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    fn layers_of(r: Result<Array<Layer>, Text>) -> Array<Layer> = match r { ok(x) => x, err(_) => no_layers };
+
+    fn lines_of(r: Result<Array<Text>, Text>) -> Array<Text> = match r { ok(x) => x, err(_) => no_lines };
+
+    /// What building a written source needs besides the CAD worker: the standard library, the backends, and the
+    /// folder and path of the file it will be written to.
+    record Env { stdlib: Text; backends: Array<Text>; folder: Text; file: Text; }
+
+    /// Each way to write the part (on Z), most readable first (_forms).
+    fn forms(worker: Text, shape: Text, s: Solid, name: Text, work: Text, side: Bool, env: Env) -> Forms {
+        const a = forms_stage(worker, shape, s, name, work, side, env, 0);
+        const b = forms_stage(worker, shape, s, name, work, side, env, 1);
+        const c = forms_stage(worker, shape, s, name, work, side, env, 2);
+        return Forms(forms: a.forms + b.forms + c.forms, why: if a.why != "" { a.why } else { c.why });
+    }
+
+    /// The ways of one stage, so the search asks for the costly ones only when the cheaper did not give the part:
+    /// 0 the turned and readable 2.5D forms, 1 a turned body with features, 2 the layered form, or (not 2.5D) the
+    /// fillets and chamfers, or in the second pass holes from the side and at angles (cad_import._forms).
+    fn forms_stage(worker: Text, shape: Text, s: Solid, name: Text, work: Text, side: Bool, env: Env, stage: Int) -> Forms {
+        var out: Array<Form> = [];
+        const ax = if side || stage != 0 { err("not tried in the pass for holes from the side") } else { turned_axis(s) };
+        if axis_why(ax) == "" {
+            const c = axis_of(ax);
+            const r = sections(worker, 1, 0.0, c[0], c[1], shape);
+            const faces = sects_of(r);
+            if sects_why(r) == "" && len(faces) > 0 {
+                out = out + [Form(lines: turned([Sect(outer: joined_lines(f.outer), inner: [joined_lines(i) for i in f.inner]) for f in faces], name, c[0], c[1]), how: "turned")];
+            }
+        }
+        if stage == 1 && !side { out = out + turned_with_features(worker, shape, s, name, work, env.stdlib, env.backends, env.folder, env.file); }
+        const hs = if stage == 1 { err("") } else { heights(s) };
+        var why = if stage == 1 { "" } else { heights_why(hs) };
+        var flat = false;
+        if why == "" && stage != 1 {
+            const lr = layers(worker, shape, match hs { ok(zs) => zs, err(_) => no_numbers });
+            why = layers_why(lr);
+            const ls = layers_of(lr);
+            if why == "" && len(ls) > 0 {
+                flat = true;
+                const how = text(len(ls)) + " layer(s)";
+                if !side && stage == 0 {
+                    const rd = readable(ls, name, no_sinks);
+                    if len(lines_of(rd)) > 0 { out = out + [Form(lines: lines_of(rd), how: how)]; }
+                }
+                if !side && stage == 2 { out = out + [Form(lines: layered(ls, name, no_sinks), how: how)]; }
+            }
+        }
+        // a 2.5D part is written in layers; otherwise, its fillets and chamfers, then (in the second pass, once no
+        // orientation gave the part) its holes from the side and at angles
+        if !flat && stage == 2 {
+            if side { out = side_holes(worker, shape, s, name, work, env) + off_axis(worker, shape, s, name, work, env); }
+            else { out = out + [Form(lines: ls, how: "straight, with fillets and chamfers") for ls in blended(worker, shape, s, name, work)]; }
+        }
+        return Forms(forms: out, why: why);
+    }
+
+    // ---------------------------------------------------------------- holes from the side (cad_import._side_holes)
+
+    /// A round hole drilled along X (axis 0) or Y (1): its axis's point, radius, faces, ends along the axis and
+    /// whether it runs right through the part.
+    record Side { axis: Int; at: Array<Scalar>; r: Scalar; faces: Array<Int>; a0: Scalar; a1: Scalar; through: Bool; }
+
+    /// Whether side hole a comes before b in cad_import's order (axis, the other two coordinates, radius, to TOL).
+    fn side_before(a: Side, b: Side) -> Bool {
+        const ka = [a.axis] + [r6(a.at[k]) for k in 0..3 if k != a.axis] + [r6(a.r)];
+        const kb = [b.axis] + [r6(b.at[k]) for k in 0..3 if k != b.axis] + [r6(b.r)];
+        var first = -1;
+        for k in 0..len(ka) { if first < 0 && ka[k] != kb[k] { first = k; } }
+        return first >= 0 && ka[first] < kb[first];
+    }
+
+    /// A part with round holes drilled through it from the side: the part without them, written as any other, then
+    /// each hole drilled from the face it runs from (cad.holes(..., face: "+x")), or cut with a cylinder.
+    fn side_holes(worker: Text, shape: Text, s: Solid, name: Text, work: Text, env: Env) -> Array<Form> {
+        const er = asked(worker, "extents " + shape);
+        const ew = words(match er { ok(x) => x, err(_) => "" });
+        const ext = [number(ew[k]) for k in 1..len(ew)];
+        var holes: Array<Side> = [];
+        if len(ext) == 7 * len(s.faces) {
+            for i in 0..len(s.faces) {
+                const f = s.faces[i];
+                const ax = [k for k in 0..3 if abs(abs(f.dir[k]) - 1.0) < 1.0e-9];
+                if f.kind == 1 && len(ax) > 0 && ax[0] != 2 {
+                    const a = ax[0];
+                    const lo = ext[7 * i + a];
+                    const hi = ext[7 * i + 3 + a];
+                    const probe = Side(axis: a, at: f.at, r: f.size, faces: [i], a0: lo, a1: hi, through: false);
+                    var found = false;
+                    var next: Array<Side> = [];
+                    for h in holes {
+                        if !found && !side_before(h, probe) && !side_before(probe, h) {
+                            next = next + [Side(h, faces: h.faces + [i], a0: min(h.a0, lo), a1: max(h.a1, hi))];
+                            found = true;
+                        } else { next = next + [h]; }
+                    }
+                    holes = if found { next } else { holes + [probe] };
+                }
+            }
+        }
+        var sorted: Array<Side> = [];
+        for h in holes { sorted = [q for q in sorted if !side_before(h, q)] + [h] + [q for q in sorted if side_before(h, q)]; }
+        var out: Array<Form> = [];
+        if len(sorted) > 0 {
+            // a cut reaches 0.5 mm past an end that opens to the air, so the tool's end is not on the part's face
+            // and a hole's axis runs through air (a rounded edge's or a boss's through the part: not a hole)
+            var pts: Array<Scalar> = [];
+            for h in sorted {
+                pts = pts + [if k == h.axis { (h.a0 + h.a1) / 2.0 } else { h.at[k] } for k in 0..3]
+                      + [if k == h.axis { h.a0 - 0.25 } else { h.at[k] } for k in 0..3] + [if k == h.axis { h.a1 + 0.25 } else { h.at[k] } for k in 0..3];
+            }
+            const sr = asked(worker, "states " + text(3 * len(sorted)) + " " + join([text(x, exact: true) for x in pts], " ") + " " + shape);
+            const sw = words(match sr { ok(x) => x, err(_) => "" });
+            if len(sw) == 1 + 3 * len(sorted) {
+                const lo = [s.box[0], s.box[1], s.box[2]];
+                const hi = [s.box[3], s.box[4], s.box[5]];
+                var hs: Array<Side> = [];
+                for k in 0..len(sorted) {
+                    const h = sorted[k];
+                    if sw[1 + 3 * k] == "1" {
+                        const a0 = h.a0 - (if sw[2 + 3 * k] == "1" { 0.5 } else { 0.0 });
+                        const a1 = h.a1 + (if sw[3 + 3 * k] == "1" { 0.5 } else { 0.0 });
+                        hs = hs + [Side(h, a0: a0, a1: a1, through: a0 <= lo[h.axis] + 1.0e-6 && a1 >= hi[h.axis] - 1.0e-6)];
+                    }
+                }
+                if len(hs) > 0 { out = side_forms(worker, shape, name, work, hs, env); }
+            }
+        }
+        return out;
+    }
+
+    fn side_forms(worker: Text, shape: Text, name: Text, work: Text, hs: Array<Side>, env: Env) -> Array<Form> {
+        const path = work + "/side_base.brep";
+        var drop: Array<Int> = [];
+        for h in hs { drop = drop + [i + 1 for i in h.faces]; }
+        const dr = asked(worker, "defeature " + cad.escaped(path) + " " + text(len(drop)) + " " + join([text(i) for i in drop], " ") + " " + shape);
+        const dw = words(match dr { ok(x) => x, err(_) => "" });
+        var out: Array<Form> = [];
+        if len(dw) == 4 && dw[1] == "1" && number(dw[3]) > number(dw[2]) {
+            const tail = drilled(hs, name);
+            var cuts: Array<Text> = [];
+            var cur = "undrilled";
+            for k in 0..len(hs) {
+                const h = hs[k];
+                const at = [if j == h.axis { (h.a0 + h.a1) / 2.0 } else { h.at[j] } for j in 0..3];
+                const turn = if h.axis == 0 { "y" } else { "x" };
+                const tool = "cad.translate(cad.rotate(cad.cylinder(radius: " + mm(h.r) + ", height: " + mm(h.a1 - h.a0) + "), axis: \"" + turn
+                             + "\", angle: 90 deg), x: " + mm(at[0]) + ", y: " + mm(at[1]) + ", z: " + mm(at[2]) + ")";
+                const tag = "side_hole_" + text(k + 1);
+                const last = k == len(hs) - 1;
+                cuts = cuts + ["const " + tag + " = " + tool + ";", (if last { "export const " + name } else { "const with_" + tag }) + " = cad.cut(" + cur + ", " + tag + ");"];
+                cur = "with_" + tag;
+            }
+            const base = "step " + cad.escaped(path);
+            const rb = solid_of(worker, base);
+            if solid_why(rb) == "" {
+                const fs = forms(worker, base, solid_got(rb), "undrilled", work, false, env);
+                for f in fs.forms {
+                    const body = [join(split(ln, "export const undrilled = "), "const undrilled = ") for ln in f.lines];
+                    if len(tail) > 0 { out = out + [Form(lines: body + tail, how: f.how + ", with holes from the side")]; }
+                    out = out + [Form(lines: body + cuts, how: f.how + ", with holes cut from the side")];
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Each through hole drilled from the +x or +y face, at its centre in that face's own coordinates (std.cad's
+    /// face plane: x along (0, 1, 0) on +x and (-1, 0, 0) on +y, y up Z); none when a hole stops inside the part.
+    fn drilled(hs: Array<Side>, name: Text) -> Array<Text> {
+        var keys: Array<Array<Int>> = [];
+        var pts: Array<Array<Array<Scalar>>> = [];
+        for h in hs {
+            const k = [h.axis, r6(h.r)];
+            const uv = if h.axis == 0 { [h.at[1], h.at[2], h.r] } else { [-h.at[0], h.at[2], h.r] };
+            var found = false;
+            var next: Array<Array<Array<Scalar>>> = [];
+            for j in 0..len(keys) {
+                if !found && keys[j][0] == k[0] && keys[j][1] == k[1] { next = next + [pts[j] + [uv]]; found = true; }
+                else { next = next + [pts[j]]; }
+            }
+            if found { pts = next; } else { keys = keys + [k]; pts = pts + [[uv]]; }
+        }
+        // sorted by face (+x before +y) and radius
+        var order: Array<Int> = [];
+        for j in 0..len(keys) {
+            const before = [q for q in order if keys[q][0] < keys[j][0] || (keys[q][0] == keys[j][0] && keys[q][1] <= keys[j][1])];
+            order = before + [j] + [q for q in order if !(keys[q][0] < keys[j][0] || (keys[q][0] == keys[j][0] && keys[q][1] <= keys[j][1]))];
+        }
+        var lines: Array<Text> = [];
+        var cur = "undrilled";
+        if all([h.through for h in hs]) {
+            for n in 0..len(order) {
+                const g = order[n];
+                const face = if keys[g][0] == 0 { "+x" } else { "+y" };
+                const label = if len(order) == 1 { "side_hole" } else { "side_hole_" + text(n + 1) };
+                const p = pts[g];
+                const d = mm(2.0 * p[0][2]);
+                const call = if len(p) == 1 { "cad.hole(" + cur + ", x: " + mm(p[0][0]) + ", y: " + mm(p[0][1]) + ", diameter: " + d + ", face: \"" + face + "\", name: \"" + label + "\")" }
+                    else { "cad.holes(" + cur + ", at: [" + join([pt([q[0], q[1]]) for q in p], ", ") + "], diameter: " + d + ", face: \"" + face + "\", name: \"" + label + "\")" };
+                const last = n == len(order) - 1;
+                lines = lines + [(if last { "export const " + name } else { "const with_" + label }) + " = " + call + ";"];
+                cur = "with_" + label;
+            }
+        }
+        return lines;
+    }
+
+    // ---------------------------------------------------------------- holes and bosses at any angle (cad_import._off_axis)
+
+    /// More of a face than `described` gives (cadwork's facets): whether it is reversed, whether a round face is a
+    /// hole's (the material outside it), its span of U, its area, a cone's or torus's second radius and 65 points
+    /// along each of its edges.
+    record Facet { rev: Bool; hollow: Bool; uspan: Scalar; area: Scalar; third: Scalar; edges: Array<Array<Array<Scalar>>>; }
+
+    /// The solid's volume and centre of mass, and its faces' facets.
+    record Facets { volume: Scalar; centre: Array<Scalar>; faces: Array<Facet>; }
+
+    const no_facets = Facets(volume: 0.0, centre: [], faces: []);
+
+    fn facets_from(w: Array<Text>, nfaces: Int) -> Facets {
+        const ns = [number(w[k]) for k in 1..len(w)];
+        var i = 4;
+        var faces: Array<Facet> = [];
+        var bad = len(ns) < 4;
+        for f in 0..nfaces {
+            if !bad && i + 6 <= len(ns) {
+                const ne = floor(ns[i + 5] + 0.5);
+                var edges: Array<Array<Array<Scalar>>> = [];
+                const at = i + 6;
+                if at + 195 * ne <= len(ns) {
+                    for e in 0..ne {
+                        var pts: Array<Array<Scalar>> = [];
+                        for j in 0..65 { pts = pts + [[ns[at + 195 * e + 3 * j], ns[at + 195 * e + 3 * j + 1], ns[at + 195 * e + 3 * j + 2]]]; }
+                        edges = edges + [pts];
+                    }
+                } else { bad = true; }
+                faces = faces + [Facet(rev: ns[i] > 0.5, hollow: ns[i + 1] > 0.5, uspan: ns[i + 2], area: ns[i + 3], third: ns[i + 4], edges: edges)];
+                i = at + 195 * ne;
+            } else { bad = true; }
+        }
+        return if bad || len(faces) != nfaces { no_facets } else { Facets(volume: ns[0], centre: [ns[1], ns[2], ns[3]], faces: faces) };
+    }
+
+    /// The facets of the shape's first solid (with its edges' points when `points`), none when it cannot be read.
+    fn facets_of(worker: Text, shape: Text, nfaces: Int, points: Bool) -> Facets =
+        match asked(worker, "facets " + (if points { "1" } else { "0" }) + " " + shape) { err(_) => no_facets, ok(line) => facets_from(words(line), nfaces) };
+
+    fn dot3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+    fn along3(p: Array<Scalar>, d: Array<Scalar>, t: Scalar) -> Array<Scalar> = [p[0] + t * d[0], p[1] + t * d[1], p[2] + t * d[2]];
+
+    fn dist3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+
+    fn neg3(a: Array<Scalar>) -> Array<Scalar> = [-a[0], -a[1], -a[2]];
+
+    /// One of each axis's two directions, so a hole's faces group together (upward).
+    fn upward(dv: Array<Scalar>) -> Array<Scalar> =
+        if dv[0] < -1.0e-12 || (abs(dv[0]) <= 1.0e-12 && (dv[1] < -1.0e-12 || (abs(dv[1]) <= 1.0e-12 && dv[2] < 0.0))) { neg3(dv) } else { dv };
+
+    /// The axis's point nearest the origin.
+    fn foot_of(p0: Array<Scalar>, dv: Array<Scalar>) -> Array<Scalar> = along3(p0, dv, 0.0 - dot3(p0, dv));
+
+    fn key9(v: Array<Scalar>) -> Text = join([text(floor(c / 1.0e-9 + 0.5)) for c in v], ",");
+
+    fn key6(v: Array<Scalar>) -> Text = join([text(r6(c)) for c in v], ",");
+
+    /// How far a point lies from the line through foot along dv.
+    fn off_line(q: Array<Scalar>, foot: Array<Scalar>, dv: Array<Scalar>) -> Scalar = dist3(q, along3(foot, dv, dot3(q, dv)));
+
+    /// A face's edges' points at each eighth of their length (positionAt(j / 8)).
+    fn eighths(f: Facet) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for e in f.edges { for j in 0..9 { out = out + [e[8 * j]]; } }
+        return out;
+    }
+
+    fn all_points(f: Facet) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for e in f.edges { out = out + e; }
+        return out;
+    }
+
+    /// A round face off the main axis, or several on one axis of one radius: a hole's or a boss's.
+    record Axial { key: Text; dv: Array<Scalar>; foot: Array<Scalar>; r: Scalar; faces: Array<Int>; span: Scalar; }
+
+    /// The cone faces of a countersink off the main axis.
+    record Coned { key: Text; dv: Array<Scalar>; foot: Array<Scalar>; r0: Scalar; t0: Scalar; slope: Scalar; faces: Array<Int>; }
+
+    /// The flat faces on one tilted plane n . x = off.
+    record Tilt { key: Text; nv: Array<Scalar>; off: Scalar; faces: Array<Int>; }
+
+    fn axial_added(xs: Array<Axial>, a: Axial) -> Array<Axial> {
+        const found = any([x.key == a.key for x in xs]);
+        return if found { [if x.key == a.key { Axial(x, faces: x.faces + a.faces, span: x.span + a.span) } else { x } for x in xs] } else { xs + [a] };
+    }
+
+    fn coned_added(xs: Array<Coned>, a: Coned) -> Array<Coned> {
+        const found = any([x.key == a.key for x in xs]);
+        return if found { [if x.key == a.key { Coned(x, faces: x.faces + a.faces) } else { x } for x in xs] } else { xs + [a] };
+    }
+
+    fn tilt_added(xs: Array<Tilt>, a: Tilt) -> Array<Tilt> {
+        const found = any([x.key == a.key for x in xs]);
+        return if found { [if x.key == a.key { Tilt(x, faces: x.faces + a.faces) } else { x } for x in xs] } else { xs + [a] };
+    }
+
+    /// Whether a comes before b, number by number (Python's order of tuples of floats).
+    fn lex_before(a: Array<Scalar>, b: Array<Scalar>) -> Bool {
+        var first = -1;
+        for k in 0..min(len(a), len(b)) { if first < 0 && a[k] != b[k] { first = k; } }
+        return if first >= 0 { a[first] < b[first] } else { len(a) < len(b) };
+    }
+
+    fn axial_sorted(xs: Array<Axial>) -> Array<Axial> {
+        var out: Array<Axial> = [];
+        for x in xs {
+            const kx = x.dv + x.foot + [x.r];
+            out = [q for q in out if !lex_before(kx, q.dv + q.foot + [q.r])] + [x] + [q for q in out if lex_before(kx, q.dv + q.foot + [q.r])];
+        }
+        return out;
+    }
+
+    fn coned_sorted(xs: Array<Coned>) -> Array<Coned> {
+        var out: Array<Coned> = [];
+        for x in xs {
+            const kx = x.dv + x.foot + [x.t0];
+            out = [q for q in out if !lex_before(kx, q.dv + q.foot + [q.t0])] + [x] + [q for q in out if lex_before(kx, q.dv + q.foot + [q.t0])];
+        }
+        return out;
+    }
+
+    fn tilt_sorted(xs: Array<Tilt>) -> Array<Tilt> {
+        var out: Array<Tilt> = [];
+        for x in xs {
+            const kx = x.nv + [x.off];
+            out = [q for q in out if !lex_before(kx, q.nv + [q.off])] + [x] + [q for q in out if lex_before(kx, q.nv + [q.off])];
+        }
+        return out;
+    }
+
+    /// `shape` (made along +Z about the origin) turned so +Z points along the unit vector d (_turn_lines).
+    fn turn_lines(shape: Text, d: Array<Scalar>) -> Text {
+        const theta = val.r_acos(max(-1.0, min(1.0, d[2]))) * (180.0 / pi);
+        const phi = if abs(theta) > 1.0e-9 && abs(theta - 180.0) > 1.0e-9 { val.r_atan2(d[0], -d[1]) * (180.0 / pi) } else { 0.0 };
+        const a = if abs(theta) > 1.0e-9 { "cad.rotate(" + shape + ", axis: \"x\", angle: " + num(theta) + " deg)" } else { shape };
+        return if abs(phi) > 1.0e-9 { "cad.rotate(" + a + ", axis: \"z\", angle: " + num(phi) + " deg)" } else { a };
+    }
+
+    fn at_text(p: Array<Scalar>) -> Text = "x: " + mm(p[0]) + ", y: " + mm(p[1]) + ", z: " + mm(p[2]);
+
+    /// The faces of an axial group's edges' extent along its axis (sampled: a hole leaving through a slanted face
+    /// ends in an ellipse whose far point is no vertex), [low, high].
+    fn extent_along(fs: Facets, faces: Array<Int>, dv: Array<Scalar>) -> Array<Scalar> {
+        var lo = 1.0e300;
+        var hi = -1.0e300;
+        for i in faces { for q in all_points(fs.faces[i]) { const t = dot3(q, dv); lo = min(lo, t); hi = max(hi, t); } }
+        return [lo, hi];
+    }
+
+    /// The nine points across a hole's width at tt along it (ring_open): its axis and eight at 0.9 of its radius.
+    fn ring_points(dv: Array<Scalar>, foot: Array<Scalar>, r: Scalar, tt: Scalar) -> Array<Array<Scalar>> {
+        const u0 = if abs(dv[0]) < 0.9 { [0.0, -dv[2], dv[1]] } else { [-dv[1], dv[0], 0.0] };
+        const nu = sqrt(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+        const u = [u0[0] / nu, u0[1] / nu, u0[2] / nu];
+        const w = [dv[1] * u[2] - dv[2] * u[1], dv[2] * u[0] - dv[0] * u[2], dv[0] * u[1] - dv[1] * u[0]];
+        const c0 = along3(foot, dv, tt);
+        var pts = [c0];
+        for j in 0..8 {
+            const a = 2.0 * pi * j / 8.0;
+            const ca = val.r_cos(a);
+            const sa = val.r_sin(a);
+            pts = pts + [[c0[i] + 0.9 * r * (ca * u[i] + sa * w[i]) for i in 0..3]];
+        }
+        return pts;
+    }
+
+    /// The face numbers (from 1) a defeature request names.
+    fn face_list(faces: Array<Int>) -> Text = text(len(faces)) + " " + join([text(i + 1) for i in faces], " ");
+
+    /// The worker's defeature: [solids, volume before, volume after], or [] when it failed.
+    fn defeatured(worker: Text, path: Text, faces: Array<Int>, shape: Text) -> Array<Scalar> {
+        const dr = asked(worker, "defeature " + cad.escaped(path) + " " + face_list(faces) + " " + shape);
+        const dw = words(match dr { ok(x) => x, err(_) => "" });
+        return if len(dw) == 4 && dw[0] == "defeature" { [number(dw[1]), number(dw[2]), number(dw[3])] } else { no_numbers };
+    }
+
+    /// The part read back, its faces and facets (with points), or none.
+    record Read { s: Solid; fs: Facets; ok: Bool; }
+
+    fn read_back(worker: Text, shape: Text) -> Read {
+        const r = solid_of(worker, shape);
+        const s = solid_got(r);
+        const fs = if solid_why(r) == "" { facets_of(worker, shape, len(s.faces), true) } else { no_facets };
+        return Read(s: s, fs: fs, ok: solid_why(r) == "" && len(fs.faces) == len(s.faces) && len(s.faces) > 0);
+    }
+
+    fn hole_key_of(f: Face) -> Text {
+        const dv = upward(f.dir);
+        return if f.kind != 1 || abs(abs(f.dir[2]) - 1.0) < 1.0e-9 { "" } else { key9(dv) + "|" + key6(foot_of(f.at, dv)) + "|" + text(r6(f.size)) };
+    }
+
+    /// A hole the defeaturing closed round instead of taking off: taken off again, alone, with its floor or step
+    /// (strip_holes), twice at most; the path of the part without them.
+    fn holes_stripped(worker: Text, base: Text, holes: Array<Axial>, work: Text, tag: Text) -> Text {
+        var cur = base;
+        var stop = false;
+        for k in 0..2 {
+            if !stop {
+                const rb = read_back(worker, "step " + cad.escaped(cur));
+                const left = if rb.ok { [g for g in 0..len(rb.s.faces) if hole_key_of(rb.s.faces[g]) != "" && any([h.key == hole_key_of(rb.s.faces[g]) for h in holes])] } else { [] };
+                if len(left) == 0 { stop = true; }
+                else {
+                    var ends: Array<Int> = [];
+                    for g in left {
+                        const hs = [h for h in holes if h.key == hole_key_of(rb.s.faces[g])];
+                        const h = hs[0];
+                        for j in 0..len(rb.s.faces) {
+                            const f = rb.s.faces[j];
+                            if f.kind == 0 && abs(abs(dot3(f.dir, h.dv)) - 1.0) <= 1.0e-9 && !any([e == j for e in ends])
+                               && all([off_line(q, h.foot, h.dv) <= h.r + tol for q in eighths(rb.fs.faces[j])]) { ends = ends + [j]; }
+                        }
+                    }
+                    const next = work + "/offaxis_" + tag + "_" + text(k) + ".brep";
+                    const d = defeatured(worker, next, left + ends, "step " + cad.escaped(cur));
+                    if len(d) != 3 || d[0] != 1.0 || d[2] <= d[1] + 1.0e-9 { stop = true; } else { cur = next; }
+                }
+            }
+        }
+        return cur;
+    }
+
+    fn sloped(f: Face) -> Bool = f.kind == 0 && !(abs(abs(f.dir[2]) - 1.0) < 1.0e-9 || abs(f.dir[2]) < 1.0e-9);
+
+    /// A pocket's sloped walls the defeaturing left, taken off again with the floor they enclose, twice at most.
+    fn slopes_stripped(worker: Text, base: Text, work: Text) -> Text {
+        var cur = base;
+        var stop = false;
+        for k in 0..2 {
+            if !stop {
+                const r = solid_of(worker, "step " + cad.escaped(cur));
+                const s = solid_got(r);
+                const walls = if solid_why(r) == "" { [g for g in 0..len(s.faces) if sloped(s.faces[g])] } else { [] };
+                if len(walls) == 0 { stop = true; }
+                else {
+                    const fr = asked(worker, "floors " + face_list(walls) + " step " + cad.escaped(cur));
+                    const fw = words(match fr { ok(x) => x, err(_) => "" });
+                    const inside = [whole(fw[j]) - 1 for j in 1..len(fw)];
+                    const floors = [g for g in inside if g >= 0 && g < len(s.faces) && s.faces[g].kind == 0 && !sloped(s.faces[g])];
+                    const next = work + "/offaxis_slope_" + text(k) + ".brep";
+                    const d = if len(fw) > 0 && fw[0] == "floors" { defeatured(worker, next, walls + floors, "step " + cad.escaped(cur)) } else { no_numbers };
+                    if len(d) != 3 || d[0] != 1.0 || d[2] <= d[1] + 1.0e-9 { stop = true; } else { cur = next; }
+                }
+            }
+        }
+        return cur;
+    }
+
+    /// How a face meets the others, and its outer wire (cadwork's topo): its centre of mass, its normal at the middle
+    /// of its parameters (normalAt()), its edges' numbers in the solid (the same for the faces that share one) and
+    /// which are lines, and its outer wire's edges in the order the wire runs.
+    record WEdge { line: Bool; fwd: Bool; pts: Array<Array<Scalar>>; }
+
+    record Topo { centre: Array<Scalar>; normal: Array<Scalar>; edges: Array<Int>; lines: Array<Bool>; wire: Array<WEdge>; }
+
+    const no_topos: Array<Topo> = [];
+
+    fn topo_from(w: Array<Text>, nfaces: Int) -> Array<Topo> {
+        const ns = [number(w[k]) for k in 1..len(w)];
+        var i = 0;
+        var bad = len(w) < 1 || w[0] != "topo";
+        var out: Array<Topo> = [];
+        for f in 0..nfaces {
+            if !bad && i + 7 <= len(ns) {
+                const c = [ns[i], ns[i + 1], ns[i + 2]];
+                const n = [ns[i + 3], ns[i + 4], ns[i + 5]];
+                const ne = floor(ns[i + 6] + 0.5);
+                i = i + 7;
+                if i + 2 * ne + 1 <= len(ns) {
+                    const at = i;
+                    const edges = [floor(ns[at + 2 * e] + 0.5) for e in 0..ne];
+                    const lines = [ns[at + 2 * e + 1] > 0.5 for e in 0..ne];
+                    i = i + 2 * ne;
+                    const nw = floor(ns[i] + 0.5);
+                    i = i + 1;
+                    var wire: Array<WEdge> = [];
+                    for e in 0..nw {
+                        if !bad && i + 3 <= len(ns) {
+                            const np = floor(ns[i + 2] + 0.5);
+                            const fr = i + 3;
+                            if fr + 3 * np <= len(ns) {
+                                wire = wire + [WEdge(line: ns[i] > 0.5, fwd: ns[i + 1] > 0.5, pts: [[ns[fr + 3 * j], ns[fr + 3 * j + 1], ns[fr + 3 * j + 2]] for j in 0..np])];
+                                i = fr + 3 * np;
+                            } else { bad = true; }
+                        } else { bad = true; }
+                    }
+                    out = out + [Topo(centre: c, normal: n, edges: edges, lines: lines, wire: wire)];
+                } else { bad = true; }
+            } else { bad = true; }
+        }
+        return if bad || len(out) != nfaces { no_topos } else { out };
+    }
+
+    fn topo_of(worker: Text, shape: Text, nfaces: Int) -> Array<Topo> =
+        match asked(worker, "topo " + shape) { err(_) => no_topos, ok(line) => topo_from(words(line), nfaces) };
+
+    fn has_int(xs: Array<Int>, x: Int) -> Bool = any([y == x for y in xs]);
+
+    fn shares(a: Array<Int>, b: Array<Int>) -> Bool = any([has_int(b, x) for x in a]);
+
+    fn cross3(a: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+    /// The point, on the line where a round's two flat neighbours meet, nearest the round's middle: a point on the
+    /// sharp edge the round replaced; none when the round does not lie between two flat faces (_sharp_edge_point).
+    fn sharp_edge_point(s: Solid, tp: Array<Topo>, i: Int) -> Array<Scalar> {
+        var planes: Array<Int> = [];
+        for e in 0..len(tp[i].edges) {
+            if tp[i].lines[e] {
+                const id = tp[i].edges[e];
+                for g in 0..len(tp) {
+                    if g != i && has_int(tp[g].edges, id) && s.faces[g].kind == 0 && !has_int(planes, g) { planes = planes + [g]; }
+                }
+            }
+        }
+        var out = no_numbers;
+        if len(planes) == 2 {
+            const n1 = tp[planes[0]].normal;
+            const n2 = tp[planes[1]].normal;
+            const d1 = dot3(n1, tp[planes[0]].centre);
+            const d2 = dot3(n2, tp[planes[1]].centre);
+            const u = cross3(n1, n2);
+            const uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+            if !(uu < 1.0e-12) {
+                // a point on both planes: (d1 (n2 x u) + d2 (u x n1)) / |u|^2
+                const c1 = cross3(n2, u);
+                const c2 = cross3(u, n1);
+                const p0 = [(d1 * c1[k] + d2 * c2[k]) / uu for k in 0..3];
+                const mid = tp[i].centre;
+                const t = ((mid[0] - p0[0]) * u[0] + (mid[1] - p0[1]) * u[1] + (mid[2] - p0[2]) * u[2]) / uu;
+                out = [p0[k] + t * u[k] for k in 0..3];
+            }
+        }
+        return out;
+    }
+
+    /// The rounds along tilted edges of one radius: a point on each sharp edge they replaced.
+    record ERound { key: Text; r: Scalar; pts: Array<Array<Scalar>>; }
+
+    fn flat_points(qs: Array<Array<Scalar>>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for q in qs { out = out + q; }
+        return out;
+    }
+
+    fn eround_sorted(xs: Array<ERound>) -> Array<ERound> {
+        var out: Array<ERound> = [];
+        for x in xs {
+            const kx = [x.r] + flat_points(x.pts);
+            out = [q for q in out if !lex_before(kx, [q.r] + flat_points(q.pts))] + [x] + [q for q in out if lex_before(kx, [q.r] + flat_points(q.pts))];
+        }
+        return out;
+    }
+
+    /// The region past the plane n . x = off, as a box beyond it (_off_axis's beyond_box).
+    fn beyond_box(nv: Array<Scalar>, off: Scalar, span: Scalar) -> Text {
+        const c = [nv[i] * (off + span / 2.0) for i in 0..3];
+        const box = turn_lines("cad.box(size: [" + mm(span) + ", " + mm(span) + ", " + mm(span) + "])", nv);
+        return "cad.translate(" + box + ", " + at_text(c) + ")";
+    }
+
+    /// A flat face on the plane n . x = off as the Da Ponte for the region over it: its outer boundary in the plane's own
+    /// frame (the frame turn_lines turns +Z to n with), extruded span out along n from the plane; "" when its outline
+    /// cannot be read (_face_prism).
+    fn face_prism(t: Topo, nv: Array<Scalar>, off: Scalar, span: Scalar) -> Text {
+        const theta = val.r_acos(max(-1.0, min(1.0, nv[2])));
+        const phi = if abs(theta) > 1.0e-9 && abs(theta - pi) > 1.0e-9 { val.r_atan2(nv[0], -nv[1]) } else { 0.0 };
+        const ct = val.r_cos(theta);
+        const st = val.r_sin(theta);
+        const cp = val.r_cos(phi);
+        const sp = val.r_sin(phi);
+        // R = Rz(phi) Rx(theta); a point's coordinates in the turned frame are R^T p
+        const r0 = [cp, sp, 0.0];
+        const r1 = [-sp * ct, cp * ct, st];
+        var outline: Array<Array<Scalar>> = [];
+        for e in t.wire {
+            const qs = [[r0[0] * q[0] + r0[1] * q[1] + r0[2] * q[2], r1[0] * q[0] + r1[1] * q[1] + r1[2] * q[2]] for q in e.pts];
+            const m = len(qs);
+            const run = if e.fwd { qs } else { [qs[m - 1 - j] for j in 0..m] };
+            outline = outline + [run[j] for j in 0..(m - 1)];
+        }
+        var pts: Array<Array<Scalar>> = [];
+        for q in outline {
+            if len(pts) == 0 || sqrt((q[0] - pts[len(pts) - 1][0]) * (q[0] - pts[len(pts) - 1][0]) + (q[1] - pts[len(pts) - 1][1]) * (q[1] - pts[len(pts) - 1][1])) > 1.0e-7 { pts = pts + [q]; }
+        }
+        if len(pts) > 1 && sqrt((pts[0][0] - pts[len(pts) - 1][0]) * (pts[0][0] - pts[len(pts) - 1][0]) + (pts[0][1] - pts[len(pts) - 1][1]) * (pts[0][1] - pts[len(pts) - 1][1])) <= 1.0e-7 {
+            pts = [pts[j] for j in 0..(len(pts) - 1)];
+        }
+        const shape = "cad.translate(cad.extrude(cad.polygon([" + join([pt(q) for q in pts], ", ") + "]), height: " + mm(span) + "), z: " + mm(off) + ")";
+        return if len(pts) < 3 { "" } else { turn_lines(shape, nv) };
+    }
+
+    /// The groups of faces off the part's main axis (Z): holes, bosses, countersink cones and tilted flats, the faces
+    /// the part without them is made by taking off, the rounds along tilted edges (put back last), and whether a face
+    /// is of a kind not written here (a round along a tilted edge not between two flat faces).
+    record OffAxis { holes: Array<Axial>; bosses: Array<Axial>; cones: Array<Coned>; planes: Array<Tilt>; rounds: Array<ERound>; remove: Array<Int>; other: Bool; }
+
+    fn off_axis_groups(s: Solid, fs: Facets, tp: Array<Topo>) -> OffAxis {
+        var holes: Array<Axial> = [];
+        var rounds: Array<Axial> = [];
+        var cones: Array<Coned> = [];
+        var planes: Array<Tilt> = [];
+        var remove: Array<Int> = [];
+        for i in 0..len(s.faces) {
+            const f = s.faces[i];
+            const fc = fs.faces[i];
+            if f.kind == 0 {
+                const nv = if fc.rev { neg3(f.dir) } else { f.dir };
+                if !(abs(abs(nv[2]) - 1.0) < 1.0e-9 || abs(nv[2]) < 1.0e-9) {
+                    const off = dot3(nv, f.at);
+                    planes = tilt_added(planes, Tilt(key: key9(nv) + "|" + text(r6(off)), nv: nv, off: off, faces: [i]));
+                    remove = remove + [i];
+                }
+            } else if f.kind == 1 {
+                if !(abs(abs(f.dir[2]) - 1.0) < 1.0e-9) {
+                    const dv = upward(f.dir);
+                    const foot = foot_of(f.at, dv);
+                    const a = Axial(key: key9(dv) + "|" + key6(foot) + "|" + text(r6(f.size)), dv: dv, foot: foot, r: f.size, faces: [i], span: fc.uspan);
+                    if fc.hollow { holes = axial_added(holes, a); remove = remove + [i]; } else { rounds = axial_added(rounds, a); }
+                }
+            } else if f.kind == 2 {
+                if !(abs(abs(f.dir[2]) - 1.0) < 1.0e-9 || !fc.hollow) {
+                    const dv = upward(f.dir);
+                    const foot = foot_of(f.at, dv);
+                    const t0 = dot3(f.at, dv);
+                    const slope = val.r_tan(f.size) * (if dot3(f.dir, dv) > 0.0 { 1.0 } else { -1.0 });
+                    const key = key9(dv) + "|" + key6(foot) + "|" + text(floor(f.size / 1.0e-9 + 0.5)) + "|" + text(r6(fc.third - t0 * slope));
+                    cones = coned_added(cones, Coned(key: key, dv: dv, foot: foot, r0: fc.third, t0: t0, slope: slope, faces: [i]));
+                    remove = remove + [i];
+                }
+            }
+        }
+        // a counterbore's step (or a blind hole's flat floor) across an off-axis hole: a flat face square to the
+        // hole whose every edge lies within the radii of the holes on its line goes with them
+        var lines: Array<Axial> = [];
+        for h in holes {
+            const lk = key9(h.dv) + "|" + key6(h.foot);
+            lines = if any([x.key == lk for x in lines]) { [if x.key == lk { Axial(x, r: max(x.r, h.r)) } else { x } for x in lines] }
+                    else { lines + [Axial(h, key: lk)] };
+        }
+        if len(lines) > 0 {
+            for i in 0..len(s.faces) {
+                const f = s.faces[i];
+                if f.kind == 0 {
+                    const pts = eighths(fs.faces[i]);
+                    var hit = false;
+                    for L in lines {
+                        if !hit && !(abs(abs(dot3(f.dir, L.dv)) - 1.0) > 1.0e-9) && all([off_line(q, L.foot, L.dv) <= L.r + tol for q in pts]) {
+                            remove = remove + [i];
+                            planes = [Tilt(p, faces: [g for g in p.faces if g != i]) for p in planes if !(len(p.faces) == 1 && p.faces[0] == i)];
+                            hit = true;
+                        }
+                    }
+                }
+            }
+        }
+        var bosses: Array<Axial> = [];
+        var edge_rounds: Array<ERound> = [];
+        var other = false;
+        for R in rounds {
+            if R.span < 2.0 * pi - 1.0e-6 {
+                // part of the way round: a fillet's. Along X or Y the part without the off-axis faces keeps it (the
+                // fillets' own step writes it); along a tilted edge it is taken off and put back last, on the edge
+                // where its two flat neighbours meet
+                if !(max(abs(R.dv[0]), max(abs(R.dv[1]), abs(R.dv[2]))) > 1.0 - 1.0e-9) {
+                    for f in R.faces {
+                        const q = if len(tp) == len(s.faces) { sharp_edge_point(s, tp, f) } else { no_numbers };
+                        if len(q) != 3 { other = true; }
+                        else {
+                            const k = text(r6(R.r));
+                            edge_rounds = if any([x.key == k for x in edge_rounds]) { [if x.key == k { ERound(x, pts: x.pts + [q]) } else { x } for x in edge_rounds] }
+                                          else { edge_rounds + [ERound(key: k, r: R.r, pts: [q])] };
+                        }
+                        remove = remove + [f];
+                    }
+                }
+            } else {
+                bosses = bosses + [R];
+                remove = remove + R.faces;
+                // its end: a flat across the axis within its radius, not a cut of the part
+                planes = [p for p in planes if !(abs(abs(dot3(p.nv, R.dv)) - 1.0) <= 1.0e-9
+                                                  && all([all([off_line(q, R.foot, R.dv) <= R.r + 1.0e-6 for q in eighths(fs.faces[g])]) for g in p.faces]))];
+            }
+        }
+        return OffAxis(holes: holes, bosses: bosses, cones: cones, planes: planes, rounds: edge_rounds, remove: remove, other: other);
+    }
+
+    /// A part whose only faces off its main axis are holes and bosses along other directions (any, not just X or Y),
+    /// countersinks on them and flat cuts on tilted planes: the part without them (Open CASCADE's defeaturing)
+    /// written as any other, then each boss added and each hole cut by a cylinder turned to its axis, reaching 0.5 mm
+    /// past an end open to the air, each countersink by its profile revolved, and each tilted flat by a half-space on
+    /// its plane (a box beyond it) (cad_import._off_axis).
+    fn off_axis(worker: Text, shape: Text, s: Solid, name: Text, work: Text, env: Env) -> Array<Form> {
+        const fs = facets_of(worker, shape, len(s.faces), true);
+        const tp = if len(fs.faces) == len(s.faces) && len(s.faces) > 0 { topo_of(worker, shape, len(s.faces)) } else { no_topos };
+        const g = if len(fs.faces) == len(s.faces) && len(s.faces) > 0 { off_axis_groups(s, fs, tp) } else { OffAxis(holes: [], bosses: [], cones: [], planes: [], rounds: [], remove: [], other: true) };
+        const some = len(g.holes) + len(g.bosses) + len(g.cones) + len(g.planes) + len(g.rounds) > 0;
+        const path = work + "/offaxis_base.brep";
+        const d = if some && !g.other { defeatured(worker, path, g.remove, shape) } else { no_numbers };
+        const made = len(d) == 3 && d[0] == 1.0 && (len(g.bosses) > 0 || d[2] > d[1] + 1.0e-9);
+        return if made { off_axis_forms(worker, shape, s, fs, tp, g, name, work, path, env) } else { [] };
+    }
+
+    fn off_axis_forms(worker: Text, shape: Text, s: Solid, fs: Facets, tp: Array<Topo>, g: OffAxis, name: Text, work: Text, first: Text, env: Env) -> Array<Form> {
+        const base = holes_stripped(worker, slopes_stripped(worker, holes_stripped(worker, first, g.holes, work, "holes"), work), g.holes, work, "again");
+        const bosses = axial_sorted(g.bosses);
+        const holes = axial_sorted(g.holes);
+        const cones = coned_sorted(g.cones);
+        // where past each end lies (in the air or in the part): a boss's and a cone's on its axis, a hole's across
+        // its whole width (past a counterbore's step the narrower hole leaves the axis open while the step is solid)
+        var pts: Array<Scalar> = [];
+        for b in bosses {
+            const e = extent_along(fs, b.faces, b.dv);
+            pts = pts + along3(b.foot, b.dv, e[0] - 0.25) + along3(b.foot, b.dv, e[1] + 0.25);
+        }
+        for h in holes {
+            const e = extent_along(fs, h.faces, h.dv);
+            for q in ring_points(h.dv, h.foot, h.r, e[0] - 0.25) { pts = pts + q; }
+            for q in ring_points(h.dv, h.foot, h.r, e[1] + 0.25) { pts = pts + q; }
+        }
+        for c in cones {
+            const e = extent_along(fs, c.faces, c.dv);
+            pts = pts + along3(c.foot, c.dv, e[0] - 0.25) + along3(c.foot, c.dv, e[1] + 0.25);
+        }
+        const n = floor(len(pts) / 3);
+        const sr = if n > 0 { asked(worker, "states " + text(n) + " " + join([text(x, exact: true) for x in pts], " ") + " " + shape) } else { ok("states") };
+        const sw = words(match sr { ok(x) => x, err(_) => "" });
+        const out = [sw[k] == "1" for k in 1..len(sw)];
+        const span = 4.0 * dist3([s.box[0], s.box[1], s.box[2]], [s.box[3], s.box[4], s.box[5]]) + 10.0;
+        var tools: Array<Text> = [];   // label, note, tool, in turn
+        var at = 0;
+        for k in 0..len(bosses) {
+            const b = bosses[k];
+            const e = extent_along(fs, b.faces, b.dv);
+            const a0 = e[0] - (if len(out) == n && !out[at] { 0.5 } else { 0.0 });
+            const a1 = e[1] + (if len(out) == n && !out[at + 1] { 0.5 } else { 0.0 });
+            at = at + 2;
+            const tool = turn_lines("cad.cylinder(radius: " + mm(b.r) + ", height: " + mm(a1 - a0) + ")", b.dv);
+            tools = tools + ["boss_" + text(k + 1), "// a round boss off the main axis: a cylinder turned to its axis, added",
+                             "cad.translate(" + tool + ", " + at_text(along3(b.foot, b.dv, (a0 + a1) / 2.0)) + ")"];
+        }
+        for k in 0..len(holes) {
+            const h = holes[k];
+            const e = extent_along(fs, h.faces, h.dv);
+            const a0 = e[0] - (if len(out) == n && all([out[at + j] for j in 0..9]) { 0.5 } else { 0.0 });
+            const a1 = e[1] + (if len(out) == n && all([out[at + 9 + j] for j in 0..9]) { 0.5 } else { 0.0 });
+            at = at + 18;
+            const tool = turn_lines("cad.cylinder(radius: " + mm(h.r) + ", height: " + mm(a1 - a0) + ")", h.dv);
+            tools = tools + ["hole_" + text(k + 1), "// a round hole off the main axis: a cylinder turned to its axis",
+                             "cad.translate(" + tool + ", " + at_text(along3(h.foot, h.dv, (a0 + a1) / 2.0)) + ")"];
+        }
+        for k in 0..len(cones) {
+            const c = cones[k];
+            const e = extent_along(fs, c.faces, c.dv);
+            const a0 = e[0] - (if len(out) == n && out[at] { 0.5 } else { 0.0 });
+            const a1 = e[1] + (if len(out) == n && out[at + 1] { 0.5 } else { 0.0 });
+            at = at + 2;
+            const r0 = max(0.0, c.r0 + (a0 - c.t0) * c.slope);
+            const r1 = max(0.0, c.r0 + (a1 - c.t0) * c.slope);
+            const profile = "cad.polygon([[0 mm, " + mm(a0) + "], [" + mm(r0) + ", " + mm(a0) + "], [" + mm(r1) + ", " + mm(a1) + "], [0 mm, " + mm(a1) + "]])";
+            tools = tools + ["cone_" + text(k + 1), "// a countersink or cone off the main axis: its profile revolved and turned to its axis",
+                             "cad.translate(" + turn_lines("cad.revolve(" + profile + ")", c.dv) + ", " + at_text(c.foot) + ")"];
+        }
+        // a tilted flat with nothing of the part beyond its plane: the cut takes everything past it
+        var samples: Array<Array<Scalar>> = [];
+        for f in fs.faces { samples = samples + eighths(f); }
+        var local: Array<Int> = [];   // the faces of the other tilted planes, and their planes
+        var local_nv: Array<Array<Scalar>> = [];
+        var local_off: Array<Scalar> = [];
+        var cuts = 0;
+        for p in tilt_sorted(g.planes) {
+            var high = -1.0e300;
+            for q in samples { high = max(high, dot3(q, p.nv)); }
+            if high <= p.off + tol {
+                cuts = cuts + 1;
+                tools = tools + ["cut_" + text(cuts), "// a flat cut: everything past the plane through " + pt([p.nv[0] * p.off, p.nv[1] * p.off]) + " facing ["
+                                 + join([num(x) for x in p.nv], ", ") + "] (a box beyond it)", beyond_box(p.nv, p.off, span)];
+            } else {
+                for f in p.faces { local = local + [f]; local_nv = local_nv + [p.nv]; local_off = local_off + [p.off]; }
+            }
+        }
+        var fail = false;
+        // the rest are walls of hollows and bevels: what the part without them has that the part has not, piece by
+        // piece; a piece whose faces are all flat and which is convex is exactly where its faces' inner sides overlap
+        if len(local) > 0 {
+            if len(tp) != len(s.faces) { fail = true; }
+            const pa = work + "/offaxis_part.brep";
+            const wa = asked(worker, "brep " + cad.escaped(pa) + " " + shape);
+            const rr = if pr_why(wa) == "" { asked(worker, "pieces " + cad.escaped(base) + " " + cad.escaped(pa) + " " + cad.escaped(work + "/offaxis_piece_") + " 0") } else { err("no part") };
+            const pw = words(match rr { ok(x) => x, err(_) => "" });
+            const npieces = if len(pw) >= 2 && pw[0] == "pieces" && len(tp) == len(s.faces) { whole(pw[1]) } else { 0 };
+            var reads: Array<Read> = [];
+            for k in 0..npieces {
+                const rb = read_back(worker, "step " + cad.escaped(work + "/offaxis_piece_" + text(k + 1) + ".brep"));
+                if rb.ok { reads = [q for q in reads if !lex_before(rb.fs.centre, q.fs.centre)] + [rb] + [q for q in reads if lex_before(rb.fs.centre, q.fs.centre)]; }
+            }
+            var covered: Array<Int> = [];
+            for piece in reads {
+                if !(piece.fs.volume < 1.0e-9) && all([f.kind == 0 for f in piece.s.faces]) {
+                    var pv: Array<Array<Scalar>> = [];
+                    for f in piece.fs.faces { pv = pv + eighths(f); }
+                    var side_nv: Array<Array<Scalar>> = [];
+                    var side_off: Array<Scalar> = [];
+                    var side_keys: Array<Text> = [];
+                    for j in 0..len(piece.s.faces) {
+                        const f = piece.s.faces[j];
+                        const mv = if piece.fs.faces[j].rev { neg3(f.dir) } else { f.dir };
+                        const c0 = dot3(mv, f.at);
+                        const key = key9(mv) + "|" + text(r6(c0));
+                        if !any([x == key for x in side_keys]) { side_keys = side_keys + [key]; side_nv = side_nv + [neg3(mv)]; side_off = side_off + [-c0]; }
+                    }
+                    var convex = true;
+                    for j in 0..len(side_nv) { for q in pv { if dot3(q, side_nv[j]) < side_off[j] - tol { convex = false; } } }
+                    if convex {
+                        var mine: Array<Int> = [];
+                        for j in 0..len(local) {
+                            var on = false;
+                            for m in 0..len(side_nv) {
+                                if abs(dot3(tp[local[j]].centre, side_nv[m]) - side_off[m]) <= tol && abs(abs(dot3(local_nv[j], side_nv[m])) - 1.0) < 1.0e-9 { on = true; }
+                            }
+                            if on { mine = mine + [local[j]]; }
+                        }
+                        if len(mine) > 0 {
+                            covered = covered + mine;
+                            cuts = cuts + 1;
+                            var tool = beyond_box(side_nv[0], side_off[0], span);
+                            for m in 1..len(side_nv) { tool = "cad.intersect(" + tool + ", " + beyond_box(side_nv[m], side_off[m], span) + ")"; }
+                            tools = tools + ["cut_" + text(cuts), "// what " + (if len(mine) == 1 { "a sloped face takes" } else { text(len(mine)) + " sloped faces take" })
+                                             + " off: where the inner sides of its " + text(len(side_nv)) + " flat faces overlap", tool];
+                        }
+                    }
+                }
+            }
+            const keep = [j for j in 0..len(local) if !has_int(covered, local[j])];
+            local_nv = [local_nv[j] for j in keep];
+            local_off = [local_off[j] for j in keep];
+            local = [local[j] for j in keep];
+        }
+        // any left: the walls that meet are one hollow, and a convex one is where the open sides of its walls, and of
+        // the faces closing it (its floor, its ends), overlap
+        var groups: Array<Array<Int>> = [];   // positions in local
+        var group_keys: Array<Array<Int>> = [];
+        if len(tp) == len(s.faces) {
+            for j in 0..len(local) {
+                const keys = tp[local[j]].edges;
+                var mem = [j];
+                var ks = keys;
+                var left: Array<Array<Int>> = [];
+                var left_keys: Array<Array<Int>> = [];
+                for x in 0..len(groups) {
+                    if shares(group_keys[x], keys) { mem = mem + groups[x]; ks = ks + group_keys[x]; }
+                    else { left = left + [groups[x]]; left_keys = left_keys + [group_keys[x]]; }
+                }
+                groups = left + [mem];
+                group_keys = left_keys + [ks];
+            }
+        } else if len(local) > 0 { fail = true; }
+        for x in 0..len(groups) {
+            const members = groups[x];
+            const faces = [local[j] for j in members];
+            var verts: Array<Array<Scalar>> = [];
+            for f in faces { verts = verts + eighths(fs.faces[f]); }
+            var side_nv = [local_nv[j] for j in members];
+            var side_off = [local_off[j] for j in members];
+            var convex = true;
+            for m in 0..len(side_nv) { for q in verts { if dot3(q, side_nv[m]) < side_off[m] - tol { convex = false; } } }
+            if convex {
+                for gi in 0..len(s.faces) {
+                    if s.faces[gi].kind == 0 && shares(tp[gi].edges, group_keys[x]) && !has_int(faces, gi) {
+                        const mv = if fs.faces[gi].rev { neg3(s.faces[gi].dir) } else { s.faces[gi].dir };
+                        const c0 = dot3(mv, s.faces[gi].at);
+                        if all([dot3(q, mv) >= c0 - tol for q in verts]) { side_nv = side_nv + [mv]; side_off = side_off + [c0]; }
+                    }
+                }
+            }
+            cuts = cuts + 1;
+            if convex {
+                // a convex hollow lies within its faces' extent: their box bounds it where nothing closes it (a groove
+                // running out to a hole)
+                var lo = [1.0e300, 1.0e300, 1.0e300];
+                var hi = [-1.0e300, -1.0e300, -1.0e300];
+                for q in verts { lo = [min(lo[i], q[i]) for i in 0..3]; hi = [max(hi[i], q[i]) for i in 0..3]; }
+                const size = [max(hi[i] - lo[i], 2.0 * tol) for i in 0..3];
+                const mid = [(hi[i] + lo[i]) / 2.0 for i in 0..3];
+                var tool = "cad.translate(cad.box(size: [" + mm(size[0]) + ", " + mm(size[1]) + ", " + mm(size[2]) + "]), " + at_text(mid) + ")";
+                for m in 0..len(side_nv) { tool = "cad.intersect(" + tool + ", " + beyond_box(side_nv[m], side_off[m], span) + ")"; }
+                tools = tools + ["cut_" + text(cuts), "// a hollow with " + text(len(members)) + " sloped wall(s): where the open sides of its "
+                                 + text(len(side_nv)) + " faces overlap", tool];
+            } else {
+                var tool = "";
+                for j in members {
+                    const one = face_prism(tp[local[j]], local_nv[j], local_off[j], span);
+                    if one == "" { fail = true; }
+                    tool = if tool == "" { one } else { "cad.union(" + tool + ", " + one + ")" };
+                }
+                tools = tools + ["cut_" + text(cuts), "// " + text(len(members)) + " sloped face(s): each face's outline pushed out along its normal", tool];
+            }
+        }
+        var tail: Array<Text> = [];
+        var cur = "without";
+        for k in 0..floor(len(tools) / 3) {
+            const label = tools[3 * k];
+            tail = tail + [tools[3 * k + 1], "const " + label + " = " + tools[3 * k + 2] + ";",
+                           "const with_" + label + " = cad." + (if starts_with(label, "boss_") { "union" } else { "cut" }) + "(" + cur + ", " + label + ");"];
+            cur = "with_" + label;
+        }
+        const rounds = eround_sorted(g.rounds);
+        var rounds_n = 0;
+        for k in 0..len(rounds) {
+            const R = rounds[k];
+            rounds_n = rounds_n + len(R.pts);
+            tail = tail + ["// rounds along tilted edges: on the edges they replaced, each found by a point on it",
+                           "const rounded_" + text(k + 1) + " = cad.fillet(" + cur + ", edges: cad.edges_at(points: [" + join(["[" + mm(q[0]) + ", " + mm(q[1]) + ", " + mm(q[2]) + "]" for q in R.pts], ", ")
+                           + "]), radius: " + mm(R.r) + ");"];
+            cur = "rounded_" + text(k + 1);
+        }
+        if len(tail) > 0 {
+            const lastline = tail[len(tail) - 1];
+            const head = "const " + cur + " = ";
+            tail = [tail[j] for j in 0..(len(tail) - 1)] + [if starts_with(lastline, head) { "export const " + name + " = " + slice(lastline, len(head), len(lastline)) } else { lastline }];
+        }
+        const what = join([x for x in [if len(bosses) > 0 { text(len(bosses)) + " boss(es)" } else { "" }, if rounds_n > 0 { text(rounds_n) + " round(s)" } else { "" },
+                                        if len(holes) > 0 { text(len(holes)) + " hole(s)" } else { "" },
+                                        if len(cones) > 0 { text(len(cones)) + " cone(s)" } else { "" }, if len(g.planes) > 0 { text(len(g.planes)) + " tilted cut(s)" } else { "" }] if x != ""], ", ");
+        var forms_out: Array<Form> = [];
+        if !fail && len(tail) > 0 && len(out) == n {
+            const shape_b = "step " + cad.escaped(base);
+            const rb = solid_of(worker, shape_b);
+            if solid_why(rb) == "" {
+                for f in forms(worker, shape_b, solid_got(rb), "without", work, false, env).forms {
+                    forms_out = forms_out + [Form(lines: [join(split(ln, "export const without = "), "const without = ") for ln in f.lines] + tail, how: f.how + ", with " + what + " off its axis")];
+                }
+            }
+        }
+        return forms_out;
+    }
+
+    // ---------------------------------------------------------------- turned parts with features (cad_import._turned_with_features)
+
+    /// Whether turning about the line along Z through (x0, y0) makes this face (_turned_face).
+    fn turned_face(f: Face, x0: Scalar, y0: Scalar, near: Scalar) -> Bool =
+        if f.kind == 0 { abs(abs(f.dir[2]) - 1.0) < 1.0e-9 }
+        else if f.kind == 3 { sqrt((f.at[0] - x0) * (f.at[0] - x0) + (f.at[1] - y0) * (f.at[1] - y0)) < near }
+        else if f.kind == 1 || f.kind == 2 || f.kind == 4 { abs(abs(f.dir[2]) - 1.0) < 1.0e-9 && sqrt((f.at[0] - x0) * (f.at[0] - x0) + (f.at[1] - y0) * (f.at[1] - y0)) < near }
+        else { false };
+
+    /// The area inside a loop, arcs taken as their chords through the middle point (_area).
+    fn loop_area(l: Loop) -> Scalar {
+        var pts: Array<Array<Scalar>> = [];
+        if !is_circle(l) {
+            pts = [l.start];
+            for sg in l.segs { pts = pts + (if sg.kind == "arc" { [sg.through, sg.to] } else { [sg.to] }); }
+        }
+        var a = 0.0;
+        for i in 0..len(pts) {
+            const p = pts[i];
+            const q = pts[(i + 1) % len(pts)];
+            a = a + (p[0] * q[1] - q[0] * p[1]);
+        }
+        return if is_circle(l) { pi * l.circle[2] * l.circle[2] } else { abs(a) / 2.0 };
+    }
+
+    fn sects_area(faces: Array<Sect>) -> Scalar {
+        var a = 0.0;
+        for f in faces {
+            var holes = 0.0;
+            for i in f.inner { holes = holes + loop_area(i); }
+            a = a + (loop_area(f.outer) - holes);
+        }
+        return a;
+    }
+
+    /// The half section through the axis of the shape turned by `degrees` about the line along Z through (x0, y0),
+    /// its straight runs joined (_profile); none when the cut fails or holds a curve other than a line or an arc.
+    fn half_section(worker: Text, shape: Text, x0: Scalar, y0: Scalar, degrees: Scalar) -> Array<Sect> {
+        const turned_shape = "rotate " + text(x0, exact: true) + " " + text(y0, exact: true) + " 0 0 0 1 " + text(degrees * (pi / 180.0), exact: true) + " " + shape;
+        const r = sections(worker, 1, 0.0, x0, y0, turned_shape);
+        return if sects_why(r) == "" { [Sect(outer: joined_lines(f.outer), inner: [joined_lines(i) for i in f.inner]) for f in sects_of(r)] } else { no_sects };
+    }
+
+    const orientations = [Orientation(axis: "", angle: 0.0), Orientation(axis: "y", angle: 90.0), Orientation(axis: "x", angle: -90.0)];
+
+    /// A shape turned onto Z for the orientation (_on_z).
+    fn on_z(o: Orientation, shape: Text) -> Text =
+        if o.axis == "" { shape } else { "rotate 0 0 0 " + (if o.axis == "x" { "1 0 0" } else { "0 1 0" }) + " " + text(0.0 - o.angle * (pi / 180.0), exact: true) + " " + shape };
+
+    fn word_or_quote(c: Text) -> Bool = word_char(c) || c == "\"";
+
+    fn alnum(c: Text) -> Bool = word_char(c) && c != "_";
+
+    /// Every whole-word `n` in s made `by`: not after a word character or quote, and not before one (`quote_after`)
+    /// or before a letter or digit (otherwise).
+    fn word_replaced(s: Text, n: Text, by: Text, quote_after: Bool) -> Text {
+        var out = "";
+        var skip = 0;
+        const m = len(n);
+        for i in 0..len(s) {
+            if skip > 0 { skip = skip - 1; }
+            else {
+                const here = i + m <= len(s) && slice(s, i, i + m) == n;
+                const before_ok = i == 0 || !word_or_quote(s[i - 1]);
+                const after_ok = i + m >= len(s) || (if quote_after { !word_or_quote(s[i + m]) } else { !alnum(s[i + m]) });
+                if here && before_ok && after_ok { out = out + by; skip = m - 1; } else { out = out + s[i]; }
+            }
+        }
+        return out;
+    }
+
+    /// The name a line declares (`const NAME = ` or `export const NAME = `), "" for none.
+    fn declared(ln: Text) -> Text {
+        const rest = if starts_with(ln, "export const ") { slice(ln, 13, len(ln)) } else if starts_with(ln, "const ") { slice(ln, 6, len(ln)) } else { "" };
+        var end = 0;
+        for k in 0..len(rest) { if end == k && word_char(rest[k]) { end = k + 1; } }
+        return if end > 0 && slice(rest, end, min(len(rest), end + 3)) == " = " { slice(rest, 0, end) } else { "" };
+    }
+
+    /// Each constant the lines declare, but `keep`, named with `tag` in front (_prefixed).
+    fn prefixed(lines: Array<Text>, tag: Text, keep: Text) -> Array<Text> {
+        const names = [declared(ln) for ln in lines if declared(ln) != "" && declared(ln) != keep];
+        var out: Array<Text> = [];
+        for ln in lines {
+            var l = ln;
+            for n in names { l = word_replaced(l, n, tag + "_" + n, true); }
+            out = out + [l];
+        }
+        return out;
+    }
+
+    /// The part read in one orientation: its faces, their boxes and facets.
+    record Turned3 { s: Solid; ext: Array<Scalar>; fs: Facets; ok: Bool; }
+
+    fn read_turned(worker: Text, shape: Text) -> Turned3 {
+        const r = solid_of(worker, shape);
+        const s = solid_got(r);
+        const er = if solid_why(r) == "" { asked(worker, "extents " + shape) } else { err(solid_why(r)) };
+        const ew = words(match er { ok(x) => x, err(_) => "" });
+        const ext = [number(ew[k]) for k in 1..len(ew)];
+        const fs = if solid_why(r) == "" { facets_of(worker, shape, len(s.faces), false) } else { no_facets };
+        return Turned3(s: s, ext: ext, fs: fs, ok: solid_why(r) == "" && len(s.faces) > 0 && len(ext) == 7 * len(s.faces) && len(fs.faces) == len(s.faces));
+    }
+
+    /// A hole wall of a cut piece: its orientation's number, centre, radius and extent along its axis on Z.
+    record Wall { o: Int; x: Scalar; y: Scalar; r: Scalar; z0: Scalar; z1: Scalar; }
+
+    fn wall_before(a: Wall, b: Wall) -> Bool {
+        const ka = [[0, 2, 1][a.o], r6(a.x), r6(a.y), r6(a.r)];
+        const kb = [[0, 2, 1][b.o], r6(b.x), r6(b.y), r6(b.r)];
+        var first = -1;
+        for k in 0..4 { if first < 0 && ka[k] != kb[k] { first = k; } }
+        return if first >= 0 { ka[first] < kb[first] } else { a.z0 < b.z0 };
+    }
+
+    /// A cut piece made of holes: each hole wall a cylinder along Z, X or Y over the wall's own length (walls of one
+    /// hole joined end to end), the piece their union (_hole_tools); none when a face of its own is not a hole's.
+    fn hole_tools(views: Array<Turned3>, own: Array<Bool>, tag: Text) -> Array<Text> {
+        var walls: Array<Wall> = [];
+        var bad = !all([v.ok && len(v.s.faces) == len(own) for v in views]);
+        for i in 0..len(own) {
+            if !bad && own[i] && views[0].s.faces[i].kind != 0 {
+                if views[0].s.faces[i].kind != 1 { bad = true; }
+                else {
+                    var found = false;
+                    for oi in 0..3 {
+                        const f = views[oi].s.faces[i];
+                        if !found && !(abs(abs(f.dir[2]) - 1.0) > 1.0e-9) {
+                            walls = walls + [Wall(o: oi, x: f.at[0], y: f.at[1], r: f.size, z0: views[oi].ext[7 * i + 2], z1: views[oi].ext[7 * i + 5])];
+                            found = true;
+                        }
+                    }
+                    if !found { bad = true; }
+                }
+            }
+        }
+        var sorted: Array<Wall> = [];
+        for w in walls { sorted = [q for q in sorted if !wall_before(w, q)] + [w] + [q for q in sorted if wall_before(w, q)]; }
+        var holes: Array<Wall> = [];
+        for w in sorted {
+            const n = len(holes);
+            const h = if n > 0 { holes[n - 1] } else { w };
+            if n > 0 && h.o == w.o && abs(h.x - w.x) < tol && abs(h.y - w.y) < tol && abs(h.r - w.r) < tol && w.z0 <= h.z1 + tol {
+                holes = [holes[k] for k in 0..n - 1] + [Wall(h, z1: max(h.z1, w.z1))];
+            } else { holes = holes + [w]; }
+        }
+        var tools: Array<Text> = [];
+        for h in holes {
+            var tool = "cad.extrude(cad.circle(radius: " + mm(h.r) + ", x: " + mm(h.x) + ", y: " + mm(h.y) + "), height: " + mm(h.z1 - h.z0) + ")";
+            if abs(h.z0) > tol { tool = "cad.translate(" + tool + ", z: " + mm(h.z0) + ")"; }
+            if h.o != 0 { tool = "cad.rotate(" + tool + ", axis: \"" + orientations[h.o].axis + "\", angle: " + num(orientations[h.o].angle) + " deg)"; }
+            tools = tools + [tool];
+        }
+        var whole = tag + "_1";
+        for k in 1..len(tools) { whole = "cad.union(" + whole + ", " + tag + "_" + text(k + 1) + ")"; }
+        return if bad || len(tools) == 0 { no_lines } else if len(tools) == 1 { ["const " + tag + " = " + tools[0] + ";"] }
+            else { ["const " + tag + "_" + text(k + 1) + " = " + tools[k] + ";" for k in 0..len(tools)] + ["const " + tag + " = " + whole + ";"] };
+    }
+
+    /// The lines that turn the piece's form on Z back (when it is not along Z).
+    fn turned_back(body: Array<Text>, o: Orientation, tag: Text, inner: Text) -> Array<Text> =
+        if o.axis == "" { body } else { body + ["const " + tag + " = cad.rotate(" + inner + ", axis: \"" + o.axis + "\", angle: " + num(o.angle) + " deg);"] };
+
+    /// A cut piece whose own faces are all flat (a flat, a keyway, a square slot): the region on the piece's side of
+    /// each upright face, reaching well past the turned body (_plane_tool).
+    fn plane_tool(views: Array<Turned3>, own: Array<Bool>, tag: Text, boxes: Array<Array<Scalar>>) -> Array<Text> {
+        var done: Array<Text> = [];
+        for oi in 0..3 {
+            const v = views[oi];
+            if len(done) == 0 && v.ok && len(v.s.faces) == len(own) && len(v.fs.centre) == 3 && len(boxes[oi]) == 6 {
+                const cx = v.fs.centre[0];
+                const cy = v.fs.centre[1];
+                var halves: Array<Array<Scalar>> = [];
+                var ends: Array<Scalar> = [];
+                var good = true;
+                for i in 0..len(own) {
+                    const f = v.s.faces[i];
+                    if good && own[i] {
+                        if f.kind != 0 { good = false; }
+                        else if abs(abs(f.dir[2]) - 1.0) < 1.0e-9 { ends = ends + [f.at[2]]; }
+                        else if abs(f.dir[2]) > 1.0e-9 { good = false; }
+                        else {
+                            const flip = (cx - f.at[0]) * f.dir[0] + (cy - f.at[1]) * f.dir[1] < 0.0;
+                            halves = halves + [[f.at[0], f.at[1], if flip { -f.dir[0] } else { f.dir[0] }, if flip { -f.dir[1] } else { f.dir[1] }]];
+                        }
+                    }
+                }
+                if good && len(halves) > 0 {
+                    const box = boxes[oi];
+                    const m = 10.0 + max(box[3] - box[0], box[4] - box[1]);
+                    var poly = [[box[0] - m, box[1] - m], [box[3] + m, box[1] - m], [box[3] + m, box[4] + m], [box[0] - m, box[4] + m]];
+                    for hv in halves {   // the big square clipped to each face's side (Sutherland-Hodgman)
+                        if len(poly) >= 3 {
+                            var clipped: Array<Array<Scalar>> = [];
+                            for j in 0..len(poly) {
+                                const a = poly[j];
+                                const b = poly[(j + 1) % len(poly)];
+                                const sa = (a[0] - hv[0]) * hv[2] + (a[1] - hv[1]) * hv[3];
+                                const sb = (b[0] - hv[0]) * hv[2] + (b[1] - hv[1]) * hv[3];
+                                if sa >= 0.0 { clipped = clipped + [a]; }
+                                if (sa >= 0.0) != (sb >= 0.0) {
+                                    const u = sa / (sa - sb);
+                                    clipped = clipped + [[a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])]];
+                                }
+                            }
+                            poly = clipped;
+                        }
+                    }
+                    if len(poly) >= 3 {
+                        const bb = v.s.box;
+                        var lo_e = 1.0e300;
+                        var hi_e = -1.0e300;
+                        for e in ends { lo_e = min(lo_e, e); hi_e = max(hi_e, e); }
+                        const low = if any([abs(e - bb[2]) < tol for e in ends]) { lo_e } else { box[2] - 1.0 };
+                        const high = if any([abs(e - bb[5]) < tol for e in ends]) { hi_e } else { box[5] + 1.0 };
+                        const inner = if oi == 0 { tag } else { tag + "_on_z" };
+                        var tool = "cad.extrude(cad.polygon([" + join([pt(q) for q in poly], ", ") + "]), height: " + mm(high - low) + ")";
+                        if abs(low) > tol { tool = "cad.translate(" + tool + ", z: " + mm(low) + ")"; }
+                        done = turned_back(["const " + inner + " = " + tool + ";"], orientations[oi], tag, inner);
+                    }
+                }
+            }
+        }
+        return done;
+    }
+
+    /// A cut piece written as a straight tool of its fullest section's outline, running on past the turned body
+    /// where the piece ends on the body's surface (_through_tool).
+    fn through_tool(worker: Text, pieces: Array<Text>, views: Array<Turned3>, own: Array<Bool>, tag: Text, boxes: Array<Array<Scalar>>) -> Array<Text> {
+        var done: Array<Text> = [];
+        var stop = false;
+        for oi in 0..3 {
+            const v = views[oi];
+            if !stop && len(done) == 0 && v.ok && len(v.s.faces) == len(own) && len(boxes[oi]) == 6 {
+                var ends: Array<Scalar> = [];
+                var good = true;
+                for i in 0..len(own) {
+                    const f = v.s.faces[i];
+                    if own[i] {
+                        if f.kind == 0 {
+                            if abs(abs(f.dir[2]) - 1.0) < 1.0e-9 { ends = ends + [f.at[2]]; } else if abs(f.dir[2]) > 1.0e-9 { good = false; }
+                        } else if f.kind == 1 { good = good && abs(abs(f.dir[2]) - 1.0) < 1.0e-9; }
+                        else { good = false; }
+                    }
+                }
+                if good {
+                    const bb = v.s.box;
+                    const box = boxes[oi];
+                    var lo_e = 1.0e300;
+                    var hi_e = -1.0e300;
+                    for e in ends { lo_e = min(lo_e, e); hi_e = max(hi_e, e); }
+                    const low = if any([abs(e - bb[2]) < tol for e in ends]) { lo_e } else { box[2] - 1.0 };
+                    const high = if any([abs(e - bb[5]) < tol for e in ends]) { hi_e } else { box[5] + 1.0 };
+                    var best_area = -1.0;
+                    var best: Array<Loop> = [];
+                    var best_other = false;
+                    for q in [0.5, 0.3, 0.7, 0.15, 0.85] {
+                        const z = bb[2] + q * (bb[5] - bb[2]);
+                        const lr = asked(worker, "loops 0 " + text(z, exact: true) + " 0 0 " + pieces[oi]);
+                        const lw = words(match lr { ok(x) => x, err(_) => "" });
+                        const cut = if len(lw) > 0 && lw[0] == "loops" { sects_any(lw) } else { Sects(faces: [], other: false) };
+                        if len(cut.faces) == 1 && len(cut.faces[0].inner) == 0 {
+                            const ar = asked(worker, "areas " + text(z, exact: true) + " " + pieces[oi]);
+                            const aw = words(match ar { ok(x) => x, err(_) => "" });
+                            const area = if len(aw) == 3 { number(aw[2]) } else { -1.0 };
+                            if area >= 0.0 && (best_area < 0.0 || area > best_area) { best_area = area; best = [cut.faces[0].outer]; best_other = cut.other; }
+                        }
+                    }
+                    if len(best) == 1 && !best_other {
+                        const inner = if oi == 0 { tag } else { tag + "_on_z" };
+                        var tool = "cad.extrude(" + sketch(best[0]) + ", height: " + mm(high - low) + ")";
+                        if abs(low) > tol { tool = "cad.translate(" + tool + ", z: " + mm(low) + ")"; }
+                        done = turned_back(["const " + inner + " = " + tool + ";"], orientations[oi], tag, inner);
+                    }
+                }
+            }
+        }
+        return done;
+    }
+
+    /// A section's faces and whether an outline holds a curve other than a line or an arc.
+    record Sects { faces: Array<Sect>; other: Bool; }
+
+    fn sects_any(w: Array<Text>) -> Sects {
+        var bar = 0;
+        for k in 0..len(w) { if w[k] == "|" { bar = k; } }
+        return read_sections_all([whole(w[k]) for k in 1..bar], [number(w[k]) for k in bar + 1..len(w)]);
+    }
+
+    /// A cut or added piece as constants, the last named `tag`: holes first (when the piece's own faces are given),
+    /// then straight along Z, X or Y (turned back when not Z), then a flat's half-spaces or a straight tool (_piece).
+    fn piece_lines(worker: Text, path: Text, tag: Text, own: Array<Bool>, cut: Bool, base: Text) -> Array<Text> {
+        const pieces = [on_z(o, "step " + cad.escaped(path)) for o in orientations];
+        const views = [read_turned(worker, p) for p in pieces];
+        const holes = if cut { hole_tools(views, own, tag) } else { no_lines };
+        var done = holes;
+        for oi in 0..3 {
+            if len(done) == 0 {
+                const v = views[oi];
+                const inner = if oi == 0 { tag } else { tag + "_on_z" };
+                const hs = if v.ok { heights(v.s) } else { err("not read") };
+                const lr = if heights_why(hs) == "" { layers(worker, pieces[oi], match hs { ok(zs) => zs, err(_) => no_numbers }) } else { err(heights_why(hs)) };
+                const ls = layers_of(lr);
+                if layers_why(lr) == "" && len(ls) > 0 {
+                    const rd = readable(ls, inner, no_sinks);
+                    const body = if len(lines_of(rd)) > 0 { lines_of(rd) } else { layered(ls, inner, no_sinks) };
+                    const plain = [join(split(ln, "export const " + inner + " = "), "const " + inner + " = ") for ln in body];
+                    done = turned_back(prefixed(plain, tag, inner), orientations[oi], tag, inner);
+                }
+            }
+        }
+        if len(done) == 0 && cut {
+            const bases = [on_z(o, base) for o in orientations];
+            var boxes: Array<Array<Scalar>> = [];
+            for b in bases { boxes = boxes + [match solid_of(worker, b) { ok(s) => s.box, err(_) => no_numbers }]; }
+            done = plane_tool(views, own, tag, boxes);
+            if len(done) == 0 { done = through_tool(worker, pieces, views, own, tag, boxes); }
+        }
+        return done;
+    }
+
+    fn has_text(s: Text, part: Text) -> Bool = match find(s, part) { some(_) => true, none => false };
+
+    /// A turned body with features turning cannot make (bolt holes, cross holes, flats, keyways, lugs): the fullest
+    /// half section revolved, and each piece the part lacks or adds cut or joined, written as a straight feature of
+    /// its own (_turned_with_features); none when the part is not such a body.
+    fn turned_with_features(worker: Text, shape: Text, s: Solid, name: Text, work: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text) -> Array<Form> {
+        const fs = facets_of(worker, shape, len(s.faces), false);
+        var best_area = -1.0;
+        var x0 = 0.0;
+        var y0 = 0.0;
+        var turned_area = 0.0;
+        var total = 0.0;
+        if len(fs.faces) == len(s.faces) {
+            for i in 0..len(s.faces) {
+                const f = s.faces[i];
+                if (f.kind == 1 || f.kind == 2) && !(abs(abs(f.dir[2]) - 1.0) > 1.0e-9) && (best_area < 0.0 || fs.faces[i].area > best_area) {
+                    best_area = fs.faces[i].area;
+                    x0 = f.at[0];
+                    y0 = f.at[1];
+                }
+            }
+            for i in 0..len(s.faces) {
+                total = total + fs.faces[i].area;
+                if turned_face(s.faces[i], x0, y0, 1.0e-6) { turned_area = turned_area + fs.faces[i].area; }
+            }
+        }
+        // a milled part with a round boss is not worth 48 sections a turn
+        const share = if total > 0.0 { turned_area / total } else { 0.0 };
+        return if best_area < 0.0 || share < 0.5 { [] } else { turned_body(worker, shape, s, fs, name, work, stdlib, backends, folder, file, x0, y0) };
+    }
+
+    fn turned_body(worker: Text, shape: Text, s: Solid, fs: Facets, name: Text, work: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text,
+                   x0: Scalar, y0: Scalar) -> Array<Form> {
+        // the part with every face turning cannot make removed: the turned body it was made from
+        const drop = [i for i in 0..len(s.faces) if !turned_face(s.faces[i], x0, y0, tol)];
+        const path = work + "/turned_body.brep";
+        const d = if len(drop) > 0 { defeatured(worker, path, drop, shape) } else { no_numbers };
+        const body = if len(d) == 3 && d[0] == 1.0 { "step " + cad.escaped(path) } else { shape };
+        const rb = solid_of(worker, body);
+        const ax = if solid_why(rb) == "" { turned_axis(solid_got(rb)) } else { err(solid_why(rb)) };
+        const first = if axis_why(ax) == "" { half_section(worker, body, x0, y0, -0.37) } else { no_sects };
+        var best = first;
+        if len(first) == 0 {
+            var best_area = 0.0;
+            var found = false;
+            for k in 0..48 {   // else the fullest half section: one between the holes and flats
+                const ang = 360.0 * (k + 0.37) / 48.0;
+                const faces = half_section(worker, shape, x0, y0, -ang);
+                if len(faces) > 0 {
+                    const area = sects_area(faces);
+                    if !found || area > best_area + 1.0e-9 { best_area = area; best = faces; found = true; }
+                }
+            }
+        }
+        return if len(best) == 0 { [] } else { turned_pieces(worker, shape, s, fs, name, work, stdlib, backends, folder, file, x0, y0, best) };
+    }
+
+    fn turned_pieces(worker: Text, shape: Text, s: Solid, fs: Facets, name: Text, work: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text,
+                     x0: Scalar, y0: Scalar, best: Array<Sect>) -> Array<Form> {
+        const exported = turned(best, "turned", x0, y0);
+        const lines = [join(split(ln, "export const turned = "), "const turned = ") for ln in exported];
+        const probe = write_source("probe", "turned", exported, "");
+        const b = built(probe, "probe", "turned", worker, stdlib, backends, folder, file);
+        const base = rebuilt_of(b);
+        const pa = work + "/turned_base.brep";
+        const pb = work + "/turned_part.brep";
+        const wa = if base != "" { asked(worker, "brep " + cad.escaped(pa) + " " + base) } else { err("no base") };
+        const wb = if pr_why(wa) == "" { asked(worker, "brep " + cad.escaped(pb) + " " + shape) } else { err("no base") };
+        const rr = if pr_why(wb) == "" { asked(worker, "pieces " + cad.escaped(pa) + " " + cad.escaped(pb) + " " + cad.escaped(work + "/turned_removed_")) } else { err("no part") };
+        const ra = if pr_why(rr) == "" { asked(worker, "pieces " + cad.escaped(pb) + " " + cad.escaped(pa) + " " + cad.escaped(work + "/turned_added_")) } else { err("no part") };
+        const rw = words(match rr { ok(x) => x, err(_) => "" });
+        const aw = words(match ra { ok(x) => x, err(_) => "" });
+        const vol = fs.volume;
+        const removed = if len(rw) >= 2 { [work + "/turned_removed_" + text(k + 1) + ".brep" for k in 0..len(rw) - 2 if number(rw[k + 2]) > 1.0e-6 * vol] } else { [] };
+        const added = if len(aw) >= 2 { [work + "/turned_added_" + text(k + 1) + ".brep" for k in 0..len(aw) - 2 if number(aw[k + 2]) > 1.0e-6 * vol] } else { [] };
+        const fine = pr_why(ra) == "" && len(rw) >= 2 && len(aw) >= 2 && len(removed) + len(added) > 0 && len(removed) + len(added) <= 64;
+        var out = lines;
+        var cur = "turned";
+        var bad = !fine;
+        for k in 0..len(added) {
+            if !bad {
+                const tag = "boss_" + text(k + 1);
+                const piece = piece_lines(worker, added[k], tag, [], false, base);
+                if len(piece) == 0 { bad = true; }
+                out = out + piece + ["const with_" + tag + " = cad.union(" + cur + ", " + tag + ");"];
+                cur = "with_" + tag;
+            }
+        }
+        var kinds: Array<Text> = [];
+        for k in 0..len(removed) {
+            if !bad {
+                const rp = solid_of(worker, "step " + cad.escaped(removed[k]));
+                const own = [!turned_face(f, x0, y0, tol) for f in solid_got(rp).faces];
+                const body = if solid_why(rp) == "" { piece_lines(worker, removed[k], "piece", own, true, base) } else { no_lines };
+                if len(body) == 0 { bad = true; }
+                const txt = join(body, "\n");
+                const kind = if has_text(txt, "cad.circle(") && !has_text(txt, "cad.outline(") && !has_text(txt, "cad.polygon(") { "hole" } else if has_text(txt, "cad.polygon(") { "flat" } else { "cut" };
+                kinds = kinds + [kind];
+                const tag = kind + "_" + text(len([x for x in kinds if x == kind]));
+                out = out + [word_replaced(ln, "piece", tag, false) for ln in body] + ["const less_" + tag + " = cad.cut(" + cur + ", " + tag + ");"];
+                cur = "less_" + tag;
+            }
+        }
+        const n = len(out);
+        const head = "const " + cur + " = ";
+        const last = if n > 0 && starts_with(out[n - 1], head) { "export const " + name + " = " + slice(out[n - 1], len(head), len(out[n - 1])) } else { "" };
+        return if bad || last == "" { [] } else { [Form(lines: [out[k] for k in 0..n - 1] + [last], how: "turned, with features")] };
+    }
+
+    // ---------------------------------------------------------------- fillets and chamfers (cad_import._blended)
+
+    const selectors = ["top", "bottom", "all", "convex", "concave", "+x", "-x", "+y", "-y"];
+
+    /// Python's round(x, 6).
+    fn round6(x: Scalar) -> Scalar = number(val.py_fixed(x, 6));
+
+    /// The faces a fillet or chamfer on a straight part's level edges makes, grouped by kind and size (ops, sizes,
+    /// members: indices into the solid's faces), sorted by kind and then size; the countersinks found ([x, y, r,
+    /// diameter]) and their faces; why it is not such a part ("" when it is) (cad_import._blend_groups).
+    record Blend { ops: Array<Text>; sizes: Array<Scalar>; members: Array<Array<Int>>; sinks: Array<Array<Scalar>>; sunk: Array<Int>; why: Text; }
+
+    fn blend_groups(s: Solid, ext: Array<Scalar>) -> Blend {
+        const top = s.box[5];
+        const cyls = [[f.at[0], f.at[1], f.size] for f in s.faces if f.kind == 1 && abs(abs(f.dir[2]) - 1.0) < 1.0e-9];
+        var ops: Array<Text> = [];
+        var sizes: Array<Scalar> = [];
+        var members: Array<Array<Int>> = [];
+        var sinks: Array<Array<Scalar>> = [];
+        var sunk: Array<Int> = [];
+        var why = "";
+        for i in 0..len(s.faces) {
+            const f = s.faces[i];
+            const z0 = ext[7 * i + 2];
+            const z1 = ext[7 * i + 5];
+            const third = ext[7 * i + 6];
+            var op = "";
+            var size = 0.0;
+            if why == "" {
+                if f.kind == 0 {
+                    const nz = f.dir[2];
+                    if !(abs(abs(nz) - 1.0) < 1.0e-9 || abs(nz) < 1.0e-9) {
+                        if abs(abs(nz) - sqrt(0.5)) > 1.0e-6 { why = "a tilted face is not at 45 degrees (not a chamfer of equal sides)"; }
+                        else { op = "chamfer"; size = round6(z1 - z0); }
+                    }
+                } else if f.kind == 1 {
+                    if !(abs(abs(f.dir[2]) - 1.0) < 1.0e-9) { op = "fillet"; size = round6(f.size); }
+                } else if f.kind == 4 { op = "fillet"; size = round6(third); }
+                else if f.kind == 3 { op = "fillet"; size = round6(f.size); }
+                else if f.kind == 2 {
+                    if abs(abs(f.dir[2]) - 1.0) > 1.0e-9 { why = "a cone is not along Z"; }
+                    else {
+                        const d = f.dir[2];
+                        const big = third + (z1 - f.at[2]) * d * tan(f.size * 1.0 rad);
+                        const small = third + (z0 - f.at[2]) * d * tan(f.size * 1.0 rad);
+                        const hole = [c for c in cyls if sqrt((c[0] - f.at[0]) * (c[0] - f.at[0]) + (c[1] - f.at[1]) * (c[1] - f.at[1])) < 1.0e-5 && abs(c[2] - small) < 1.0e-5];
+                        if abs(f.size - pi / 4.0) < 1.0e-6 && abs(z1 - top) < 1.0e-6 && len(hole) > 0 && big > small {
+                            const h = hole[0];
+                            if !any([r6(q[0]) == r6(h[0]) && r6(q[1]) == r6(h[1]) && r6(q[2]) == r6(h[2]) for q in sinks]) { sinks = sinks + [[h[0], h[1], h[2], 2.0 * big]]; }
+                            sunk = sunk + [i];
+                        } else { op = "chamfer"; size = round6(z1 - z0); }
+                    }
+                } else { why = "a face is freeform (not a fillet or chamfer of a straight part)"; }
+            }
+            if op != "" {
+                var found = false;
+                var next: Array<Array<Int>> = [];
+                for g in 0..len(ops) {
+                    if !found && ops[g] == op && sizes[g] == size { next = next + [members[g] + [i]]; found = true; }
+                    else { next = next + [members[g]]; }
+                }
+                if found { members = next; }
+                else { ops = ops + [op]; sizes = sizes + [size]; members = members + [[i]]; }
+            }
+        }
+        // sorted by kind (chamfer before fillet), then size
+        var order: Array<Int> = [];
+        const rank = [if o == "chamfer" { 0 } else { 1 } for o in ops];
+        for g in 0..len(ops) {
+            const before = [k for k in order if rank[k] < rank[g] || (rank[k] == rank[g] && sizes[k] <= sizes[g])];
+            order = before + [g] + [k for k in order if !(rank[k] < rank[g] || (rank[k] == rank[g] && sizes[k] <= sizes[g]))];
+        }
+        return Blend(ops: [ops[k] for k in order], sizes: [sizes[k] for k in order], members: [members[k] for k in order], sinks: sinks, sunk: sunk, why: why);
+    }
+
+    /// The line `const NEXT = cad.OP(CUR, edges: EDGES, ARG: SIZE);`, exported when it is the last.
+    fn blend_line(op: Text, cur: Text, nxt: Text, edges: Text, size: Scalar, last: Bool) -> Text =
+        (if last { "export " } else { "" }) + "const " + nxt + " = cad." + op + "(" + cur + ", edges: " + edges + ", " + (if op == "fillet" { "radius" } else { "size" }) + ": " + mm(size) + ");";
+
+    fn renamed_plain(lines: Array<Text>, to: Text) -> Array<Text> = [join(split(ln, "export const plain = "), to) for ln in lines];
+
+    /// A straight part whose level edges are filleted or chamfered: the part without them (the worker's defeature),
+    /// written straight, then each fillet or chamfer on the edges a selector names, then on the very edges each
+    /// replaced (cad_import._blended). Every way to try, in Python's order; none when it is not such a part.
+    fn blended(worker: Text, shape: Text, s: Solid, name: Text, work: Text) -> Array<Array<Text>> {
+        var out: Array<Array<Text>> = [];
+        const er = asked(worker, "extents " + shape);
+        const ew = words(match er { ok(x) => x, err(_) => "" });
+        const ext = [number(ew[k]) for k in 1..len(ew)];
+        const bl = if len(ext) == 7 * len(s.faces) && len(s.faces) > 0 { blend_groups(s, ext) } else { Blend(ops: [], sizes: [], members: [], sinks: [], sunk: [], why: "the faces' heights could not be read") };
+        const n = len(bl.ops);
+        if bl.why == "" && (n > 0 || len(bl.sinks) > 0) && n <= 12 {
+            const path = work + "/blended_base.brep";
+            var drop: Array<Int> = [];
+            for m in bl.members { drop = drop + [i + 1 for i in m]; }
+            drop = drop + [i + 1 for i in bl.sunk];
+            const dr = asked(worker, "defeature " + cad.escaped(path) + " " + text(len(drop)) + " " + join([text(i) for i in drop], " ") + " " + shape);
+            const dw = words(match dr { ok(x) => x, err(_) => "" });
+            if len(dw) == 4 && dw[1] == "1" {
+                const base = "step " + cad.escaped(path);
+                const rb = solid_of(worker, base);
+                const hs = if solid_why(rb) == "" { heights(solid_got(rb)) } else { err(solid_why(rb)) };
+                const lr = if heights_why(hs) == "" { layers(worker, base, match hs { ok(zs) => zs, err(_) => no_numbers }) } else { err(heights_why(hs)) };
+                const ls = layers_of(lr);
+                if layers_why(lr) == "" && len(ls) > 0 {
+                    const rd = readable(ls, "plain", bl.sinks);
+                    const body0 = if len(lines_of(rd)) > 0 { lines_of(rd) } else { layered(ls, "plain", bl.sinks) };
+                    if n == 0 { out = [renamed_plain(body0, "export const " + name + " = ")]; }
+                    else {
+                        const body = renamed_plain(body0, "const plain = ");
+                        const orders = if n == 1 { [[0]] } else if n == 2 { [[0, 1], [1, 0]] } else { [] };
+                        for order in orders {
+                            const picks = if n == 1 { [[a] for a in 0..9] } else { [[floor(k / 9), k % 9] for k in 0..81] };
+                            for sels in picks {
+                                var lines = body;
+                                var cur = "plain";
+                                for k in 0..len(order) {
+                                    const g = order[k];
+                                    const last = k == len(order) - 1;
+                                    const nxt = if last { name } else { bl.ops[g] + "ed_" + text(k + 1) };
+                                    lines = lines + [blend_line(bl.ops[g], cur, nxt, "\"" + selectors[sels[k]] + "\"", bl.sizes[g], last)];
+                                    cur = nxt;
+                                }
+                                out = out + [lines];
+                            }
+                        }
+                        out = out + edge_forms(worker, shape, s, name, path, bl, body);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The fillets and chamfers on the edges each replaced, found by the point at each edge's middle, the largest
+    /// first and then the smallest first; none when a group has no edge of its own.
+    fn edge_forms(worker: Text, shape: Text, s: Solid, name: Text, path: Text, bl: Blend, body: Array<Text>) -> Array<Array<Text>> {
+        var group_of: Array<Int> = [-1 for f in s.faces];
+        for g in 0..len(bl.members) {
+            const m = bl.members[g];
+            group_of = [if any([i == k for i in m]) { g } else { group_of[k] } for k in 0..len(group_of)];
+        }
+        const pr = asked(worker, "edgepoints " + cad.escaped(path) + " " + text(len(group_of)) + " " + join([text(x) for x in group_of], " ") + " " + shape);
+        const pw = words(match pr { ok(x) => x, err(_) => "" });
+        const ns = [number(pw[k]) for k in 1..len(pw)];
+        const np = floor(len(ns) / 4);
+        const n = len(bl.ops);
+        var pts: Array<Array<Array<Scalar>>> = [no_points for g in 0..n];
+        for k in 0..np {
+            const g = floor(ns[4 * k + 3] + 0.5);
+            if g >= 0 && g < n { pts = [if j == g { pts[j] + [[ns[4 * k], ns[4 * k + 1], ns[4 * k + 2]]] } else { pts[j] } for j in 0..n]; }
+        }
+        var out: Array<Array<Text>> = [];
+        if len(pr_why(pr)) == 0 && all([len(p) > 0 for p in pts]) {
+            for descending in [true, false] {
+                var order: Array<Int> = [];
+                for g in 0..n {
+                    const before = [k for k in order if ahead(bl.sizes[k], bl.sizes[g], descending)];
+                    order = before + [g] + [k for k in order if !ahead(bl.sizes[k], bl.sizes[g], descending)];
+                }
+                var lines = body;
+                var cur = "plain";
+                for k in 0..n {
+                    const g = order[k];
+                    const last = k == n - 1;
+                    const nxt = if last { name } else { bl.ops[g] + "ed_" + text(k + 1) };
+                    const at = join(["[" + join([mm(c) for c in q], ", ") + "]" for q in points_sorted(pts[g])], ", ");
+                    lines = lines + [blend_line(bl.ops[g], cur, nxt, "cad.edges_at(points: [" + at + "])", bl.sizes[g], last)];
+                    cur = nxt;
+                }
+                out = out + [lines];
+            }
+        }
+        return out;
+    }
+
+    /// Whether a size stays ahead of another in a stable sort, largest first or smallest first.
+    fn ahead(a: Scalar, b: Scalar, descending: Bool) -> Bool = if descending { a >= b } else { a <= b };
+
+    fn pr_why(r: Result<Text, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    /// Points sorted by x, then y, then z, each to TOL.
+    fn points_sorted(ps: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for p in ps {
+            const before = [q for q in out if point_before(q, p) || point_same(q, p)];
+            out = before + [p] + [q for q in out if !(point_before(q, p) || point_same(q, p))];
+        }
+        return out;
+    }
+
+    fn point_same(a: Array<Scalar>, b: Array<Scalar>) -> Bool = r6(a[0]) == r6(b[0]) && r6(a[1]) == r6(b[1]) && r6(a[2]) == r6(b[2]);
+
+    fn point_before(a: Array<Scalar>, b: Array<Scalar>) -> Bool =
+        r6(a[0]) < r6(b[0]) || (r6(a[0]) == r6(b[0]) && (r6(a[1]) < r6(b[1]) || (r6(a[1]) == r6(b[1]) && r6(a[2]) < r6(b[2]))));
+
+    // ---------------------------------------------------------------- the written source, built and compared
+
+    export fn write_source(modname: Text, part: Text, body: Array<Text>, note: Text) -> Text {
+        const head = join([if x != "" { "// " + x } else { "//" } for x in split(note, "\n")], "\n");
+        const pad = "        ";
+        const inner = join([pad + join(split(ln, "\n"), "\n" + pad) for ln in body], "\n");
+        return head + "\nmodule " + modname + " {\n    export @cad module parts {\n        import std.cad as cad;\n\n" + inner + "\n    }\n}\n";
+    }
+
+    /// The part the written source makes, as the worker reads it, or why it cannot be built (_built).
+    fn built(source: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text) -> Result<Text, Text> {
+        const found = checker.rendered(source, backends, folder, stdlib, file, file);
+        const errors = [d for d in found if !d.warning];
+        const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
+        return if len(errors) > 0 { err("the written source does not check: " + errors[0].lines[0]) }
+            else { match parsed { none => err("the written source does not check: it cannot be read"), some(p) => evaluated_part(p.root, source, modname, part, worker, stdlib, backends, folder, file) } };
+    }
+
+    fn evaluated_part(root: ast.Decl, source: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text) -> Result<Text, Text> {
+        const ck = checker.checked(root, source, backends, folder, stdlib, file, true);
+        const cx = eval.Cx(ck: ck, tols: eval.tolerance_counts(ck), cad: worker, num: "", sim: "", mesh: "", kicad: sch.Kicad(cli: "", libs: kc.Libs(roots: []), work: ""),
+                           choices: checker.recorded_choices(ck));
+        const name = modname + ".parts." + part;
+        const named = [q for q in ck.order if q == "parts." + part || q == name || ends_with(q, ".parts." + part)];
+        const q = if len(named) > 0 { named[0] } else { name };
+        const r = eval.constant(cx, eval.start(), q);
+        const cls = match r.v { val.Value.thing(cls: c) => c, _ => "" };
+        return if len(named) == 0 { err("the written source has no constant " + name) }
+            else if len(r.ev.error) > 0 { err("the written source does not build: " + r.ev.error[0].message) }
+            else if cls == "Part" { ok(cad.part_of(r.v).shape) } else { err("the written source did not make the part (" + q + " is " + (if cls == "" { "not a thing" } else { "a " + cls }) + ")") };
+    }
+
+    fn compared_from(w: Array<Text>) -> Compared {
+        const ns = [number(w[k]) for k in 1..len(w)];
+        return Compared(volume: ns[0], rebuilt: ns[1], extra: if ns[2] < 0.0 { 1.0e300 } else { ns[2] }, missing: if ns[3] < 0.0 { 1.0e300 } else { ns[3] },
+                        box: ns[4], disagree: ns[5], why: "");
+    }
+
+    /// The file's part and a rebuild compared (compare): both written as BREP files the worker reads back.
+    fn compared(worker: Text, original: Text, rebuilt: Text, work: Text) -> Compared {
+        const a = work + "/vy_import_a.brep";
+        const b = work + "/vy_import_b.brep";
+        const fail = Compared(volume: 0.0, rebuilt: 0.0, extra: 1.0e300, missing: 1.0e300, box: 1.0e300, disagree: -1.0, why: "");
+        const wa = asked(worker, "brep " + cad.escaped(a) + " " + original);
+        const wb = asked(worker, "brep " + cad.escaped(b) + " " + rebuilt);
+        const d = match wa { err(e) => err(e), ok(_) => match wb { err(e) => err("this way of writing it builds an empty part"), ok(_) => asked(worker, "differ " + cad.escaped(a) + " " + cad.escaped(b)) } };
+        const ra = io.remove(a);
+        const rb = io.remove(b);
+        return match d { err(e) => Compared(fail, why: e), ok(line) => compared_from(words(line)) };
+    }
+
+    export fn matches(c: Compared) -> Bool {
+        const same = abs(c.volume - c.rebuilt) <= 1.0e-6 * c.volume && c.box <= 1.0e-5;
+        return c.why == "" && same && ((c.extra <= 1.0e-6 * c.volume && c.missing <= 1.0e-6 * c.volume) || c.disagree == 0.0);
+    }
+
+    // ---------------------------------------------------------------- the file's name and where it is
+
+    fn slashed(p: Text) -> Text = join(split(p, "\\"), "/");
+
+    fn base_name(p: Text) -> Text {
+        const parts = split(slashed(p), "/");
+        return parts[len(parts) - 1];
+    }
+
+    fn stem_of(p: Text) -> Text {
+        const b = base_name(p);
+        var dot = -1;
+        for k in 0..len(b) { if b[k] == "." { dot = k; } }
+        return if dot > 0 { slice(b, 0, dot) } else { b };
+    }
+
+    fn word_char(c: Text) -> Bool {
+        const n = code(c);
+        return (n >= 97 && n <= 122) || (n >= 65 && n <= 90) || (n >= 48 && n <= 57) || c == "_";
+    }
+
+    fn lowered(s: Text) -> Text = join([if code(s[k]) >= 65 && code(s[k]) <= 90 { char(code(s[k]) + 32) } else { s[k] } for k in 0..len(s)], "");
+
+    /// A Da Ponte name from a file's stem: letters, digits and _, lower case, "part" when nothing is left (_ident).
+    export fn ident(stem: Text) -> Text {
+        var s = "";
+        for k in 0..len(stem) { s = s + (if word_char(stem[k]) { stem[k] } else { "_" }); }
+        var a = 0;
+        for k in 0..len(s) { if a == k && s[k] == "_" { a = k + 1; } }
+        var b = len(s);
+        for k in 0..len(s) { if b == len(s) - k && len(s) - 1 - k >= a && s[len(s) - 1 - k] == "_" { b = len(s) - 1 - k; } }
+        const t = lowered(slice(s, a, max(a, b)));
+        const u = if t == "" { "part" } else { t };
+        return if code(u[0]) >= 48 && code(u[0]) <= 57 { "part_" + u } else { u };
+    }
+
+    /// The STEP file as the written source names it: from the .dp file's folder (_relative).
+    fn relative(step: Text, folder: Text) -> Text {
+        const a = [x for x in split(slashed(step), "/") if x != ""];
+        const b = [x for x in split(slashed(folder), "/") if x != ""];
+        var same = 0;
+        for k in 0..min(len(a) - 1, len(b)) { if same == k && lowered(a[k]) == lowered(b[k]) { same = k + 1; } }
+        return join([".." for k in same..len(b)] + [a[k] for k in same..len(a)], "/");
+    }
+
+    // ---------------------------------------------------------------- the time spent
+
+    fn seconds_now() -> Scalar {
+        const t = io.utc_now();  // 2026-12-10T18:04:05+00:00
+        return if len(t) < 19 { 0.0 } else { number(slice(t, 11, 13)) * 3600.0 + number(slice(t, 14, 16)) * 60.0 + number(slice(t, 17, 19)) };
+    }
+
+    fn elapsed(since: Scalar) -> Scalar {
+        const d = seconds_now() - since;
+        return if d < 0.0 { d + 86400.0 } else { d };
+    }
+
+    // ---------------------------------------------------------------- the conversion
+
+    record Orientation { axis: Text; angle: Scalar; }
+
+    fn kept(modname: Text, part: Text, step: Text, rel: Text, why: Text) -> Converted {
+        const body = ["// not converted to features: " + why, "export const " + part + " = cad.import_step(\"" + rel + "\");"];
+        const note = part + ", read from " + base_name(step) + " by `daponte import` (roadmap item 191) as the file's solid: it can be machined, meshed for FEA and assembled, but not edited as code.";
+        return Converted(source: write_source(modname, part, body, note), features: false, said: "kept as the STEP file's solid: " + why);
+    }
+
+    fn g(x: Scalar, n: Int) -> Text = val.g_sig(x, n);
+
+    /// Why the file's part cannot be written as features before any form is tried ("" when it can be tried).
+    fn first_why(s: Solid) -> Text {
+        const free = len([f for f in s.faces if f.kind == 5]);
+        return if s.solids != 1 { "the file holds " + text(s.solids) + " solids; this version converts one part at a time" }
+            else if free > 0 { "a face is curved other than round (" + text(free) + " freeform spline surface(s), which no way of writing it makes exactly)" }
+            else { "" };
+    }
+
+    fn solid_why(r: Result<Solid, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    fn solid_got(r: Result<Solid, Text>) -> Solid = match r { ok(s) => s, err(_) => empty_solid };
+
+    fn rebuilt_of(r: Result<Text, Text>) -> Text = match r { ok(x) => x, err(_) => "" };
+
+    fn built_why(r: Result<Text, Text>) -> Text = match r { ok(_) => "", err(e) => e };
+
+    /// The Da Ponte source for a STEP file and what was done (convert): the first way of writing it whose rebuild matches
+    /// the file, or the file's solid kept, saying why. `folder` is the written file's folder; `work` a folder for the
+    /// worker's files; the search stops after `budget` seconds.
+    export fn convert(step: Text, modname: Text, part: Text, folder: Text, file: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Converted {
+        const rel = relative(step, folder);
+        const original = "step " + cad.escaped(step);
+        const read = solid_of(worker, original);
+        const pre = if solid_why(read) != "" { solid_why(read) } else { first_why(solid_got(read)) };
+        return if pre != "" { kept(modname, part, step, rel, pre) } else { searched(step, modname, part, folder, file, worker, stdlib, backends, work, budget, rel, original) };
+    }
+
+    fn searched(step: Text, modname: Text, part: Text, folder: Text, file: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar,
+                rel: Text, original: Text) -> Converted {
+        const note = part + ", converted from " + base_name(step) + " by `daponte import` (roadmap item 191); every dimension in mm as the file gives it.";
+        const started = seconds_now();
+        var why = "";
+        var timed = false;
+        var tried = false;
+        var broke = "";
+        var last = Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "none");
+        var done: Array<Converted> = [];
+        const turns = [Orientation(axis: "", angle: 0.0), Orientation(axis: "y", angle: 90.0), Orientation(axis: "x", angle: -90.0)];
+        const ways = turns + turns;
+        for wi in 0..len(ways) {
+            const o = ways[wi];
+            const side = wi >= len(turns);
+            if len(done) == 0 && !timed {
+                if elapsed(started) > budget { timed = true; }
+                else {
+                    const d = if o.axis == "x" { "1 0 0" } else { "0 1 0" };
+                    const shape = if o.axis == "" { original } else { "rotate 0 0 0 " + d + " " + text(-o.angle * pi / 180.0, exact: true) + " " + original };
+                    const inner = if o.axis == "" { part } else { part + "_on_z" };
+                    const rs = solid_of(worker, shape);
+                    if solid_why(rs) != "" { if why == "" { why = solid_why(rs); } }
+                    else {
+                        for stage in 0..3 {
+                            if len(done) == 0 && elapsed(started) <= budget {
+                                const fs = forms_stage(worker, shape, solid_got(rs), inner, work, side, Env(stdlib: stdlib, backends: backends, folder: folder, file: file), stage);
+                                for f in fs.forms {
+                                    if len(done) == 0 && elapsed(started) <= budget {
+                                        const body = if o.axis == "" { f.lines }
+                                            else { [join(split(ln, "export const " + inner + " = "), "const " + inner + " = ") for ln in f.lines]
+                                                   + ["export const " + part + " = cad.rotate(" + inner + ", axis: \"" + o.axis + "\", angle: " + num(o.angle) + " deg);"] };
+                                        const src = write_source(modname, part, body, note);
+                                        const b = built(src, modname, part, worker, stdlib, backends, folder, file);
+                                        const rebuilt = rebuilt_of(b);
+                                        if rebuilt == "" { if broke == "" { broke = built_why(b); } }
+                                        else {
+                                            const c = compared(worker, original, rebuilt, work);
+                                            if c.why == "" {
+                                                last = c;
+                                                tried = true;
+                                                if matches(c) { done = [success(src, c, f.how)]; }
+                                            } else if broke == "" { broke = c.why; }
+                                        }
+                                    }
+                                }
+                                if fs.why != "" && why == "" { why = fs.why; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const shared = if last.extra + last.missing < 0.5 * last.volume { g(last.extra + last.missing, 3) + " mm^3 not shared" }
+                       else { "the boolean between them failed, so how much they share was not measured" };
+        return if len(done) > 0 { done[0] }
+            else if timed { kept(modname, part, step, rel, "no exact way of writing it found in " + g(budget, 6) + " s (give --time for longer)") }
+            else if !tried { kept(modname, part, step, rel, if broke != "" { broke } else if why != "" { why } else { "no way of writing the part applies" }) }
+            else { kept(modname, part, step, rel, "the rebuilt part differs from the file (volume " + g(last.volume, 6) + " vs " + g(last.rebuilt, 6) + " mm^3, " + shared + ")") };
+    }
+
+    /// A written source whose rebuild matches the file, marked as checked, and the sentence saying so.
+    fn success(src: Text, c: Compared, how: Text) -> Converted {
+        const shared = if c.disagree < 0.0 { g(c.extra + c.missing, 2) + " mm^3 not shared" } else { "every one of 20,000 points inside both or outside both" };
+        const checked = "\n// Checked: rebuilt from this source, volume " + g(c.volume, 9) + " mm^3 as the file's, nothing one has that the other has not.\nmodule ";
+        const parts = split(src, "\nmodule ");
+        const marked = parts[0] + checked + join([parts[k] for k in 1..len(parts)], "\nmodule ");
+        return Converted(source: marked, features: true, said: "converted (" + how + "); the rebuild matches the file (volume " + g(c.volume, 6) + " mm^3, " + shared + ")");
+    }
+
+    // ---------------------------------------------------------------- daponte import --cnc (cad_connect.cnc_starter)
+
+    const flats = [2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0];
+    const balls = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    const cnc_materials = "6061-t6, 7075-t6, c360, 1018, 304, ti-6al-4v, inconel-718, pom, pa12, hdpe, abs, petg, pla, tooling-board";
+
+    fn picked(choices: Array<Scalar>, at_most: Scalar) -> Scalar {
+        const fit = [d for d in choices if d <= at_most];
+        return if len(fit) > 0 { fit[len(fit) - 1] } else { choices[0] };
+    }
+
+    /// Python's round(x, -1): to the nearest ten, a half to the even ten.
+    fn round_tens(x: Scalar) -> Scalar {
+        const y = x / 10.0;
+        const f = 1.0 * floor(y);
+        const d = y - f;
+        const up = d > 0.5 || (d == 0.5 && floor(f) % 2 != 0);
+        return 10.0 * (if up { f + 1.0 } else { f });
+    }
+
+    /// The text of `<part>_cnc.dp`: a 3-axis milling job for `part` of the file `part_file` (module `modname`), for a
+    /// part whose box is `box` (cad_connect.cnc_starter).
+    fn cnc_starter(part_file: Text, modname: Text, part: Text, box: Array<Scalar>) -> Text {
+        const x = box[3] - box[0];
+        const y = box[4] - box[1];
+        const z = box[5] - box[2];
+        const reach = 0.0 - floor(0.0 - (z + 1.0 + 3.0));
+        const stiff = [d for d in flats if 6.0 * d >= reach];
+        const rough0 = max(picked(flats, min(x, y) / 3.0), if reach > 6.0 * flats[len(flats) - 1] { picked(flats, 1.0e9) } else { stiff[0] });
+        const rough = min(rough0, max(picked(flats, min(x, y) / 2.0), flats[0]));
+        const reached = [d for d in balls if 6.0 * d >= reach];
+        const ball = max(picked(balls, rough / 2.0), if len(reached) > 0 { reached[0] } else { balls[len(balls) - 1] });
+        const room = max(3.0, rough / 2.0);
+        const stock = [x + 2.0 * room, y + 2.0 * room, z + 1.0 + 10.0];
+        const travel = [max(400.0, round_tens(x + 100.0)), max(400.0, round_tens(y + 100.0)), max(250.0, round_tens(z + 150.0))];
+        const name = base_name(part_file);
+        const stem = stem_of(part_file);
+        return "// A 3-axis milling job for " + part + " (" + name + "), written by `daponte import --cnc` as a start to edit.\n"
+            + "// The stock is the part's box with " + num(room) + " mm round it, 1 mm over its top and 10 mm under it for the vise.\n"
+            + "// Materials it has cutting data for: " + cnc_materials + ".\n"
+            + "// `daponte build " + stem + "_cnc.dp` writes the G-code and a setup sheet listing anything this leaves (an\n"
+            + "// underside, an overhang): add mill3d.tilted steps on a 5-axis machine, or a second job for the other side.\n"
+            + "module " + modname + "_cnc {\n"
+            + "    export @fabricate(process: cnc) module make {\n"
+            + "        import std.mill3d as mill3d;\n"
+            + "        import self." + stem + " as drawn;\n\n"
+            + "        const mill = mill3d.machine(name: \"3-axis mill\", travel: [" + join([mm(v) for v in travel], ", ") + "],\n"
+            + "                                    max_spindle: 12000 rpm, max_feed: 5000 [mm/min], power: 5 kW);\n"
+            + "        // each tool reaches " + num(reach) + " mm out of its holder, enough for the part's height\n"
+            + "        const rougher = mill3d.flat_mill(number: 1, diameter: " + mm(rough) + ", reach: " + mm(reach) + ");\n"
+            + "        const finisher = mill3d.ball_mill(number: 2, diameter: " + mm(ball) + ", reach: " + mm(reach) + ");\n"
+            + "        export const job = mill3d.job(part: drawn.parts." + part + ",\n"
+            + "            stock: mill3d.block(size: [" + join([mm(v) for v in stock], ", ") + "], material: \"6061-t6\"), machine: mill,\n"
+            + "            steps: [mill3d.rough(tool: rougher),\n"
+            + "                    mill3d.finish(tool: finisher, scallop: 0.02 mm),\n"
+            + "                    mill3d.walls(tool: finisher, scallop: 0.02 mm)]);\n"
+            + "    }\n"
+            + "}\n";
+    }
+
+    /// The milling job written beside the part's file unless one is there (it may hold the person's edits), and
+    /// said (cad_connect.write_cnc).
+    fn cnc_written(part_file: Text, modname: Text, part: Text, box: Array<Scalar>) -> Int {
+        const out = slice(part_file, 0, len(part_file) - len(base_name(part_file))) + stem_of(part_file) + "_cnc.dp";
+        const there = io.exists(out);
+        const wrote = there || len(box) != 6 || match io.write_text(out, cnc_starter(part_file, modname, part, box)) { ok(_) => true, err(_) => false };
+        const shown = io.print((if there { "kept your " } else { "wrote " }) + out + ": a milling job for " + part + " (daponte build it for G-code)");
+        return if wrote { 0 } else { 1 };
+    }
+
+    /// After a part's import, its milling job (cmd_import's --cnc): the module and the last part the file exports.
+    fn part_cnc(out: Text, step: Text, worker: Text) -> Int {
+        const lines = split(match io.read_text(out) { ok(t) => t, err(_) => "" }, "\n");
+        const mods = [words(ln)[1] for ln in lines if starts_with(ln, "module ") && len(words(ln)) > 1];
+        const exported = [declared(trim(ln)) for ln in lines if starts_with(ln, " ") && starts_with(trim(ln), "export const ") && declared(trim(ln)) != ""];
+        const box = match solid_of(worker, "step " + cad.escaped(checker.whole_path(step))) { ok(s) => s.box, err(_) => no_numbers };
+        return if len(mods) == 0 || len(exported) == 0 { said_error("error: " + out + " names no part to mill") }
+            else { cnc_written(out, mods[0], exported[len(exported) - 1], box) };
+    }
+
+    // ---------------------------------------------------------------- whole assemblies (cad_assembly)
+
+    /// A distinct part of an assembly: its name, its solid (a BREP file in its own coordinates) and its name in the
+    /// written Da Ponte; how many solids the CAD file's part held and which of them this is.
+    record Proto { name: Text; brep: Text; ident: Text; count: Int; kth: Int; }
+
+    /// A placed instance: its name, its part (from 0), its transform (3 rows of r0 r1 r2 t, mm), its name in the
+    /// written Da Ponte, and the BREP file of its part placed where it lies when it is a mirror ("" when not).
+    record Inst { name: Text; proto: Int; m: Array<Scalar>; ident: Text; mirror: Text; }
+
+    record Tree { protos: Array<Proto>; insts: Array<Inst>; read: Bool; }
+
+    /// A part's name without the instance number CAD programs add to it: "bracket-1", "bracket <1>", "bracket:1",
+    /// "bracket (1)" (cad_assembly._part_name).
+    fn part_name(name: Text) -> Text {
+        const n = len(name);
+        var digits = 0;
+        for k in 0..n { if digits == k && is_digit(name[n - 1 - k]) { digits = k + 1; } }
+        var cut = n;
+        if n > 0 && name[n - 1] == ">" {
+            var d = 0;
+            for k in 0..n - 1 { if d == k && is_digit(name[n - 2 - k]) { d = k + 1; } }
+            if d > 0 && n - 2 - d >= 0 && name[n - 2 - d] == "<" { cut = n - 2 - d; }
+        } else if n > 0 && name[n - 1] == ")" {
+            var d = 0;
+            for k in 0..n - 1 { if d == k && is_digit(name[n - 2 - k]) { d = k + 1; } }
+            if d > 0 && n - 3 - d >= 0 && name[n - 2 - d] == "(" && is_space(name[n - 3 - d]) { cut = n - 2 - d; }
+        } else if digits > 0 && n - 1 - digits >= 0 && (name[n - 1 - digits] == "-" || name[n - 1 - digits] == ":") { cut = n - 1 - digits; }
+        const s = trim(slice(name, 0, cut));
+        return if s == "" { name } else { s };
+    }
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn is_space(c: Text) -> Bool = c == " " || c == "\t" || c == "\n" || c == "\r";
+
+    /// Da Ponte names for the names, each made unique among the others and those taken (cad_assembly._unique).
+    fn unique_names(names: Array<Text>, taken: Array<Text>) -> Array<Text> {
+        var used = taken;
+        var out: Array<Text> = [];
+        for n in names {
+            const base = ident(n);
+            var s = base;
+            for k in 2..len(used) + 3 { if any([u == s for u in used]) { s = base + "_" + text(k); } }
+            used = used + [s];
+            out = out + [s];
+        }
+        return out;
+    }
+
+    fn after_words(parts: Array<Text>, k: Int) -> Text = join([parts[j] for j in k..len(parts)], " ");
+
+    /// The STEP file's product tree as the worker reads it (cad_assembly.read): its distinct parts and every instance.
+    fn tree_of(worker: Text, step: Text, work: Text) -> Tree {
+        const prefix = work + "/asm_";
+        const r = asked(worker, "assembly " + cad.escaped(step) + " " + cad.escaped(prefix));
+        const listed = if pr_why(r) == "" { split(match io.read_text(prefix + "assembly.txt") { ok(t) => t, err(_) => "" }, "\n") } else { no_lines };
+        var protos: Array<Proto> = [];
+        var insts: Array<Inst> = [];
+        for ln in listed {
+            const p = split(ln, " ");
+            if len(p) >= 4 && p[0] == "proto" {
+                const raw = after_words(p, 4);
+                const base = part_name(if raw == "" { "part" } else { raw });
+                const count = whole(p[2]);
+                protos = protos + [Proto(name: if count == 1 { base } else { base + " body " + p[3] }, brep: prefix + p[1] + ".brep", ident: "", count: count, kth: whole(p[3]))];
+            } else if len(p) >= 14 && p[0] == "inst" {
+                const k = whole(p[1]) - 1;
+                const raw = after_words(p, 14);
+                const nm = if raw != "" { raw } else if k >= 0 && k < len(protos) { protos[k].name } else { "" };
+                const multi = k >= 0 && k < len(protos) && protos[k].count != 1;
+                insts = insts + [Inst(name: if multi { nm + " body " + text(protos[k].kth) } else { nm }, proto: k, m: [number(p[j]) for j in 2..14], ident: "", mirror: "")];
+            } else if len(p) >= 3 && p[0] == "mirror" {
+                const k = whole(p[1]) - 1;
+                insts = [if j == k { Inst(insts[j], mirror: after_words(p, 2)) } else { insts[j] } for j in 0..len(insts)];
+            }
+        }
+        return Tree(protos: protos, insts: insts, read: pr_why(r) == "");
+    }
+
+    /// Angles (deg) a, b, c with R = Rz(c) Ry(b) Rx(a) for the rotation in rows m (cad_assembly._euler).
+    fn euler(m: Array<Scalar>) -> Array<Scalar> {
+        const sb = max(-1.0, min(1.0, -m[8]));
+        const b = val.r_asin(sb);
+        const straight = abs(val.r_cos(b)) > 1.0e-9;
+        const a = if straight { val.r_atan2(m[9], m[10]) } else { 0.0 };
+        const c = if straight { val.r_atan2(m[4], m[0]) } else { val.r_atan2(-m[1], m[5]) };
+        return [a * (180.0 / pi), b * (180.0 / pi), c * (180.0 / pi)];
+    }
+
+    /// An angle as written: to 9 decimals, whole degrees exact (cad_assembly._deg).
+    fn deg_text(x: Scalar) -> Text {
+        const v0 = number(val.py_fixed(x, 9));
+        const v = if abs(v0 - 1.0 * floor(v0 + 0.5)) < 1.0e-9 { 1.0 * floor(v0 + 0.5) } else { v0 };
+        var s = val.py_fixed(v, 9);
+        for k in 0..10 { if ends_with(s, "0") && has_text(s, ".") { s = slice(s, 0, len(s) - 1); } }
+        if ends_with(s, ".") { s = slice(s, 0, len(s) - 1); }
+        return (if s == "-0" || s == "" { "0" } else { s }) + " deg";
+    }
+
+    /// The written turn for the rotation (cad_assembly._orientation), "" for none.
+    fn orientation_text(m: Array<Scalar>) -> Text {
+        const e = euler(m);
+        const axes = ["x", "y", "z"];
+        const parts = ["rot_" + axes[k] + "(" + deg_text(e[k]) + ")" for k in 0..3 if abs(number(val.py_fixed(e[k], 9))) % 360.0 > 1.0e-9];
+        return if len(parts) == 0 { "" } else { parts[0] + join([".then(" + parts[k] + ")" for k in 1..len(parts)], "") };
+    }
+
+    const identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// `daponte import` of a STEP file holding several parts: `<name>_parts/<part>.dp` for each distinct part and
+    /// `<name>.dp` placing every instance where the CAD file has it (cad_assembly.convert_assembly).
+    fn assembled(step: Text, out: Text, t: Tree, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const mine = match io.read_text(out) { ok(x) => x, err(_) => "" };
+        const ours = cs.kept(snapshot_path(out)).found || has_text(slice(mine, 0, min(400, len(mine))), "daponte import");
+        const modname = ident(stem_of(out));
+        const folder = folder_or_here(out) + "/" + modname + "_parts";
+        const pids = unique_names([p.name for p in t.protos], [modname, "asm", "cad"]);
+        var protos = [Proto(t.protos[k], ident: pids[k]) for k in 0..len(t.protos)];
+        const iids = unique_names([i.name for i in t.insts], []);
+        var insts: Array<Inst> = [];
+        // a mirrored instance is a part of its own, written where it lies
+        for k in 0..len(t.insts) {
+            const i = Inst(t.insts[k], ident: iids[k]);
+            if i.mirror != "" {
+                const id = unique_names([i.ident + "_mirrored"], [p.ident for p in protos])[0];
+                protos = protos + [Proto(name: i.ident + " mirrored", brep: i.mirror, ident: id, count: 1, kth: 1)];
+                insts = insts + [Inst(i, proto: len(protos) - 1, m: identity)];
+            } else { insts = insts + [i]; }
+        }
+        var used: Array<Int> = [];
+        for k in 0..len(protos) { if any([i.proto == k for i in insts]) { used = used + [k]; } }
+        return if io.exists(out) && !force && !ours { said_error("error: " + out + " exists and was not written by daponte import (give --force, or --out another file)") }
+            else if mesher == "" { said_error("error: importing an assembly writes each part as a STEP file, which needs Open CASCADE's headers set up for Da Ponte (daponte setup occt)") }
+            else { parts_written(step, out, modname, folder, protos, insts, used, force, cnc, worker, mesher, stdlib, backends, work, budget) };
+    }
+
+    fn parts_written(step: Text, out: Text, modname: Text, folder: Text, protos: Array<Proto>, insts: Array<Inst>, used: Array<Int>, force: Bool, cnc: Bool,
+                     worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const made = io.make_dir(folder);
+        var failed = 0;
+        var converted = 0;
+        var boxes: Array<Array<Scalar>> = [no_numbers for p in protos];
+        for n in 0..len(used) {
+            if failed == 0 {
+                const p = protos[used[n]];
+                const pstep = folder + "/" + p.ident + ".step";
+                const pvey = folder + "/" + p.ident + ".dp";
+                const shown = io.print("[" + text(n + 1) + "/" + text(len(used)) + "] " + p.name);
+                const ran = io.run(mesher, args: ["step", p.brep, pstep], limit: 600 s);
+                const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(_) => no_lines };
+                const box = match solid_of(worker, "step " + cad.escaped(p.brep)) { ok(s) => s.box, err(_) => no_numbers };
+                boxes = [if j == used[n] { box } else { boxes[j] } for j in 0..len(boxes)];
+                if len(lines) == 0 || !starts_with(lines[len(lines) - 1], "step") { failed = said_error("error: " + pstep + " could not be written"); }
+                else {
+                    const code = part_imported(pstep, pvey, p.ident, p.ident, force, worker, mesher, stdlib, backends, work, budget);
+                    const src = match io.read_text(pvey) { ok(x) => x, err(_) => "" };
+                    if code != 0 { failed = 1; }
+                    else {
+                        if !has_text(src, "cad.import_step(\"") { converted = converted + 1; }
+                        if cnc { failed = cnc_written(pvey, p.ident, p.ident, box); }
+                    }
+                }
+            }
+        }
+        return if failed != 0 { failed } else { assembly_written(step, out, modname, folder, protos, insts, used, boxes, converted, worker, stdlib, backends) };
+    }
+
+    fn assembly_written(step: Text, out: Text, modname: Text, folder: Text, protos: Array<Proto>, insts: Array<Inst>, used: Array<Int>, boxes: Array<Array<Scalar>>,
+                        converted: Int, worker: Text, stdlib: Text, backends: Array<Text>) -> Int {
+        const rel = base_name(folder);
+        var lines = ["// " + stem_of(out) + ", read from " + base_name(step) + " by `daponte import` (roadmap item 191j): " + text(len(used)) + " distinct part(s), "
+                     + text(len(insts)) + " placed, under the names the CAD file gives them.",
+                     "// Each part is its own file in " + rel + "/; edit a part there, or re-run `daponte import` after changing the CAD model.",
+                     "module " + modname + " {", "    export @cad module assembly {", "        import std.assembly as asm;"];
+        for k in used { lines = lines + ["        import self." + rel + "." + protos[k].ident + " as " + protos[k].ident + ";"]; }
+        lines = lines + ["", "        export const " + modname + " = asm.assembly(["];
+        for i in insts {
+            const at = join([num(i.m[4 * r + 3]) + " mm" for r in 0..3], ", ");
+            const o = orientation_text(i.m);
+            const name = protos[i.proto].ident;
+            lines = lines + ["            asm.place(" + name + ".parts." + name + ", id: \"" + i.ident + "\", at: [" + at + "]" + (if o != "" { ", orientation: " + o } else { "" }) + "),"];
+        }
+        lines = lines + ["        ]);", "    }", "}", ""];
+        const wrote = io.write_text(out, join(lines, "\n"));
+        const why = placements_wrong(out, modname, protos, insts, boxes, worker, stdlib, backends);
+        const kept_n = len(used) - converted;
+        return if why != "" { said_error("error: " + why) }
+            else { said_line(out + ": " + text(len(insts)) + " instance(s) of " + text(len(used)) + " part(s) placed as in " + base_name(step) + ", every placement checked; "
+                             + text(converted) + " part(s) written as features" + (if kept_n > 0 { ", " + text(kept_n) + " kept as their STEP solids (still placed, machined and meshed)" } else { "" })) };
+    }
+
+    fn said_line(line: Text) -> Int {
+        const s = io.print(line);
+        return 0;
+    }
+
+    /// The written assembly built, and each instance's transform compared with the CAD file's: the corners of the
+    /// part's box must land within a millionth of a millimetre per millimetre of size (cad_assembly.check); "" when
+    /// every one does, else what is wrong.
+    fn placements_wrong(out: Text, modname: Text, protos: Array<Proto>, insts: Array<Inst>, boxes: Array<Array<Scalar>>, worker: Text, stdlib: Text, backends: Array<Text>) -> Text {
+        const source = match io.read_text(out) { ok(x) => x, err(_) => "" };
+        const folder = checker.folder_of(checker.whole_path(out));
+        const file = checker.whole_path(out);
+        const found = checker.rendered(source, backends, folder, stdlib, file, file);
+        const errors = [d for d in found if !d.warning];
+        const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
+        return if len(errors) > 0 { "the written assembly does not check: " + errors[0].lines[0] }
+            else { match parsed { none => "the written assembly does not check: it cannot be read", some(p) => placements_built(p.root, source, modname, insts, boxes, worker, stdlib, backends, folder, file) } };
+    }
+
+    fn placements_built(root: ast.Decl, source: Text, modname: Text, insts: Array<Inst>, boxes: Array<Array<Scalar>>, worker: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text) -> Text {
+        const ck = checker.checked(root, source, backends, folder, stdlib, file, true);
+        const cx = eval.Cx(ck: ck, tols: eval.tolerance_counts(ck), cad: worker, num: "", sim: "", mesh: "", kicad: sch.Kicad(cli: "", libs: kc.Libs(roots: []), work: ""),
+                           choices: checker.recorded_choices(ck));
+        const named = [q for q in ck.order if q == "assembly." + modname || ends_with(q, ".assembly." + modname)];
+        const r = if len(named) > 0 { some(eval.constant(cx, eval.start(), named[0])) } else { none };
+        return match r {
+            none => "the written assembly did not make the assembly",
+            some(got) => if len(got.ev.error) > 0 { "the written assembly does not build: " + got.ev.error[0].message }
+                         else { match got.v { val.Value.thing(cls: c) => if c == "Assembly" { placed_off(asm.instances_of(got.v), insts, boxes) } else { "the written assembly did not make the assembly" },
+                                              _ => "the written assembly did not make the assembly" } },
+        };
+    }
+
+    fn placed_off(have: Array<asm.Instance>, insts: Array<Inst>, boxes: Array<Array<Scalar>>) -> Text {
+        var why = "";
+        for i in insts {
+            const x = [h for h in have if h.id == i.ident];
+            const bb = boxes[i.proto];
+            if why == "" && len(x) == 0 { why = "instance " + i.ident + " is missing from the written assembly"; }
+            else if why == "" && len(bb) == 6 && len(x[0].m) == 12 {
+                const size = max(max(bb[3] - bb[0], bb[4] - bb[1]), max(bb[5] - bb[2], 1.0));
+                for c in 0..8 {
+                    const p = [if c % 2 == 0 { bb[0] } else { bb[3] }, if floor(c / 2) % 2 == 0 { bb[1] } else { bb[4] }, if floor(c / 4) == 0 { bb[2] } else { bb[5] }];
+                    const want = [i.m[4 * r] * p[0] + i.m[4 * r + 1] * p[1] + i.m[4 * r + 2] * p[2] + i.m[4 * r + 3] for r in 0..3];
+                    const got = [x[0].m[4 * r] * p[0] + x[0].m[4 * r + 1] * p[1] + x[0].m[4 * r + 2] * p[2] + x[0].m[4 * r + 3] for r in 0..3];
+                    const off = dist3(want, got);
+                    if why == "" && off > 1.0e-6 * size + 2.0e-6 { why = "instance " + i.ident + " is placed " + g(off, 3) + " mm from where the CAD file has it"; }
+                }
+            }
+        }
+        return why;
+    }
+
+    // ---------------------------------------------------------------- daponte import
+
+    fn hash_of(path: Text) -> Text = match io.read_bytes(path) { ok(b) => sha.hex_bytes(b), err(_) => "" };
+
+    fn folder_or_here(p: Text) -> Text = if checker.folder_of(p) == "" { "." } else { checker.folder_of(p) };
+
+    /// Where daponte sync keeps what the import wrote (cad_sync.snapshot_path).
+    export fn snapshot_path(out: Text) -> Text = folder_or_here(out) + "/.daponte/import/" + base_name(out) + ".json";
+
+    /// The STEP file's name with its last suffix made .dp (Path.with_suffix).
+    fn beside(step: Text) -> Text {
+        const b = base_name(step);
+        var dot = -1;
+        for k in 0..len(b) { if b[k] == "." { dot = k; } }
+        return if dot > 0 { slice(step, 0, len(step) - (len(b) - dot)) + ".dp" } else { step + ".dp" };
+    }
+
+    /// `daponte import STEP`: the .dp file written (a new one, or one replaced with --force), or one an earlier import
+    /// wrote updated from the changed STEP file with the person's edits kept (cad_sync.imported).
+    export fn imported(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text,
+                       budget: Scalar) -> Int {
+        const out = if out0 != "" { out0 } else { beside(step) };
+        const t = if io.exists(step) && worker != "" { tree_of(worker, checker.whole_path(step), work) } else { Tree(protos: [], insts: [], read: false) };
+        const several = len(t.insts) > 1 || len(t.protos) > 1;
+        const code = if t.read && len(t.insts) == 0 { said_error("error: " + base_name(step) + " holds no solid") }
+            else if several { assembled(step, out, t, force, cnc, worker, mesher, stdlib, backends, work, budget) }
+            else { part_imported(step, out, module0, part0, force, worker, mesher, stdlib, backends, work, budget) };
+        return if code == 0 && cnc && !several { part_cnc(out, step, worker) } else { code };
+    }
+
+    /// One part's import (cad_sync.imported).
+    fn part_imported(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const out = if out0 != "" { out0 } else { beside(step) };
+        const k = if io.exists(out) && !force { cs.kept(snapshot_path(out)) } else { cs.Kept(found: false, modname: "", part: "", source: "", step_hash: "", vey_hash: "") };
+        const problem = if !io.exists(step) { "error: " + step + ": no such file" }
+            else if worker == "" { "error: daponte import needs Gmsh set up for Da Ponte (daponte setup gmsh)" }
+            else if io.exists(out) && !force && !k.found { "error: " + out + " exists and was not written by daponte import (give --force to replace it, or --out another file)" }
+            else { "" };
+        const modname = if module0 != "" { module0 } else if k.modname != "" { k.modname } else { ident(stem_of(step)) };
+        const part = if part0 != "" { part0 } else if k.part != "" { k.part } else { ident(stem_of(step)) };
+        return if problem != "" { said_error(problem) }
+            else if k.found { updated_import(step, out, modname, part, k, worker, stdlib, backends, work, budget) }
+            else { written_import(step, out, modname, part, worker, stdlib, backends, work, budget) };
+    }
+
+    fn converted_here(step: Text, out: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Converted =
+        convert(checker.whole_path(step), modname, part, checker.folder_of(out), checker.whole_path(out), worker, stdlib, backends, work, budget);
+
+    fn written_import(step: Text, out: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const c = converted_here(step, out, modname, part, worker, stdlib, backends, work, budget);
+        const wrote = io.write_text(out, c.source);
+        const saved = save_snapshot(out, c.source, modname, part, step);
+        const shown = io.print(out + ": " + c.said);
+        return 0;
+    }
+
+    /// The source the import wrote, and both files as they are now, the last time they agreed (for daponte sync).
+    fn save_snapshot(out: Text, source: Text, modname: Text, part: Text, step: Text) -> Int {
+        const snap = snapshot_path(out);
+        const made = io.make_dir(checker.folder_of(snap));
+        const fields = [["module", modname], ["part", part], ["step", base_name(step)], ["source", source], ["step_hash", hash_of(step)], ["vey_hash", hash_of(out)]];
+        const saved = io.write_text(snap, "{\n" + join([" " + json.ascii_quoted(f[0]) + ": " + json.ascii_quoted(f[1]) for f in fields], ",\n") + "\n}");
+        return 0;
+    }
+
+    /// The changed STEP file converted again and the change carried into the person's file (cad_sync.imported).
+    fn updated_import(step: Text, out: Text, modname: Text, part: Text, k: cs.Kept, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const c = converted_here(step, out, modname, part, worker, stdlib, backends, work, budget);
+        const mine = match io.read_text(out) { ok(t) => t, err(_) => "" };
+        const m = if c.features { cs.merge(k.source, c.source, mine) } else { cs.Merged(text: mine, conflicts: [], changed: 0) };
+        return if !c.features { said_error("error: " + out + " not updated: the changed part cannot be written as features (" + c.said + ")") }
+            else if len(m.conflicts) > 0 { said_error("error: " + out + " not updated: the CAD file and the code both changed the same lines:\n" + join(["  " + x for x in m.conflicts], "\n")) }
+            else if m.text == mine { up_to_date(out, c.source, modname, part, step) }
+            else { merged_written(step, out, modname, part, c.source, m, worker, stdlib, backends, work) };
+    }
+
+    fn up_to_date(out: Text, source: Text, modname: Text, part: Text, step: Text) -> Int {
+        const saved = save_snapshot(out, source, modname, part, step);
+        const shown = io.print(out + ": already up to date with " + base_name(step));
+        return 0;
+    }
+
+    fn merged_written(step: Text, out: Text, modname: Text, part: Text, source: Text, m: cs.Merged, worker: Text, stdlib: Text, backends: Array<Text>, work: Text) -> Int {
+        const b = built(m.text, modname, part, worker, stdlib, backends, checker.folder_of(out), checker.whole_path(out));
+        const again = if built_why(b) == "" { compared(worker, "step " + cad.escaped(checker.whole_path(step)), rebuilt_of(b), work) } else { Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "") };
+        return if built_why(b) != "" { said_error("error: " + out + " not updated: the merged source does not build the part (" + built_why(b) + ")") }
+            else if again.why != "" || !matches(again) {
+                said_error("error: " + out + " not updated: the merged source builds a different part from " + base_name(step) + " (volume " + g(again.rebuilt, 6) + " against "
+                           + g(again.volume, 6) + " mm^3); your edits change the part, so give --force to replace the file with a new import") }
+            else { merged_saved(step, out, modname, part, source, m, again) };
+    }
+
+    fn merged_saved(step: Text, out: Text, modname: Text, part: Text, source: Text, m: cs.Merged, again: Compared) -> Int {
+        const wrote = io.write_text(out, m.text);
+        const saved = save_snapshot(out, source, modname, part, step);
+        const shown = io.print(out + ": updated from " + base_name(step) + " (" + text(m.changed) + " line" + (if m.changed != 1 { "s" } else { "" })
+                               + " changed, your edits kept); the rebuild matches the file (volume " + g(again.volume, 6) + " mm^3)");
+        return 0;
+    }
+
+    /// One pass of `daponte sync`: whichever file changed since they last agreed carried into the other; 0 and nothing
+    /// said when neither did (cad_sync.synced).
+    export fn synced(step: Text, out0: Text, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const out = if out0 != "" { out0 } else { beside(step) };
+        const k = cs.kept(snapshot_path(out));
+        const cad_changed = k.found && hash_of(step) != k.step_hash;
+        const code_changed = k.found && hash_of(out) != k.vey_hash;
+        return if !k.found && !io.exists(step) { said_error("error: " + step + ": no such file") }
+            else if !k.found { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget) }
+            else if cad_changed && code_changed { said_error("error: both " + base_name(step) + " and " + base_name(out) + " changed since they last agreed, so neither is written; `daponte import "
+                                                             + base_name(step) + "` carries the CAD change into the code where it does not clash with your edits, then sync again") }
+            else if cad_changed { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget) }
+            else if code_changed { written_step(step, out, k, worker, mesher, stdlib, backends, work, budget) }
+            else { 0 };
+    }
+
+    /// The code changed: its part built and written as the STEP file the CAD program re-reads, and the import's view
+    /// of that file kept as the base of the next merge (cad_sync.written_step).
+    fn written_step(step: Text, out: Text, k: cs.Kept, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const src = match io.read_text(out) { ok(t) => t, err(_) => "" };
+        const b = built(src, k.modname, k.part, worker, stdlib, backends, checker.folder_of(out), checker.whole_path(out));
+        const brep = work + "/written.brep";
+        const tmp = step + ".writing";
+        const asked_brep = if built_why(b) == "" { asked(worker, "brep " + cad.escaped(brep) + " " + rebuilt_shape(b)) } else { err(built_why(b)) };
+        const ran = if pr_why(asked_brep) == "" && mesher != "" { io.run(mesher, args: ["step", brep, tmp], limit: 600 s) } else { err("") };
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(_) => no_lines };
+        const wrote_step = len(lines) > 0 && starts_with(lines[len(lines) - 1], "step");
+        const moved = if wrote_step { io.rename(tmp, step) } else { err("") };
+        const moved_ok = match moved { ok(_) => true, err(_) => false };
+        return if built_why(b) != "" { said_error("error: " + step + " not written: " + base_name(out) + " does not build the part (" + built_why(b) + ")") }
+            else if mesher == "" { said_error("error: " + step + " not written: writing a STEP file needs Open CASCADE's headers set up for Da Ponte (daponte setup occt)") }
+            else if !moved_ok { said_error("error: " + step + " not written: the mesh worker could not write it") }
+            else { step_written(step, out, k, worker, stdlib, backends, work, budget) };
+    }
+
+    fn step_written(step: Text, out: Text, k: cs.Kept, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+        const c = converted_here(step, out, k.modname, k.part, worker, stdlib, backends, work, budget);
+        const saved = save_snapshot(out, if c.features { c.source } else { k.source }, k.modname, k.part, step);
+        const shown = io.print(step + ": written from " + base_name(out) + " (re-open or reload it in the CAD program)");
+        return 0;
+    }
+
+    fn rebuilt_shape(r: Result<Text, Text>) -> Text = match r { ok(x) => x, err(_) => "" };
+
+    fn said_error(line: Text) -> Int {
+        const s = io.print_error(line);
+        return 1;
+    }
+}

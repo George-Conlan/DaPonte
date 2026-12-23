@@ -1,0 +1,191 @@
+/// The simulation worker of the evaluator written in Da Ponte (roadmap item 178k): std.sim's runs stepped by the MuJoCo
+/// the Python evaluator steps (through runtime/vy_mujoco.h), so the results agree to the last digit. A program of
+/// its own, built once beside the compiler when `daponte setup mujoco` has been run, so the compiler links no
+/// simulator.
+///
+///     simwork REQUEST_FILE
+///
+/// The request file's first line says what to do, with the MJCF file, the joint count N and the step count:
+///
+///     run MJCF N STEPS      then the starting qpos and ctrl lines, and STEPS + 1 lines of commands (N numbers
+///                           each, one per step from t = 0): mj_forward at step 0, mj_step after
+///     hold MJCF N STEPS     then the pose (N numbers): held by its servos for STEPS steps
+///     fk MJCF N             then the pose: mj_forward
+///     settle MJCF N STEPS   then the joints' qpos addresses, the pose, and the feet's names: the pose set and held
+///                           by its servos, mj_forward, STEPS steps
+///     walk MJCF N SETTLE STEPS [EVERY]  then the joints' qpos addresses, the first pose, and STEPS lines of
+///                           commands: the pose set and held, SETTLE steps, then one step per command; with
+///                           EVERY, the whole qpos before every EVERY-th command and after the last
+///
+/// Every number is written exactly, as Python's repr writes it. The answer is lines:
+///
+///     engine VERSION
+///     s K X Y Z F...                    run: the tool site and the actuator forces at step K
+///     trace K Q... X Y Z F...           run: every tenth step, the joints, the tool site and the actuator forces
+///     contact K GEOM1 GEOM2             run: a step with contacts, and its first contact's geoms
+///     unstable K                        the joint positions were not finite at step K
+///     site X Y Z                        hold and fk: where the tool site ends
+///     settle Z0 Z W X Y Z M F...        settle: the base's height before and after, its quaternion after, the total
+///                                       mass, each foot's contact force
+///     frame K Q...                      walk with EVERY: the whole qpos after K commands
+///     walk X0 Y0 X1 Y1 C                walk: the base before and after the commands, the least cos of its tilt
+///     fail CODE MESSAGE                 the model could not be made
+module simwork {
+    import std.io as io;
+
+    @native(header: "<vy_mujoco.h>", libraries: ["vymujoco"])
+    module mj {
+        export record Loaded { status: Int; error: Text; }
+        export record State { status: Int; out: Array<Scalar>; }
+        export record Contact { ncon: Int; g1: Text; g2: Text; }
+        export record Version { status: Int; out: Text; }
+
+        export fn vy_mj_load(path: Text) -> Loaded;
+        export fn vy_mj_set(which: Int, i: Int, v: Scalar) -> Int;
+        export fn vy_mj_step(forward_only: Int) -> Int;
+        export fn vy_mj_site(name: Text) -> Int;
+        export fn vy_mj_state(site: Int) -> State;
+        export fn vy_mj_contact() -> Contact;
+        export fn vy_mj_version() -> Version;
+        export fn vy_mj_feet(names: Text) -> State;
+    }
+
+    fn exact(x: Scalar) -> Text = text(x, exact: true);
+
+    fn nums_of(line: Text) -> Array<Scalar> = [match parse_number(w) { some(x) => x, none => 0.0 } for w in split(trim(line), " ") if w != ""];
+
+    fn int_of(w: Text) -> Int = floor(match parse_number(w) { some(x) => x, none => 0.0 });
+
+    fn finite(x: Scalar) -> Bool = x - x == 0.0;
+
+    /// The state's parts: the site (0..3), ncon (3), nq (4), qpos, nu, the actuator forces.
+    fn qpos_of(s: Array<Scalar>) -> Array<Scalar> = [s[5 + k] for k in 0..floor(s[4])];
+
+    fn force_of(s: Array<Scalar>) -> Array<Scalar> = [s[6 + floor(s[4]) + k] for k in 0..floor(s[5 + floor(s[4])])];
+
+    fn all_finite(xs: Array<Scalar>) -> Bool = all([finite(x) for x in xs]);
+
+    fn set_all(which: Int, xs: Array<Scalar>) -> Int {
+        var done = 0;
+        for k in 0..len(xs) { done = done + mj.vy_mj_set(which, k, xs[k]); }
+        return done;
+    }
+
+    fn joined(xs: Array<Scalar>) -> Text = join([exact(x) for x in xs], " ");
+
+    /// One step of a run: the command set, the step taken, and what MuJoCo then holds.
+    fn stepped(lines: Array<Text>, site: Int, n: Int, k: Int) -> Text {
+        const given = set_all(1, nums_of(lines[3 + k]));
+        const moved = mj.vy_mj_step(if k == 0 { 1 } else { 0 });
+        const s = mj.vy_mj_state(site).out;
+        const q = qpos_of(s);
+        const f = force_of(s);
+        const touching = s[3] > 0.0;
+        const c = if touching { mj.vy_mj_contact() } else { mj.Contact(ncon: 0, g1: "", g2: "") };
+        return if !all_finite(q) { "unstable " + text(k) }
+            else { "s " + text(k) + " " + joined([s[0], s[1], s[2]] + [f[i] for i in 0..n])
+                   + (if k % 10 == 0 { "\ntrace " + text(k) + " " + joined([q[i] for i in 0..n] + [s[0], s[1], s[2]] + [f[i] for i in 0..n]) } else { "" })
+                   + (if touching { "\ncontact " + text(k) + " " + c.g1 + " " + c.g2 } else { "" }) };
+    }
+
+    /// A run: every step's line, in order (a comprehension takes its steps in order); the evaluator stops at the
+    /// first unstable step and keeps the first contact.
+    fn run(lines: Array<Text>, n: Int, steps: Int) -> Array<Text> {
+        const site = mj.vy_mj_site("tool");
+        const ready = set_all(0, nums_of(lines[1])) + set_all(1, nums_of(lines[2]));
+        return [stepped(lines, site, n, k) for k in 0..steps + 1];
+    }
+
+    fn held(site: Int, k: Int) -> Text {
+        const moved = mj.vy_mj_step(0);
+        return if all_finite(qpos_of(mj.vy_mj_state(site).out)) { "" } else { "unstable " + text(k + 1) };
+    }
+
+    /// A pose held: the first unstable step, else where the tool site ends.
+    fn hold(lines: Array<Text>, steps: Int) -> Array<Text> {
+        const site = mj.vy_mj_site("tool");
+        const q = nums_of(lines[1]);
+        const ready = set_all(0, q) + set_all(1, q);
+        const bad = [x for x in [held(site, k) for k in 0..steps] if x != ""];
+        const s = mj.vy_mj_state(site).out;
+        return if len(bad) > 0 { [bad[0]] } else { ["site " + joined([s[0], s[1], s[2]])] };
+    }
+
+    fn fk(lines: Array<Text>) -> Array<Text> {
+        const site = mj.vy_mj_site("tool");
+        const ready = set_all(0, nums_of(lines[1]));
+        const moved = mj.vy_mj_step(1);
+        const s = mj.vy_mj_state(site).out;
+        return ["site " + joined([s[0], s[1], s[2]])];
+    }
+
+    fn walk_step(row: Text) -> Scalar {
+        const given = set_all(1, nums_of(row));
+        const moved = mj.vy_mj_step(0);
+        const q = qpos_of(mj.vy_mj_state(-1).out);
+        return 1.0 - 2.0 * (q[4] * q[4] + q[5] * q[5]);
+    }
+
+    /// A free-floating walker (kin.walk): placed at its first pose, settled, then driven step by step; where its
+    /// base started and ended, and the smallest cosine of its tilt.
+    fn walk(lines: Array<Text>, n: Int, settle: Int, steps: Int, every: Int) -> Array<Text> {
+        const adr = [int_of(w) for w in split(trim(lines[1]), " ") if w != ""];
+        const q0 = nums_of(lines[2]);
+        const placed = sum_int([mj.vy_mj_set(0, adr[i], q0[i]) for i in 0..n]);
+        const held = set_all(1, q0);
+        const forward = mj.vy_mj_step(1);
+        const settled = sum_int([mj.vy_mj_step(0) for k in 0..settle]);
+        const start = qpos_of(mj.vy_mj_state(-1).out);
+        var lowest = 1.0;
+        var shots: Array<Text> = [];
+        for k in 0..steps {
+            if every > 0 && k % every == 0 { shots = shots + ["frame " + text(k) + " " + joined(qpos_of(mj.vy_mj_state(-1).out))]; }
+            lowest = min(lowest, walk_step(lines[3 + k]));
+        }
+        const end = qpos_of(mj.vy_mj_state(-1).out);
+        const last = if every > 0 { ["frame " + text(steps) + " " + joined(end)] } else { [] };
+        return shots + last + ["walk " + joined([start[0], start[1], end[0], end[1], lowest])];
+    }
+
+    /// A free-floating robot set at its pose, held there by its servos and let settle (kin.settle): its base's
+    /// height before and after, its orientation after, its total mass and each foot's contact force.
+    fn settle(lines: Array<Text>, n: Int, steps: Int) -> Array<Text> {
+        const adr = [int_of(w) for w in split(trim(lines[1]), " ") if w != ""];
+        const q = nums_of(lines[2]);
+        const placed = sum_int([mj.vy_mj_set(0, adr[i], q[i]) for i in 0..n]);
+        const held = set_all(1, q);
+        const forward = mj.vy_mj_step(1);
+        const z0 = qpos_of(mj.vy_mj_state(-1).out)[2];
+        const stepped = sum_int([mj.vy_mj_step(0) for k in 0..steps]);
+        const end = qpos_of(mj.vy_mj_state(-1).out);
+        const feet = mj.vy_mj_feet(trim(lines[3]));
+        return ["settle " + joined([z0, end[2], end[3], end[4], end[5], end[6]] + feet.out)];
+    }
+
+    fn sum_int(xs: Array<Int>) -> Int {
+        var s = 0;
+        for x in xs { s = s + x; }
+        return s;
+    }
+
+    fn answer(request: Text) -> Array<Text> {
+        const lines = split(request, "\n");
+        const head = [w for w in split(trim(lines[0]), " ") if w != ""];
+        const what = if len(head) > 0 { head[0] } else { "" };
+        const loaded = if len(head) >= 3 { mj.vy_mj_load(head[1]) } else { mj.Loaded(status: 1, error: "no model named") };
+        const engine = "engine " + mj.vy_mj_version().out;
+        return if loaded.status != 0 { ["fail SIM_EXPORT_INVALID MuJoCo rejected the generated model: " + loaded.error] }
+            else if what == "run" && len(head) >= 4 && len(lines) >= 4 + int_of(head[3]) { [engine] + run(lines, int_of(head[2]), int_of(head[3])) }
+            else if what == "hold" && len(head) >= 4 && len(lines) >= 2 { [engine] + hold(lines, int_of(head[3])) }
+            else if what == "fk" && len(lines) >= 2 { [engine] + fk(lines) }
+            else if what == "settle" && len(head) >= 4 && len(lines) >= 4 { [engine] + settle(lines, int_of(head[2]), int_of(head[3])) }
+            else if what == "walk" && len(head) >= 5 && len(lines) >= 3 + int_of(head[4]) { [engine] + walk(lines, int_of(head[2]), int_of(head[3]), int_of(head[4]), if len(head) >= 6 { int_of(head[5]) } else { 0 }) }
+            else { ["fail NOT_EVALUATED unknown request " + what] };
+    }
+
+    export fn main(args: Array<Text>) -> Int {
+        const request = if len(args) > 0 { match io.read_text(args[0]) { ok(t) => t, err(_) => "" } } else { "" };
+        for line in answer(request) { io.print(line); }
+        return 0;
+    }
+}

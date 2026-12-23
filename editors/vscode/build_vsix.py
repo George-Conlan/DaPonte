@@ -1,11 +1,11 @@
 """Package the extension as a .vsix without needing npm or vsce.
 
     python editors/vscode/build_vsix.py [--dist FOLDER --target PLATFORM]
-    code --install-extension editors/vscode/veyra-<version>.vsix --force
+    code --install-extension editors/vscode/daponte-<version>.vsix --force
 
-With --dist, Veyra itself (the folder tools/make_dist.py lays out) is bundled under extension/server/, so the
-extension checks .vey files with nothing else installed; the package is then for one platform (win32-x64,
-linux-x64, darwin-arm64, ...). Without it, the extension runs the veyra on the PATH.
+With --dist, Da Ponte itself (the folder tools/make_dist.py lays out) is bundled under extension/server/, so the
+extension checks .dp files with nothing else installed; the package is then for one platform (win32-x64,
+linux-x64, darwin-arm64, ...). Without it, the extension runs the daponte on the PATH.
 """
 
 import json
@@ -15,8 +15,8 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
-FILES = ["package.json", "extension.js", "editview.js", "dragedit.js", "dragpage.js", "sketchview.js", "sketchedit.js", "sketchpage.js", "importcad.js", "language-configuration.json", "syntaxes/veyra.tmLanguage.json",
-         "README.md", "icons/veyra-light.svg", "icons/veyra-dark.svg", "icon.png"]
+FILES = ["package.json", "extension.js", "editview.js", "dragedit.js", "dragpage.js", "sketchview.js", "sketchedit.js", "sketchpage.js", "importcad.js", "language-configuration.json", "syntaxes/daponte.tmLanguage.json",
+         "README.md", "icons/daponte-light.svg", "icons/daponte-dark.svg", "icon.png"]
 
 pkg = json.loads((HERE / "package.json").read_text(encoding="utf-8"))
 args = sys.argv[1:]
@@ -30,7 +30,7 @@ manifest = f"""<?xml version="1.0" encoding="utf-8"?>
     <Identity Language="en-US" Id="{pkg['name']}" Version="{pkg['version']}" Publisher="{pkg['publisher']}"{f' TargetPlatform="{target}"' if target else ''} />
     <DisplayName>{escape(pkg['displayName'])}</DisplayName>
     <Description xml:space="preserve">{escape(pkg['description'])}</Description>
-    <Tags>{escape(','.join(pkg.get('keywords', []) + ['vey']))}</Tags>
+    <Tags>{escape(','.join(pkg.get('keywords', []) + ['dp']))}</Tags>
     <Categories>{escape(','.join(pkg['categories']))}</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties>
@@ -70,7 +70,7 @@ content_types = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".py" ContentType="text/x-python" />
   <Default Extension=".txt" ContentType="text/plain" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
-  <Default Extension=".vey" ContentType="text/plain" />
+  <Default Extension=".dp" ContentType="text/plain" />
   <Default Extension=".hpp" ContentType="text/plain" />
   <Default Extension=".h" ContentType="text/plain" />
   <Default Extension=".cpp" ContentType="text/plain" />
@@ -90,7 +90,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for f in FILES:
         z.write(HERE / f, f"extension/{f}")
     z.write(HERE.parents[1] / "LICENSE", "extension/LICENSE.txt")
-    if dist is not None:  # Veyra itself: the compiler, its standard library and runtime, and the workers
+    if dist is not None:  # Da Ponte itself: the compiler, its standard library and runtime, and the workers
         for f in sorted(dist.rglob("*")):
             if f.is_file():
                 info = zipfile.ZipInfo.from_file(f, "extension/server/" + f.relative_to(dist).as_posix())

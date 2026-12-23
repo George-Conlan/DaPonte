@@ -8,7 +8,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.std_mechanics import fk_pose
+from daponte.std_mechanics import fk_pose
 
 G = 9.80665
 

@@ -1,5 +1,5 @@
-"""Roadmap items 180 and 191: `veyra import` in the compiler written in Veyra, so the Veyra people download (no
-Python on their machine) turns a STEP file from any CAD program into Veyra source. Each part here is converted by
+"""Roadmap items 180 and 191: `daponte import` in the compiler written in Da Ponte, so the Da Ponte people download (no
+Python on their machine) turns a STEP file from any CAD program into Da Ponte source. Each part here is converted by
 both compilers and the two sources must be the same to the byte; a part the native converter has no form for yet is
 kept as the STEP file's solid, never written wrong; and the comparison that decides it is shown to fail on a part
 that differs by 0.01 mm."""
@@ -12,14 +12,14 @@ from pathlib import Path
 
 from helpers import needs_cad
 
-from veyra import native
+from daponte import native
 
 try:
     import cadquery as cq
 except ImportError:
     cq = None
 
-STDLIB = Path(__file__).resolve().parents[1] / "src" / "veyra" / "stdlib"
+STDLIB = Path(__file__).resolve().parents[1] / "src" / "daponte" / "stdlib"
 
 
 def parts():
@@ -176,26 +176,26 @@ class NativeImport(unittest.TestCase):
         return r.stdout + r.stderr
 
     def test_both_compilers_write_the_same_source(self):
-        from veyra import cad_import
+        from daponte import cad_import
         for name, part in parts().items():
             with self.subTest(name):
                 step = self.tmp / f"{name}.step"
                 cq.exporters.export(part, str(step))
                 py_src, c, done = cad_import.convert(step)
                 self.assertTrue(c is not None and cad_import.matches(c), done)
-                out = self.tmp / f"{name}.vey"
+                out = self.tmp / f"{name}.dp"
                 said = self.native_import(step, out)
                 self.assertIn("converted (", said)
                 written = out.read_text(encoding="utf-8")
                 self.assertEqual(written, py_src)
-                self.assertTrue((self.tmp / ".veyra" / "import" / f"{name}.vey.json").exists())
+                self.assertTrue((self.tmp / ".daponte" / "import" / f"{name}.dp.json").exists())
 
     def test_a_part_with_no_native_form_yet_is_kept_as_the_file(self):
         """A loft from a rectangle to a circle has spline faces no way of writing it makes exactly: kept, not
         written, as the Python compiler keeps it."""
         step = self.tmp / "lofted.step"
         cq.exporters.export(cq.Workplane("XY").rect(40, 30).workplane(offset=20).circle(10).loft(), str(step))
-        out = self.tmp / "lofted.vey"
+        out = self.tmp / "lofted.dp"
         said = self.native_import(step, out)
         self.assertIn("kept as the STEP file's solid", said)
         self.assertIn('cad.import_step("lofted.step")', out.read_text(encoding="utf-8"))
@@ -203,12 +203,12 @@ class NativeImport(unittest.TestCase):
     def test_a_part_neither_compiler_rebuilds_is_kept_alike(self):
         """An L-shaped pocket with tapered walls: each sloped face pushed out along its normal does not give it
         back, so both compilers keep it as the STEP solid, with the same file and the same reason."""
-        from veyra import cad_import
+        from daponte import cad_import
         step = self.tmp / "lpocket.step"
         cq.exporters.export(lpocket(), str(step))
         py_src, c, done = cad_import.convert(step)
         self.assertIn("kept as the STEP file's solid", done)
-        out = self.tmp / "lpocket.vey"
+        out = self.tmp / "lpocket.dp"
         said = self.native_import(step, out)
         self.assertIn(done, said)
         self.assertEqual(out.read_text(encoding="utf-8"), py_src)
@@ -216,10 +216,10 @@ class NativeImport(unittest.TestCase):
     def test_a_fillet_of_the_wrong_size_is_not_taken_for_the_part(self):
         """The search writes each fillet at the size the file's faces give; a part rebuilt with the fillet 0.05 mm
         bigger (the same source with one number changed) must fail the comparison that accepted the right one."""
-        from veyra import cad_import
+        from daponte import cad_import
         step = self.tmp / "fillet_top.step"
         cq.exporters.export(cq.Workplane("XY").box(60, 40, 20).translate((0, 0, 10)).edges(">Z").fillet(3), str(step))
-        out = self.tmp / "fillet_top.vey"
+        out = self.tmp / "fillet_top.dp"
         self.native_import(step, out)
         src = out.read_text(encoding="utf-8")
         self.assertIn("radius: 3 mm", src)
@@ -231,7 +231,7 @@ class NativeImport(unittest.TestCase):
         import contextlib
         import io
 
-        from veyra.cli import main as cli_main
+        from daponte.cli import main as cli_main
         said = io.StringIO()
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             rc = cli_main(["import", str(step), "--out", str(out), *more])
@@ -246,20 +246,20 @@ class NativeImport(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from test_cad_assembly import robot
 
-        from veyra import cad_assembly
+        from daponte import cad_assembly
         py, nat = self.tmp / "py", self.tmp / "nat"
         py.mkdir()
         nat.mkdir()
         step = robot(self.tmp)
-        self.python_import(step, py / "robot.vey", "--cnc", "--time", "120")
-        said = self.native_import(step, nat / "robot.vey", "--cnc")
+        self.python_import(step, py / "robot.dp", "--cnc", "--time", "120")
+        said = self.native_import(step, nat / "robot.dp", "--cnc")
         self.assertIn("7 instance(s) of 3 part(s)", said)
         self.assertIn("3 part(s) written as features", said)
-        names = sorted(f.name for f in (py / "robot_parts").glob("*.vey"))
-        self.assertEqual(names, ["base_plate.vey", "base_plate_cnc.vey", "bracket.vey", "bracket_cnc.vey", "standoff.vey",
-                                 "standoff_cnc.vey"])
-        self.assertEqual(sorted(f.name for f in (nat / "robot_parts").glob("*.vey")), names)
-        self.assertEqual((nat / "robot.vey").read_text(encoding="utf-8"), (py / "robot.vey").read_text(encoding="utf-8"))
+        names = sorted(f.name for f in (py / "robot_parts").glob("*.dp"))
+        self.assertEqual(names, ["base_plate.dp", "base_plate_cnc.dp", "bracket.dp", "bracket_cnc.dp", "standoff.dp",
+                                 "standoff_cnc.dp"])
+        self.assertEqual(sorted(f.name for f in (nat / "robot_parts").glob("*.dp")), names)
+        self.assertEqual((nat / "robot.dp").read_text(encoding="utf-8"), (py / "robot.dp").read_text(encoding="utf-8"))
         for n in names:
             with self.subTest(n):
                 self.assertEqual((nat / "robot_parts" / n).read_text(encoding="utf-8"),
@@ -267,13 +267,13 @@ class NativeImport(unittest.TestCase):
         protos, insts = cad_assembly.read(step)
         for i, n in zip(insts, cad_assembly._unique([i.name for i in insts])):
             i.ident = n
-        cad_assembly.check(nat / "robot.vey", protos, insts, "robot")
-        text = (nat / "robot.vey").read_text(encoding="utf-8")
+        cad_assembly.check(nat / "robot.dp", protos, insts, "robot")
+        text = (nat / "robot.dp").read_text(encoding="utf-8")
         bad = text.replace("rot_y(90 deg)", "rot_y(-90 deg)")
         self.assertNotEqual(bad, text)
-        (nat / "robot.vey").write_text(bad, encoding="utf-8", newline="\n")
+        (nat / "robot.dp").write_text(bad, encoding="utf-8", newline="\n")
         with self.assertRaises(RuntimeError):
-            cad_assembly.check(nat / "robot.vey", protos, insts, "robot")
+            cad_assembly.check(nat / "robot.dp", protos, insts, "robot")
 
     def test_a_milling_job_for_one_part(self):
         """--cnc on one part: its milling job the same from both compilers; one the person edited is kept."""
@@ -282,24 +282,24 @@ class NativeImport(unittest.TestCase):
         py, nat = self.tmp / "py", self.tmp / "nat"
         py.mkdir()
         nat.mkdir()
-        self.python_import(step, py / "plate.vey", "--cnc")
-        said = self.native_import(step, nat / "plate.vey", "--cnc")
+        self.python_import(step, py / "plate.dp", "--cnc")
+        said = self.native_import(step, nat / "plate.dp", "--cnc")
         self.assertIn("a milling job for plate", said)
-        job = (nat / "plate_cnc.vey").read_text(encoding="utf-8")
-        self.assertEqual(job, (py / "plate_cnc.vey").read_text(encoding="utf-8"))
+        job = (nat / "plate_cnc.dp").read_text(encoding="utf-8")
+        self.assertEqual(job, (py / "plate_cnc.dp").read_text(encoding="utf-8"))
         edited = job.replace('material: "6061-t6"', 'material: "7075-t6"')
         self.assertNotEqual(edited, job)
-        (nat / "plate_cnc.vey").write_text(edited, encoding="utf-8", newline="\n")
-        self.assertIn("kept your", self.native_import(step, nat / "plate.vey", "--cnc"))
-        self.assertEqual((nat / "plate_cnc.vey").read_text(encoding="utf-8"), edited)
+        (nat / "plate_cnc.dp").write_text(edited, encoding="utf-8", newline="\n")
+        self.assertIn("kept your", self.native_import(step, nat / "plate.dp", "--cnc"))
+        self.assertEqual((nat / "plate_cnc.dp").read_text(encoding="utf-8"), edited)
 
     def planted(self, name: str, part, right: str, wrong: str) -> None:
         """The native import of a part, then the same source with one number changed: the rebuild of the changed
         source must fail the comparison that accepted the import."""
-        from veyra import cad_import
+        from daponte import cad_import
         step = self.tmp / f"{name}.step"
         cq.exporters.export(part, str(step))
-        out = self.tmp / f"{name}.vey"
+        out = self.tmp / f"{name}.dp"
         self.assertIn("converted (", self.native_import(step, out))
         src = out.read_text(encoding="utf-8")
         self.assertIn(right, src)

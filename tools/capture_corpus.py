@@ -1,11 +1,11 @@
-"""Capture every Veyra source the test suite checks, with the Python checker's diagnostics, as a corpus for the
-compiler written in Veyra (roadmap item 178g): the Veyra checker must give the same diagnostics on each one.
+"""Capture every Da Ponte source the test suite checks, with the Python checker's diagnostics, as a corpus for the
+compiler written in Da Ponte (roadmap item 178g): the Da Ponte checker must give the same diagnostics on each one.
 
     python -m pytest tests -p tools.capture_corpus --corpus build/corpus
 
 Each source checked through `check_text` (single files, the bulk of the tests) is written once, named by its
-hash, as NAME.vey with NAME.diags beside it: one line per diagnostic, `CODE START END MESSAGE`. Sources that import
-other files of a package are left out here; the .vey files of the repository cover those.
+hash, as NAME.dp with NAME.diags beside it: one line per diagnostic, `CODE START END MESSAGE`. Sources that import
+other files of a package are left out here; the .dp files of the repository cover those.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def pytest_configure(config):
     global _out
     _out = Path(config.getoption("--corpus")).resolve()  # absolute: tests change the working folder
     _out.mkdir(parents=True, exist_ok=True)
-    from veyra import driver
+    from daponte import driver
 
     original = driver.check_text
 
@@ -37,7 +37,7 @@ def pytest_configure(config):
         return result
 
     driver.check_text = capturing
-    import veyra.cli as cli
+    import daponte.cli as cli
     cli.check_text = capturing
     for name in ("helpers",):
         mod = __import__("sys").modules.get(name)
@@ -49,7 +49,7 @@ def _save(text: str, result) -> None:
     if "import self." in text:
         return
     name = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    src = _out / f"{name}.vey"
+    src = _out / f"{name}.dp"
     if src.exists():
         return
     src.write_text(text, encoding="utf-8", newline="")

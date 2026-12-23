@@ -1,6 +1,6 @@
-"""Circuit boards Veyra writes (roadmap item 164a). Checked three ways: the clearance geometry against closed forms;
-Veyra's own rule check against KiCad's on the same boards (the same faults, the same distances); and the Gerber and
-drill files KiCad writes read back independently, so every pad lands where Veyra put it and every hole is drilled."""
+"""Circuit boards Da Ponte writes (roadmap item 164a). Checked three ways: the clearance geometry against closed forms;
+Da Ponte's own rule check against KiCad's on the same boards (the same faults, the same distances); and the Gerber and
+drill files KiCad writes read back independently, so every pad lands where Da Ponte put it and every hole is drilled."""
 
 import math
 import re
@@ -10,9 +10,9 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_board as B
-from veyra.electronics import width_for_current
-from veyra.pcb_refresh import kicad_cli
+from daponte import std_board as B
+from daponte.electronics import width_for_current
+from daponte.pcb_refresh import kicad_cli
 
 MM = 1e-3
 HAVE_KICAD = kicad_cli() is not None
@@ -86,7 +86,7 @@ class OlderFootprintFiles(unittest.TestCase):
     the board as they were, KiCad showed REF** for the part and its schematic parity check could not pair it."""
 
     def test_reference_and_value_texts_become_properties(self):
-        from veyra import kicad_lib as K
+        from daponte import kicad_lib as K
 
         k = B._modern(["fp_text", "reference", K.Str("REF**"), ["at", "12.7", "-2.1"], ["layer", K.Str("F.SilkS")],
                        "hide", ["effects", ["font", ["size", "1", "1"]]], ["tstamp", "c8227f23"]])
@@ -98,7 +98,7 @@ class OlderFootprintFiles(unittest.TestCase):
         self.assertEqual(str(B._modern(["fp_text", "value", K.Str("x")])[1]), "Value")
 
     def test_other_texts_stay_texts(self):
-        from veyra import kicad_lib as K
+        from daponte import kicad_lib as K
 
         k = B._modern(["fp_text", "user", K.Str("GPIO4"), ["at", "1", "2", "unlocked"], ["tstamp", "ab"]])
         self.assertEqual(k[:2], ["fp_text", "user"])
@@ -242,12 +242,12 @@ class FabFiles(unittest.TestCase):
         self.assertIn("%MOMM*%", text)
         return sorted((int(x) / 1e6, int(y) / 1e6) for x, y in re.findall(r"^X(-?\d+)Y(-?\d+)D03\*$", text, re.M))
 
-    def test_pads_land_where_veyra_put_them(self):
+    def test_pads_land_where_daponte_put_them(self):
         want = sorted((round(x / MM, 4), round(y / MM, 4)) for pl in self.board.parts for p in pl.fp.pads
                       for x, y in [pl.to_board(p.x, p.y)])
         want += [(round(v.x / MM, 4), round(v.y / MM, 4)) for v in self.board.vias]
         got = [(round(x, 4), round(y, 4)) for x, y in self.flashes("F_Cu")]
-        self.assertEqual(got, sorted(want))  # Gerber is y-up, like Veyra: no flip needed
+        self.assertEqual(got, sorted(want))  # Gerber is y-up, like Da Ponte: no flip needed
 
     def test_drills(self):
         pth = (self.fab / "servo_power-PTH.drl").read_text(encoding="utf-8")
@@ -268,7 +268,7 @@ class FabFiles(unittest.TestCase):
         self.assertEqual(len(holes(pth)), through + len(self.board.vias))  # 18 pins and a via
         self.assertEqual([(d, x, y) for d, x, y in holes(npth)],
                          sorted((3.2, h.x / MM, h.y / MM) for h in self.board.holes))
-        self.assertIn((0.4, 32.5, 9.5), holes(pth))  # the via, at Veyra's y (the drill file is y-up too)
+        self.assertIn((0.4, 32.5, 9.5), holes(pth))  # the via, at Da Ponte's y (the drill file is y-up too)
 
     def test_outline(self):
         text = (self.fab / "servo_power-Edge_Cuts.gbr").read_text(encoding="utf-8")

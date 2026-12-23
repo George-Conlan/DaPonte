@@ -1,9 +1,0 @@
-[package]
-name = "turret"
-version = "0.1.0"
-edition = "robotics-1"
-entry = "src/turret.vey"
-license = "UNLICENSED"
-
-[dependencies]
-robot_math = { path = "../robot_math" }

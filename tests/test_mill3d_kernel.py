@@ -1,10 +1,10 @@
-"""std.mill3d's per-station kernel compiled into the native compiler (roadmap item 188h, compiler/src/millk.vey).
+"""std.mill3d's per-station kernel compiled into the native compiler (roadmap item 188h, compiler/src/millk.dp).
 
-The evaluator written in Veyra runs these functions compiled, in place of interpreting std.mill3d's own; the Python
+The evaluator written in Da Ponte runs these functions compiled, in place of interpreting std.mill3d's own; the Python
 evaluator interprets std.mill3d. Both give the same G-code to the byte only while the compiled functions are
 std.mill3d's, letter for letter: checked here, each function by its whole text, and the check shown catching a
 change in either copy. (That the two compilers then write the same G-code is checked by
-tests/test_eval_in_veyra.py's build of tests/fixtures/eval_std/mill3d.vey.)
+tests/test_eval_in_daponte.py's build of tests/fixtures/eval_std/mill3d.dp.)
 """
 
 import re
@@ -12,11 +12,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MILL3D = ROOT / "src" / "veyra" / "stdlib" / "mill3d.vey"
-KERNEL = ROOT / "compiler" / "src" / "millk.vey"
-EVAL = ROOT / "compiler" / "src" / "eval.vey"
+MILL3D = ROOT / "src" / "daponte" / "stdlib" / "mill3d.dp"
+KERNEL = ROOT / "compiler" / "src" / "millk.dp"
+EVAL = ROOT / "compiler" / "src" / "eval.dp"
 
-# the boundary's own helpers in millk.vey (not std.mill3d's)
+# the boundary's own helpers in millk.dp (not std.mill3d's)
 BOUNDARY = {"is_kernel", "arg", "num", "whole", "nums", "vec", "vecs", "vecs3", "field", "fnum", "cloud_of", "plan_of", "tool_of",
             "n1", "s1", "s2", "s3", "call", "on_cloud"}
 
@@ -51,7 +51,7 @@ def differing(mill3d: str, kernel: str) -> list:
 
 
 def run_here(kernel: str) -> list:
-    """The names in millk.vey's `kernel` table: the functions the evaluator runs compiled."""
+    """The names in millk.dp's `kernel` table: the functions the evaluator runs compiled."""
     table = re.search(r"const kernel: Map<Text, Bool> = \[(.*?)\];", kernel, re.S).group(1)
     return re.findall(r'"([a-z_0-9]+)": true', table)
 

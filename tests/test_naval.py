@@ -1,4 +1,4 @@
-"""Water and robots (roadmap item 162; std.naval written in Veyra since item 168). Checked against the formulas:
+"""Water and robots (roadmap item 162; std.naval written in Da Ponte since item 168). Checked against the formulas:
 Lame's hoop stress, Windenburg and Trilling's buckling pressure and a clamped plate's edge stress give the collapse
 pressures, the rated depth is the weakest over its safety factor; a tether drags 1/2 rho Cd d L v^2; and a box
 hull's GM is T / 2 + B^2 cw / (12 T cb) - KG with T from its displacement."""
@@ -8,7 +8,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.evaluator import OptVal
+from daponte.evaluator import OptVal
 
 G = 9.80665
 
@@ -100,13 +100,13 @@ class Boats(unittest.TestCase):
                                                  'cg_height: 0.1 m, water: "lava");')))
 
 
-class WrittenInVeyra(unittest.TestCase):
+class WrittenInDaPonte(unittest.TestCase):
     def test_no_python_module(self):
-        from veyra import domains
-        from veyra.loader import STDLIB
+        from daponte import domains
+        from daponte.loader import STDLIB
 
         self.assertNotIn("std.naval", domains.REGISTRY)
-        self.assertTrue((STDLIB / "naval.vey").is_file())
+        self.assertTrue((STDLIB / "naval.dp").is_file())
 
     def test_a_failed_requirement_points_at_the_call(self):
         text = src('export const t = nav.housing(radius: 5 mm, wall: 6 mm, length: 1 m, material: "steel");')

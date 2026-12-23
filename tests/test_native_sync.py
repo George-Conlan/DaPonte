@@ -1,6 +1,6 @@
-"""Roadmap items 180 and 191: `veyra import` run again and `veyra sync` in the compiler written in Veyra, so the
-Veyra people download (no Python) keeps a STEP file and the source made from it one design both ways. The native
-three-way merge is held to Python's cad_sync.merge (difflib's alignment written out in Veyra) on fixed and random
+"""Roadmap items 180 and 191: `daponte import` run again and `daponte sync` in the compiler written in Da Ponte, so the
+Da Ponte people download (no Python) keeps a STEP file and the source made from it one design both ways. The native
+three-way merge is held to Python's cad_sync.merge (difflib's alignment written out in Da Ponte) on fixed and random
 edits; a CAD change comes into edited code the same as Python brings it; a clash and an edit that changes the part
 leave the file alone; and a code edit is written back to the STEP file."""
 import json
@@ -13,15 +13,15 @@ from pathlib import Path
 
 from helpers import needs_cad
 
-from veyra import native
-from veyra.cad_sync import merge
+from daponte import native
+from daponte.cad_sync import merge
 
 try:
     import cadquery as cq
 except ImportError:
     cq = None
 
-STDLIB = Path(__file__).resolve().parents[1] / "src" / "veyra" / "stdlib"
+STDLIB = Path(__file__).resolve().parents[1] / "src" / "daponte" / "stdlib"
 
 
 def plate(holes, thick=6.0, d=6):
@@ -113,7 +113,7 @@ class NativeSync(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.step = self.tmp / "plate.step"
-        self.vey = self.tmp / "plate.vey"
+        self.dp = self.tmp / "plate.dp"
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -121,24 +121,24 @@ class NativeSync(unittest.TestCase):
     def native(self, mode: str, *extra: str) -> tuple[int, str]:
         work = self.tmp / "work"
         work.mkdir(exist_ok=True)
-        r = subprocess.run([str(self.exe), mode, str(self.step), str(STDLIB), "--out", str(self.vey), *extra,
+        r = subprocess.run([str(self.exe), mode, str(self.step), str(STDLIB), "--out", str(self.dp), *extra,
                             "--cad", str(self.worker), "--mesh", str(self.mesher), "--work", str(work)],
                            capture_output=True, text=True, encoding="utf-8", timeout=900)
         return r.returncode, r.stdout + r.stderr
 
     def test_a_cad_change_comes_into_the_edited_code_as_python_brings_it(self):
-        from veyra import cad_import
+        from daponte import cad_import
         cq.exporters.export(plate([(-20, 0), (20, 0)]), str(self.step))
         self.assertEqual(self.native("--import")[0], 0)
-        first = self.vey.read_text(encoding="utf-8")
+        first = self.dp.read_text(encoding="utf-8")
         mine = (first.replace("const blank =", "// the stock, before machining\n        const stock =")
                 .replace("cad.holes(blank,", "cad.holes(stock,").replace('name: "hole");', 'name: "hole");  // M5 clearance'))
-        self.vey.write_text(mine, encoding="utf-8", newline="\n")
+        self.dp.write_text(mine, encoding="utf-8", newline="\n")
         cq.exporters.export(plate([(-22, 0), (20, 0), (0, 12)]), str(self.step))
         rc, said = self.native("--import")
         self.assertEqual(rc, 0, said)
         self.assertIn("your edits kept", said)
-        got = self.vey.read_text(encoding="utf-8")
+        got = self.dp.read_text(encoding="utf-8")
         py_new, _, _ = cad_import.convert(self.step)
         self.assertEqual(got, merge(first, py_new, mine).text)
         self.assertIn('diameter: 6 mm, name: "hole");  // M5 clearance', got)
@@ -149,31 +149,31 @@ class NativeSync(unittest.TestCase):
     def test_a_clash_and_a_part_changing_edit_leave_the_file(self):
         cq.exporters.export(plate([(-20, 0), (20, 0)]), str(self.step))
         self.native("--import")
-        mine = self.vey.read_text(encoding="utf-8").replace("height: 6 mm", "height: 8 mm")
-        self.vey.write_text(mine, encoding="utf-8", newline="\n")
+        mine = self.dp.read_text(encoding="utf-8").replace("height: 6 mm", "height: 8 mm")
+        self.dp.write_text(mine, encoding="utf-8", newline="\n")
         cq.exporters.export(plate([(-20, 0), (20, 0)], thick=5), str(self.step))
         rc, said = self.native("--import")
         self.assertEqual(rc, 1)
         self.assertIn("both changed the same lines", said)
-        self.assertEqual(self.vey.read_text(encoding="utf-8"), mine)
+        self.assertEqual(self.dp.read_text(encoding="utf-8"), mine)
         changed = mine.replace("height: 8 mm", "height: 6 mm").replace("diameter: 6 mm", "diameter: 7 mm")
-        self.vey.write_text(changed, encoding="utf-8", newline="\n")
+        self.dp.write_text(changed, encoding="utf-8", newline="\n")
         rc, said = self.native("--import")
         self.assertEqual(rc, 1)
         self.assertIn("builds a different part", said)
-        self.assertEqual(self.vey.read_text(encoding="utf-8"), changed)
+        self.assertEqual(self.dp.read_text(encoding="utf-8"), changed)
 
     def test_sync_both_ways(self):
-        from veyra.cad_import import _solid, _volume
+        from daponte.cad_import import _solid, _volume
         cq.exporters.export(plate([(-20, 0), (20, 0)]), str(self.step))
         self.assertEqual(self.native("--sync")[0], 0)  # the first pass imports
         self.assertEqual(self.native("--sync"), (0, ""))  # nothing changed
         before = _volume(_solid(self.step))
-        self.vey.write_text(self.vey.read_text(encoding="utf-8").replace("diameter: 6 mm", "diameter: 7 mm"),
+        self.dp.write_text(self.dp.read_text(encoding="utf-8").replace("diameter: 6 mm", "diameter: 7 mm"),
                             encoding="utf-8", newline="\n")
         rc, said = self.native("--sync")
         self.assertEqual(rc, 0, said)
-        self.assertIn("written from plate.vey", said)
+        self.assertIn("written from plate.dp", said)
         want = 2 * 3.141592653589793 * (3.5 ** 2 - 3 ** 2) * 6  # two holes 1 mm wider through 6 mm
         self.assertAlmostEqual(before - _volume(_solid(self.step)), want, delta=1e-6 * before)
         self.assertEqual(self.native("--sync"), (0, ""))
@@ -181,16 +181,16 @@ class NativeSync(unittest.TestCase):
         cq.exporters.export(moved, str(self.step))
         rc, said = self.native("--sync")
         self.assertEqual(rc, 0, said)
-        self.assertIn("at: [[-25 mm, 0 mm], [20 mm, 0 mm]], diameter: 7 mm", self.vey.read_text(encoding="utf-8"))
+        self.assertIn("at: [[-25 mm, 0 mm], [20 mm, 0 mm]], diameter: 7 mm", self.dp.read_text(encoding="utf-8"))
         # both changed: neither written
-        code = self.vey.read_text(encoding="utf-8").replace("diameter: 7 mm", "diameter: 8 mm")
-        self.vey.write_text(code, encoding="utf-8", newline="\n")
+        code = self.dp.read_text(encoding="utf-8").replace("diameter: 7 mm", "diameter: 8 mm")
+        self.dp.write_text(code, encoding="utf-8", newline="\n")
         cq.exporters.export(plate([(-20, 0), (20, 0)], d=7), str(self.step))
         cad = self.step.read_bytes()
         rc, said = self.native("--sync")
         self.assertEqual(rc, 1)
         self.assertIn("neither is written", said)
-        self.assertEqual((self.vey.read_text(encoding="utf-8"), self.step.read_bytes()), (code, cad))
+        self.assertEqual((self.dp.read_text(encoding="utf-8"), self.step.read_bytes()), (code, cad))
 
 
 if __name__ == "__main__":

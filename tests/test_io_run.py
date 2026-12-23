@@ -1,6 +1,6 @@
 """Running another program (item 178i): `io.run(program, args:, input:, limit:)` gives its exit status, output and
 errors, or an `err` when it cannot be started or runs past its limit (then it is stopped, with what it started).
-Each program here runs by `veyra run` and as the native program, with the same output; and the checker holds
+Each program here runs by `daponte run` and as the native program, with the same output; and the checker holds
 io.run to programs, as it does every std.io call."""
 
 import shutil
@@ -42,7 +42,7 @@ PROGRAM = '''module p { import std.io as io;
     export fn main(args: Array<Text>) -> Int {
         io.print(shown(io.run(args[0], args: [args[1], "echo", "two words", "q\\"uote", "back\\\\slash\\\\"],
                               input: "hello" + char(10) + "world")));
-        io.print(shown(io.run("no_such_program_veyra", args: [])));
+        io.print(shown(io.run("no_such_program_daponte", args: [])));
         io.print(shown(io.run(args[0], args: [args[1], "hang"], limit: 1.5 s)));
         return 0;
     }
@@ -64,7 +64,7 @@ class BothWays(unittest.TestCase):
         self.assertEqual(lines[0], 'status 3 out [two words|q"uote|back\\slash\\')  # the words as given
         self.assertEqual(lines[1], "HELLO")
         self.assertEqual(lines[2], "WORLD] errors [warned ±")
-        self.assertIn("err no_such_program_veyra: cannot be started", py[1])
+        self.assertIn("err no_such_program_daponte: cannot be started", py[1])
         self.assertIn(": did not finish within its time limit, and was stopped", py[1])
 
     def test_a_program_run_in_a_folder(self):
@@ -99,7 +99,7 @@ EACH = '''module p { import std.io as io;
         const runs = [[args[1], "nap", "a"], [args[1], "nap", "b", "2"], [args[1], "nap", "c"], [args[1], "nap", "d"]];
         const got = io.run_each(args[0], runs: runs, limit: 30 s, jobs: 4);
         for r in got { io.print(shown(r)); }
-        const gone = io.run_each("no_such_program_veyra", runs: [["x"], ["y"]], jobs: 2);
+        const gone = io.run_each("no_such_program_daponte", runs: [["x"], ["y"]], jobs: 2);
         for r in gone { io.print(shown(r)); }
         const none_given: Array<Array<Text>> = [];
         io.print(text(len(io.run_each(args[0], runs: none_given, jobs: 3))));
@@ -114,7 +114,7 @@ class Each(unittest.TestCase):
     def test_runs_side_by_side_in_order(self):
         """io.run_each runs one program once for each list of arguments, at most `jobs` at a time: four one-second
         runs at four at once take about a second, not four, and come back in the lists' order, each as io.run
-        gives it (a status other than 0, a program that cannot be started), the same by `veyra run` and natively."""
+        gives it (a status other than 0, a program that cannot be started), the same by `daponte run` and natively."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             child = Path(d) / "child.py"
             child.write_text(CHILD, encoding="utf-8")
@@ -124,8 +124,8 @@ class Each(unittest.TestCase):
         self.assertEqual(py, native)
         lines = py[1].replace("\r", "").strip().split("\n")
         self.assertEqual(lines, ["status 0 [done a]", "status 2 [done b]", "status 0 [done c]", "status 0 [done d]",
-                                 "err no_such_program_veyra: cannot be started",
-                                 "err no_such_program_veyra: cannot be started", "0"])
+                                 "err no_such_program_daponte: cannot be started",
+                                 "err no_such_program_daponte: cannot be started", "0"])
         self.assertLess(took, 40)  # both ways, with a native build: serial naps alone would add 8 s
 
 
@@ -143,7 +143,7 @@ SLEEP = '''module p { import std.io as io;
 @unittest.skipUnless(HAVE_GXX, "needs g++")
 class Sleep(unittest.TestCase):
     def test_sleep_waits_both_ways(self):
-        """io.sleep waits the time it is given (a watch loop's pause), by `veyra run` and natively alike."""
+        """io.sleep waits the time it is given (a watch loop's pause), by `daponte run` and natively alike."""
         t = time.time()
         py, native = both(SLEEP)
         self.assertEqual(py, native)

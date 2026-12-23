@@ -6,8 +6,8 @@ import unittest
 
 from helpers import check_text, codes, evaluate, values, wrap
 
-from veyra import battery as B
-from veyra import std_fea
+from daponte import battery as B
+from daponte import std_fea
 
 OK, WHY = std_fea.available()
 CELL = ('bat.cell(name: "21700", chemistry: "nmc", capacity: 5 Ah, nominal: 3.65 V, resistance: 20 mohm, '
@@ -37,7 +37,7 @@ class Battery(unittest.TestCase):
         i = warm.i
         e, r = warm.p.ocv(0.5), warm.p.resistance()
         self.assertAlmostEqual((e - i * r) * i, 100e3, places=4)
-        self.assertGreater(cold.veyra_member("sag").n, 2 * warm.veyra_member("sag").n)  # Arrhenius: much worse cold
+        self.assertGreater(cold.daponte_member("sag").n, 2 * warm.daponte_member("sag").n)  # Arrhenius: much worse cold
         self.assertTrue(warm.ok)
         self.assertFalse(v["huge"].ok)
         self.assertIn("NOT deliverable", v["huge"].report())

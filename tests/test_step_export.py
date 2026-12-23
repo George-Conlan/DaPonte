@@ -30,7 +30,7 @@ SRC = '''module t { export @cad module c {
 class Step(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from veyra import std_assembly
+        from daponte import std_assembly
 
         r = check_text(SRC)
         assert r.ok
@@ -73,11 +73,11 @@ class Step(unittest.TestCase):
 
 class SolidWorks(unittest.TestCase):
     def test_native_files_by_solidworks(self):
-        from veyra import solidworks
+        from daponte import solidworks
 
         if not (HAVE_CQ and solidworks.available()):
             self.skipTest("needs SolidWorks")
-        from veyra import std_assembly
+        from daponte import std_assembly
 
         r = check_text(SRC)
         asm = dict((s.qualified, v) for s, v in evaluate(r).values)["c.pair"]
@@ -91,7 +91,7 @@ class SolidWorks(unittest.TestCase):
             self.assertTrue((Path(tmp) / "sw" / "DS3218MG.SLDPRT").exists())
 
     def test_said_when_missing(self):
-        from veyra import solidworks
+        from daponte import solidworks
 
         if solidworks.available():
             self.skipTest("SolidWorks is installed")
@@ -103,7 +103,7 @@ class Names(unittest.TestCase):
     def test_part_names_from_instance_ids(self):
         from types import SimpleNamespace
 
-        from veyra import std_assembly
+        from daponte import std_assembly
 
         a, b = object(), object()
         keyed = {id(a): "A", id(b): "B"}

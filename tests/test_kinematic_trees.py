@@ -6,7 +6,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import std_sim
+from daponte import std_sim
 
 HIP = 'mech.revolute("hip", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -60 deg, upper: 60 deg, mass: 20 g, com: [10 mm, 0 mm, 0 mm])'
 KNEE = 'mech.revolute("knee", axis: "y", offset: [40 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg, mass: 30 g, com: [30 mm, 0 mm, 0 mm])'
@@ -48,7 +48,7 @@ class Trees(unittest.TestCase):
     def test_tips_and_gravity_match_mujoco(self):
         import mujoco
 
-        from veyra import std_kinematics
+        from daponte import std_kinematics
         v = values(model(f"export const feet = kin.tips(robot, {Q});\n    export const hold = "
                          f"kin.gravity_torques(robot, {Q});"))
         tree = v["bot.robot"]

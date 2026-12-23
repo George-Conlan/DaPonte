@@ -119,7 +119,7 @@ class Cycle(unittest.TestCase):
 
     def test_rod_compression_is_the_gas_force_less_inertia(self):
         import math
-        from veyra.std_engine import piston
+        from daponte.std_engine import piston
         c = cycle()
         area = math.pi * 0.1016 ** 2 / 4
         k = c.pressures.index(c.peak)

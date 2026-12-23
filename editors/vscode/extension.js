@@ -1,4 +1,4 @@
-// Veyra for VS Code: a small Language Server Protocol client for `veyra lsp`.
+// Da Ponte for VS Code: a small Language Server Protocol client for `daponte lsp`.
 // Diagnostics, hover (types, units, tolerance, provenance, docs), go to definition and completion.
 // Plain CommonJS, no build step and no npm dependencies.
 
@@ -15,14 +15,14 @@ const pending = new Map();
 const timers = new Map();
 let buffer = Buffer.alloc(0);
 let warnedMissing = false;
-let bundled = null; // Veyra shipped inside the extension: server/veyra(.exe), with its stdlib, runtime and workers
+let bundled = null; // Da Ponte shipped inside the extension: server/daponte(.exe), with its stdlib, runtime and workers
 
 function activate(context) {
   bundled = path.join(context.extensionPath, "server");
-  diagnostics = vscode.languages.createDiagnosticCollection("veyra");
-  output = vscode.window.createOutputChannel("Veyra");
+  diagnostics = vscode.languages.createDiagnosticCollection("daponte");
+  output = vscode.window.createOutputChannel("Da Ponte");
   context.subscriptions.push(diagnostics, output);
-  const selector = { language: "veyra" };
+  const selector = { language: "daponte" };
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(doc => sync(doc, "textDocument/didOpen", 0)),
     vscode.workspace.onDidSaveTextDocument(doc => sync(doc, "textDocument/didSave", 0)),
@@ -30,7 +30,7 @@ function activate(context) {
       if (config().get("checkOnType")) sync(e.document, "textDocument/didChange", 400);
     }),
     vscode.workspace.onDidCloseTextDocument(doc => {
-      if (!isVeyra(doc)) return;
+      if (!isDaPonte(doc)) return;
       notify("textDocument/didClose", { textDocument: { uri: doc.uri.toString() } });
       diagnostics.delete(doc.uri);
     }),
@@ -39,28 +39,28 @@ function activate(context) {
     vscode.languages.registerCompletionItemProvider(selector, { provideCompletionItems }, "."),
     vscode.languages.registerReferenceProvider(selector, { provideReferences }),
     vscode.languages.registerCodeLensProvider(selector, { provideCodeLenses }),
-    vscode.commands.registerCommand("veyra.showImpact", showImpact),
-    vscode.commands.registerCommand("veyra.eval", () => runInOutput("eval")),
-    vscode.commands.registerCommand("veyra.check", () => runInOutput("check")),
-    vscode.commands.registerCommand("veyra.test", () => runInOutput("test")),
-    // the step-through debugger (roadmap item 175): `python -m veyra debug` speaks the Debug Adapter Protocol
-    vscode.debug.registerDebugAdapterDescriptorFactory("veyra", {
+    vscode.commands.registerCommand("daponte.showImpact", showImpact),
+    vscode.commands.registerCommand("daponte.eval", () => runInOutput("eval")),
+    vscode.commands.registerCommand("daponte.check", () => runInOutput("check")),
+    vscode.commands.registerCommand("daponte.test", () => runInOutput("test")),
+    // the step-through debugger (roadmap item 175): `python -m daponte debug` speaks the Debug Adapter Protocol
+    vscode.debug.registerDebugAdapterDescriptorFactory("daponte", {
       createDebugAdapterDescriptor: () => {
         const v = launcher();
         return new vscode.DebugAdapterExecutable(v.command, [...v.args, "debug"], { env: v.env });
       }
     }),
-    vscode.debug.registerDebugConfigurationProvider("veyra", {
+    vscode.debug.registerDebugConfigurationProvider("daponte", {
       resolveDebugConfiguration: (folder, cfg) => {
         if (!cfg.type) {
           const doc = vscode.window.activeTextEditor && vscode.window.activeTextEditor.document;
-          if (!doc || !isVeyra(doc)) return undefined;
-          return { type: "veyra", request: "launch", name: "Debug Veyra file", program: doc.uri.fsPath };
+          if (!doc || !isDaPonte(doc)) return undefined;
+          return { type: "daponte", request: "launch", name: "Debug Da Ponte file", program: doc.uri.fsPath };
         }
         return cfg;
       }
     }),
-    vscode.commands.registerCommand("veyra.restartServer", () => {
+    vscode.commands.registerCommand("daponte.restartServer", () => {
       stopServer();
       startServer();
       vscode.workspace.textDocuments.forEach(doc => sync(doc, "textDocument/didOpen", 0));
@@ -71,15 +71,15 @@ function activate(context) {
   require("./editview").register(context, launcher, output);
   // a 2D sketcher for the cad.outline(...) at the cursor (roadmap item 191b)
   require("./sketchview").register(context);
-  // a CAD file (a part or an assembly) into Veyra code, from the Explorer or the command palette (191j)
+  // a CAD file (a part or an assembly) into Da Ponte code, from the Explorer or the command palette (191j)
   require("./importcad").register(context, launcher, output);
   // Restricted Mode: highlighting and the file icon still work (they need no code); the server runs a program,
-  // possibly from this folder's src/veyra, so it waits until the folder is trusted.
+  // possibly from this folder's src/daponte, so it waits until the folder is trusted.
   if (vscode.workspace.isTrusted) begin();
   else {
     context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(begin));
     vscode.window.showInformationMessage(
-      "Veyra: this folder is in Restricted Mode, so Veyra code is highlighted but not checked. Trust the folder to see errors.",
+      "Da Ponte: this folder is in Restricted Mode, so Da Ponte code is highlighted but not checked. Trust the folder to see errors.",
       "Manage Workspace Trust"
     ).then(choice => { if (choice) vscode.commands.executeCommand("workbench.trust.manage"); });
   }
@@ -92,7 +92,7 @@ function begin() {
   watchCompiler();
 }
 
-// The server loads the compiler once. When the compiler's own source changes (working on Veyra itself, or a
+// The server loads the compiler once. When the compiler's own source changes (working on Da Ponte itself, or a
 // git pull), restart it, so files are not checked by the compiler as it was when the server started.
 let compilerWatcher = null;
 let restartTimer = null;
@@ -100,11 +100,11 @@ function watchCompiler() {
   const root = compilerRoot();
   if (compilerWatcher || !root) return;
   compilerWatcher = vscode.workspace.createFileSystemWatcher(
-    new vscode.RelativePattern(vscode.Uri.file(root), "veyra/**/*.py"));
+    new vscode.RelativePattern(vscode.Uri.file(root), "daponte/**/*.py"));
   const later = () => {
     clearTimeout(restartTimer);
     restartTimer = setTimeout(() => {
-      output.appendLine("Veyra: the compiler changed; restarting the language server.");
+      output.appendLine("Da Ponte: the compiler changed; restarting the language server.");
       stopServer();
       startServer();
       vscode.workspace.textDocuments.forEach(doc => sync(doc, "textDocument/didOpen", 0));
@@ -120,16 +120,16 @@ function deactivate() {
 }
 
 function config() {
-  return vscode.workspace.getConfiguration("veyra");
+  return vscode.workspace.getConfiguration("daponte");
 }
 
-function isVeyra(doc) {
-  return doc.languageId === "veyra" && (doc.uri.scheme === "file" || doc.isUntitled);
+function isDaPonte(doc) {
+  return doc.languageId === "daponte" && (doc.uri.scheme === "file" || doc.isUntitled);
 }
 
 // ---------------------------------------------------------------- the server process
 
-// Find the folder holding the veyra package: the setting, then walk up from the workspace for src/veyra.
+// Find the folder holding the daponte package: the setting, then walk up from the workspace for src/daponte.
 function compilerRoot() {
   const configured = config().get("compilerPath");
   if (configured) return configured;
@@ -138,7 +138,7 @@ function compilerRoot() {
   for (let dir of [...folders, active && path.dirname(active)].filter(Boolean)) {
     while (dir) {
       const candidate = path.join(dir, "src");
-      if (fs.existsSync(path.join(candidate, "veyra", "__init__.py"))) return candidate;
+      if (fs.existsSync(path.join(candidate, "daponte", "__init__.py"))) return candidate;
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
@@ -147,21 +147,21 @@ function compilerRoot() {
   return null;
 }
 
-// How to start Veyra: the `veyra.path` setting; inside the Veyra repository (or with veyra.compilerPath), its own
-// compiler through Python, for working on Veyra itself; else the Veyra bundled with this extension; else `veyra` on
-// the PATH. Veyra itself needs no Python: only working on its compiler does.
+// How to start Da Ponte: the `daponte.path` setting; inside the Da Ponte repository (or with daponte.compilerPath), its own
+// compiler through Python, for working on Da Ponte itself; else the Da Ponte bundled with this extension; else `daponte` on
+// the PATH. Da Ponte itself needs no Python: only working on its compiler does.
 function launcher() {
-  const exe = process.platform === "win32" ? "veyra.exe" : "veyra";
+  const exe = process.platform === "win32" ? "daponte.exe" : "daponte";
   const given = config().get("path");
   if (given) return { command: given, args: [], env: process.env, python: false };
   const root = compilerRoot();
   if (root) {
     const env = Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" });
     env.PYTHONPATH = root + (env.PYTHONPATH ? path.delimiter + env.PYTHONPATH : "");
-    return { command: config().get("pythonPath") || "python", args: ["-m", "veyra"], env, python: true };
+    return { command: config().get("pythonPath") || "python", args: ["-m", "daponte"], env, python: true };
   }
   if (bundled && fs.existsSync(path.join(bundled, exe))) return { command: path.join(bundled, exe), args: [], env: process.env, python: false };
-  return { command: "veyra", args: [], env: process.env, python: false };
+  return { command: "daponte", args: [], env: process.env, python: false };
 }
 
 function startServer() {
@@ -175,7 +175,7 @@ function startServer() {
   proc.on("error", err => { if (server === proc) reportMissing(err.message); });
   proc.stderr.on("data", d => {
     const text = d.toString();
-    if (text.includes("No module named veyra")) reportMissing(text);
+    if (text.includes("No module named daponte")) reportMissing(text);
     else output.append(text);
   });
   proc.stdout.on("data", d => { if (server === proc) onData(d); });
@@ -258,11 +258,11 @@ function handle(msg) {
 // ---------------------------------------------------------------- documents and features
 
 function sync(doc, method, delay) {
-  if (!isVeyra(doc)) return;
+  if (!isDaPonte(doc)) return;
   const key = doc.uri.toString();
   clearTimeout(timers.get(key));
   timers.set(key, setTimeout(() => {
-    const textDocument = { uri: key, languageId: "veyra", version: doc.version, text: doc.getText() };
+    const textDocument = { uri: key, languageId: "daponte", version: doc.version, text: doc.getText() };
     if (method === "textDocument/didChange") {
       notify(method, { textDocument: { uri: key, version: doc.version }, contentChanges: [{ text: doc.getText() }] });
     } else if (method === "textDocument/didSave") {
@@ -288,7 +288,7 @@ function toDiagnostic(d) {
   const diag = new vscode.Diagnostic(range.isEmpty ? new vscode.Range(range.start, range.start.translate(0, 1)) : range,
     d.message, severity);
   diag.code = d.code;
-  diag.source = "veyra";
+  diag.source = "daponte";
   return diag;
 }
 
@@ -333,10 +333,10 @@ async function showImpact(uri, name) {
   if (uri && name) {
     params.textDocument = { uri };
     params.name = name;
-  } else if (editor && editor.document.languageId === "veyra") {
+  } else if (editor && editor.document.languageId === "daponte") {
     Object.assign(params, position(editor.document, editor.selection.active));
   } else {
-    vscode.window.showInformationMessage("Put the cursor on a Veyra constant first.");
+    vscode.window.showInformationMessage("Put the cursor on a Da Ponte constant first.");
     return;
   }
   const to = await vscode.window.showInputBox({
@@ -345,9 +345,9 @@ async function showImpact(uri, name) {
   });
   if (to === undefined) return;
   if (to.trim()) params.to = to.trim();
-  const r = await requestWithError("veyra/impact", params);
+  const r = await requestWithError("daponte/impact", params);
   if (r.error) {
-    vscode.window.showWarningMessage(`Veyra impact: ${r.error.message}`);
+    vscode.window.showWarningMessage(`Da Ponte impact: ${r.error.message}`);
     return;
   }
   const report = r.result;
@@ -379,21 +379,21 @@ function reportMissing(detail) {
   warnedMissing = true;
   output.appendLine(detail);
   vscode.window.showWarningMessage(
-    "Veyra: could not start veyra. Install Veyra (github.com/George-Conlan/Veyra/releases) and put it on your PATH, or set 'veyra.path' to the veyra program.",
+    "Da Ponte: could not start daponte. Install Da Ponte (github.com/George-Conlan/DaPonte/releases) and put it on your PATH, or set 'daponte.path' to the daponte program.",
     "Open Settings"
   ).then(choice => {
-    if (choice) vscode.commands.executeCommand("workbench.action.openSettings", "veyra");
+    if (choice) vscode.commands.executeCommand("workbench.action.openSettings", "daponte");
   });
 }
 
 async function runInOutput(command) {
   if (!vscode.workspace.isTrusted) {
-    vscode.window.showInformationMessage("Veyra runs its compiler to check code: trust this folder first (Restricted Mode).");
+    vscode.window.showInformationMessage("Da Ponte runs its compiler to check code: trust this folder first (Restricted Mode).");
     return;
   }
   const editor = vscode.window.activeTextEditor;
-  if (!editor || editor.document.languageId !== "veyra") {
-    vscode.window.showInformationMessage("Open a .vey file first.");
+  if (!editor || editor.document.languageId !== "daponte") {
+    vscode.window.showInformationMessage("Open a .dp file first.");
     return;
   }
   const doc = editor.document;
@@ -404,7 +404,7 @@ async function runInOutput(command) {
   await doc.save();
   output.clear();
   output.show(true);
-  output.appendLine(`> veyra ${command} ${path.basename(doc.uri.fsPath)}\n`);
+  output.appendLine(`> daponte ${command} ${path.basename(doc.uri.fsPath)}\n`);
   const v = launcher();
   const proc = cp.spawn(v.command, [...v.args, command, doc.uri.fsPath], { env: v.env, cwd: path.dirname(doc.uri.fsPath) });
   proc.stdout.on("data", d => output.append(d.toString()));

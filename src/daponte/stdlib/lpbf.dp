@@ -1,0 +1,444 @@
+/// std.lpbf: metal parts by laser powder-bed fusion, written in Da Ponte (roadmap item 186). A part is planned on a
+/// machine in an alloy, and `daponte build` writes it as it stands on the plate (3MF) with a build sheet:
+///
+///     import std.lpbf as lpbf;
+///     const m = lpbf.machine(name: "250 mm machine", plate: [250 mm, 250 mm], height: 325 mm);
+///     export const plan = lpbf.plan(parts.manifold, machine: m, alloy: "inconel-718");
+///     export const ok = lpbf.check(plan);
+///     export const job = lpbf.job(plan);
+///
+/// What a plan works out, from the part's surface as triangles (cad.triangles, within 0.05 mm):
+///
+/// - Orientation: sixteen ways of standing the part (as modelled, on each side, upside down, at 45 degrees) are
+///   tried, and the one that fits and needs the least support is kept (of those within a tenth of the least, the
+///   shortest). `turn: some([90 deg, 0 deg])` stands it as given (turned about X, then Y).
+/// - Support: faces leaning less than the alloy's limit from horizontal (45 degrees) that face down and are not
+///   on the plate, as area and as an estimate of lattice support (a fifth solid, down to the plate).
+/// - Islands: points lower than every point next to them, above the plate, where printing starts in mid-air.
+/// - Trapped powder: the surface's closed shells, each with the volume it encloses; a shell that encloses a
+///   negative volume is a hollow inside the part, and the powder in it cannot get out.
+/// - Thin walls: from the middle of each triangle a ray goes into the part, and the wall there is as thick as the
+///   distance to the first face it meets that looks the other way; walls under the alloy's least (0.3 to 0.5 mm)
+///   are reported.
+/// - Time: the part and its supports fused at the alloy's rate (scaled by the layer), and each layer's recoat.
+///
+/// Typical figures for each alloy (316L, Inconel 718 and 625, Hastelloy X, Ti-6Al-4V, AlSi10Mg, CuCrZr) are in
+/// the table below: check them against your machine maker's parameter sets. Scan strategy, the supports
+/// themselves and the plate's allowance are left to the machine's own build processor.
+@fabricate(process: print3d) module lpbf {
+    import std.print3d as p3;
+
+    // ------------------------------------------------------------------------------------------ geometry
+
+    /// A triangle's corners (mm) and outward unit normal, and its area (mm^2).
+    record Facet { a: Array<Scalar>; b: Array<Scalar>; c: Array<Scalar>; n: Array<Scalar>; area: Scalar; }
+
+    fn sub(p: Array<Scalar>, q: Array<Scalar>) -> Array<Scalar> = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    fn cross(u: Array<Scalar>, v: Array<Scalar>) -> Array<Scalar> =
+        [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    fn dot(u: Array<Scalar>, v: Array<Scalar>) -> Scalar = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    fn norm(u: Array<Scalar>) -> Scalar = sqrt(dot(u, u));
+
+    fn facet(t: Array<Array<Scalar>>) -> Facet {
+        const w = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        const l = norm(w);
+        return Facet(a: t[0], b: t[1], c: t[2], n: if l > 0 { [w[0] / l, w[1] / l, w[2] / l] } else { [0.0, 0.0, 0.0] },
+                     area: l / 2);
+    }
+
+    /// A point turned by an orientation: `turns` is a list of [axis 0/1/2, angle in degrees], applied in order.
+    fn turn_point(p: Array<Scalar>, turns: Array<Array<Scalar>>) -> Array<Scalar> {
+        var q = p;
+        for t in turns {
+            const c = cos(t[1] * 1 deg);
+            const s = sin(t[1] * 1 deg);
+            q = if t[0] < 0.5 { [q[0], c * q[1] - s * q[2], s * q[1] + c * q[2]] }
+                else { if t[0] < 1.5 { [c * q[0] + s * q[2], q[1], -s * q[0] + c * q[2]] }
+                else { [c * q[0] - s * q[1], s * q[0] + c * q[1], q[2]] } };
+        }
+        return q;
+    }
+
+    // ------------------------------------------------------------------------------------------ what a build needs
+
+    /// How much of a part faces down more steeply than `limit` (degrees from horizontal: a face less steep than this
+    /// needs support), in mm^2 of its own area and as seen from below (the support's footprint), and its height.
+    export record Downskin { supported: Scalar; footprint: Scalar; lowest: Scalar; highest: Scalar; }
+
+    fn downskin(fs: Array<Facet>, turns: Array<Array<Scalar>>, limit: Scalar) -> Downskin {
+        // a face needs support where its normal points down more than cos(90 - limit) of the way
+        const bound = -sin((90 - limit) * 1 deg);
+        var area = 0.0;
+        var foot = 0.0;
+        var lo = 1.0e9;
+        var hi = -1.0e9;
+        for f in fs {
+            const a = turn_point(f.a, turns);
+            const b = turn_point(f.b, turns);
+            const c = turn_point(f.c, turns);
+            lo = min(lo, min(a[2], min(b[2], c[2])));
+            hi = max(hi, max(a[2], max(b[2], c[2])));
+        }
+        for f in fs {
+            const n = turn_point(f.n, turns);
+            const a = turn_point(f.a, turns);
+            const b = turn_point(f.b, turns);
+            const c = turn_point(f.c, turns);
+            const on_plate = max(a[2], max(b[2], c[2])) < lo + 0.01;
+            if n[2] < bound && !on_plate {
+                area = area + f.area;
+                foot = foot + f.area * (-n[2]);
+            }
+        }
+        return Downskin(supported: area, footprint: foot, lowest: lo, highest: hi);
+    }
+
+    /// Ways to stand a part on the plate: as modelled, on each side, upside down, and at 45 degrees about X and Y.
+    const orientations: Array<Array<Array<Scalar>>> = [
+        [[2.0, 0.0]], [[0.0, 90.0]], [[0.0, -90.0]], [[1.0, 90.0]], [[1.0, -90.0]], [[0.0, 180.0]],
+        [[0.0, 45.0]], [[0.0, -45.0]], [[1.0, 45.0]], [[1.0, -45.0]], [[0.0, 135.0]], [[0.0, -135.0]],
+        [[1.0, 135.0]], [[1.0, -135.0]], [[0.0, 45.0], [1.0, 45.0]], [[0.0, -45.0], [1.0, -45.0]]];
+
+    fn orientation_text(turns: Array<Array<Scalar>>) -> Text =
+        if all([t[1] == 0 for t in turns]) { "as modelled" }
+        else { join([text(t[1], digits: 0) + " deg about " + (if t[0] < 0.5 { "X" } else { if t[0] < 1.5 { "Y" } else { "Z" } })
+                     for t in turns if t[1] != 0], ", then ") };
+
+    // ------------------------------------------------------------------------------------------ islands
+
+    fn key(p: Array<Scalar>) -> Text = text(round(p[0] * 1000)) + "," + text(round(p[1] * 1000)) + "," + text(round(p[2] * 1000));
+
+    /// Points lower than every point next to them, above the plate: each starts a new piece in mid-air.
+    fn islands(fs: Array<Facet>, turns: Array<Array<Scalar>>, lo: Scalar) -> Array<Array<Scalar>> {
+        var nearest: Map<Text, Scalar> = [:];
+        var at: Map<Text, Array<Scalar>> = [:];
+        for f in fs {
+            const ps = [turn_point(f.a, turns), turn_point(f.b, turns), turn_point(f.c, turns)];
+            for i in 0..3 {
+                const k = key(ps[i]);
+                // a corner repeated in the same triangle (a cone's tip, meshed) is not a neighbour of itself
+                const others = min(if key(ps[(i + 1) % 3]) == k { 1.0e18 } else { ps[(i + 1) % 3][2] },
+                                   if key(ps[(i + 2) % 3]) == k { 1.0e18 } else { ps[(i + 2) % 3][2] });
+                nearest = put(nearest, k, match get(nearest, k) { some(z) => min(z, others), none => others });
+                at = put(at, k, ps[i]);
+            }
+        }
+        return [match get(at, k) { some(p) => p, none => [0.0, 0.0, 0.0] } for k in keys(nearest)
+                if match get(at, k) { some(p) => p[2] > lo + 0.01 && p[2] < match get(nearest, k) { some(z) => z, none => 0.0 } - 1.0e-4,
+                                      none => false }];
+    }
+
+    // ------------------------------------------------------------------------------------------ trapped powder
+
+    /// The surface's closed shells (triangles joined at their corners) and the volume each encloses (mm^3): an
+    /// inner shell encloses a negative volume (its faces look into it), a hollow the powder cannot leave.
+    fn shells(fs: Array<Facet>) -> Array<Scalar> {
+        var parent: Map<Text, Text> = [:];
+        var size: Map<Text, Int> = [:];
+        for f in fs {
+            const ks = [key(f.a), key(f.b), key(f.c)];
+            for k in ks {
+                if !has(parent, k) { parent = put(parent, k, k); size = put(size, k, 1); }
+            }
+            for i in 1..3 {
+                const ra = root(parent, ks[0]);
+                const rb = root(parent, ks[i]);
+                if ra != rb {
+                    const sa = match get(size, ra) { some(n) => n, none => 1 };
+                    const sb = match get(size, rb) { some(n) => n, none => 1 };
+                    if sa < sb { parent = put(parent, ra, rb); size = put(size, rb, sa + sb); }
+                    else { parent = put(parent, rb, ra); size = put(size, ra, sa + sb); }
+                }
+            }
+        }
+        var volume: Map<Text, Scalar> = [:];
+        for f in fs {
+            const r = root(parent, key(f.a));
+            const v = dot(f.a, cross(f.b, f.c)) / 6;
+            volume = put(volume, r, match get(volume, r) { some(x) => x + v, none => v });
+        }
+        return [match get(volume, k) { some(x) => x, none => 0.0 } for k in keys(volume)];
+    }
+
+    /// A shell's root: joined by size, no shell is more than 2 log2(n) deep.
+    fn root(parent: Map<Text, Text>, k: Text) -> Text {
+        var r = k;
+        for i in 0..48 {
+            r = match get(parent, r) { some(p) => p, none => r };
+        }
+        return r;
+    }
+
+    // ------------------------------------------------------------------------------------------ thin walls
+
+    /// Möller and Trumbore: how far along the ray from p in direction d the triangle is (or -1).
+    fn same(p: Array<Scalar>, q: Array<Scalar>) -> Bool =
+        abs(p[0] - q[0]) < 1.0e-9 && abs(p[1] - q[1]) < 1.0e-9 && abs(p[2] - q[2]) < 1.0e-9;
+
+    /// Whether two facets share a corner.
+    fn touches(f: Facet, g: Facet) -> Bool =
+        same(f.a, g.a) || same(f.a, g.b) || same(f.a, g.c) || same(f.b, g.a) || same(f.b, g.b) || same(f.b, g.c)
+        || same(f.c, g.a) || same(f.c, g.b) || same(f.c, g.c);
+
+    fn hit(p: Array<Scalar>, d: Array<Scalar>, f: Facet) -> Scalar {
+        const e1 = sub(f.b, f.a);
+        const e2 = sub(f.c, f.a);
+        const h = cross(d, e2);
+        const det = dot(e1, h);
+        const s = sub(p, f.a);
+        const u = if abs(det) < 1.0e-12 { -1.0 } else { dot(s, h) / det };
+        const q = cross(s, e1);
+        const v = if abs(det) < 1.0e-12 { -1.0 } else { dot(d, q) / det };
+        const t = if abs(det) < 1.0e-12 { -1.0 } else { dot(e2, q) / det };
+        return if u >= 0 && v >= 0 && u + v <= 1 && t > 1.0e-6 { t } else { -1.0 };
+    }
+
+    fn cell_key(i: Int, j: Int, k: Int) -> Text = text(i) + "," + text(j) + "," + text(k);
+
+    /// Where the part is thinner than `least` (mm): from the middle of each triangle a ray goes into the part, and
+    /// the wall is as thick as the distance to the first face it meets that looks the other way. The area of the
+    /// triangles found thin (mm^2) and the thinnest wall seen (mm, or -1 when none is under twice `least`).
+    export record Walls { thin_area: Scalar; thinnest: Scalar; at: Array<Scalar>; }
+
+    fn walls(fs: Array<Facet>, least: Scalar) -> Walls {
+        const reach = 2 * least;
+        var cells: Map<Text, Array<Int>> = [:];
+        for i in 0..len(fs) {
+            const f = fs[i];
+            const lo = [floor(min(f.a[0], min(f.b[0], f.c[0])) / reach), floor(min(f.a[1], min(f.b[1], f.c[1])) / reach),
+                        floor(min(f.a[2], min(f.b[2], f.c[2])) / reach)];
+            const hi = [floor(max(f.a[0], max(f.b[0], f.c[0])) / reach), floor(max(f.a[1], max(f.b[1], f.c[1])) / reach),
+                        floor(max(f.a[2], max(f.b[2], f.c[2])) / reach)];
+            for x in lo[0]..hi[0] + 1 {
+                for y in lo[1]..hi[1] + 1 {
+                    for z in lo[2]..hi[2] + 1 {
+                        const k = cell_key(x, y, z);
+                        cells = put(cells, k, match get(cells, k) { some(l) => l + [i], none => [i] });
+                    }
+                }
+            }
+        }
+        var area = 0.0;
+        var thinnest = -1.0;
+        var where: Array<Scalar> = [0.0, 0.0, 0.0];
+        for i in 0..len(fs) {
+            const f = fs[i];
+            const p = [(f.a[0] + f.b[0] + f.c[0]) / 3, (f.a[1] + f.b[1] + f.c[1]) / 3, (f.a[2] + f.b[2] + f.c[2]) / 3];
+            const d = [-f.n[0], -f.n[1], -f.n[2]];
+            const cx = floor(p[0] / reach);
+            const cy = floor(p[1] / reach);
+            const cz = floor(p[2] / reach);
+            var best = -1.0;
+            for x in cx - 1..cx + 2 {
+                for y in cy - 1..cy + 2 {
+                    for z in cz - 1..cz + 2 {
+                        for j in match get(cells, cell_key(x, y, z)) { some(l) => l, none => [i] } {
+                            const g = fs[j];
+                            // only a face turned within 60 deg of opposite is the wall's other side: a hole's
+                            // side, square to the wall, is not
+                            // nor is a face that shares a corner with this one: where two faces meet at a
+                            // crease the ray can graze the other a hair away, and that is the edge, not a wall
+                            const t = if j == i || dot(g.n, f.n) > -0.5 || touches(f, g) { -1.0 } else { hit(p, d, g) };
+                            if t > 0 && t <= reach && (best < 0 || t < best) { best = t; }
+                        }
+                    }
+                }
+            }
+            if best > 0 && best < least { area = area + f.area; }
+            if best > 0 && (thinnest < 0 || best < thinnest) { thinnest = best; where = p; }
+        }
+        return Walls(thin_area: area, thinnest: thinnest, at: where);
+    }
+
+    // ------------------------------------------------------------------------------------------ machines and alloys
+
+    /// A laser powder-bed machine: its build plate, the height it can build, its lasers, and the time it takes to
+    /// spread each layer of powder.
+    export record Machine { name: Text; plate: Array<Scalar>; height: Scalar; lasers: Int; recoat: Scalar; }
+
+    export fn machine(name: Text, plate: Array<Length>, height: Length, lasers: Int = 1, recoat: Time = 10 s) -> Machine {
+        require(len(plate) == 2 && plate[0] > 0 mm && plate[1] > 0 mm, "the build plate is [x, y], both positive",
+                code: "PRINT_SETUP_INVALID");
+        require(height > 0 mm && lasers >= 1 && recoat >= 0 s, "the build height is positive, with at least one laser",
+                code: "PRINT_SETUP_INVALID");
+        return Machine(name: name, plate: [plate[0] / 1 mm, plate[1] / 1 mm], height: height / 1 mm, lasers: lasers,
+                       recoat: recoat / 1 s);
+    }
+
+    /// Per alloy: density (g/cm^3), its usual layer (mm), the volume one laser fuses in an hour at that layer
+    /// (cm^3/h), the shallowest a face can lean from horizontal unsupported (degrees), and the thinnest wall that
+    /// prints reliably (mm). Typical figures for powder-bed fusion: check your machine maker's parameter sets.
+    const alloys: Map<Text, Array<Scalar>> = [
+        "316l": [7.99, 0.04, 20.0, 45.0, 0.4], "inconel-718": [8.19, 0.04, 15.0, 45.0, 0.4],
+        "inconel-625": [8.44, 0.04, 15.0, 45.0, 0.4], "hastelloy-x": [8.22, 0.04, 15.0, 45.0, 0.4],
+        "ti-6al-4v": [4.43, 0.03, 18.0, 45.0, 0.3], "alsi10mg": [2.67, 0.03, 30.0, 45.0, 0.5],
+        "cucrzr": [8.9, 0.03, 12.0, 45.0, 0.5]];
+
+    fn alloy_data(name: Text) -> Array<Scalar> {
+        require(has(alloys, name), "the alloy is one of 316l, inconel-718, inconel-625, hastelloy-x, ti-6al-4v, "
+                + "alsi10mg or cucrzr, not \"" + name + "\"", code: "PRINT_SETUP_INVALID");
+        return match get(alloys, name) { some(a) => a, none => [0.0, 0.0, 0.0, 0.0, 0.0] };
+    }
+
+    // ------------------------------------------------------------------------------------------ the part
+
+    @cad module shape {
+        import std.cad as cad;
+
+        /// The part's surface as triangles, corners in mm.
+        export fn triangles(part: Part, tolerance: Length) -> Array<Array<Array<Scalar>>> =
+            [[[pt[0] / 1 mm, pt[1] / 1 mm, pt[2] / 1 mm] for pt in t] for t in cad.triangles(part, tolerance: tolerance)];
+
+        export fn volume(part: Part) -> Scalar = cad.volume(part) / 1 [mm^3];
+
+        /// The part turned as an orientation says, then moved so it stands on the plate (z = 0) at its middle.
+        export fn stood(part: Part, turns: Array<Array<Scalar>>, x: Scalar, y: Scalar, z: Scalar) -> Part {
+            var p = part;
+            for t in turns {
+                p = if t[1] == 0 { p } else { if t[0] < 0.5 { cad.rotate(p, axis: "x", angle: t[1] * 1 deg) }
+                    else { if t[0] < 1.5 { cad.rotate(p, axis: "y", angle: t[1] * 1 deg) } else { cad.rotate(p, axis: "z", angle: t[1] * 1 deg) } } };
+            }
+            return cad.translate(p, x: x * 1 mm, y: y * 1 mm, z: z * 1 mm);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------ a build
+
+    /// A part planned for printing: how it stands, what it needs and how long it takes.
+    export record Plan {
+        part: Part; machine: Machine; alloy: Text; orientation: Text; size: Array<Length>; fits: Bool;
+        volume: Volume; mass: Mass; supported: Area; support_volume: Volume; islands: Array<Array<Length>>;
+        hollows: Int; hollow_volume: Volume; bodies: Int; thin_area: Area; thinnest: Option<Length>;
+        least_wall: Length; overhang: Angle; layer: Length; layers: Int; hours: Time; sheet: Text;
+    }
+
+    fn turned_box(fs: Array<Facet>, turns: Array<Array<Scalar>>) -> Array<Scalar> {
+        var lo = [1.0e9, 1.0e9, 1.0e9];
+        var hi = [-1.0e9, -1.0e9, -1.0e9];
+        for f in fs {
+            for q in [f.a, f.b, f.c] {
+                const p = turn_point(q, turns);
+                lo = [min(lo[0], p[0]), min(lo[1], p[1]), min(lo[2], p[2])];
+                hi = [max(hi[0], p[0]), max(hi[1], p[1]), max(hi[2], p[2])];
+            }
+        }
+        return lo + hi;
+    }
+
+    /// How much support an orientation needs (mm^2 of face) and how tall it stands (mm).
+    fn score(fs: Array<Facet>, turns: Array<Array<Scalar>>, limit: Scalar) -> Array<Scalar> {
+        const d = downskin(fs, turns, limit);
+        return [d.supported, d.highest - d.lowest];
+    }
+
+    /// The orientation that needs the least support and, among those within a tenth of it (or 5 mm^2), the
+    /// shortest: fewer layers build faster, so a little less support is not worth a much taller build.
+    fn best(fs: Array<Facet>, limit: Scalar, fit: Array<Scalar>) -> Array<Array<Scalar>> {
+        var pick = orientations[0];
+        var least = [1.0e18, 1.0e18];
+        for o in orientations {
+            const b = turned_box(fs, o);
+            const fits = b[3] - b[0] <= fit[0] && b[4] - b[1] <= fit[1] && b[5] - b[2] <= fit[2];
+            const s = score(fs, o, limit);
+            const better = s[0] < least[0] * 0.9 - 5.0 || (s[0] <= least[0] * 1.1 + 5.0 && s[1] < least[1]);
+            if fits && better { pick = o; least = s; }
+        }
+        return pick;
+    }
+
+    /// Plan a part on a machine in an alloy. `turn:` stands it as given ([about X, about Y], turned about X
+    /// first); without it the orientation that needs the least support (then the least height) is chosen.
+    export fn plan(part: Part, machine: Machine, alloy: Text, turn: Option<Array<Angle>> = none,
+                   layer: Option<Length> = none, overhang: Option<Angle> = none, least_wall: Option<Length> = none,
+                   tolerance: Length = 0.05 mm) -> Plan {
+        const a = alloy_data(alloy);
+        const lay = match layer { some(l) => l / 1 mm, none => a[1] };
+        require(lay >= 0.01 && lay <= 0.2, "a powder-bed layer is 0.01 to 0.2 mm, not " + text(lay, significant: 3) + " mm",
+                code: "PRINT_SETUP_INVALID");
+        const limit = match overhang { some(o) => o / 1 deg, none => a[3] };
+        require(limit > 0 && limit < 90, "the overhang limit is an angle from horizontal between 0 and 90 deg",
+                code: "PRINT_SETUP_INVALID");
+        const wall = match least_wall { some(w) => w / 1 mm, none => a[4] };
+        const fs = [facet(t) for t in shape.triangles(part, tolerance)];
+        require(len(fs) > 0, "the part has no surface to print", code: "PRINT_SETUP_INVALID");
+        const turns = match turn {
+            some(t) => [[0.0, t[0] / 1 deg], [1.0, if len(t) > 1 { t[1] / 1 deg } else { 0.0 }]],
+            none => best(fs, limit, [machine.plate[0], machine.plate[1], machine.height])
+        };
+        const b = turned_box(fs, turns);
+        const size = [b[3] - b[0], b[4] - b[1], b[5] - b[2]];
+        const fits = size[0] <= machine.plate[0] && size[1] <= machine.plate[1] && size[2] <= machine.height;
+        const how = match turn { some(t) => " standing " + orientation_text(turns) + ", does not fit " + machine.name,
+                                 none => ", does not fit " + machine.name + " however it stands (" + text(len(orientations)) + " ways tried)" };
+        require(fits, "the part, " + text(size[0], digits: 1) + " x " + text(size[1], digits: 1) + " x " + text(size[2], digits: 1)
+                + " mm" + how + " ("
+                + text(machine.plate[0], digits: 0) + " x " + text(machine.plate[1], digits: 0) + " mm plate, "
+                + text(machine.height, digits: 0) + " mm high)", code: "PRINT_TOO_LARGE");
+        const d = downskin(fs, turns, limit);
+        // the support below each face that needs it: lattice supports about a fifth solid, down to the plate
+        var support = 0.0;
+        for f in fs {
+            const n = turn_point(f.n, turns);
+            const z = (turn_point(f.a, turns)[2] + turn_point(f.b, turns)[2] + turn_point(f.c, turns)[2]) / 3 - d.lowest;
+            if n[2] < -sin((90 - limit) * 1 deg) && z > 0.01 { support = support + f.area * (-n[2]) * z * 0.2; }
+        }
+        const isles = islands(fs, turns, d.lowest);
+        const vols = shells(fs);
+        const hollow = [v for v in vols if v < -1.0e-6];
+        const w = walls(fs, wall);
+        const v = shape.volume(part);
+        const layers = ceil(size[2] / lay - 1.0e-9);
+        const speed = a[2] * (lay / a[1]) * machine.lasers * 1000;  // mm^3/h
+        const hours = (v + support) / speed + layers * machine.recoat / 3600;
+        const placed = shape.stood(part, turns, machine.plate[0] / 2 - (b[0] + b[3]) / 2, machine.plate[1] / 2 - (b[1] + b[4]) / 2, -b[2]);
+        const sheet = sheet_text(machine, alloy, turns, size, v, a[0], d.supported, support, len(isles), len(hollow),
+                                 0 - sum(hollow), len(vols) - len(hollow), w, wall, limit, lay, layers, hours);
+        return Plan(part: placed, machine: machine, alloy: alloy, orientation: orientation_text(turns),
+                    size: [x * 1 mm for x in size], fits: fits, volume: v * 1 [mm^3], mass: v * a[0] / 1000 * 1 g,
+                    supported: d.supported * 1 [mm^2], support_volume: support * 1 [mm^3],
+                    islands: [[(p[0] - (b[0] + b[3]) / 2 + machine.plate[0] / 2) * 1 mm, (p[1] - (b[1] + b[4]) / 2 + machine.plate[1] / 2) * 1 mm,
+                               (p[2] - b[2]) * 1 mm] for p in isles],
+                    hollows: len(hollow), hollow_volume: (0 - sum(hollow)) * 1 [mm^3], bodies: len(vols) - len(hollow),
+                    thin_area: w.thin_area * 1 [mm^2], thinnest: if w.thinnest > 0 { some(w.thinnest * 1 mm) } else { none },
+                    least_wall: wall * 1 mm, overhang: limit * 1 deg, layer: lay * 1 mm, layers: layers, hours: hours * 1 h,
+                    sheet: sheet);
+    }
+
+    fn sheet_text(m: Machine, alloy: Text, turns: Array<Array<Scalar>>, size: Array<Scalar>, v: Scalar, rho: Scalar,
+                  supported: Scalar, support: Scalar, isles: Int, hollows: Int, hollow: Scalar, bodies: Int, w: Walls,
+                  wall: Scalar, limit: Scalar, lay: Scalar, layers: Int, hours: Scalar) -> Text =
+        join(["# Powder-bed build: " + alloy + " on " + m.name, "",
+              "| | |", "| --- | --- |",
+              "| Orientation | " + orientation_text(turns) + " |",
+              "| Size as built | " + text(size[0], digits: 1) + " x " + text(size[1], digits: 1) + " x " + text(size[2], digits: 1) + " mm |",
+              "| Part | " + text(v / 1000, digits: 2) + " cm^3, " + text(v * rho / 1000, digits: 1) + " g |",
+              "| Layers | " + text(layers) + " of " + text(lay * 1000, digits: 0) + " um |",
+              "| Time | about " + text(hours, digits: 1) + " h (" + text(m.lasers) + " laser" + (if m.lasers > 1 { "s" } else { "" }) + ", "
+                  + text(m.recoat, digits: 0) + " s a layer to recoat) |",
+              "| Support | " + text(supported, digits: 0) + " mm^2 of face leans less than " + text(limit, digits: 0)
+                  + " deg from horizontal; about " + text(support / 1000, digits: 2) + " cm^3 of lattice support |",
+              "| Islands | " + text(isles) + (if isles > 0 { " point(s) start in mid-air: each needs a support" } else { "" }) + " |",
+              "| Trapped powder | " + (if hollows > 0 { text(hollows) + " closed hollow(s), " + text(hollow / 1000, digits: 2)
+                  + " cm^3: the powder cannot get out (add drain holes)" } else { "none" }) + " |",
+              "| Walls | " + (if w.thin_area > 0 { text(w.thin_area, digits: 1) + " mm^2 thinner than " + text(wall, digits: 2)
+                  + " mm, the thinnest " + text(w.thinnest, digits: 2) + " mm" } else { "none thinner than " + text(wall, digits: 2) + " mm" }) + " |",
+              "| Bodies | " + text(bodies) + " |",
+              "",
+              "The 3MF beside this sheet holds the part as it stands on the plate. Supports, scan strategy and the "
+                  + "plate's own allowance are set in the machine's build processor.", ""], "\n");
+
+    /// The job `daponte build` writes: the part as it stands on the plate (3MF) and this build sheet.
+    export fn job(plan: Plan) -> PrintBuild = p3.build(part: plan.part, sheet: plan.sheet, hours: plan.hours);
+
+    /// Whether a plan prints: no trapped powder, no wall thinner than the alloy allows, one body.
+    export fn check(plan: Plan) -> TestResult {
+        const ok = plan.hollows == 0 && plan.thin_area <= 0 [mm^2] && plan.bodies == 1;
+        return verdict(ok, plan.alloy + " build on " + plan.machine.name + ": " + (if ok { "pass" } else { "fail" })
+                       + "\n  - trapped powder: " + (if plan.hollows > 0 { text(plan.hollows) + " closed hollow(s)" } else { "none" })
+                       + "\n  - walls under " + text(plan.least_wall, unit: "mm", digits: 2) + ": "
+                       + (if plan.thin_area > 0 [mm^2] { text(plan.thin_area, unit: "mm^2", digits: 1) } else { "none" })
+                       + "\n  - bodies: " + text(plan.bodies)
+                       + "\n  - support: " + text(plan.supported, unit: "mm^2", digits: 0) + " of face, "
+                       + text(len(plan.islands)) + " island(s) (supports are normal; they are cut off after the build)");
+    }
+}

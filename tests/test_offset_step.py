@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra.cli import main as cli_main
+from daponte.cli import main as cli_main
 
 try:
     import cadquery as cq
@@ -36,7 +36,7 @@ SOURCE = """module t {
 
 def built(native: bool) -> dict:
     with tempfile.TemporaryDirectory() as d:
-        src = Path(d) / "t.vey"
+        src = Path(d) / "t.dp"
         src.write_text(SOURCE, encoding="utf-8")
         out = Path(d) / "out"
         args = ["build", str(src), "--out", str(out)] + ([] if native else ["--python"])

@@ -19,7 +19,7 @@ def frame(msg: dict) -> bytes:
 
 def start() -> subprocess.Popen:
     env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
-    return subprocess.Popen([sys.executable, "-m", "veyra", "lsp"], stdin=subprocess.PIPE,
+    return subprocess.Popen([sys.executable, "-m", "daponte", "lsp"], stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
 

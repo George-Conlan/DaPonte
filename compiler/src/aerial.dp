@@ -1,0 +1,379 @@
+/// std.aerial worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_aerial.py works it out:
+/// rotors on the standard propeller model, multirotors and their thrust-to-weight and hover, a simulated climb and
+/// hold under a cascaded PD controller or under the user's own @control module (fly_with: its tick is run by
+/// eval.dp, which steps the simulation here between ticks), and brushless motors with ESCs checked at full
+/// throttle and at hover; with an elec.battery, the hover time on its usable energy.
+module aerial {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.nav as nav;
+    import self.electrical as electrical;
+
+    const rho = 1.225;
+    const g = 9.80665;
+    const pi = 3.141592653589793;
+
+    fn layout(name: Text) -> Array<Scalar> =
+        if name == "quad_x" { [45.0, 135.0, 225.0, 315.0] } else if name == "quad_plus" { [0.0, 90.0, 180.0, 270.0] }
+        else if name == "hex" { [30.0, 90.0, 150.0, 210.0, 270.0, 330.0] } else { [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5] };
+
+    record Rotor { d: Scalar; ct: Scalar; cp: Scalar; max_speed: Scalar; }
+
+    fn thrust(r: Rotor, n: Scalar) -> Scalar = r.ct * rho * n * n * r.d ^ 4.0;
+    fn power(r: Rotor, n: Scalar) -> Scalar = r.cp * rho * n ^ 3.0 * r.d ^ 5.0;
+    fn speed_for(r: Rotor, t: Scalar) -> Scalar = sqrt(max(t, 0.0) / (r.ct * rho * r.d ^ 4.0));
+
+    /// A multirotor; `battery` is an elec.battery's capacity (Ah), usable share and voltage, or empty.
+    record Craft { name: Text; mass: Scalar; layout: Text; arm: Scalar; rotor: Rotor; efficiency: Scalar; min_ratio: Scalar; battery: Array<Scalar>; }
+
+    fn count(c: Craft) -> Int = len(layout(c.layout));
+
+    record Hover { n: Scalar; throttle: Scalar; power: Scalar; }
+
+    fn hover(c: Craft) -> Hover {
+        const n = speed_for(c.rotor, c.mass * g / count(c));
+        return Hover(n: n, throttle: n / c.rotor.max_speed, power: count(c) * power(c.rotor, n) / c.efficiency);
+    }
+
+    fn ratio(c: Craft) -> Scalar = count(c) * thrust(c.rotor, c.rotor.max_speed) / (c.mass * g);
+
+    fn percent(x: Scalar) -> Text = val.fixed_text(x * 100.0, 0) + "%";
+
+    record Check { status: Text; text: Text; }
+
+    fn checks(c: Craft) -> Array<Check> {
+        const r = ratio(c);
+        const h = hover(c);
+        return [Check(status: if r >= c.min_ratio { "pass" } else { "fail" }, text: "thrust-to-weight " + val.g_sig(r, 3) + " (needs " + val.g_text(c.min_ratio)
+                    + ": room to climb, turn and reject gusts)"),
+                Check(status: if h.throttle <= 0.75 { "pass" } else { "fail" }, text: "hovers at " + percent(h.throttle) + " of full rotor speed ("
+                    + val.g_sig(h.n * 60.0, 5) + " rpm), drawing " + mech.g4(h.power) + " W"),
+                if len(c.battery) == 3 { Check(status: "pass", text: "hover time about " + val.g_sig(hover_time(c) / 60.0, 3) + " min from the battery's usable energy (constant power, no voltage sag, no reserve)") }
+                else { Check(status: "unknown", text: "no battery: hover time unknown") }];
+    }
+
+    fn report(c: Craft) -> Text = c.name + ": " + text(count(c)) + " rotors (" + c.layout + "), " + mech.g4(c.mass * 1000.0) + " g; "
+        + join([x.text for x in checks(c)], "; ");
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn rotor_of(v: val.Value) -> Rotor = Rotor(d: n_of(v, "d"), ct: n_of(v, "ct"), cp: n_of(v, "cp"), max_speed: n_of(v, "max_speed"));
+
+    fn craft_of(v: val.Value) -> Craft = Craft(name: val.text_value(val.member_of(v, "name")), mass: n_of(v, "mass"),
+        layout: val.text_value(val.member_of(v, "layout")), arm: n_of(v, "arm"), rotor: rotor_of(val.member_of(v, "rotor")),
+        efficiency: n_of(v, "efficiency"), min_ratio: n_of(v, "min_ratio"), battery: [val.q_of(x).n for x in val.items_of(val.member_of(v, "@battery"))]);
+
+    /// Seconds of hover on the battery's usable energy at constant power (0 with no battery).
+    fn hover_time(c: Craft) -> Scalar = if len(c.battery) == 3 { c.battery[0] * c.battery[1] * c.battery[2] * 3600.0 / hover(c).power } else { 0.0 };
+
+    fn rotor_value(r: Rotor) -> val.Value = val.thing("Rotor", "Rotor(" + mech.g4(r.d * 1000.0) + " mm, Ct " + val.g_text(r.ct) + ", Cp " + val.g_text(r.cp)
+        + ", max " + val.g_sig(r.max_speed * 60.0, 5) + " rpm, max thrust " + val.g_sig(thrust(r, r.max_speed), 3) + " N)",
+        ["d": num(r.d), "ct": num(r.ct), "cp": num(r.cp), "max_speed": num(r.max_speed)]);
+
+    fn craft_value(c: Craft, rotor: val.Value) -> val.Value = val.thing("Multirotor", "Multirotor(" + report(c) + ")",
+        ["name": val.Value.words(t: c.name), "mass": num(c.mass), "layout": val.Value.words(t: c.layout), "arm": num(c.arm), "rotor": rotor,
+         "efficiency": num(c.efficiency), "min_ratio": num(c.min_ratio), "thrust_to_weight": num(ratio(c)),
+         "hover_share": num(c.mass * g / (count(c) * thrust(c.rotor, c.rotor.max_speed))),
+         "hover_power": val.number(val.Q(val.scalar(hover(c).power), dim: val.dm(2, 1, -3, 0, 0), unit: units.parse("W"))),
+         "@battery": val.Value.seq(items: [num(x) for x in c.battery]),
+         "hover_time": val.number(val.Q(val.scalar(hover_time(c)), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("min"))), "report": val.Value.words(t: report(c))]);
+
+    // ---------------------------------------------------------------- the flight
+
+    fn round_even(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - f;
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    /// Python's sum(x * x for x in xs) or 1.
+    fn sum_sq(xs: Array<Scalar>) -> Scalar {
+        const s = nav.py_sum([x * x for x in xs]);
+        return if s == 0.0 { 1.0 } else { s };
+    }
+
+    fn flight_text(climb: Scalar, reached: Scalar, overshoot: Scalar, settled: Bool, settle: Scalar, max_tilt: Scalar, saturated: Scalar, rate: Scalar, crashed: Bool, crash_t: Scalar) -> Text =
+        if crashed { "CRASHED at " + val.g_sig(crash_t, 3) + " s (largest tilt " + val.g_sig(mech.degrees_of(max_tilt), 3) + " deg, rotors at a limit "
+            + percent(saturated) + " of the time): the controller at " + val.g_text(rate) + " Hz cannot hold this craft; rigid body, rotor lag 20 ms, still air" }
+        else { "climb to " + val.g_text(climb) + " m: reached " + val.g_sig(reached, 3) + " m, overshoot " + val.g_sig(overshoot * 1000.0, 3) + " mm, "
+            + (if settled { "settles within 5% in " + val.g_sig(settle, 3) + " s" } else { "does not settle within 5%" }) + ", largest tilt "
+            + val.g_sig(mech.degrees_of(max_tilt), 3) + " deg, rotors at a limit " + percent(saturated) + " of the time; control at " + val.g_text(rate)
+            + " Hz; rigid body, rotor lag 20 ms, still air, no ground effect" };
+
+    /// A climb and hold (and a small initial roll) under a cascaded PD controller: a rigid body with rotor lag.
+    fn fly(c: Craft, climb: Scalar, rate: Scalar, duration: Scalar) -> val.Value {
+        const disturb = 0.05;
+        const dt = 0.0005;
+        const ctrl_every = max(1, round_even(1.0 / (rate * dt)));
+        const tau = 0.02;
+        const m = c.mass;
+        const l = c.arm;
+        const ixx = 2.0 * m * (l / 2.0) ^ 2.0 + 0.02 * m * l * l;
+        const iyy = ixx;
+        const izz = ixx * 2.0;
+        const n_r = count(c);
+        const angles = [a * (pi / 180.0) for a in layout(c.layout)];
+        const px = [mech.r_cos(a) * l for a in angles];
+        const py = [mech.r_sin(a) * l for a in angles];
+        const sx = sum_sq(px);
+        const sy = sum_sq(py);
+        const spin = [if i % 2 == 0 { 1.0 } else { -1.0 } for i in 0..n_r];
+        const kq = c.rotor.cp / (2.0 * pi * c.rotor.ct) * c.rotor.d;
+        const n_hover = speed_for(c.rotor, m * g / n_r);
+        var speeds = [n_hover for i in 0..n_r];
+        var cmd = speeds;
+        var z = 0.0;
+        var vz = 0.0;
+        var roll = disturb;
+        var proll = 0.0;
+        var pitch = 0.0;
+        var ppitch = 0.0;
+        var yaw = 0.0;
+        var pyaw = 0.0;
+        const wn_z = 2.0;
+        const wn_a = 12.0;
+        var sat_count = 0;
+        var updates = 0;
+        var max_tilt = 0.0;
+        var zmax = 0.0;
+        var have = false;
+        var last_out = -1;
+        var seen = 0;
+        var crashed = false;
+        var crash_t = 0.0;
+        const band = 0.05 * climb;
+        const steps = round_even(duration / dt);
+        for k in 0..steps {
+            if !crashed {
+                if k % ctrl_every == 0 {
+                    updates = updates + 1;
+                    const fz = m * (g + wn_z * wn_z * (climb - z) - 2.0 * wn_z * vz);
+                    const tx = ixx * (-wn_a * wn_a * roll - 2.0 * wn_a * proll);
+                    const ty = iyy * (-wn_a * wn_a * pitch - 2.0 * wn_a * ppitch);
+                    const tz = izz * (-wn_a * wn_a * yaw * 0.25 - 2.0 * wn_a * 0.5 * pyaw);
+                    const want = [fz / n_r + tx * py[i] / sy - ty * px[i] / sx + tz * spin[i] / (kq * n_r) for i in 0..n_r];
+                    var sat = false;
+                    for fi in want { if fi <= 0.0 || speed_for(c.rotor, fi) >= c.rotor.max_speed { sat = true; } }
+                    cmd = [min(max(speed_for(c.rotor, fi), 0.0), c.rotor.max_speed) for fi in want];
+                    if sat { sat_count = sat_count + 1; }
+                }
+                speeds = [speeds[i] + (cmd[i] - speeds[i]) * dt / tau for i in 0..n_r];
+                const f = [thrust(c.rotor, s) for s in speeds];
+                const total = nav.py_sum(f);
+                const mx = nav.py_sum([f[i] * py[i] for i in 0..n_r]);
+                const my = nav.py_sum([f[i] * px[i] for i in 0..n_r]);
+                const mz = nav.py_sum([spin[i] * kq * f[i] for i in 0..n_r]);
+                const az = total * mech.r_cos(roll) * mech.r_cos(pitch) / m - g;
+                vz = vz + az * dt;
+                z = z + vz * dt;
+                proll = proll + mx / ixx * dt;
+                roll = roll + proll * dt;
+                ppitch = ppitch + -my / iyy * dt;
+                pitch = pitch + ppitch * dt;
+                pyaw = pyaw + mz / izz * dt;
+                yaw = yaw + pyaw * dt;
+                max_tilt = max(max_tilt, nav.py_norm([roll, pitch]));
+                seen = k + 1;
+                if !have || z > zmax { zmax = z; have = true; }
+                if abs(z - climb) > band { last_out = k; }
+                if z < -0.02 || max_tilt > pi / 2.0 { crashed = true; crash_t = (k + 1) * dt; }
+            }
+        }
+        const settled = !crashed && (last_out < 0 || last_out + 1 < seen);
+        const settle = if last_out < 0 { 0.0 } else { (last_out + 1) * dt };
+        const saturated = sat_count / max(updates, 1);
+        const shown = flight_text(climb, z, max(0.0, zmax - climb), settled, settle, max_tilt, saturated, rate, crashed, crash_t);
+        return val.thing("Flight", "Flight(" + shown + ")", ["reached": val.number(val.Q(val.scalar(z), dim: val.dm(1, 0, 0, 0, 0), unit: units.parse("m"))),
+            "settled": val.Value.flag(b: settled), "crashed": val.Value.flag(b: crashed), "report": val.Value.words(t: shown)]);
+    }
+
+    // ---------------------------------------------------------------- the flight under the user's controller
+
+    /// The simulation fly_with steps (std_aerial.fly_with): the craft's state, the rotors' speeds and commands, and
+    /// what is recorded for the result.
+    export record Sim { c: Craft; climb: Scalar; rate: Scalar; every: Int; steps: Int; ixx: Scalar; izz: Scalar; px: Array<Scalar>; py: Array<Scalar>;
+                        spin: Array<Scalar>; kq: Scalar; hover_share: Scalar; speeds: Array<Scalar>; cmd: Array<Scalar>; z: Scalar; vz: Scalar;
+                        roll: Scalar; proll: Scalar; pitch: Scalar; ppitch: Scalar; yaw: Scalar; pyaw: Scalar; sat_count: Int; updates: Int;
+                        max_tilt: Scalar; zmax: Scalar; have: Bool; last_out: Int; seen: Int; crashed: Bool; crash_t: Scalar; }
+
+    /// The Input fields fly_with fills, with what each is.
+    export const flight_inputs = ["roll", "pitch", "yaw", "roll_rate", "pitch_rate", "yaw_rate", "altitude", "climb_rate", "target_altitude",
+                                  "target_roll", "target_pitch", "target_yaw", "age", "throttle", "target_yaw_rate"];
+
+    export fn input_kind(name: Text) -> Text =
+        if name == "roll" || name == "pitch" || name == "yaw" || name == "target_roll" || name == "target_pitch" || name == "target_yaw" { "angle" }
+        else if name == "roll_rate" || name == "pitch_rate" || name == "yaw_rate" || name == "target_yaw_rate" { "rate" }
+        else if name == "altitude" || name == "target_altitude" { "length" } else if name == "climb_rate" { "speed" } else if name == "age" { "time" } else { "scalar" };
+
+    export fn rotors(craft: val.Value) -> Int = count(craft_of(craft));
+
+    export fn sim_start(craft: val.Value, climb: Scalar, rate: Scalar, duration: Scalar, disturb: Scalar) -> Sim {
+        const c = craft_of(craft);
+        const dt = 0.0005;
+        const m = c.mass;
+        const l = c.arm;
+        const ixx = 2.0 * m * (l / 2.0) ^ 2.0 + 0.02 * m * l * l;
+        const n_r = count(c);
+        const angles = [a * (pi / 180.0) for a in layout(c.layout)];
+        const n_hover = speed_for(c.rotor, m * g / n_r);
+        return Sim(c: c, climb: climb, rate: rate, every: max(1, round_even(1.0 / (rate * dt))), steps: round_even(duration / dt), ixx: ixx, izz: ixx * 2.0,
+                   px: [mech.r_cos(a) * l for a in angles], py: [mech.r_sin(a) * l for a in angles], spin: [if i % 2 == 0 { 1.0 } else { -1.0 } for i in 0..n_r],
+                   kq: c.rotor.cp / (2.0 * pi * c.rotor.ct) * c.rotor.d, hover_share: m * g / (n_r * thrust(c.rotor, c.rotor.max_speed)),
+                   speeds: [n_hover for i in 0..n_r], cmd: [n_hover for i in 0..n_r], z: 0.0, vz: 0.0, roll: disturb, proll: 0.0, pitch: 0.0, ppitch: 0.0,
+                   yaw: 0.0, pyaw: 0.0, sat_count: 0, updates: 0, max_tilt: 0.0, zmax: 0.0, have: false, last_out: -1, seen: 0, crashed: false, crash_t: 0.0);
+    }
+
+    /// What the craft's sensors (perfect, 1 ms old) and a simulated pilot holding the altitude give the controller now.
+    export fn sim_input(s: Sim, name: Text) -> Scalar =
+        if name == "roll" { s.roll } else if name == "pitch" { s.pitch } else if name == "yaw" { s.yaw } else if name == "roll_rate" { s.proll }
+        else if name == "pitch_rate" { s.ppitch } else if name == "yaw_rate" { s.pyaw } else if name == "altitude" { s.z } else if name == "climb_rate" { s.vz }
+        else if name == "target_altitude" { s.climb } else if name == "age" { 0.001 }
+        else if name == "throttle" { min(1.0, max(0.0, s.hover_share + 0.2 * (s.climb - s.z) - 0.2 * s.vz)) } else { 0.0 };
+
+    /// The controller's command: each rotor's share of its full thrust (an ESC's throttle is its square root).
+    export fn sim_command(s: Sim, shares: Array<Scalar>) -> Sim =
+        Sim(s, updates: s.updates + 1, sat_count: s.sat_count + (if any([x <= 0.0 || x >= 1.0 for x in shares]) { 1 } else { 0 }),
+            cmd: [s.c.rotor.max_speed * sqrt(min(max(x, 0.0), 1.0)) for x in shares]);
+
+    /// One step of 0.5 ms: rotor lag, thrust, the body's motion; a crash ends it.
+    export fn sim_step(s: Sim, k: Int) -> Sim {
+        const dt = 0.0005;
+        const tau = 0.02;
+        const n_r = len(s.speeds);
+        const speeds = [s.speeds[i] + (s.cmd[i] - s.speeds[i]) * dt / tau for i in 0..n_r];
+        const f = [thrust(s.c.rotor, x) for x in speeds];
+        const total = nav.py_sum(f);
+        const mx = nav.py_sum([f[i] * s.py[i] for i in 0..n_r]);
+        const my = nav.py_sum([f[i] * s.px[i] for i in 0..n_r]);
+        const mz = nav.py_sum([s.spin[i] * s.kq * f[i] for i in 0..n_r]);
+        const az = total * mech.r_cos(s.roll) * mech.r_cos(s.pitch) / s.c.mass - g;
+        const vz = s.vz + az * dt;
+        const z = s.z + vz * dt;
+        const proll = s.proll + mx / s.ixx * dt;
+        const roll = s.roll + proll * dt;
+        const ppitch = s.ppitch + -my / s.ixx * dt;
+        const pitch = s.pitch + ppitch * dt;
+        const pyaw = s.pyaw + mz / s.izz * dt;
+        const yaw = s.yaw + pyaw * dt;
+        const tilt = max(s.max_tilt, nav.py_norm([roll, pitch]));
+        const crashed = z < -0.02 || tilt > pi / 2.0;
+        return Sim(s, speeds: speeds, vz: vz, z: z, proll: proll, roll: roll, ppitch: ppitch, pitch: pitch, pyaw: pyaw, yaw: yaw, max_tilt: tilt, seen: k + 1,
+                   zmax: if !s.have || z > s.zmax { z } else { s.zmax }, have: true, last_out: if abs(z - s.climb) > 0.05 * s.climb { k } else { s.last_out },
+                   crashed: crashed, crash_t: if crashed { (k + 1) * dt } else { 0.0 });
+    }
+
+    export fn sim_result(s: Sim) -> val.Value {
+        const dt = 0.0005;
+        const settled = !s.crashed && (s.last_out < 0 || s.last_out + 1 < s.seen);
+        const settle = if s.last_out < 0 { 0.0 } else { (s.last_out + 1) * dt };
+        const saturated = s.sat_count / max(s.updates, 1);
+        const shown = flight_text(s.climb, s.z, max(0.0, s.zmax - s.climb), settled, settle, s.max_tilt, saturated, s.rate, s.crashed, s.crash_t);
+        return val.thing("Flight", "Flight(" + shown + ")", ["reached": val.number(val.Q(val.scalar(s.z), dim: val.dm(1, 0, 0, 0, 0), unit: units.parse("m"))),
+            "settled": val.Value.flag(b: settled), "crashed": val.Value.flag(b: s.crashed), "report": val.Value.words(t: shown)]);
+    }
+
+    // ---------------------------------------------------------------- brushless motors and ESCs
+
+    const rpm_per_v = 2.0 * pi / 60.0;
+
+    record Bldc { kv: Scalar; r: Scalar; no_load: Scalar; max_current: Scalar; }
+
+    fn bldc_of(v: val.Value) -> Bldc = Bldc(kv: n_of(v, "kv"), r: n_of(v, "r"), no_load: n_of(v, "no_load"), max_current: n_of(v, "max_current"));
+
+    /// Digits with commas between thousands (Python's format(x, ",.0f")).
+    fn thousands(x: Scalar) -> Text {
+        const s = val.fixed_text(x, 0);
+        const neg = starts_with(s, "-");
+        const digits = if neg { slice(s, 1, len(s)) } else { s };
+        var out = "";
+        for j in 0..len(digits) {
+            if j > 0 && (len(digits) - j) % 3 == 0 { out = out + ","; }
+            out = out + digits[j];
+        }
+        return (if neg { "-" } else { "" }) + out;
+    }
+
+    record Turn { n: Scalar; i: Scalar; }
+
+    fn motor_speed(c: Craft, m: Bldc, volts: Scalar) -> Turn {
+        const r = c.rotor;
+        const kt = 1.0 / m.kv;
+        const qa = r.cp * rho * r.d ^ 5.0 / (2.0 * pi);
+        const a = qa * m.r / kt;
+        const b = 2.0 * pi / m.kv;
+        const cc = m.no_load * m.r - volts;
+        const n = max((-b + sqrt(b * b - 4.0 * a * cc)) / (2.0 * a), 0.0);
+        return Turn(n: n, i: qa * n * n / kt + m.no_load);
+    }
+
+    fn mark(st: Text) -> Text = if st == "pass" { "✓" } else if st == "fail" { "✗" } else { "?" };
+
+    fn power_check(c: Craft, m: Bldc, esc: Array<Scalar>, volts: Scalar) -> mech.Out {
+        const full = motor_speed(c, m, volts);
+        const over = full.n > c.rotor.max_speed;
+        const t_full = count(c) * thrust(c.rotor, min(full.n, c.rotor.max_speed));
+        const r = t_full / (c.mass * g);
+        const n_h = speed_for(c.rotor, c.mass * g / count(c));
+        const kt = 1.0 / m.kv;
+        const i_h = c.rotor.cp * rho * c.rotor.d ^ 5.0 / (2.0 * pi) * n_h * n_h / kt + m.no_load;
+        const v_h = i_h * m.r + 2.0 * pi * n_h / m.kv;
+        const throttle = v_h / volts;
+        const notes = [Check(status: if over { "fail" } else { "pass" }, text: "full throttle spins the propeller to " + thousands(full.n * 60.0) + " rpm"
+                + (if over { ", past its " + thousands(c.rotor.max_speed * 60.0) + " rpm rating (a lower kv, or a lower voltage)" }
+                   else { ", within its " + thousands(c.rotor.max_speed * 60.0) + " rpm rating" })),
+            Check(status: if r >= c.min_ratio { "pass" } else { "fail" }, text: "thrust-to-weight " + val.g_sig(r, 3) + " at full throttle (needs " + val.g_text(c.min_ratio) + ")"),
+            Check(status: if full.i <= m.max_current { "pass" } else { "fail" }, text: val.g_sig(full.i, 3) + " A per motor at full throttle, the motor's limit "
+                + val.g_text(m.max_current) + " A"),
+            if len(esc) == 0 { Check(status: "unknown", text: "no ESC given: its current rating unchecked") }
+            else { Check(status: if full.i <= esc[0] { "pass" } else { "fail" }, text: "the ESC carries " + val.g_sig(full.i, 3) + " A of its " + val.g_text(esc[0]) + " A") },
+            Check(status: if throttle <= 0.75 { "pass" } else { "fail" }, text: "hovers at " + percent(throttle) + " throttle, " + val.g_sig(i_h, 3) + " A per motor ("
+                + mech.g4(count(c) * i_h * volts) + " W from the battery)")];
+        const overall = if any([x.status == "fail" for x in notes]) { "fail" } else if any([x.status == "unknown" for x in notes]) { "unknown" } else { "pass" };
+        const head = "power system at " + val.g_text(volts) + " V: " + overall + " (motor model V = I R + omega / kv, propeller torque from Cp; steady state, sea-level air)";
+        const battery = if len(c.battery) == 3 { ["\n  - about " + val.g_sig(c.battery[0] * c.battery[1] * 3600.0 * volts / (count(c) * i_h * volts) / 60.0, 3) + " min of hover (constant voltage, no reserve)"] } else { [] };
+        return mech.gave(val.Value.verdict(status: overall, message: head + join(["\n  " + mark(x.status) + " " + x.text for x in notes], "") + join(battery, "")));
+    }
+
+    fn invalid(message: Text) -> mech.Out = mech.fail("AERIAL_INVALID", message);
+
+    fn n_arg(a: Map<Text, val.Value>, name: Text, otherwise: Scalar) -> Scalar = mech.q_arg(a, name, val.scalar(otherwise)).n;
+
+    /// One operation of std.aerial, its arguments by name.
+    export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const c = craft_of(mech.arg(a, "craft"));
+        const dur = n_arg(a, "duration", 5.0);
+        return if op == "rotor" {
+                const_rotor(Rotor(d: n_arg(a, "diameter", 0.0), ct: n_arg(a, "ct", 0.0), cp: n_arg(a, "cp", 0.0), max_speed: n_arg(a, "max_speed", 0.0) / (2.0 * pi))) }
+            else if op == "multirotor" { multirotor(a) }
+            else if op == "motor" {
+                if min(min(n_arg(a, "kv", 0.0), n_arg(a, "resistance", 0.0)), min(n_arg(a, "no_load", 0.0), n_arg(a, "max_current", 0.0))) <= 0.0 {
+                    invalid("kv, resistance, no_load and max_current must be positive") }
+                else { mech.gave(val.thing("BrushlessMotor", "Motor(" + mech.g4(n_arg(a, "kv", 0.0) / rpm_per_v) + " rpm/V, " + val.g_sig(n_arg(a, "resistance", 0.0) * 1000.0, 3)
+                    + " mohm, " + val.g_text(n_arg(a, "no_load", 0.0)) + " A no load, " + val.g_text(n_arg(a, "max_current", 0.0)) + " A max)",
+                    ["kv": num(n_arg(a, "kv", 0.0)), "r": num(n_arg(a, "resistance", 0.0)), "no_load": num(n_arg(a, "no_load", 0.0)), "max_current": num(n_arg(a, "max_current", 0.0))])) } }
+            else if op == "esc" { if n_arg(a, "max_current", 0.0) <= 0.0 { invalid("max_current must be positive") }
+                else { mech.gave(val.thing("Esc", "ESC(" + val.g_text(n_arg(a, "max_current", 0.0)) + " A)", ["max_current": num(n_arg(a, "max_current", 0.0))])) } }
+            else if op == "power_check" { if n_arg(a, "voltage", 0.0) <= 0.0 { invalid("voltage must be positive") }
+                else { power_check(c, bldc_of(mech.arg(a, "motor")), [n_of(mech.arg(a, "esc"), "max_current") for k in 0..1 if mech.given(a, "esc")], n_arg(a, "voltage", 0.0)) } }
+            else if op == "check" {
+                mech.gave(val.Value.verdict(status: if any([x.status == "fail" for x in checks(c)]) { "fail" } else if any([x.status == "unknown" for x in checks(c)]) { "unknown" } else { "pass" },
+                                            message: join([x.text for x in checks(c)], "; "))) }
+            else if op == "fly" { if !(0.0 < dur && dur <= 60.0) || n_arg(a, "rate", 0.0) <= 0.0 { invalid("duration is between 0 and 60 s and the rate positive") }
+                else { mech.gave(fly(c, n_arg(a, "climb", 0.0), n_arg(a, "rate", 0.0), dur)) } }
+            else { mech.fail("NOT_EVALUATED", "the standard operation std.aerial." + op + " is not worked out by the evaluator in Da Ponte yet") };
+    }
+
+    fn const_rotor(r: Rotor) -> mech.Out = if min(min(r.d, r.ct), min(r.cp, r.max_speed)) <= 0.0 { invalid("diameter, ct, cp and max_speed must be positive") } else { mech.gave(rotor_value(r)) };
+
+    fn multirotor(a: Map<Text, val.Value>) -> mech.Out {
+        const eff = n_arg(a, "efficiency", 0.75);
+        const c = Craft(name: mech.text_arg(a, "name", ""), mass: n_arg(a, "mass", 0.0), layout: mech.text_arg(a, "layout", "quad_x"), arm: n_arg(a, "arm", 0.0),
+            rotor: rotor_of(mech.arg(a, "rotor")), efficiency: eff, min_ratio: n_arg(a, "min_ratio", 2.0), battery: electrical.battery_of(mech.arg(a, "battery")));
+        return if c.mass <= 0.0 || c.arm <= 0.0 || !(0.0 < eff && eff <= 1.0) { invalid("mass and arm must be positive and efficiency in (0, 1]") }
+            else if mech.given(a, "battery") && len(c.battery) != 3 { invalid("battery must be from elec.battery(...)") }
+            else { mech.gave(craft_value(c, mech.arg(a, "rotor"))) };
+    }
+}

@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "veyra-lang"  # "veyra" on PyPI is someone else's; the command and the import are still veyra
+name = "daponte-lang"  # "daponte" on PyPI is someone else's; the command and the import are still daponte
 dynamic = ["version"]
-description = "Veyra: a typed, unit-checked engineering language: one source for CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and robots"
+description = "Da Ponte: a typed, unit-checked engineering language: one source for CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and robots"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -24,9 +24,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/George-Conlan/Veyra"
-Documentation = "https://github.com/George-Conlan/Veyra/blob/master/VEYRA_SYNTAX_GUIDE.md"
-Issues = "https://github.com/George-Conlan/Veyra/issues"
+Homepage = "https://github.com/George-Conlan/DaPonte"
+Documentation = "https://github.com/George-Conlan/DaPonte/blob/master/DAPONTE_SYNTAX_GUIDE.md"
+Issues = "https://github.com/George-Conlan/DaPonte/issues"
 
 [project.optional-dependencies]
 # Optional backends: without them @cad / @sim report ANNOTATION_NOT_YET_SUPPORTED with the install hint.
@@ -38,16 +38,16 @@ all = ["cadquery>=2.4", "mujoco>=3.0", "gmsh>=4.11,<5"]
 dev = ["pytest>=8", "pypdf>=4"]
 
 [project.scripts]
-veyra = "veyra.cli:main"
+daponte = "daponte.cli:main"
 
 [tool.setuptools.dynamic]
-version = {attr = "veyra.__version__"}
+version = {attr = "daponte.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-veyra = ["stdlib/*.vey", "stdlib/*/*", "runtime/*"]
+daponte = ["stdlib/*.dp", "stdlib/*/*", "runtime/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

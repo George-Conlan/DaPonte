@@ -9,8 +9,8 @@ from pathlib import Path
 
 from helpers import evaluate, wrap
 
-from veyra import provenance, std_cad
-from veyra.driver import check_file
+from daponte import provenance, std_cad
+from daponte.driver import check_file
 
 ARM = """frame base;
 @mechanics module m {
@@ -51,7 +51,7 @@ class Calibration(unittest.TestCase):
 
     def run_src(self, body: str, data: str):
         (self.dir / "cal.csv").write_text(data, encoding="utf-8")
-        f = self.dir / "cal.vey"
+        f = self.dir / "cal.dp"
         f.write_text(wrap(ARM + "@measure module cal {\nimport std.measure as meas;\n" + body + "\n}"), encoding="utf-8")
         r = check_file(str(f))
         return r, (evaluate(r) if r.ok else None)
@@ -72,8 +72,8 @@ class Calibration(unittest.TestCase):
         r, ev = self.run_src("const c = meas.fit_offsets(m.arm, data: \"cal.csv\", joints: [\"shoulder\", \"elbow\"]);\n"
                              "export const better = meas.apply(m.arm, c);", dataset(noise=0.0))
         self.assertTrue(ev.ok, r.diags.codes())
-        from veyra.std_mechanics import fk_float
-        from veyra import std_measure
+        from daponte.std_mechanics import fk_float
+        from daponte import std_measure
         v = {s.qualified: x for s, x in ev.values}
         robot = v["cal.better"]
         self.assertIsNot(robot, std_measure.apply(v["m.arm"], std_measure.fit_offsets(

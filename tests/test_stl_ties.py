@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra.cli import main as cli_main
+from daponte.cli import main as cli_main
 
 try:
     import cadquery as cq
@@ -61,7 +61,7 @@ def lip_faces():
 
 def other_diagonals(xyz, uv, tris):
     """The same face with every tied cell split along its other diagonal (what the other mesher might take)."""
-    from veyra.std_cad import _uv_angle
+    from daponte.std_cad import _uv_angle
 
     tris = [list(t) for t in tris]
     edges = {}
@@ -95,7 +95,7 @@ def as_set(tris):
 @unittest.skipUnless(HAVE_CQ, "needs CadQuery")
 class TiedDiagonals(unittest.TestCase):
     def test_either_diagonal_settles_the_same(self):
-        from veyra.std_cad import _ties_settled
+        from daponte.std_cad import _ties_settled
 
         flipped_total = 0
         for xyz, uv, tris in lip_faces():
@@ -113,7 +113,7 @@ class TiedDiagonals(unittest.TestCase):
         self.assertGreater(differ, 2000)
 
     def test_the_winding_is_kept(self):
-        from veyra.std_cad import _ties_settled
+        from daponte.std_cad import _ties_settled
 
         def normal(xyz, t):
             a, b, c = (xyz[i] for i in t)
@@ -136,7 +136,7 @@ class TiedDiagonals(unittest.TestCase):
         files = []
         for native in (True, False):
             with tempfile.TemporaryDirectory() as d:
-                src = Path(d) / "t.vey"
+                src = Path(d) / "t.dp"
                 src.write_text(SOURCE, encoding="utf-8")
                 out = Path(d) / "out"
                 args = ["build", str(src), "--out", str(out)] + ([] if native else ["--python"])

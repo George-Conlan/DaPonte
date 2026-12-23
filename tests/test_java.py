@@ -1,5 +1,5 @@
 """Java backend (roadmap item 121): one Java 8 class (FTC SDK compatible), compiled with javac --release 8 and
-checked value by value against Veyra's interpreter; controllers step like the host; faults never throw."""
+checked value by value against Da Ponte's interpreter; controllers step like the host; faults never throw."""
 
 import contextlib
 import io
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from helpers import values
 
-from veyra.cli import main
+from daponte.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 HAVE_JAVA = shutil.which("javac") and shutil.which("java")
@@ -19,7 +19,7 @@ HAVE_JAVA = shutil.which("javac") and shutil.which("java")
 
 def compile_check(src: str, *extra) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory() as tmp:
-        f = Path(tmp) / "prog.vey"
+        f = Path(tmp) / "prog.dp"
         f.write_text(src, encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -47,7 +47,7 @@ export const f = round(2.5) + floor(-1.5) + ceil(0.2);
 export const g = [10 mm, 20 mm, 30 mm][2];
 }""", "--check")
         self.assertEqual(rc, 0, text)
-        self.assertIn("9/9 values match Veyra", text)  # lim has two fields
+        self.assertIn("9/9 values match Da Ponte", text)  # lim has two fields
 
     def test_package_line_for_ftc(self):
         rc, text, src = compile_check("module p { export const x = 1 m; }", "--package", "org.firstinspires.ftc.teamcode")
@@ -56,13 +56,13 @@ export const g = [10 mm, 20 mm, 30 mm][2];
 
     def test_overflow_is_a_recorded_fault_not_an_exception(self):
         with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "prog.vey"
+            f = Path(tmp) / "prog.dp"
             f.write_text("module p { export fn sq(n: Int) -> Int = n * n; }", encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["compile", str(f), "--target", "java", "--out", tmp]), 0)
             (Path(tmp) / "Drive.java").write_text(
                 "public class Drive { public static void main(String[] a) {\n"
-                "  System.out.println(Prog.sq(3) + \" \" + Prog.sq(4000000000L) + \" \" + Prog.Veyra.lastFault); } }\n",
+                "  System.out.println(Prog.sq(3) + \" \" + Prog.sq(4000000000L) + \" \" + Prog.DaPonte.lastFault); } }\n",
                 encoding="utf-8")
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp, str(Path(tmp) / "Prog.java"),
                             str(Path(tmp) / "Drive.java")], check=True, capture_output=True)
@@ -70,7 +70,7 @@ export const g = [10 mm, 20 mm, 30 mm][2];
         self.assertEqual(out.split(), ["9", "0", "Int", "overflow"])
 
     def test_controller_steps_like_the_host(self):
-        example = ROOT / "examples" / "joint_controller.vey"
+        example = ROOT / "examples" / "joint_controller.dp"
         host = [s.fields["command"].n for s in values(example.read_text(encoding="utf-8"))["shoulder.trial"]]
         with tempfile.TemporaryDirectory() as tmp:
             with contextlib.redirect_stdout(io.StringIO()):

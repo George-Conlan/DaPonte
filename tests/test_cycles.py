@@ -59,12 +59,12 @@ class Cycles(unittest.TestCase):
     def test_csv_trace_and_a_car_that_cannot_keep_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "sprint.csv").write_text("time,speed\n0,0\n5,100\n10,100\n15,0\n", encoding="utf-8")
-            src = Path(tmp, "m.vey")
+            src = Path(tmp, "m.dp")
             src.write_text(model('''export const sprint = veh.cycle_file(name: "sprint", file: "sprint.csv",
                                                 speed_unit: "km/h");
     export const d = veh.drive(car, sprint, kind: "electric");
     export const kept_up = d.followed;''', p="40 kW"), encoding="utf-8")
-            from veyra.driver import check_file
+            from daponte.driver import check_file
             r = check_file(src)
             self.assertTrue(r.ok, r.diags.codes())
             ev = evaluate(r)

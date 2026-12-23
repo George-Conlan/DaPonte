@@ -1,0 +1,637 @@
+/// std.print3d, and std.laser's cutters and sheets, worked out by the evaluator in Da Ponte (roadmap item 178k), as
+/// src/daponte/std_print3d.py and std_laser.py work them out. A print job checks the part fits the build volume as
+/// oriented and measures its overhang (faces turned down more than max_overhang from vertical, off the bed) on a mesh
+/// of its faces from the CAD worker. A laser job's kerf-offset outlines are not worked out here yet.
+module fab {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.cad as cad;
+    import self.nav as nav;
+    import std.io as io;
+
+    const pi = 3.141592653589793;
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    fn mm_of(a: Map<Text, val.Value>, name: Text) -> Array<Scalar> = [q.n * 1000.0 for q in mech.qs_arg(a, name)];
+
+    fn g4(x: Scalar) -> Text = val.g_sig(x, 4);
+
+    fn tuple_text(xs: Array<Scalar>) -> Text = "(" + join([nav.py_float(x) for x in xs], ", ") + ")";
+
+    // ---------------------------------------------------------------- printers, settings and jobs
+
+    fn printer(a: Map<Text, val.Value>) -> mech.Out {
+        const bed = mm_of(a, "bed");
+        const nozzle = if mech.given(a, "nozzle") { val.q_of(mech.arg(a, "nozzle")).n * 1000.0 } else { 0.4 };
+        const name = mech.text_arg(a, "name", "");
+        return if bed[0] <= 0.0 || bed[1] <= 0.0 || bed[2] <= 0.0 || nozzle <= 0.0 { mech.fail("PRINT_SETUP_INVALID", "the build volume and nozzle must be positive") }
+            else { mech.gave(val.Value.thing(cls: "Printer", shown: "Printer(" + name + ": " + join([val.g_text(x) for x in bed], " × ") + " mm, " + val.g_text(nozzle) + " mm nozzle)",
+                                             names: ["@name", "@bed", "@nozzle"], fields: [words(name), val.Value.seq(items: [num(x) for x in bed]), num(nozzle)])) };
+    }
+
+    fn settings(a: Map<Text, val.Value>) -> mech.Out {
+        const layer = if mech.given(a, "layer") { val.q_of(mech.arg(a, "layer")).n * 1000.0 } else { 0.2 };
+        const walls = if mech.given(a, "walls") { nav.trunc(val.q_of(mech.arg(a, "walls")).n) } else { 3 };
+        const infill = if mech.given(a, "infill") { val.q_of(mech.arg(a, "infill")).n } else { 0.2 };
+        const supports = mech.given(a, "supports") && val.bool_of(mech.arg(a, "supports"));
+        const material = mech.text_arg(a, "material", "");
+        return if !(0.04 <= layer && layer <= 1.0) || walls < 1 || !(0.0 <= infill && infill <= 1.0) {
+                mech.fail("PRINT_SETUP_INVALID", "layer must be 0.04 to 1 mm, walls at least 1, and infill a fraction from 0 to 1 (0.2 is 20%)") }
+            else { mech.gave(val.Value.thing(cls: "PrintSettings",
+                                             shown: "PrintSettings(" + material + ", " + val.g_text(layer) + " mm layers, " + text(walls) + " walls, " + val.g_text(infill * 100.0) + "% infill)",
+                                             names: ["@material", "@layer", "@walls", "@infill", "@supports"],
+                                             fields: [words(material), num(layer), val.number(val.int_q(walls)), num(infill), val.Value.flag(b: supports)])) };
+    }
+
+    fn job(a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const pr = mech.arg(a, "printer");
+        const st = mech.arg(a, "settings");
+        const layer = n_of(st, "@layer");
+        const nozzle = n_of(pr, "@nozzle");
+        const deg = if mech.given(a, "max_overhang") { mech.degrees_of(val.q_of(mech.arg(a, "max_overhang")).n) } else { 45.0 };
+        return if layer > nozzle * 0.8 {
+                mech.fail("PRINT_SETUP_INVALID", val.g_text(layer) + " mm layers are too thick for a " + val.g_text(nozzle) + " mm nozzle (at most 80% of the nozzle)") }
+            else { placed(mech.arg(a, "part"), pr, st, deg, worker, mesher, folder) };
+    }
+
+    /// mm² of the part's downward faces steeper than allowed that do not rest on the bed (within 0.001 mm of its
+    /// lowest point), measured on the triangles CadQuery's tessellate(0.05, 0.2) gives (std_print3d.overhang_area),
+    /// in the same order, so both evaluators measure the same mesh.
+    fn overhang_of(tess: cad.Tess, limit: Scalar) -> Scalar {
+        var zmin = 0.0;
+        for k in 0..len(tess.nodes) { if k == 0 || tess.nodes[k][2] < zmin { zmin = tess.nodes[k][2]; } }
+        var total = 0.0;
+        for t in tess.tris {
+            const p = tess.nodes[t[0]];
+            const q = tess.nodes[t[1]];
+            const r = tess.nodes[t[2]];
+            const u = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            const w = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+            const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            const length = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            const area = length / 2.0;
+            const on_bed = max(p[2], max(q[2], r[2])) < zmin + 1e-3;
+            if area >= 1e-12 && n[2] / length < 0.0 - limit && !on_bed { total = total + area; }
+        }
+        return total;
+    }
+
+    fn placed(part: val.Value, pr: val.Value, st: val.Value, deg: Scalar, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const p = cad.part_of(part);
+        const size = [p.high[k] - p.low[k] for k in 0..3];
+        const bed = [val.q_of(x).n for x in val.items_of(val.member_of(pr, "@bed"))];
+        const name = t_of(pr, "@name");
+        const fits = size[0] <= bed[0] + 1e-6 && size[1] <= bed[1] + 1e-6 && size[2] <= bed[2] + 1e-6;
+        const shown_size = g4(size[0]) + " × " + g4(size[1]) + " × " + g4(size[2]) + " mm";
+        const shown_bed = g4(bed[0]) + " × " + g4(bed[1]) + " × " + g4(bed[2]) + " mm";
+        const limit = mech.r_cos(deg * (3.141592653589793 / 180.0));
+        const tess = if fits { cad.tessellated(p, 0.05, 0.2, worker, mesher, folder) } else { cad.Tess(code: "", message: "", nodes: [], tris: []) };
+        return if !fits { mech.fail("PRINT_TOO_LARGE", "the part (" + shown_size + ") does not fit " + name + "'s build volume (" + shown_bed + ") as oriented" + mech.help_mark + "rotate or split the part, or use a larger printer") }
+            else if tess.code != "" { mech.fail(tess.code, tess.message) }
+            else { mech.gave(job_value(part, pr, st, shown_size + " on " + name + " (" + shown_bed + ")", deg, overhang_of(tess, limit))) };
+    }
+
+    fn job_value(part: val.Value, pr: val.Value, st: val.Value, first: Text, deg: Scalar, over: Scalar) -> val.Value {
+        const supports = val.bool_of(val.member_of(st, "@supports"));
+        const lines = [first, t_of(st, "@material") + ", " + val.g_text(n_of(st, "@layer")) + " mm layers, " + text(val.q_of(val.member_of(st, "@walls")).i) + " walls, "
+                              + val.g_sig(n_of(st, "@infill") * 100.0, 3) + "% infill, supports " + (if supports { "on" } else { "off" }),
+                       if over > 0.5 { "warning: " + g4(over) + " mm² of overhang steeper than " + val.g_text(deg) + "° from vertical"
+                                       + (if supports { "" } else { " and supports are off: those faces will sag or fail" }) }
+                       else { "no overhang steeper than " + val.g_text(deg) + "° from vertical" }];
+        const report = join(lines, "; ");
+        return val.Value.thing(cls: "PrintJob", shown: "PrintJob(" + report + ")", names: ["overhang_area", "fits", "report", "@part", "@material", "@printer", "@settings"],
+            fields: [val.number(val.Q(val.scalar(over / 1.0e6), dim: val.dm(2, 0, 0, 0, 0), unit: units.parse("mm^2"))), val.Value.flag(b: true), words(report), part,
+                     words(t_of(st, "@material")), pr, st]);
+    }
+
+    /// p3.build: a build worked out in Da Ponte (std.lpbf, or your own): the part as it stands on the plate, its build
+    /// sheet and its time.
+    fn built(a: Map<Text, val.Value>) -> mech.Out {
+        const hours = val.q_of(mech.arg(a, "hours")).n / 3600.0;
+        const report = "powder-bed build, about " + val.py_fixed(hours, 1) + " h";
+        return if hours < 0.0 { mech.fail("PRINT_SETUP_INVALID", "a build's time cannot be negative") }
+            else { mech.gave(val.Value.thing(cls: "PrintBuild", shown: "PrintBuild(" + report + ")", names: ["hours", "sheet", "@report", "@part"],
+                fields: [val.number(val.Q(val.scalar(hours * 3600.0), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("h"))),
+                         words(mech.text_arg(a, "sheet", "")), words(report), mech.arg(a, "part")])) };
+    }
+
+    export fn print_call(op: Text, a: Map<Text, val.Value>, worker: Text, mesher: Text, folder: Text) -> mech.Out =
+        if op == "printer" { printer(a) }
+        else if op == "settings" { settings(a) }
+        else if op == "job" { job(a, worker, mesher, folder) }
+        else if op == "build" { built(a) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.print3d." + op + " is not worked out by the evaluator in Da Ponte yet") };
+
+    // ---------------------------------------------------------------- the files `daponte build` writes for a print job
+
+    const materials = ["PLA", "PETG", "ABS", "ASA", "PA12", "TPU"];
+    const nozzle_ts = [210, 240, 250, 255, 260, 230];
+    const bed_ts = [60, 80, 100, 100, 90, 50];
+    const densities = [1.24, 1.27, 1.05, 1.07, 1.01, 1.21];
+
+    /// The slicer's settings from the job's (std_print3d.config_ini).
+    export fn config_ini(job: val.Value) -> Text {
+        const pr = val.member_of(job, "@printer");
+        const st = val.member_of(job, "@settings");
+        const bed = [val.q_of(x).n for x in val.items_of(val.member_of(pr, "@bed"))];
+        const m = t_of(st, "@material");
+        const k = match first([j for j in 0..len(materials) if materials[j] == m]) { some(j) => j, none => 0 };
+        return join(["# generated by Da Ponte from the print job's settings; the slicer reads only this file",
+            "bed_shape = 0x0," + val.g_text(bed[0]) + "x0," + val.g_text(bed[0]) + "x" + val.g_text(bed[1]) + ",0x" + val.g_text(bed[1]),
+            "max_print_height = " + val.g_text(bed[2]), "nozzle_diameter = " + val.g_text(n_of(pr, "@nozzle")), "layer_height = " + val.g_text(n_of(st, "@layer")),
+            "first_layer_height = " + val.g_text(n_of(st, "@layer")), "perimeters = " + text(val.q_of(val.member_of(st, "@walls")).i),
+            "fill_density = " + val.g_text(n_of(st, "@infill") * 100.0) + "%", "filament_type = " + m, "filament_density = " + val.g_text(densities[k]),
+            "temperature = " + text(nozzle_ts[k]), "first_layer_temperature = " + text(nozzle_ts[k]), "bed_temperature = " + text(bed_ts[k]),
+            "first_layer_bed_temperature = " + text(bed_ts[k]), "support_material = " + (if val.bool_of(val.member_of(st, "@supports")) { "1" } else { "0" }),
+            "gcode_flavor = marlin2"], "\n") + "\n";
+    }
+
+    fn gcode_note(lines: Array<Text>, lead: Text) -> Text =
+        match first([trim(slice(l, index_after(l, "=") + 1, len(l))) for l in lines if starts_with(l, lead) && index_after(l, "=") >= 0]) { some(x) => x, none => "unknown" };
+
+    fn index_after(t: Text, part: Text) -> Int = match find(t, part) { some(k) => k, none => -1 };
+
+    /// A print job's STL, slicer settings and G-code (std_print3d.slice_job), sliced by PrusaSlicer.
+    export fn print_files(q: Text, job: val.Value, stem: Text, slicer: Text, worker: Text, mesher: Text, folder: Text) -> cad.Written {
+        const st = val.member_of(job, "@settings");
+        const ini = stem + ".slicer.ini";
+        const gcode = stem + ".gcode";
+        const w = if slicer == "" { cad.Written(files: [], code: "BACKEND_MISSING", message: q + ": PrusaSlicer is not installed, so this print job cannot be sliced" + mech.help_mark + "install PrusaSlicer, or set DAPONTE_SLICER to its command-line executable") }
+                  else { cad.exported(cad.part_of(val.member_of(job, "@part")), stem, ["stl"], worker, mesher, folder) };
+        const wrote = w.code == "" && match io.write_text(ini, config_ini(job)) { ok(_) => true, err(_) => false };
+        const ran = if wrote { io.run(slicer, args: ["--export-gcode", "--load", ini, "--output", gcode, stem + ".stl"], limit: 600 s) } else { err("not run") };
+        const sliced = match ran { ok(r) => r.status == 0 && io.exists(gcode), err(_) => false };
+        const why = match ran { ok(r) => if trim(r.errors) != "" { trim(r.errors) } else { trim(r.output) }, err(e) => e };
+        const lines = if sliced { match io.read_text(gcode) { ok(t) => split(t, "\n"), err(_) => [] } } else { [] };
+        const version = if sliced { match io.run(slicer, args: ["--help"], limit: 60 s) { ok(r) => if trim(r.output) != "" { split(split(trim(r.output), "\n")[0], " ")[0] } else { "unknown" }, err(_) => "None" } } else { "" };
+        const said = q + ": print job, about " + gcode_note(lines, "; estimated printing time (normal mode)") + ", " + gcode_note(lines, "; total filament used [g]") + " g of "
+            + t_of(st, "@material") + " (" + version + "); " + val.text_value(val.member_of(job, "report"));
+        return if w.code != "" { w }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + ini) }
+            else if !sliced { cad.Written(files: [], code: "BACKEND_FAILED", message: "the slicer failed: " + why) }
+            else { cad.Written(files: ["@@said " + said] + [f for f in w.files if !starts_with(f, "@@")] + [ini, gcode], code: "", message: "") };
+    }
+
+    /// A powder-bed build's files: the part as it stands on the plate as 3MF, and its build sheet.
+    export fn build_files(q: Text, b: val.Value, stem: Text, worker: Text, mesher: Text, folder: Text) -> cad.Written {
+        const w = cad.three_mf(cad.part_of(val.member_of(b, "@part")), stem, q, worker, mesher, folder);
+        const sheet = stem + ".build.md";
+        const wrote = w.code == "" && match io.write_text(sheet, t_of(b, "sheet")) { ok(_) => true, err(_) => false };
+        return if w.code != "" { w }
+            else if !wrote { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + sheet) }
+            else { cad.Written(files: ["@@said " + q + ": " + t_of(b, "@report")] + [f for f in w.files if !starts_with(f, "@@")] + [sheet], code: "", message: "") };
+    }
+
+    // ---------------------------------------------------------------- laser cutters and sheets
+
+    fn cutter(a: Map<Text, val.Value>) -> mech.Out {
+        const bed = mm_of(a, "bed");
+        const kerf = val.q_of(mech.arg(a, "kerf")).n * 1000.0;
+        const name = mech.text_arg(a, "name", "");
+        return if bed[0] <= 0.0 || bed[1] <= 0.0 || !(0.0 <= kerf && kerf < 2.0) { mech.fail("LASER_SETUP_INVALID", "the bed must be positive and the kerf between 0 and 2 mm") }
+            else { mech.gave(val.Value.thing(cls: "LaserCutter", shown: "Cutter(name: " + name + ", bed: " + tuple_text(bed) + ", kerf: " + nav.py_float(kerf) + ")",
+                                             names: ["@name", "@bed", "@kerf"], fields: [words(name), val.Value.seq(items: [num(x) for x in bed]), num(kerf)])) };
+    }
+
+    fn sheet(a: Map<Text, val.Value>) -> mech.Out {
+        const size = mm_of(a, "size");
+        const t = val.q_of(mech.arg(a, "thickness")).n * 1000.0;
+        const material = mech.text_arg(a, "material", "");
+        return if size[0] <= 0.0 || size[1] <= 0.0 || t <= 0.0 { mech.fail("LASER_SETUP_INVALID", "sheet size and thickness must be positive") }
+            else { mech.gave(val.Value.thing(cls: "LaserSheet", shown: "Sheet(size: " + tuple_text(size) + ", thickness: " + nav.py_float(t) + ", material: " + material + ")",
+                                             names: ["@size", "@thickness", "@material"], fields: [val.Value.seq(items: [num(x) for x in size]), num(t), words(material)])) };
+    }
+
+    export fn laser_call(op: Text, a: Map<Text, val.Value>, labels: Array<Text>, worker: Text, mesher: Text, folder: Text) -> mech.Out =
+        if op == "cutter" { cutter(a) }
+        else if op == "sheet" { sheet(a) }
+        else if op == "job" { laser_job(a, labels, worker, mesher, folder) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.laser." + op + " is not worked out by the evaluator in Da Ponte yet") };
+
+    // ---------------------------------------------------------------- laser jobs
+
+    /// An edge of a top face: its kind and its start, middle and end.
+    record Edge { kind: Text; s: Array<Scalar>; m: Array<Scalar>; e: Array<Scalar>; }
+
+    /// A part as the laser cuts it: its top faces' area, its box grown by half the kerf (x, y, width, height), the
+    /// length of its kerf-compensated cut, or why it cannot be cut.
+    record Cut { label: Text; shape: Text; area: Scalar; box: Array<Scalar>; length: Scalar; code: Text; message: Text; }
+
+    /// A part where the shelf packing put it: its corner on the sheet (mm) and whether it is turned a quarter.
+    record Placed { cut: Cut; x: Scalar; y: Scalar; turned: Bool; }
+
+    fn dist2(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+
+    fn near(a: Array<Scalar>, b: Array<Scalar>) -> Bool = dist2(a, b) < 1e-6;
+
+    fn reversed(x: Edge) -> Edge = Edge(kind: x.kind, s: x.e, m: x.m, e: x.s);
+
+    /// The edges of a loop one after another, each running on from the last.
+    fn chained(es: Array<Edge>) -> Array<Edge> {
+        var out = [es[0]];
+        var used = [k == 0 for k in 0..len(es)];
+        for _ in 1..len(es) {
+            const end = out[len(out) - 1].e;
+            var found = -1;
+            for k in 0..len(es) { if found < 0 && !used[k] && (near(es[k].s, end) || near(es[k].e, end)) { found = k; } }
+            if found >= 0 {
+                out = out + [if near(es[found].s, end) { es[found] } else { reversed(es[found]) }];
+                used = [used[k] || k == found for k in 0..len(es)];
+            }
+        }
+        return out;
+    }
+
+    /// The centre of the circle through three points.
+    fn centre3(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>) -> Array<Scalar> {
+        const d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+        const a2 = a[0] * a[0] + a[1] * a[1];
+        const b2 = b[0] * b[0] + b[1] * b[1];
+        const c2 = c[0] * c[0] + c[1] * c[1];
+        return [(a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d, (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d];
+    }
+
+    fn turn(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>) -> Scalar = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+
+    fn angle_of(c: Array<Scalar>, p: Array<Scalar>) -> Scalar = atan2(p[1] - c[1], p[0] - c[0]) / (1 rad);
+
+    /// An arc's sweep from s through m to e, signed (anticlockwise positive).
+    fn sweep(c: Array<Scalar>, x: Edge) -> Scalar {
+        const a0 = angle_of(c, x.s);
+        const a1 = angle_of(c, x.e);
+        const ccw = turn(x.s, x.m, x.e) > 0.0;
+        const raw = a1 - a0;
+        const pos = if raw <= 0.0 { raw + 2.0 * pi } else { raw };
+        return if ccw { pos } else { pos - 2.0 * pi };
+    }
+
+    /// The cut along an arc of radius r and sweep w as the laser's path samples it.
+    fn arc_cut(r: Scalar, w: Scalar) -> Scalar {
+        const length = abs(r * w);
+        const n = max(8, ceil(length / 0.5));
+        var s = 0.0;
+        var prev = [r, 0.0];
+        for k in 1..n + 1 {
+            const t = w * (0.0 + k) / (0.0 + n);
+            const p = [r * mech.r_cos(t), r * mech.r_sin(t)];
+            s = s + dist2(prev, p);
+            prev = p;
+        }
+        return s;
+    }
+
+    record Offset { length: Scalar; message: Text; }
+
+    /// The length of a closed loop of lines and arcs offset by d (outward from the region it bounds), corners of
+    /// lines meeting where the offset lines cross, as OpenCascade's offset with intersection joins.
+    fn offset_length(es0: Array<Edge>, d: Scalar) -> Offset {
+        const es = chained(es0);
+        var area = 0.0;
+        for x in es {
+            area = area + (x.s[0] * x.m[1] - x.m[0] * x.s[1]) + (x.m[0] * x.e[1] - x.e[0] * x.m[1]);
+        }
+        const ccw = area > 0.0;
+        const bad = [x for x in es if x.kind != "Line" && x.kind != "Circle"];
+        const full = len(es) == 1 && es[0].kind == "Circle" && near(es[0].s, es[0].e);
+        return if len(bad) > 0 { Offset(length: 0.0, message: "a laser cut along a " + bad[0].kind + " edge is not worked out by the evaluator in Da Ponte yet") }
+            else if full { full_circle(es[0], d) }
+            else { offset_loop(es, d, ccw) };
+    }
+
+    fn full_circle(x: Edge, d: Scalar) -> Offset {
+        const c = [(x.s[0] + x.m[0]) / 2.0, (x.s[1] + x.m[1]) / 2.0];
+        const r = dist2(c, x.s) + d;
+        return Offset(length: arc_cut(r, 2.0 * pi), message: "");
+    }
+
+    fn offset_loop(es: Array<Edge>, d: Scalar, ccw: Bool) -> Offset {
+        // each edge offset: lines as their two ends, arcs as their centre, radius and sweep
+        var ends: Array<Array<Array<Scalar>>> = [];
+        var radii: Array<Scalar> = [];
+        var sweeps: Array<Scalar> = [];
+        for x in es {
+            if x.kind == "Line" {
+                const l = dist2(x.s, x.e);
+                const nx = (x.e[1] - x.s[1]) / l;
+                const ny = -(x.e[0] - x.s[0]) / l;
+                const k = if ccw { d } else { -d };
+                ends = ends + [[[x.s[0] + nx * k, x.s[1] + ny * k], [x.e[0] + nx * k, x.e[1] + ny * k]]];
+                radii = radii + [0.0];
+                sweeps = sweeps + [0.0];
+            } else {
+                const c = centre3(x.s, x.m, x.e);
+                const w = sweep(c, x);
+                const convex = (w > 0.0) == ccw;
+                const r = dist2(c, x.s) + (if convex { d } else { -d });
+                const r0 = dist2(c, x.s);
+                ends = ends + [[[c[0] + (x.s[0] - c[0]) * r / r0, c[1] + (x.s[1] - c[1]) * r / r0], [c[0] + (x.e[0] - c[0]) * r / r0, c[1] + (x.e[1] - c[1]) * r / r0]]];
+                radii = radii + [r];
+                sweeps = sweeps + [w];
+            }
+        }
+        // corners: where two offset lines cross; a gap at a corner with an arc is not worked out
+        var message = "";
+        const n = len(es);
+        var starts = [ends[k][0] for k in 0..n];
+        var stops = [ends[k][1] for k in 0..n];
+        for k in 0..n {
+            const j = (k + 1) % n;
+            if !near(stops[k], starts[j]) {
+                if es[k].kind == "Line" && es[j].kind == "Line" {
+                    const p = crossing(ends[k][0], ends[k][1], ends[j][0], ends[j][1]);
+                    stops = [if i == k { p } else { stops[i] } for i in 0..n];
+                    starts = [if i == j { p } else { starts[i] } for i in 0..n];
+                } else if message == "" { message = "a laser cut with a sharp corner at an arc is not worked out by the evaluator in Da Ponte yet"; }
+            }
+        }
+        var length = 0.0;
+        for k in 0..n {
+            length = length + (if es[k].kind == "Line" { dist2(starts[k], stops[k]) } else { arc_cut(radii[k], sweeps[k]) });
+        }
+        return Offset(length: length, message: message);
+    }
+
+    /// Where the lines through a-b and c-d cross.
+    fn crossing(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>, d: Array<Scalar>) -> Array<Scalar> {
+        const den = (a[0] - b[0]) * (c[1] - d[1]) - (a[1] - b[1]) * (c[0] - d[0]);
+        const t = ((a[0] - c[0]) * (c[1] - d[1]) - (a[1] - c[1]) * (c[0] - d[0])) / den;
+        return [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    }
+
+    fn surface_kind(k: Text) -> Text =
+        if k == "Plane" { "plane" } else if k == "Cylinder" { "cylinder" } else if k == "Cone" { "cone" } else if k == "Sphere" { "sphere" } else if k == "Torus" { "torus" }
+        else if k == "BSpline_surface" { "bspline" } else if k == "Bezier_surface" { "bezier" } else if k == "Surface_of_Revolution" { "revolution" }
+        else if k == "Surface_of_Extrusion" { "extrusion" } else { "other" };
+
+    fn loop_box(es: Array<Edge>) -> Scalar {
+        var lo = es[0].s;
+        var hi = es[0].s;
+        for x in es { for p in [x.s, x.m, x.e] { lo = [min(lo[0], p[0]), min(lo[1], p[1])]; hi = [max(hi[0], p[0]), max(hi[1], p[1])]; } }
+        return (hi[0] - lo[0]) * (hi[1] - lo[1]);
+    }
+
+    /// A part's top faces, read from the CAD worker, as the laser cuts them.
+    fn cut_of(part: val.Value, label: Text, thickness: Scalar, kerf: Scalar, worker: Text, mesher: Text, folder: Text) -> Cut {
+        const p = cad.part_of(part);
+        const r = cad.ask(worker, ["flat " + p.shape]);
+        const w = if len(r.lines) > 0 { cad.words(r.lines[0]) } else { [] };
+        const ok = r.code == "" && len(w) > 8 && w[0] == "flat";
+        const bx = if ok { [cad.num(w[k]) for k in 1..7] } else { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        const nfaces = if ok { floor(cad.num(w[7])) } else { 0 };
+        var at = 8;
+        var problem = "";
+        var area = 0.0;
+        var length = 0.0;
+        const thick = bx[5] - bx[2];
+        for fi in 0..nfaces {
+            const kind = w[at];
+            const nz = cad.num(w[at + 1]);
+            const cz = cad.num(w[at + 2]);
+            const a = cad.num(w[at + 3]);
+            const nloops = floor(cad.num(w[at + 4]));
+            at = at + 5;
+            var loops: Array<Array<Edge>> = [];
+            for li in 0..nloops {
+                const ne = floor(cad.num(w[at]));
+                at = at + 1;
+                var es: Array<Edge> = [];
+                for ei in 0..ne {
+                    es = es + [Edge(kind: w[at], s: [cad.num(w[at + 1]), cad.num(w[at + 2])], m: [cad.num(w[at + 3]), cad.num(w[at + 4])], e: [cad.num(w[at + 5]), cad.num(w[at + 6])])];
+                    at = at + 7;
+                }
+                loops = loops + [es];
+            }
+            const flat = kind == "Plane" && abs(abs(nz) - 1.0) < 1e-6 && (abs(cz - bx[5]) < 1e-6 || abs(cz - bx[2]) < 1e-6);
+            if problem == "" && abs(nz) >= 1e-6 && !flat {
+                const where = if kind == "Plane" { "at z = " + val.g_sig(cz - bx[2], 3) + " mm" } else { "(" + surface_kind(kind) + " face)" };
+                problem = label + " is not a flat part: it has a face " + where + " that is neither its top, its bottom nor a vertical wall" + mech.help_mark + "a laser cuts straight through the sheet; pockets, steps, chamfers and fillets on top edges cannot be cut";
+            }
+            if problem == "" && flat && abs(cz - bx[5]) < 1e-6 && len(loops) > 0 {
+                area = area + a;
+                var outer = 0;
+                for k in 0..len(loops) { if loop_box(loops[k]) > loop_box(loops[outer]) { outer = k; } }
+                for k in 0..len(loops) {
+                    const off = if k == outer { kerf / 2.0 } else { -kerf / 2.0 };
+                    const o = offset_length(loops[k], off);
+                    if o.message != "" && problem == "" { problem = "!" + o.message; }
+                    length = length + o.length;
+                }
+            }
+        }
+        const box = [bx[0] - kerf / 2.0, bx[1] - kerf / 2.0, bx[3] - bx[0] + kerf, bx[4] - bx[1] + kerf];
+        return if r.code != "" { Cut(label: label, shape: p.shape, area: 0.0, box: box, length: 0.0, code: r.code, message: r.message) }
+            else if !ok { Cut(label: label, shape: p.shape, area: 0.0, box: box, length: 0.0, code: "CAD_OPERATION_FAILED", message: "the CAD worker did not describe " + label) }
+            else if abs(thick - thickness) > 0.05 { Cut(label: label, shape: p.shape, area: 0.0, box: box, length: 0.0, code: "LASER_THICKNESS_MISMATCH",
+                                                        message: label + " is " + val.g_sig(thick, 4) + " mm thick but the sheet is " + val.g_sig(thickness, 4) + " mm" + mech.help_mark + "cut it from a sheet of the part's thickness, or change the part") }
+            else if starts_with(problem, "!") { traced_cut(Cut(label: label, shape: p.shape, area: area, box: box, length: 0.0, code: "", message: ""), kerf, slice(problem, 1, len(problem)),
+                                                       worker, mesher, folder) }
+            else if problem != "" { Cut(label: label, shape: p.shape, area: 0.0, box: box, length: 0.0, code: "LASER_NOT_PLANAR", message: problem) }
+            else { Cut(label: label, shape: p.shape, area: area, box: box, length: length, code: "", message: "") };
+    }
+
+    /// A part with an edge other than a line or an arc on its top: its cut measured along the paths the mesh worker
+    /// traces (Open CASCADE's offset, each curve at max(8, ceil(length / 0.5 mm)) points along it), as std_laser
+    /// measures the paths it samples.
+    fn traced_cut(c: Cut, kerf: Scalar, why: Text, worker: Text, mesher: Text, folder: Text) -> Cut {
+        const file = folder + "/laser-cut.brep";
+        const wrote = if mesher == "" || folder == "" { cad.Asked(lines: [], code: "NOT_EVALUATED", message: why + " (it needs Open CASCADE's headers set up for Da Ponte and a work folder)") }
+                      else { cad.ask(worker, ["brep " + cad.escaped(file) + " " + c.shape]) };
+        const ran = if wrote.code == "" { io.run(mesher, args: ["laser", file, text(kerf, exact: true)], limit: 600 s) } else { err(wrote.message) };
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why2) => [] };
+        const head = if len(lines) > 0 { cad.words(lines[0]) } else { [] };
+        var length = 0.0;
+        for k in 1..len(lines) {
+            const w = cad.words(lines[k]);
+            for i in 1..floor(cad.num(w[0])) {
+                length = length + dist2([cad.num(w[2 * i - 1]), cad.num(w[2 * i])], [cad.num(w[2 * i + 1]), cad.num(w[2 * i + 2])]);
+            }
+        }
+        return if wrote.code != "" { Cut(c, area: 0.0, code: wrote.code, message: wrote.message) }
+            else if len(head) < 2 || head[0] != "laser" { Cut(c, area: 0.0, code: "CAD_OPERATION_FAILED", message: "the mesh worker could not trace the cut of " + c.label) }
+            else { Cut(c, length: length) };
+    }
+
+    fn laser_job(a: Map<Text, val.Value>, labels: Array<Text>, worker: Text, mesher: Text, folder: Text) -> mech.Out {
+        const st = mech.arg(a, "sheet");
+        const ct = mech.arg(a, "cutter");
+        const size = [val.q_of(x).n for x in val.items_of(val.member_of(st, "@size"))];
+        const thickness = n_of(st, "@thickness");
+        const material = t_of(st, "@material");
+        const bed = [val.q_of(x).n for x in val.items_of(val.member_of(ct, "@bed"))];
+        const kerf = n_of(ct, "@kerf");
+        const name = t_of(ct, "@name");
+        const spacing = match get(a, "spacing") { some(v) => val.q_of(v).n * 1000.0, none => 3.0 };
+        const parts = val.items_of(mech.arg(a, "parts"));
+        const big = size[0] > bed[0] + 1e-6 || size[1] > bed[1] + 1e-6;
+        var cuts: Array<Cut> = [];
+        var failed = big;
+        for k in 0..len(parts) {
+            if !failed {
+                const c = cut_of(parts[k], labels[k], thickness, kerf, worker, mesher, folder);
+                cuts = cuts + [c];
+                failed = c.code != "";
+            }
+        }
+        const bad = [c for c in cuts if c.code != ""];
+        return if big { mech.fail("LASER_SHEET_FULL", "the " + val.g_text(size[0]) + " × " + val.g_text(size[1]) + " mm sheet is larger than " + name + "'s "
+                                                      + val.g_text(bed[0]) + " × " + val.g_text(bed[1]) + " mm bed") }
+            else if len(bad) > 0 { mech.fail(bad[0].code, bad[0].message) }
+            else { nested(cuts, size, thickness, material, kerf, spacing) };
+    }
+
+    /// Shelf packing, tallest first: each part where it fits on the row, turned if it fits only so, else on a new row.
+    fn nested(cuts0: Array<Cut>, size: Array<Scalar>, thickness: Scalar, material: Text, kerf: Scalar, spacing: Scalar) -> mech.Out {
+        var cuts: Array<Cut> = [];
+        for c in cuts0 {
+            const lo = [y for y in cuts if -y.box[3] <= -c.box[3]];
+            const hi = [y for y in cuts if -y.box[3] > -c.box[3]];
+            cuts = lo + [c] + hi;
+        }
+        const big_w = size[0];
+        const big_h = size[1];
+        var x = spacing;
+        var y = spacing;
+        var shelf = spacing;
+        var placed: Array<Cut> = [];
+        var at: Array<Placed> = [];
+        var missing: Array<Text> = [];
+        for c in cuts {
+            var done = false;
+            for attempt in 0..2 {
+                if !done {
+                    for turned in [false, true] {
+                        const w = if turned { c.box[3] } else { c.box[2] };
+                        const h = if turned { c.box[2] } else { c.box[3] };
+                        if !done && x + w + spacing <= big_w + 1e-9 && y + h + spacing <= big_h + 1e-9 {
+                            placed = placed + [c];
+                            at = at + [Placed(cut: c, x: x, y: y, turned: turned)];
+                            x = x + w + spacing;
+                            shelf = max(shelf, y + h + spacing);
+                            done = true;
+                        }
+                    }
+                    if !done {
+                        x = spacing;
+                        y = shelf;
+                    }
+                }
+            }
+            if !done { missing = missing + [c.label]; }
+        }
+        var used = 0.0;
+        for c in placed { used = used + c.area; }
+        var cut = 0.0;
+        for c in placed { cut = cut + c.length; }
+        const report = text(len(placed)) + " part(s) on a " + val.g_text(big_w) + " × " + val.g_text(big_h) + " mm " + material + " sheet (" + val.g_text(thickness) + " mm), "
+            + val.py_fixed(used / (big_w * big_h) * 100.0, 1) + "% used; " + val.g_sig(cut / 1000.0, 3) + " m of cut; kerf " + val.g_text(kerf) + " mm compensated; shelf packing, not optimal";
+        return if len(missing) > 0 { mech.fail("LASER_SHEET_FULL", text(len(missing)) + " part(s) do not fit on the " + val.g_text(big_w) + " × " + val.g_text(big_h) + " mm sheet: " + join(missing, ", ") + mech.help_mark + "use a larger sheet, fewer parts, or a second job") }
+            else { mech.gave(val.thing("LaserJob", "LaserJob(" + report + ")", ["report": words(report), "utilization": num(used / (big_w * big_h)), "parts": val.number(val.int_q(len(placed))),
+                                                                                "@size": val.Value.seq(items: [num(big_w), num(big_h)]), "@kerf": num(kerf),
+                                                                                "@placed": val.Value.seq(items: [placed_value(p) for p in at])])) };
+    }
+
+    fn placed_value(p: Placed) -> val.Value =
+        val.thing("Placed", "", ["@label": words(p.cut.label), "@shape": words(p.cut.shape), "@box": val.Value.seq(items: [num(b) for b in p.cut.box]),
+                                 "@x": num(p.x), "@y": num(p.y), "@turned": val.Value.flag(b: p.turned)]);
+
+    // ---------------------------------------------------------------- the files `daponte build` writes for a laser job
+
+    /// A placed part's cut paths on the sheet (mm): the mesh worker gives them in the part's own x and y, as
+    /// std_laser.outlines does, and std_laser.nest moves them to where the part lies (turned: a quarter turn).
+    record Paths { label: Text; paths: Array<Array<Array<Scalar>>>; code: Text; message: Text; }
+
+    fn cut_paths(p: val.Value, kerf: Scalar, worker: Text, mesher: Text, folder: Text) -> Paths {
+        const label = val.text_value(val.member_of(p, "@label"));
+        const file = folder + "/laser.brep";
+        const wrote = cad.ask(worker, ["brep " + cad.escaped(file) + " " + val.text_value(val.member_of(p, "@shape"))]);
+        const ran = if wrote.code == "" { io.run(mesher, args: ["laser", file, text(kerf, exact: true)], limit: 600 s) } else { err(wrote.message) };
+        const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => [] };
+        const head = if len(lines) > 0 { cad.words(lines[0]) } else { [] };
+        const box = [val.q_of(b).n for b in val.items_of(val.member_of(p, "@box"))];
+        const x = val.q_of(val.member_of(p, "@x")).n;
+        const y = val.q_of(val.member_of(p, "@y")).n;
+        const turned = match val.member_of(p, "@turned") { val.Value.flag(b) => b, _ => false };
+        var paths: Array<Array<Array<Scalar>>> = [];
+        for k in 1..len(lines) {
+            const w = cad.words(lines[k]);
+            var path: Array<Array<Scalar>> = [];
+            for i in 0..floor(cad.num(w[0])) {
+                const px = cad.num(w[1 + 2 * i]);
+                const py = cad.num(w[2 + 2 * i]);
+                const u = if turned { box[3] - (py - box[1]) } else { px - box[0] };
+                const v = if turned { px - box[0] } else { py - box[1] };
+                path = path + [[x + u, y + v]];
+            }
+            paths = paths + [path];
+        }
+        return if wrote.code != "" { Paths(label: label, paths: [], code: wrote.code, message: wrote.message) }
+            else if len(head) < 2 || head[0] != "laser" { Paths(label: label, paths: [], code: "CAD_OPERATION_FAILED", message: "the mesh worker could not trace the cut of " + label) }
+            else { Paths(label: label, paths: paths, code: "", message: "") };
+    }
+
+    fn f4(x: Scalar) -> Text = val.fixed_text(x, 4);
+
+    /// The job as SVG (std_laser.svg): the sheet in blue, each part's cuts in red, y growing downward.
+    fn svg(size: Array<Scalar>, report: Text, placed: Array<Paths>) -> Text {
+        const w = val.g_text(size[0]);
+        const h = val.g_text(size[1]);
+        var out = ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + w + "mm\" height=\"" + h + "mm\" viewBox=\"0 0 " + w + " " + h + "\">",
+                   "<!-- Da Ponte laser job: " + report + " -->",
+                   "<rect x=\"0\" y=\"0\" width=\"" + w + "\" height=\"" + h + "\" fill=\"none\" stroke=\"#0000ff\" stroke-width=\"0.1\"/>"];
+        for p in placed {
+            out = out + ["<g><title>" + p.label + "</title>"];
+            for path in p.paths {
+                const d = "M " + join([f4(q[0]) + " " + f4(size[1] - q[1]) for q in path], " L ") + " Z";
+                out = out + ["<path d=\"" + d + "\" fill=\"none\" stroke=\"#ff0000\" stroke-width=\"0.1\"/>"];
+            }
+            out = out + ["</g>"];
+        }
+        return join(out + ["</svg>"], "\n") + "\n";
+    }
+
+    /// The job as ASCII DXF R12 (std_laser.dxf): one closed polyline per cut, in millimetres.
+    fn dxf(placed: Array<Paths>) -> Text {
+        var lines = ["0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "4", "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"];
+        for p in placed {
+            for path in p.paths {
+                lines = lines + ["0", "POLYLINE", "8", "CUT", "66", "1", "70", "1"];
+                for q in path { lines = lines + ["0", "VERTEX", "8", "CUT", "10", f4(q[0]), "20", f4(q[1])]; }
+                lines = lines + ["0", "SEQEND"];
+            }
+        }
+        return join(lines + ["0", "ENDSEC", "0", "EOF"], "\n") + "\n";
+    }
+
+    /// A laser job's SVG and DXF, written beside `stem`: what is said of it first, then the files.
+    export fn laser_files(q: Text, job: val.Value, stem: Text, worker: Text, mesher: Text, folder: Text) -> cad.Written {
+        const size = [val.q_of(x).n for x in val.items_of(val.member_of(job, "@size"))];
+        const kerf = val.q_of(val.member_of(job, "@kerf")).n;
+        const report = val.text_value(val.member_of(job, "report"));
+        var placed: Array<Paths> = [];
+        var code = if mesher == "" { "NOT_EVALUATED" } else if folder == "" { "NOT_EVALUATED" } else { "" };
+        var message = if mesher == "" { "writing a laser job's files needs Open CASCADE's headers set up for Da Ponte (daponte setup occt)" }
+            else if folder == "" { "writing a laser job's files needs a work folder (--work) in the evaluator in Da Ponte" } else { "" };
+        for p in val.items_of(val.member_of(job, "@placed")) {
+            if code == "" {
+                const c = cut_paths(p, kerf, worker, mesher, folder);
+                placed = placed + [c];
+                code = c.code;
+                message = c.message;
+            }
+        }
+        const files = [stem + ".svg", stem + ".dxf"];
+        const ok1 = code == "" && match io.write_text(files[0], svg(size, report, placed)) { ok(_) => true, err(_) => false };
+        const ok2 = ok1 && match io.write_text(files[1], dxf(placed)) { ok(_) => true, err(_) => false };
+        return if code != "" { cad.Written(files: [], code: code, message: message) }
+            else if !ok2 { cad.Written(files: [], code: "BUILD_FAILED", message: "could not write " + files[0]) }
+            else { cad.Written(files: ["@@said " + q + ": laser job, " + report] + files, code: "", message: "") };
+    }
+}

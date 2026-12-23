@@ -1,0 +1,543 @@
+/// std.map and std.navigate worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_navigate.py
+/// works them out: an occupancy grid with boxes marked occupied, a differential base, A* routes (8-connected, no
+/// corner cutting) over the grid inflated by the base's footprint, and a pure-pursuit drive along a route. Distances
+/// are Python's math.dist (a norm rounded once) and sums are Python's sum (compensated), so routes come out the same.
+module nav {
+    import self.units as units;
+    import self.values as val;
+    import self.mechanics as mech;
+    import self.drive as drv;
+
+    export record Grid { revision: Text; res: Scalar; nx: Int; ny: Int; occ: Array<Int>; }
+
+    export record Base { name: Text; wheel_radius: Scalar; track: Scalar; max_speed: Scalar; max_turn: Scalar; footprint: Scalar; localization: Text; }
+
+    export record Route { pts: Array<Array<Scalar>>; length: Scalar; clearance: Scalar; open: Bool; revision: Text; footprint: Scalar; localization: Text; }
+
+    /// a route planned, or why there is none
+    export record Planned { found: Bool; route: Route; why: Text; }
+
+    record Node { f: Scalar; i: Int; j: Int; }
+
+    record Heap { items: Map<Int, Node>; size: Int; }
+
+    const length_dim = val.dm(1, 0, 0, 0, 0);
+    const time_dim = val.dm(0, 0, 1, 0, 0);
+
+    // ---------------------------------------------------------------- numbers as Python works them out
+
+    fn words(t: Text) -> val.Value = val.Value.words(t: t);
+
+    export fn py_float(x: Scalar) -> Text {
+        const t = text(x, exact: true);
+        return if val.is_found(find(t, ".")) || val.is_found(find(t, "e")) || val.is_found(find(t, "n")) { t } else { t + ".0" };
+    }
+
+    /// int(x): toward zero
+    export fn trunc(x: Scalar) -> Int = if x >= 0.0 { floor(x) } else { 0 - floor(0.0 - x) };
+
+    export fn ceil_int(x: Scalar) -> Int = 0 - floor(0.0 - x);
+
+    /// Python's sum of floats: Neumaier's compensated sum.
+    export fn py_sum(xs: Array<Scalar>) -> Scalar {
+        var s = 0.0;
+        var c = 0.0;
+        for x in xs {
+            const t = s + x;
+            if abs(s) >= abs(x) { c = c + ((s - t) + x); } else { c = c + ((x - t) + s); }
+            s = t;
+        }
+        return if c != 0.0 { s + c } else { s };
+    }
+
+    record Two { hi: Scalar; lo: Scalar; }
+
+    /// x * y exactly, as hi + lo (Veltkamp's split and Dekker's product, what fma gives).
+    fn two_mul(x: Scalar, y: Scalar) -> Two {
+        const p = x * y;
+        const cx = 134217729.0 * x;
+        const xh = cx - (cx - x);
+        const xl = x - xh;
+        const cy = 134217729.0 * y;
+        const yh = cy - (cy - y);
+        const yl = y - yh;
+        return Two(hi: p, lo: ((xh * yh - p) + xh * yl + xl * yh) + xl * yl);
+    }
+
+    fn fast_two_sum(a: Scalar, b: Scalar) -> Two {
+        const hi = a + b;
+        return Two(hi: hi, lo: (a - hi) + b);
+    }
+
+    /// 2^e
+    fn pow2(e: Int) -> Scalar {
+        var p = 1.0;
+        for k in 0..abs(e) { p = if e > 0 { p * 2.0 } else { p * 0.5 }; }
+        return p;
+    }
+
+    /// the e of frexp: x = m 2^e with 0.5 <= m < 1
+    fn frexp_e(x: Scalar) -> Int {
+        var e = floor(ln(x) / ln(2.0)) + 1;
+        for k in 0..4 {
+            const m = x * pow2(0 - e);
+            if m >= 1.0 { e = e + 1; } else if m < 0.5 { e = e - 1; }
+        }
+        return e;
+    }
+
+    /// math.hypot(x, y) and math.dist as CPython works them out (vector_norm: scaled, squared exactly, corrected once).
+    export fn py_hypot(x0: Scalar, y0: Scalar) -> Scalar {
+        const x = abs(x0);
+        const y = abs(y0);
+        const big = if x > y { x } else { y };
+        return if big == 0.0 { 0.0 } else { norm2(x, y, big) };
+    }
+
+    fn norm2(x: Scalar, y: Scalar, big: Scalar) -> Scalar {
+            const scale = pow2(0 - frexp_e(big));
+            var csum = 1.0;
+            var frac1 = 0.0;
+            var frac2 = 0.0;
+            for v in [x, y] {
+                const pr = two_mul(v * scale, v * scale);
+                const sm = fast_two_sum(csum, pr.hi);
+                csum = sm.hi;
+                frac1 = frac1 + pr.lo;
+                frac2 = frac2 + sm.lo;
+            }
+            var h = sqrt(csum - 1.0 + (frac1 + frac2));
+            const pr2 = two_mul(0.0 - h, h);
+            const sm2 = fast_two_sum(csum, pr2.hi);
+            csum = sm2.hi;
+            frac1 = frac1 + pr2.lo;
+            frac2 = frac2 + sm2.lo;
+            const r = csum - 1.0 + (frac1 + frac2);
+            h = h + r / (2.0 * h);
+            return h / scale;
+    }
+
+    /// Python's math.dist and math.hypot over any number of coordinates (CPython's vector_norm).
+    export fn py_norm(xs: Array<Scalar>) -> Scalar {
+        const mags = [abs(x) for x in xs];
+        var big = 0.0;
+        for m in mags { if m > big { big = m; } }
+        return if big == 0.0 || len(mags) <= 1 { big } else { norm_n(mags, big) };
+    }
+
+    fn norm_n(xs: Array<Scalar>, big: Scalar) -> Scalar {
+            const scale = pow2(0 - frexp_e(big));
+            var csum = 1.0;
+            var frac1 = 0.0;
+            var frac2 = 0.0;
+            for v in xs {
+                const pr = two_mul(v * scale, v * scale);
+                const sm = fast_two_sum(csum, pr.hi);
+                csum = sm.hi;
+                frac1 = frac1 + pr.lo;
+                frac2 = frac2 + sm.lo;
+            }
+            var h = sqrt(csum - 1.0 + (frac1 + frac2));
+            const pr2 = two_mul(0.0 - h, h);
+            const sm2 = fast_two_sum(csum, pr2.hi);
+            csum = sm2.hi;
+            frac1 = frac1 + pr2.lo;
+            frac2 = frac2 + sm2.lo;
+            const r = csum - 1.0 + (frac1 + frac2);
+            h = h + r / (2.0 * h);
+            return h / scale;
+    }
+
+    /// Python's round(x) to a whole number: halves go to the even neighbour.
+    export fn py_round(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - (0.0 + f);
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    export fn dist(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = py_hypot(a[0] - b[0], a[1] - b[1]);
+
+    fn r_atan2(y: Scalar, x: Scalar) -> Scalar = radians(atan2(y, x));
+
+    fn mm0(x: Scalar) -> Text = val.fixed_text(x * 1000.0, 0);
+
+    // ---------------------------------------------------------------- values
+
+    fn num(x: Scalar) -> val.Value = val.number(val.scalar(x));
+
+    fn nums_of(v: val.Value) -> Array<Scalar> = [val.q_of(x).n for x in val.items_of(v)];
+
+    fn n_of(v: val.Value, name: Text) -> Scalar = val.q_of(val.member_of(v, name)).n;
+
+    fn t_of(v: val.Value, name: Text) -> Text = val.text_value(val.member_of(v, name));
+
+    export fn grid_value(g: Grid) -> val.Value =
+        val.Value.thing(cls: "OccupancyMap", shown: "OccupancyMap(" + g.revision + ": " + text(g.nx) + " × " + text(g.ny) + " cells of " + val.g_text(g.res * 1000.0)
+                        + " mm, " + text(len(g.occ)) + " occupied)",
+                        names: ["@revision", "@res", "@nx", "@ny", "@occ"],
+                        fields: [words(g.revision), num(g.res), val.number(val.int_q(g.nx)), val.number(val.int_q(g.ny)), val.Value.seq(items: [val.number(val.int_q(c)) for c in g.occ])]);
+
+    export fn grid_of(v: val.Value) -> Grid =
+        Grid(revision: t_of(v, "@revision"), res: n_of(v, "@res"), nx: val.q_of(val.member_of(v, "@nx")).i, ny: val.q_of(val.member_of(v, "@ny")).i,
+             occ: [val.q_of(x).i for x in val.items_of(val.member_of(v, "@occ"))]);
+
+    export fn base_value(b: Base) -> val.Value =
+        val.Value.thing(cls: "NavBase", shown: "Base(name: " + b.name + ", wheel_radius: " + py_float(b.wheel_radius) + ", track: " + py_float(b.track)
+                        + ", max_speed: " + py_float(b.max_speed) + ", max_turn: " + py_float(b.max_turn) + ", footprint: " + py_float(b.footprint)
+                        + ", localization: " + b.localization + ")",
+                        names: ["@name", "@wheel_radius", "@track", "@max_speed", "@max_turn", "@footprint", "@localization"],
+                        fields: [words(b.name), num(b.wheel_radius), num(b.track), num(b.max_speed), num(b.max_turn), num(b.footprint), words(b.localization)]);
+
+    export fn base_of(v: val.Value) -> Base =
+        Base(name: t_of(v, "@name"), wheel_radius: n_of(v, "@wheel_radius"), track: n_of(v, "@track"), max_speed: n_of(v, "@max_speed"),
+             max_turn: n_of(v, "@max_turn"), footprint: n_of(v, "@footprint"), localization: t_of(v, "@localization"));
+
+    fn report(r: Route) -> Text =
+        text(len(r.pts)) + " waypoints, " + val.g_sig(r.length, 3) + " m, at least " + (if r.open { "inf" } else { mm0(r.clearance) }) + " mm from obstacles; map "
+        + r.revision + ", footprint " + mm0(r.footprint) + " mm, localization: " + r.localization + "; planned on the grid, so it holds at the map's resolution only";
+
+    fn route_value(r: Route) -> val.Value =
+        val.Value.thing(cls: "Route", shown: "Route(" + report(r) + ")",
+                        names: ["length", "clearance", "waypoints", "report", "@pts", "@open", "@revision", "@footprint", "@localization"],
+                        fields: [val.number(val.Q(val.scalar(r.length), dim: length_dim, unit: units.lookup("m"))),
+                                 val.number(val.Q(val.scalar(if r.open { exp(1000.0) } else { r.clearance }), dim: length_dim, unit: units.lookup("mm"))),
+                                 num(0.0 + len(r.pts)), words(report(r)),
+                                 val.Value.seq(items: [val.Value.seq(items: [num(p[0]), num(p[1])]) for p in r.pts]), val.Value.flag(b: r.open),
+                                 words(r.revision), num(r.footprint), words(r.localization)]);
+
+    export fn route_of(v: val.Value) -> Route =
+        Route(pts: [nums_of(p) for p in val.items_of(val.member_of(v, "@pts"))], length: val.q_of(val.member_of(v, "length")).n,
+              clearance: val.q_of(val.member_of(v, "clearance")).n, open: val.bool_of(val.member_of(v, "@open")), revision: t_of(v, "@revision"),
+              footprint: n_of(v, "@footprint"), localization: t_of(v, "@localization"));
+
+    // ---------------------------------------------------------------- the map
+
+    fn first2(xs: Array<Scalar>) -> Array<Scalar> = [xs[0], xs[1]];
+
+    /// a / b for whole numbers at least 0
+    export fn idiv(a: Int, b: Int) -> Int = floor((0.0 + a) / (0.0 + b));
+
+    fn xy_of(v: val.Value) -> Array<Scalar> = [c.n for c in val.vec_of(v)];
+
+    fn build(revision: Text, res: Scalar, size: Array<Scalar>, boxes: Array<val.Value>) -> mech.Out =
+        if res <= 0.0 || size[0] <= 0.0 || size[1] <= 0.0 { mech.fail("NAV_INVALID", "resolution and map size must be positive") }
+        else { marked(revision, res, ceil_int(size[0] / res), ceil_int(size[1] / res), boxes) };
+
+    fn marked(revision: Text, res: Scalar, nx: Int, ny: Int, boxes: Array<val.Value>) -> mech.Out {
+        return if nx * ny > 2000000 { mech.fail("EVAL_BUDGET_EXCEEDED", "a " + text(nx) + " × " + text(ny) + " grid is too large; use a coarser resolution") }
+            else { mech.gave(grid_value(Grid(revision: revision, res: res, nx: nx, ny: ny, occ: cells(res, nx, ny, boxes)))) };
+    }
+
+    fn cells(res: Scalar, nx: Int, ny: Int, boxes: Array<val.Value>) -> Array<Int> {
+                var occ: Map<Int, Bool> = [:];
+                for b in boxes {
+                    const c = nums_of(val.member_of(b, "@center"));
+                    const s = nums_of(val.member_of(b, "@size"));
+                    const x0 = c[0] - s[0] / 2.0;
+                    const y0 = c[1] - s[1] / 2.0;
+                    const x1 = c[0] + s[0] / 2.0;
+                    const y1 = c[1] + s[1] / 2.0;
+                    const i0 = max(0, trunc(x0 / res));
+                    const i1 = min(nx, ceil_int(x1 / res));
+                    const j0 = max(0, trunc(y0 / res));
+                    const j1 = min(ny, ceil_int(y1 / res));
+                    for i in i0..i1 { for j in j0..j1 { occ = put(occ, i * ny + j, true); } }
+                }
+                return keys(occ);
+    }
+
+    fn box_value(c: Array<Scalar>, s: Array<Scalar>) -> val.Value =
+        val.Value.thing(cls: "MapBox", shown: "Box(center: (" + py_float(c[0]) + ", " + py_float(c[1]) + "), size: (" + py_float(s[0]) + ", " + py_float(s[1]) + "))",
+                        names: ["@center", "@size"], fields: [val.Value.seq(items: [num(c[0]), num(c[1])]), val.Value.seq(items: [num(s[0]), num(s[1])])]);
+
+    export fn map_call(op: Text, a: Map<Text, val.Value>) -> mech.Out =
+        if op == "box" { mech.gave(box_value(first2(xy_of(mech.arg(a, "center"))), [q.n for q in mech.qs_arg(a, "size")])) }
+        else if op == "grid" { build(mech.text_arg(a, "revision", ""), val.q_of(mech.arg(a, "resolution")).n, [q.n for q in mech.qs_arg(a, "size")],
+                                     if mech.given(a, "obstacles") { val.items_of(mech.arg(a, "obstacles")) } else { [] }) }
+        else { mech.fail("NOT_EVALUATED", "the standard operation std.map." + op + " is not worked out by the evaluator in Da Ponte yet") };
+
+    // ---------------------------------------------------------------- routes
+
+    /// the grid's cells, and the cells around it, as keys
+    record Keys { off: Int; w: Int; }
+
+    fn key(k: Keys, i: Int, j: Int) -> Int = (i + k.off) * k.w + (j + k.off);
+
+    fn inflated(g: Grid, radius: Scalar, k: Keys) -> Map<Int, Bool> {
+        const r = ceil_int(radius / g.res);
+        const reach = (radius + g.res * 0.71) * (radius + g.res * 0.71);
+        var out: Map<Int, Bool> = [:];
+        for c in g.occ {
+            const i = idiv(c, g.ny);
+            const j = c - i * g.ny;
+            for di in 0 - r..r + 1 {
+                for dj in 0 - r..r + 1 {
+                    if (0.0 + di * di + dj * dj) * (g.res * g.res) <= reach { out = put(out, key(k, i + di, j + dj), true); }
+                }
+            }
+        }
+        for i in 0 - r..g.nx + r {
+            for j in 0 - r..r { out = put(out, key(k, i, j), true); }
+            for j in g.ny - r..g.ny + r { out = put(out, key(k, i, j), true); }
+        }
+        for j in 0 - r..g.ny + r {
+            for i in 0 - r..r { out = put(out, key(k, i, j), true); }
+            for i in g.nx - r..g.nx + r { out = put(out, key(k, i, j), true); }
+        }
+        return out;
+    }
+
+    fn before(a: Node, b: Node) -> Bool = a.f < b.f || (a.f == b.f && (a.i < b.i || (a.i == b.i && a.j < b.j)));
+
+    fn at(h: Heap, k: Int) -> Node = match get(h.items, k) { some(n) => n, none => Node(f: 0.0, i: 0, j: 0) };
+
+    fn push(h0: Heap, n: Node) -> Heap {
+        var items = put(h0.items, h0.size, n);
+        var k = h0.size;
+        var moving = true;
+        for step in 0..64 {
+            if moving && k > 0 {
+                const p = idiv(k - 1, 2);
+                const above = match get(items, p) { some(x) => x, none => n };
+                if before(n, above) { items = put(put(items, k, above), p, n); k = p; } else { moving = false; }
+            }
+        }
+        return Heap(items: items, size: h0.size + 1);
+    }
+
+    fn pop(h0: Heap) -> Heap {
+        const last = at(h0, h0.size - 1);
+        const size = h0.size - 1;
+        var items = put(h0.items, 0, last);
+        var k = 0;
+        var moving = size > 0;
+        for step in 0..64 {
+            if moving {
+                const l = 2 * k + 1;
+                const r = l + 1;
+                const here = match get(items, k) { some(x) => x, none => last };
+                const left = match get(items, l) { some(x) => x, none => last };
+                const right = match get(items, r) { some(x) => x, none => last };
+                const c = if r < size && before(right, left) { r } else { l };
+                const child = if c == r { right } else { left };
+                if c < size && before(child, here) { items = put(put(items, k, child), c, here); k = c; } else { moving = false; }
+            }
+        }
+        return Heap(items: items, size: size);
+    }
+
+    fn cell_of(g: Grid, p: Array<Scalar>) -> Array<Int> = [trunc(p[0] / g.res), trunc(p[1] / g.res)];
+
+    fn centre(g: Grid, i: Int, j: Int) -> Array<Scalar> = [(0.0 + i + 0.5) * g.res, (0.0 + j + 0.5) * g.res];
+
+    fn inside(g: Grid, i: Int, j: Int) -> Bool = i >= 0 && i < g.nx && j >= 0 && j < g.ny;
+
+    fn blocked_at(b: Map<Int, Bool>, k: Keys, i: Int, j: Int) -> Bool = has(b, key(k, i, j));
+
+    fn shown_point(p: Array<Scalar>) -> Text = "(" + val.g_text(p[0]) + ", " + val.g_text(p[1]) + ") m";
+
+    /// Points every `step` along the legs, and the last.
+    export fn dense(pts: Array<Array<Scalar>>, step: Scalar) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for s in 0..len(pts) - 1 {
+            const a = pts[s];
+            const b = pts[s + 1];
+            const n = max(1, trunc(dist(a, b) / step));
+            for k in 0..n { out = out + [[a[0] + (b[0] - a[0]) * (0.0 + k) / (0.0 + n), a[1] + (b[1] - a[1]) * (0.0 + k) / (0.0 + n)]]; }
+        }
+        return out + [pts[len(pts) - 1]];
+    }
+
+    fn free(g: Grid, b: Map<Int, Bool>, k: Keys, p: Array<Scalar>, q: Array<Scalar>) -> Bool =
+        all([!blocked_at(b, k, cell_of(g, x)[0], cell_of(g, x)[1]) for x in dense([p, q], g.res / 3.0)]);
+
+    /// Drop waypoints whose neighbours see each other through free cells.
+    fn simplified(g: Grid, b: Map<Int, Bool>, k: Keys, pts: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out = [pts[0]];
+        var i = 0;
+        for step in 0..len(pts) {
+            if i < len(pts) - 1 {
+                var j = len(pts) - 1;
+                var looking = true;
+                for back in 0..len(pts) {
+                    if looking && j > i + 1 && !free(g, b, k, pts[i], pts[j]) { j = j - 1; } else { looking = false; }
+                }
+                out = out + [pts[j]];
+                i = j;
+            }
+        }
+        return out;
+    }
+
+    fn no_route(why: Text) -> Planned =
+        Planned(found: false, route: Route(pts: [], length: 0.0, clearance: 0.0, open: true, revision: "", footprint: 0.0, localization: ""), why: why);
+
+    /// A footprint that reaches the map edge from every cell is refused before the map is inflated by it (item 179b).
+    export fn plan(g: Grid, base: Base, start: Array<Scalar>, goal: Array<Scalar>) -> Planned =
+        if base.footprint * 2.0 >= (0.0 + min(g.nx, g.ny)) * g.res { no_route("the base's footprint reaches the map edge from every cell, so the base cannot stand anywhere on this map") } else { plan_grid(g, base, start, goal) };
+
+    fn plan_grid(g: Grid, base: Base, start: Array<Scalar>, goal: Array<Scalar>) -> Planned {
+        const k = Keys(off: ceil_int(base.footprint / g.res) + 2, w: g.ny + 2 * (ceil_int(base.footprint / g.res) + 2));
+        const b = inflated(g, base.footprint, k);
+        const s = cell_of(g, start);
+        const t = cell_of(g, goal);
+        const stand = " m is within " + mm0(base.footprint) + " mm of an obstacle or the map edge, so the base cannot stand there";
+        return if !inside(g, s[0], s[1]) { no_route("the start " + shown_point(start) + " is outside the map") }
+            else if blocked_at(b, k, s[0], s[1]) { no_route("the start " + slice(shown_point(start), 0, len(shown_point(start)) - 2) + stand) }
+            else if !inside(g, t[0], t[1]) { no_route("the goal " + shown_point(goal) + " is outside the map") }
+            else if blocked_at(b, k, t[0], t[1]) { no_route("the goal " + slice(shown_point(goal), 0, len(shown_point(goal)) - 2) + stand) }
+            else { search(g, base, b, k, s, t, start, goal) };
+    }
+
+    fn search(g: Grid, base: Base, b: Map<Int, Bool>, k: Keys, s: Array<Int>, t: Array<Int>, start: Array<Scalar>, goal: Array<Scalar>) -> Planned {
+        const di = [1, -1, 0, 0, 1, 1, -1, -1];
+        const dj = [0, 0, 1, -1, 1, -1, 1, -1];
+        const root2 = py_hypot(1.0, 1.0);
+        var heap = push(Heap(items: [:], size: 0), Node(f: 0.0, i: s[0], j: s[1]));
+        var cost: Map<Int, Scalar> = [key(k, s[0], s[1]): 0.0];
+        var came: Map<Int, Int> = [:];
+        const goal_key = key(k, t[0], t[1]);
+        var done = false;
+        for step in 0..8 * g.nx * g.ny + 8 {
+            if !done && heap.size > 0 {
+                const c = at(heap, 0);
+                heap = pop(heap);
+                if c.i == t[0] && c.j == t[1] { done = true; }
+                else {
+                    const here = match get(cost, key(k, c.i, c.j)) { some(x) => x, none => 0.0 };
+                    for m in 0..8 {
+                        const ni = c.i + di[m];
+                        const nj = c.j + dj[m];
+                        const corner = di[m] != 0 && dj[m] != 0 && (blocked_at(b, k, c.i + di[m], c.j) || blocked_at(b, k, c.i, c.j + dj[m]));
+                        if !blocked_at(b, k, ni, nj) && inside(g, ni, nj) && !corner {
+                            const nc = here + (if m < 4 { 1.0 } else { root2 });
+                            const nk = key(k, ni, nj);
+                            const better = match get(cost, nk) { some(x) => nc < x, none => true };
+                            if better {
+                                cost = put(cost, nk, nc);
+                                came = put(came, nk, key(k, c.i, c.j));
+                                heap = push(heap, Node(f: nc + py_hypot(0.0 + t[0] - ni, 0.0 + t[1] - nj), i: ni, j: nj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return if !has(cost, goal_key) {
+            no_route("no route on map " + g.revision + " at " + val.g_text(g.res * 1000.0) + " mm resolution for a " + mm0(base.footprint)
+                     + " mm footprint (a gap narrower than one cell could be missed)")
+        } else { walked(g, base, b, k, came, key(k, s[0], s[1]), goal_key, start, goal) };
+    }
+
+    fn walked(g: Grid, base: Base, b: Map<Int, Bool>, k: Keys, came: Map<Int, Int>, s_key: Int, g_key: Int, start: Array<Scalar>, goal: Array<Scalar>) -> Planned {
+        var cells = [g_key];
+        var c = g_key;
+        for step in 0..len(keys(came)) + 1 {
+            if c != s_key {
+                c = match get(came, c) { some(x) => x, none => s_key };
+                cells = cells + [c];
+            }
+        }
+        const back = [cells[len(cells) - 1 - n] for n in 0..len(cells)];
+        const middle = [centre(g, idiv(back[n], k.w) - k.off, back[n] - idiv(back[n], k.w) * k.w - k.off) for n in 1..len(back) - 1];
+        const pts = simplified(g, b, k, [start] + middle + [goal]);
+        const length = py_sum([dist(pts[n], pts[n + 1]) for n in 0..len(pts) - 1]);
+        const open = len(g.occ) == 0;
+        const centres = [centre(g, idiv(o, g.ny), o - idiv(o, g.ny) * g.ny) for o in g.occ];
+        var least = 0.0;
+        var first = true;
+        for p in dense(pts, g.res) {
+            for o in centres {
+                const d = dist(p, o) - g.res * 0.71;
+                if first || d < least { least = d; first = false; }
+            }
+        }
+        return Planned(found: true, route: Route(pts: pts, length: length, clearance: if least > 0.0 { least } else { 0.0 }, open: open,
+                                                 revision: g.revision, footprint: base.footprint, localization: base.localization), why: "");
+    }
+
+    // ---------------------------------------------------------------- driving a route
+
+    fn advance(d: Array<Array<Scalar>>, k: Int, here: Array<Scalar>, look: Scalar) -> Int =
+        if k < len(d) - 1 && dist(here, d[k]) < look { advance(d, k + 1, here, look) } else { k };
+
+    fn drive_value(t: Scalar, final_error: Scalar, worst: Scalar) -> val.Value =
+        val.Value.thing(cls: "DriveRun", shown: "DriveRun(" + val.g_sig(t, 3) + " s, final error " + val.g_sig(final_error * 1000.0, 3) + " mm)",
+                        names: ["time", "final_error", "max_deviation"],
+                        fields: [val.number(val.Q(val.scalar(t), dim: time_dim, unit: units.lookup("s"))),
+                                 val.number(val.Q(val.scalar(final_error), dim: length_dim, unit: units.lookup("mm"))),
+                                 val.number(val.Q(val.scalar(worst), dim: length_dim, unit: units.lookup("mm")))]);
+
+    /// Unicycle kinematics with pure pursuit; the heading starts toward the first leg.
+    fn drive(r: Route, base: Base) -> mech.Out {
+        const dt = 0.01;
+        const wp = r.pts;
+        var x = wp[0][0];
+        var y = wp[0][1];
+        const a = if len(wp) > 1 { wp[1] } else { wp[0] };
+        var th = r_atan2(a[1] - y, a[0] - x);
+        const look = max(0.1, 2.0 * base.footprint);
+        const goal = wp[len(wp) - 1];
+        const d = dense(wp, 0.02);
+        var t = 0.0;
+        var worst = 0.0;
+        var k = 0;
+        var going = true;
+        var late = false;
+        for step in 0..400000 {
+            if going && !late {
+                if dist([x, y], goal) <= 0.02 { going = false; }
+                else if t > 3600.0 { late = true; }
+                else {
+                    k = advance(d, k, [x, y], look);
+                    const target = d[k];
+                    const err0 = r_atan2(target[1] - y, target[0] - x) - th;
+                    const err = r_atan2(mech.r_sin(err0), mech.r_cos(err0));
+                    const w = max(0.0 - base.max_turn, min(base.max_turn, 4.0 * err));
+                    const v = base.max_speed * max(0.0, mech.r_cos(err)) * min(1.0, dist([x, y], goal) / look + 0.2);
+                    const nx = x + v * mech.r_cos(th) * dt;
+                    const ny = y + v * mech.r_sin(th) * dt;
+                    th = th + w * dt;
+                    x = nx;
+                    y = ny;
+                    t = t + dt;
+                    const near = [dist([x, y], d[n]) for n in max(0, k - 20)..min(len(d), k + 20)];
+                    worst = max(worst, min(near));
+                }
+            }
+        }
+        return if late || going { mech.fail("NAV_INVALID", "the base did not reach the goal within an hour of simulated time") }
+            else { mech.gave(drive_value(t, dist([x, y], goal), worst)) };
+    }
+
+    fn positive(xs: Array<Scalar>) -> Bool = all([x > 0.0 for x in xs]);
+
+    fn base_from(a: Map<Text, val.Value>) -> mech.Out {
+        const d = drv.drive_of(mech.arg(a, "drive"));
+        const has_top = len(d.motor) > 0 && len(d.motor[0].max_speed) > 0;
+        const top = drv.top_speed(d);
+        const fp = val.q_of(mech.arg(a, "footprint")).n;
+        return if d.kind != "differential" { mech.fail("NAV_INVALID", "nav.drive simulates a differential base; this drive is " + d.kind + mech.help_mark + "describe the base with nav.base(...) for now; holonomic route following comes with the mobile-manipulator work") }
+            else if !has_top { mech.fail("NAV_INVALID", "the drive's motor has no max_speed, so the base's speed is unknown") }
+            else if fp <= 0.0 { mech.fail("NAV_INVALID", "footprint must be positive") }
+            else { mech.gave(base_value(Base(name: mech.text_arg(a, "name", ""), wheel_radius: d.radius, track: d.track, max_speed: top,
+                                             max_turn: 2.0 * top / d.track, footprint: fp, localization: mech.text_arg(a, "localization", "")))) };
+    }
+
+    fn route_op(a: Map<Text, val.Value>) -> mech.Out {
+        const p = plan(grid_of(mech.arg(a, "map")), base_of(mech.arg(a, "base")), first2(xy_of(mech.arg(a, "start"))), first2(xy_of(mech.arg(a, "goal"))));
+        return mech.gave(if p.found { val.Value.res(ok: true, inner: route_value(p.route)) } else { val.Value.res(ok: false, inner: words(p.why)) });
+    }
+
+    export fn nav_call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
+        const ns = [val.q_of(mech.arg(a, k)).n for k in ["wheel_radius", "track", "max_speed", "max_turn", "footprint"] if op == "base"];
+        return if op == "base" {
+                if !positive(ns) { mech.fail("NAV_INVALID", "wheel radius, track, speeds and footprint must be positive") }
+                else { mech.gave(base_value(Base(name: mech.text_arg(a, "name", ""), wheel_radius: ns[0], track: ns[1], max_speed: ns[2], max_turn: ns[3],
+                                                 footprint: ns[4], localization: mech.text_arg(a, "localization", "")))) } }
+            else if op == "base_from" { base_from(a) }
+            else if op == "route" { route_op(a) }
+            else if op == "drive" { drive(route_of(mech.arg(a, "route")), base_of(mech.arg(a, "base"))) }
+            else { mech.fail("NOT_EVALUATED", "the standard operation std.navigate." + op + " is not worked out by the evaluator in Da Ponte yet") };
+    }
+}

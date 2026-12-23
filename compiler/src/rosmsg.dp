@@ -1,0 +1,239 @@
+/// ROS 2 message types as Da Ponte records (roadmap item 174), as ros_msg.py writes them: `daponte ros-msg FILE.msg ...
+/// --out msgs.dp`.
+///
+/// A .msg file is one field per line, `type name` (with `type[]` an unbounded list and `type[N]` one of N), a
+/// constant `TYPE NAME=value`, and `#` comments. Each message becomes an exported record named for it with `Msg`
+/// after, and each constant an exported constant (ArmStatus's MOVING is `armstatus_moving`); a field of another
+/// message's type becomes that record, which must be among the files given or one of the common ones built in.
+module rosmsg {
+    import std.io as io;
+    import self.lexer as lexer;
+
+    /// A field: its name, its type as written (less any array suffix), whether it is a list and of how many (0:
+    /// unbounded), and its comment.
+    record Field { name: Text; type_name: Text; array: Bool; size: Int; comment: Text; }
+
+    /// A constant: its type, name and value as written.
+    record Constant { type_name: Text; name: Text; value: Text; }
+
+    record Message { name: Text; fields: Array<Field>; constants: Array<Constant>; doc: Text; }
+
+    /// The module's text, or the mistake that stops it (as ros_msg.MsgError says it).
+    export record Converted { text: Text; problem: Text; }
+
+    fn primitive(t: Text) -> Text =
+        if t == "bool" { "Bool" }
+        else if any([t == x for x in ["byte", "char", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"]]) { "Int" }
+        else if t == "float32" || t == "float64" { "Scalar" }
+        else if t == "string" || t == "wstring" { "Text" }
+        else { "" };
+
+    fn is_time(t: Text) -> Bool = any([t == x for x in ["builtin_interfaces/Time", "builtin_interfaces/Duration", "Time", "Duration"]]);
+
+    fn built_in(name: Text) -> Text =
+        if name == "Header" { "builtin_interfaces/Time stamp\nstring frame_id\n" }
+        else if name == "Vector3" || name == "Point" { "float64 x\nfloat64 y\nfloat64 z\n" }
+        else if name == "Quaternion" { "float64 x 0\nfloat64 y 0\nfloat64 z 0\nfloat64 w 1\n" }
+        else if name == "Pose" { "geometry_msgs/Point position\ngeometry_msgs/Quaternion orientation\n" }
+        else if name == "Twist" { "geometry_msgs/Vector3 linear\ngeometry_msgs/Vector3 angular\n" }
+        else if name == "Wrench" { "geometry_msgs/Vector3 force\ngeometry_msgs/Vector3 torque\n" }
+        else { "" };
+
+    fn is_space(c: Text) -> Bool = c == " " || c == "\t" || code(c) == 11 || code(c) == 12 || code(c) == 13;
+
+    fn is_word(c: Text) -> Bool = is_letter(c) || is_digit(c) || c == "_";
+
+    fn is_letter(c: Text) -> Bool = code(c) >= 65 && code(c) <= 90 || code(c) >= 97 && code(c) <= 122;
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn ascii_lower(t: Text) -> Text = join([if code(t[k]) >= 65 && code(t[k]) <= 90 { char(code(t[k]) + 32) } else { t[k] } for k in 0..len(t)], "");
+
+    /// Where the run of characters `ok` accepts that starts at `at` ends.
+    fn run_end(t: Text, at: Int, kind: Text) -> Int {
+        var end = at;
+        for k in at..len(t) {
+            const c = t[k];
+            const fits = if kind == "type" { is_word(c) || c == "/" } else if kind == "digits" { is_digit(c) } else if kind == "space" { is_space(c) } else { is_word(c) };
+            if end == k && fits { end = k + 1; }
+        }
+        return end;
+    }
+
+    /// A line, read as `type name`, `type name default` or `TYPE NAME=value`: its pieces, or none when it is neither.
+    record Line { type_name: Text; array: Bool; size: Text; name: Text; value: Option<Text>; }
+
+    fn line_read(t: Text) -> Option<Line> {
+        const type_end = run_end(t, 0, "type");
+        const has_array = type_end < len(t) && t[type_end] == "[";
+        const size_end = if has_array { run_end(t, type_end + 1, "digits") } else { type_end };
+        const array_ok = !has_array || size_end < len(t) && t[size_end] == "]";
+        const after_array = if has_array { size_end + 1 } else { type_end };
+        const bounded = after_array + 1 < len(t) && t[after_array] == "<" && t[after_array + 1] == "=" && run_end(t, after_array + 2, "digits") > after_array + 2;
+        const after_bound = if bounded { run_end(t, after_array + 2, "digits") } else { after_array };
+        const name_start = run_end(t, after_bound, "space");
+        const name_ok = name_start > after_bound && name_start < len(t) && (is_letter(t[name_start]) || t[name_start] == "_");
+        const name_end = if name_ok { run_end(t, name_start, "word") } else { name_start };
+        const rest_start = run_end(t, name_end, "space");
+        const rest = slice(t, rest_start, len(t));
+        const value = trim(piece(rest, 1, len(rest)));
+        const shape_ok = type_end > 0 && array_ok && name_ok;
+        return if !shape_ok { none }
+            else if rest == "" { some(Line(type_name: slice(t, 0, type_end), array: has_array, size: piece(t, type_end + 1, size_end), name: slice(t, name_start, name_end), value: none)) }
+            else if rest[0] == "=" { if value == "" && len(rest) == 1 { none } else { some(Line(type_name: slice(t, 0, type_end), array: has_array, size: piece(t, type_end + 1, size_end), name: slice(t, name_start, name_end), value: some(value))) } }
+            else if rest_start > name_end { some(Line(type_name: slice(t, 0, type_end), array: has_array, size: piece(t, type_end + 1, size_end), name: slice(t, name_start, name_end), value: none)) }
+            else { none };
+    }
+
+    /// A message read from its text, or the line that is neither a field nor a constant.
+    record Parsed { message: Message; problem: Text; }
+
+    fn with_line(msg: Message, l: Line, comment: Text) -> Message = match l.value {
+        some(v) => Message(msg, constants: msg.constants + [Constant(type_name: l.type_name, name: l.name, value: v)]),
+        none => Message(msg, fields: msg.fields + [Field(name: l.name, type_name: l.type_name, array: l.array,
+                                                        size: if l.size == "" { 0 } else { match parse_int(l.size) { some(k) => k, none => 0 } }, comment: comment)]),
+    };
+
+    fn parsed(name: Text, body: Text) -> Parsed {
+        var msg = Message(name: name, fields: [], constants: [], doc: "");
+        var doc: Array<Text> = [];
+        var problem = "";
+        const lines = split(lexer.universal_newlines(body), "\n");
+        const count = if len(lines) > 0 && lines[len(lines) - 1] == "" { len(lines) - 1 } else { len(lines) };
+        for n in 0..count {
+            const raw = lines[n];
+            const hash = match find(raw, "#") { some(k) => k, none => len(raw) };
+            const line = trim(slice(raw, 0, hash));
+            const comment = trim(slice(raw, min(hash + 1, len(raw)), len(raw)));
+            if problem == "" {
+                if line == "" {
+                    if comment != "" && len(msg.fields) == 0 && len(msg.constants) == 0 { doc = doc + [comment]; }
+                } else {
+                    const r = line_read(line);
+                    problem = match r { none => name + ".msg line " + text(n + 1) + ": '" + line + "' is not `type name` or `TYPE NAME=value`", some(_) => "" };
+                    msg = match r { none => msg, some(l) => with_line(msg, l, comment) };
+                }
+            }
+        }
+        return Parsed(message: Message(msg, doc: join(doc, " ")), problem: problem);
+    }
+
+    /// The text from a to b, or "" when b is not after a.
+    fn piece(t: Text, a: Int, b: Int) -> Text = if a < b { slice(t, a, b) } else { "" };
+
+    fn base_of(t: Text) -> Text {
+        const parts = split(t, "/");
+        return parts[len(parts) - 1];
+    }
+
+    fn message_in(ms: Array<Message>, name: Text) -> Message {
+        const found = [m for m in ms if m.name == name];
+        return if len(found) > 0 { found[len(found) - 1] } else { Message(name: name, fields: [], constants: [], doc: "") };
+    }
+
+    fn named(ms: Array<Message>, name: Text) -> Bool = any([m.name == name for m in ms]);
+
+    /// The messages given and the built-in ones they reach, in the order ros_msg.to_daponte meets them.
+    fn needed_of(given: Array<Message>) -> Array<Message> {
+        var names: Array<Text> = [];
+        for m in given { if !any([n == m.name for n in names]) { names = names + [m.name]; } }
+        var needed = [message_in(given, n) for n in names];
+        var pending = given;
+        for k in 0..len(given) + 64 {
+            if len(pending) > 0 {
+                const m = pending[len(pending) - 1];
+                pending = [pending[j] for j in 0..len(pending) - 1];
+                for f in m.fields {
+                    const b = base_of(f.type_name);
+                    if primitive(f.type_name) == "" && !is_time(f.type_name) && !named(needed, b) && built_in(b) != "" {
+                        const made = parsed(b, built_in(b)).message;
+                        needed = needed + [made];
+                        pending = pending + [made];
+                    }
+                }
+            }
+        }
+        return needed;
+    }
+
+    /// The messages each comes after those it holds; or a message that holds itself.
+    record Ordered { order: Array<Text>; problem: Text; }
+
+    fn visited(needed: Array<Message>, name: Text, stack: Array<Text>, o: Ordered) -> Ordered {
+        var out = o;
+        if o.problem == "" && !any([x == name for x in o.order]) {
+            if any([x == name for x in stack]) {
+                out = Ordered(o, problem: "message " + name + " contains itself: " + join(stack + [name], " -> "));
+            } else {
+                for f in message_in(needed, name).fields {
+                    const b = base_of(f.type_name);
+                    if named(needed, b) && primitive(f.type_name) == "" { out = visited(needed, b, stack + [name], out); }
+                }
+                if out.problem == "" && !any([x == name for x in out.order]) { out = Ordered(out, order: out.order + [name]); }
+            }
+        }
+        return out;
+    }
+
+    fn daponte_type(t: Text, needed: Array<Message>) -> Text =
+        if primitive(t) != "" { primitive(t) } else if is_time(t) { "Time" } else if named(needed, base_of(t)) { base_of(t) + "Msg" } else { "" };
+
+    fn stripped_quotes(t: Text) -> Text {
+        var start = 0;
+        var end = len(t);
+        for k in 0..len(t) { if start == k && (t[k] == "'" || t[k] == "\"") { start = k + 1; } }
+        for k in 0..len(t) {
+            const j = len(t) - 1 - k;
+            if end == j + 1 && j >= start && (t[j] == "'" || t[j] == "\"") { end = j; }
+        }
+        return slice(t, start, max(start, end));
+    }
+
+    fn value_text(t: Text, v: Text) -> Text {
+        const p = primitive(t);
+        const s = trim(v);
+        const bs = "\\";
+        return if p == "Bool" { if ascii_lower(s) == "true" || s == "1" { "true" } else { "false" } }
+            else if p == "Text" { "\"" + join(split(stripped_quotes(s), "\""), bs + "\"") + "\"" }
+            else if p == "Scalar" && !contains(v, ".") && !contains(ascii_lower(v), "e") { s + ".0" }
+            else { s };
+    }
+
+    fn contains(t: Text, part: Text) -> Bool = match find(t, part) { some(_) => true, none => false };
+
+    /// The .msg texts given (each named for its file) as one Da Ponte module of records and constants.
+    export fn converted(names: Array<Text>, texts: Array<Text>, module_name: Text) -> Converted {
+        const ps = [parsed(names[k], texts[k]) for k in 0..len(names)];
+        const bad = [p.problem for p in ps if p.problem != ""];
+        return if len(bad) > 0 { Converted(text: "", problem: bad[0]) } else { written(needed_of([p.message for p in ps]), module_name) };
+    }
+
+    fn written(needed: Array<Message>, module_name: Text) -> Converted {
+        var o = Ordered(order: [], problem: "");
+        for m in needed { o = visited(needed, m.name, [], o); }
+        var out = ["/// ROS 2 message types as Da Ponte records, generated by `daponte ros-msg` (roadmap item 174).",
+                   "/// Numbers are Scalars: ROS's units are SI by convention, but a message does not say which field is which.",
+                   "module " + module_name + " {"];
+        var problem = o.problem;
+        for name in o.order {
+            const m = message_in(needed, name);
+            out = out + [""] + (if m.doc != "" { ["    /// " + m.doc] } else { [] }) + ["    export record " + name + "Msg {"];
+            for f in m.fields {
+                const vt = daponte_type(f.type_name, needed);
+                if vt == "" && problem == "" { problem = "type '" + f.type_name + "' is not among the messages given (or the common ones built in): add its .msg"; }
+                const typed = if f.array { "Array<" + vt + ">" } else { vt };
+                const note = (if f.array && f.size > 0 { [text(f.size) + " of them"] } else { [] }) + (if f.comment != "" { [f.comment] } else { [] });
+                out = out + ["        " + f.name + ": " + typed + ";" + (if len(note) > 0 { "  // " + join(note, "; ") } else { "" })];
+            }
+            out = out + ["    }"];
+            for c in m.constants {
+                out = out + ["    export const " + ascii_lower(name) + "_" + ascii_lower(c.name) + ": " + (if primitive(c.type_name) != "" { primitive(c.type_name) } else { "Scalar" })
+                             + " = " + value_text(c.type_name, c.value) + ";"];
+            }
+        }
+        return if problem != "" { Converted(text: "", problem: problem) } else { Converted(text: join(out + ["}"], "\n") + "\n", problem: "") };
+    }
+
+    /// How many times `part` is in `t` (not overlapping).
+    export fn count_of(t: Text, part: Text) -> Int = len(split(t, part)) - 1;
+}

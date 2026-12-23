@@ -8,7 +8,7 @@ import unittest
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra.std_parallel import DeltaVal, StewartVal, _pairs, _rot
+from daponte.std_parallel import DeltaVal, StewartVal, _pairs, _rot
 
 DELTA = """@mechanics module m {
     import std.mechanics as mech;
@@ -138,15 +138,15 @@ class Stewart(unittest.TestCase):
     export const small = par.stewart_workspace(rig, at: [0 mm, 0 mm, 250 mm], travel: [15 mm, 15 mm, 15 mm], tilt: 5 deg);
     export const big = par.stewart_workspace(rig, at: [0 mm, 0 mm, 250 mm], travel: [80 mm, 80 mm, 80 mm]);
     export const f = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: [0 N, 0 N, -60 N]);""")))
-        self.assertTrue(v["m.legs"].veyra_member("reachable"))
-        self.assertAlmostEqual(v["m.pose"].veyra_member("roll").n, math.radians(5), places=8)
+        self.assertTrue(v["m.legs"].daponte_member("reachable"))
+        self.assertAlmostEqual(v["m.pose"].daponte_member("roll").n, math.radians(5), places=8)
         self.assertEqual((v["m.small"].status, v["m.big"].status), ("pass", "fail"))
         self.assertAlmostEqual(sum(x.n for x in v["m.f"]) * 0, 0)  # six forces, all compression
         self.assertTrue(all(x.n < 0 for x in v["m.f"]))
 
     def test_a_pose_out_of_stroke(self):
         v = values(wrap(STEWART.replace("BODY", "export const legs = par.stewart_ik(rig, at: [0 mm, 0 mm, 400 mm]);")))
-        self.assertFalse(v["m.legs"].veyra_member("reachable"))
+        self.assertFalse(v["m.legs"].daponte_member("reachable"))
         self.assertIn("outside its stroke", v["m.legs"].problems[0])
 
     def test_flat_legs_cannot_carry_a_load(self):

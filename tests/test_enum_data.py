@@ -34,7 +34,7 @@ class Building(unittest.TestCase):
                                     right: Expr.negate(inner: Expr.number(value: 2.0)));
     export const none_yet = Expr.empty;
 ''')
-        from veyra.evaluator import fmt_value
+        from daponte.evaluator import fmt_value
 
         self.assertEqual(fmt_value(v["tree"]), "Expr.binary(op: '+', left: Expr.number(value: 1), "
                                                "right: Expr.negate(inner: Expr.number(value: 2)))")
@@ -131,7 +131,7 @@ class Matching(unittest.TestCase):
 
 class HostOnly(unittest.TestCase):
     def test_left_out_of_device_code(self):
-        from veyra import ir
+        from daponte import ir
 
         r = check_text("module t {" + EXPR + """
     export enum Mode { idle, run }

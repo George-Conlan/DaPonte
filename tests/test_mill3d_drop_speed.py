@@ -1,17 +1,17 @@
 """cad.drop's drop-cutter made fast (roadmap item 188j): the heights the same, to the bit, as over every triangle.
 
-src/veyra/cad_drop.py's Index and compiler/src/dropcut.vey look at only the triangles that can lift the tool where
+src/daponte/cad_drop.py's Index and compiler/src/dropcut.dp look at only the triangles that can lift the tool where
 it is: those in its cell of a grid seen from above, highest first, and of those only the ones within reach whose
 highest corner, less the tool's rise there, is above where the tool already rests; a bull-nose's edge is searched
 only where a bound on its peak is higher still. Every one of these may pass over a triangle only when it cannot
 change the answer, so the answer must be the brute force's, heights() over every triangle, exactly. Checked here for
 a ball-nose, a flat and a bull-nose end mill over a dome, a heap of random triangles and square steps whose corners
-lie exactly a tool's radius from the points (where a tool just touches), in Python and compiled from dropcut.vey;
+lie exactly a tool's radius from the points (where a tool just touches), in Python and compiled from dropcut.dp;
 and each check shown catching a planted fault: an index whose cells leave out triangles they should hold, and a
 bull-nose's edge bound set too low.
 
-That std.mill3d's G-code is the same to the byte is checked by building tests/fixtures/eval_std/mill3d.vey with
-both compilers (tests/test_eval_in_veyra.py).
+That std.mill3d's G-code is the same to the byte is checked by building tests/fixtures/eval_std/mill3d.dp with
+both compilers (tests/test_eval_in_daponte.py).
 """
 
 from __future__ import annotations
@@ -25,10 +25,10 @@ from pathlib import Path
 
 import numpy as np
 
-from veyra import cad_drop
+from daponte import cad_drop
 
 ROOT = Path(__file__).resolve().parents[1]
-DROPCUT = ROOT / "compiler" / "src" / "dropcut.vey"
+DROPCUT = ROOT / "compiler" / "src" / "dropcut.dp"
 
 # (name, radius, ball, corner)
 TOOLS = [("ball", 3.0, True, None), ("flat", 2.0, False, None), ("bull", 3.0, False, 1.0)]
@@ -133,7 +133,7 @@ class Heights(unittest.TestCase):
     def test_a_tool_just_touching_meets_the_triangles_it_met_before(self):
         # a corner 2.0000000001 mm from the point counts as touching a tool of radius 2 (TOUCH), but only where the
         # corner's outline grown by the radius covers the point's 2 mm square, as before the finer cells: the hex
-        # job of tests/fixtures/eval_std/mill3d.vey has such a corner, and its G-code depends on it
+        # job of tests/fixtures/eval_std/mill3d.dp has such a corner, and its G-code depends on it
         near = np.array([[[3.0, -1.0, 4.0], [5.4999999999, 0.0, 4.0], [3.0, 1.0, 4.0]]])  # its square reaches x = 7.5
         far = near + np.array([0.5, 0.0, 0.0])  # 8.0 is the next square's
         for tris, x, met in ((near, 7.5, True), (far, 8.0, False)):
@@ -196,11 +196,11 @@ BENCH = """module bench {
 
 @unittest.skipUnless(shutil.which("g++"), "needs g++")
 class Compiled(unittest.TestCase):
-    """dropcut.vey compiled by the native compiler into a small program: its heights against Python's, exactly."""
+    """dropcut.dp compiled by the native compiler into a small program: its heights against Python's, exactly."""
 
     @classmethod
     def setUpClass(cls):
-        from veyra import native
+        from daponte import native
 
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
@@ -231,13 +231,13 @@ class Compiled(unittest.TestCase):
         cls.tmp.cleanup()
 
     def heights(self, source: str, name: str) -> list:
-        from veyra import native
+        from daponte import native
 
         folder = self.dir / name
         folder.mkdir()
-        (folder / "bench.vey").write_text(BENCH, encoding="utf-8", newline="\n")
-        (folder / "dropcut.vey").write_text(source, encoding="utf-8", newline="\n")
-        exe = native._build(self.compiler, folder / "bench.vey", folder / "out", "bench")
+        (folder / "bench.dp").write_text(BENCH, encoding="utf-8", newline="\n")
+        (folder / "dropcut.dp").write_text(source, encoding="utf-8", newline="\n")
+        exe = native._build(self.compiler, folder / "bench.dp", folder / "out", "bench")
         subprocess.run([str(exe), str(self.dir / "cases.txt"), str(folder / "heights.txt")], check=True, timeout=600)
         return [float(x) for x in (folder / "heights.txt").read_text(encoding="utf-8").split()]
 
@@ -247,7 +247,7 @@ class Compiled(unittest.TestCase):
         self.assertEqual(sum(a != b for a, b in zip(got, self.want)), 0)
 
     def test_the_check_catches_cells_that_leave_triangles_out(self):
-        # the same fault as LeftOut, planted in dropcut.vey: each triangle met where its outline grown by a quarter
+        # the same fault as LeftOut, planted in dropcut.dp: each triangle met where its outline grown by a quarter
         # of the radius covers the point's square
         source = DROPCUT.read_text(encoding="utf-8")
         planted = source.replace(" - radius, grid) for t in tris]", " - radius / 4.0, grid) for t in tris]").replace(

@@ -1,0 +1,138 @@
+/// std.safety: collaborative-robot power and force limiting, written in Da Ponte (roadmap item 168; first in Python,
+/// item 159), after ISO/TS 15066 Annex A.
+///
+///     import std.safety as safe;
+///     export const limit = safe.speed_limit(region: "hand", robot_mass: 12 kg, payload: 1 kg);
+///     export const touch = safe.contact_check(region: "lower_arm", speed: 0.25 [m/s], robot_mass: 12 kg, payload: 1 kg);
+///     export const pinch = safe.clamp_check(region: "hand", force: 120 N);
+///     export const move = safe.move_check(arm, poses: [a, b], time: 1.5 s, region: "hand", robot_mass: 12 kg,
+///                                         payload: 1 kg);
+///
+/// Each body region has a quasi-static force limit (a clamping contact), an effective spring constant k and an
+/// effective mass m_H (ISO/TS 15066 tables A.2 and A.3). A transient (free, unclamped) contact may reach twice the
+/// quasi-static force. With the robot's effective mass m_R = M / 2 + m_L (M the moving parts' mass, m_L the payload)
+/// and the reduced mass mu = (1 / m_H + 1 / m_R)^-1, the energy of the contact must not exceed what the region's
+/// spring stores at its limit, which gives the highest relative speed v = F_max / sqrt(mu k). move_check runs a move
+/// (as arm.move_loads: quintic legs that start and end at rest) and compares the tool's highest speed, the change of
+/// the tool point along the joints' motion, with that limit.
+///
+/// These are engineering checks: they help a risk assessment, they are not one, and they certify nothing. Contact
+/// pressure (also limited by the standard) depends on the exact spot and the contact area, so it is not checked here.
+@mechanics module safety {
+    import std.mechanics as mech;
+
+    const pi = 3.141592653589793;
+
+    fn num(x: Scalar, n: Int) -> Text =
+        if n == 3 { text(x, significant: 3) } else { if n == 4 { text(x, significant: 4) } else { text(x, significant: 6) } };
+
+    /// A body region: its quasi-static force limit, effective spring constant (N/m) and effective mass.
+    export record Region { name: Text; force: Force; stiffness: Scalar; mass: Mass; }
+
+    /// ISO/TS 15066 tables A.2 and A.3.
+    export fn region_named(name: Text) -> Region {
+        const names = ["skull", "face", "neck", "back", "chest", "abdomen", "pelvis", "upper_arm", "lower_arm", "hand",
+                       "thigh", "lower_leg"];
+        var known = false;
+        for n in names { if n == name { known = true; } }
+        require(known, "region is one of: skull, face, neck, back, chest, abdomen, pelvis, upper_arm, lower_arm, hand, "
+                + "thigh, lower_leg", code: "SAFETY_INVALID");
+        return if name == "skull" { Region(name: name, force: 130 N, stiffness: 150000, mass: 4.4 kg) }
+            else { if name == "face" { Region(name: name, force: 65 N, stiffness: 75000, mass: 4.4 kg) }
+            else { if name == "neck" { Region(name: name, force: 150 N, stiffness: 50000, mass: 1.2 kg) }
+            else { if name == "back" { Region(name: name, force: 210 N, stiffness: 35000, mass: 40 kg) }
+            else { if name == "chest" { Region(name: name, force: 140 N, stiffness: 25000, mass: 40 kg) }
+            else { if name == "abdomen" { Region(name: name, force: 110 N, stiffness: 10000, mass: 40 kg) }
+            else { if name == "pelvis" { Region(name: name, force: 180 N, stiffness: 25000, mass: 40 kg) }
+            else { if name == "upper_arm" { Region(name: name, force: 150 N, stiffness: 30000, mass: 3 kg) }
+            else { if name == "lower_arm" { Region(name: name, force: 160 N, stiffness: 40000, mass: 2 kg) }
+            else { if name == "hand" { Region(name: name, force: 140 N, stiffness: 75000, mass: 0.6 kg) }
+            else { if name == "thigh" { Region(name: name, force: 220 N, stiffness: 50000, mass: 75 kg) }
+            else { Region(name: name, force: 130 N, stiffness: 60000, mass: 75 kg) } } } } } } } } } } };
+    }
+
+    fn spaced(name: Text) -> Text =
+        if name == "upper_arm" { "upper arm" } else { if name == "lower_arm" { "lower arm" }
+        else { if name == "lower_leg" { "lower leg" } else { name } } };
+
+    fn masses_ok(robot_mass: Mass, payload: Mass) -> Bool {
+        require(robot_mass > 0 kg && payload >= 0 kg,
+                "the robot's moving mass must be positive and the payload not negative", code: "SAFETY_INVALID");
+        return true;
+    }
+
+    /// The highest speed a transient contact with the region allows: twice its quasi-static force over sqrt(mu k).
+    export fn speed_limit(region: Text, robot_mass: Mass, payload: Mass = 0 kg) -> LinearSpeed {
+        const r = region_named(region);
+        const ok = masses_ok(robot_mass, payload);
+        const m_r = robot_mass / 2 + payload;
+        const mu = 1 / (1 / (r.mass / 1 kg) + 1 / (m_r / 1 kg));
+        return 2 * (r.force / 1 N) / sqrt(mu * r.stiffness) * 1 [m/s];
+    }
+
+    export fn contact_check(region: Text, speed: LinearSpeed, robot_mass: Mass, payload: Mass = 0 kg) -> TestResult {
+        const r = region_named(region);
+        const most = speed_limit(region, robot_mass, payload: payload);
+        const ok = speed <= most;
+        return verdict(ok, "a transient contact with the " + spaced(region) + " at " + num(speed / 1 [m/s], 3) + " m/s: "
+            + (if ok { "within" } else { "over" }) + " the " + num(most / 1 [m/s], 3) + " m/s its limit allows (F "
+            + num(2 * r.force / 1 N, 6) + " N, k " + num(r.stiffness / 1000, 6) + " N/mm, m_H " + num(r.mass / 1 kg, 6)
+            + " kg, m_R " + num((robot_mass / 2 + payload) / 1 kg, 3) + " kg; ISO/TS 15066 Annex A; an engineering "
+            + "check, not a certification)");
+    }
+
+    export fn clamp_check(region: Text, force: Force) -> TestResult {
+        const r = region_named(region);
+        const ok = force <= r.force;
+        return verdict(ok, "clamping the " + spaced(region) + " with " + num(force / 1 N, 4) + " N: "
+            + (if ok { "within" } else { "over" }) + " its quasi-static limit of " + num(r.force / 1 N, 6) + " N "
+            + "(ISO/TS 15066 table A.2; an engineering check, not a certification; pressure not checked)");
+    }
+
+    /// The tool's speed: the tool point's change along the joints' motion qd, by a central difference.
+    fn tool_speed<F: frame>(robot: Robot<F>, q: Array<Angle>, qd: Array<AngularVelocity>) -> LinearSpeed {
+        const h = 0.000001 s;
+        const ahead = mech.fk(robot, [q[j] + qd[j] * h for j in 0..len(q)]);
+        const behind = mech.fk(robot, [q[j] - qd[j] * h for j in 0..len(q)]);
+        const dx = ahead.x - behind.x;
+        const dy = ahead.y - behind.y;
+        const dz = ahead.z - behind.z;
+        return sqrt(dx * dx + dy * dy + dz * dz) / (2 * h);
+    }
+
+    /// A move through `poses` in `time` (quintic legs that start and end at rest, as arm.move_loads): the tool's
+    /// highest speed against what a transient contact with the region allows.
+    export fn move_check<F: frame>(robot: Robot<F>, poses: Array<Array<Angle>>, time: Time, region: Text,
+                                   robot_mass: Mass, payload: Mass = 0 kg) -> TestResult {
+        require(len(poses) >= 2 && time > 0 s, "a move needs at least two poses and a positive time",
+                code: "SAFETY_INVALID");
+        for p in poses { const at = mech.fk(robot, p); }  // each pose within the joints' limits
+        const most = speed_limit(region, robot_mass, payload: payload);
+        const legs = len(poses) - 1;
+        const leg_time = time / legs;
+        const samples = 200;
+        var best = 0 [m/s];
+        var when = 0 s;
+        for k in 0..legs {
+            const a = poses[k];
+            const b = poses[k + 1];
+            for i in 0..samples {
+                const t = (i + 0.5) / samples;
+                const s = 10 * t * t * t - 15 * t * t * t * t + 6 * t * t * t * t * t;
+                const ds = 30 * t * t - 60 * t * t * t + 30 * t * t * t * t;
+                const v = tool_speed(robot, [a[j] + (b[j] - a[j]) * s for j in 0..len(a)],
+                                     [(b[j] - a[j]) * ds / leg_time for j in 0..len(a)]);
+                if v > best * 1.000000001 {  // a tie (a symmetric move's two middle samples) keeps the first
+                    best = v;
+                    when = (k + t) * leg_time;
+                }
+            }
+        }
+        const ok = best <= most;
+        return verdict(ok, "the tool reaches " + num(best / 1 [m/s], 3) + " m/s (" + num(when / 1 s, 3)
+            + " s into the move): " + (if ok { "within" } else { "over" }) + " the " + num(most / 1 [m/s], 3)
+            + " m/s a transient contact with the " + spaced(region) + " allows"
+            + (if ok { "" } else { "; at least " + num(time / 1 s * (best / most), 3) + " s would keep within it" })
+            + " (tool point only; ISO/TS 15066 Annex A; an engineering check, not a certification)");
+    }
+}

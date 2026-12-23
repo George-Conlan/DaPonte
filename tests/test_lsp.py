@@ -1,4 +1,4 @@
-"""`veyra lsp` (spec 17.3): diagnostics, hover, definition and completion over LSP."""
+"""`daponte lsp` (spec 17.3): diagnostics, hover, definition and completion over LSP."""
 
 import json
 import subprocess
@@ -9,8 +9,8 @@ from pathlib import Path
 
 import helpers  # noqa: F401
 
-from veyra import std_cad
-from veyra.lsp import Server, path_to_uri
+from daponte import std_cad
+from daponte.lsp import Server, path_to_uri
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,8 +49,8 @@ class Lsp(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        (self.dir / "parts.vey").write_text(PARTS, encoding="utf-8")
-        self.main = self.dir / "main.vey"
+        (self.dir / "parts.dp").write_text(PARTS, encoding="utf-8")
+        self.main = self.dir / "main.dp"
         self.main.write_text(MAIN, encoding="utf-8")
         self.uri = path_to_uri(str(self.main))
         self.s = Server()
@@ -93,7 +93,7 @@ class Lsp(unittest.TestCase):
         self.assertIn("Forearm length, from calipers.", text)
         self.assertIn("Toleranced<Length>", text)
         self.assertIn("Data: measured: calipers", text)
-        self.assertIn("parts.vey:3", text)
+        self.assertIn("parts.dp:3", text)
 
     def test_hover_on_an_annotation(self):
         h = self.ask("textDocument/hover", 2, 6)
@@ -102,7 +102,7 @@ class Lsp(unittest.TestCase):
 
     def test_definition_across_files(self):
         d = self.ask("textDocument/definition", 4, 26)
-        self.assertEqual(Path(d["uri"].replace("file:///", "").replace("file://", "")).name, "parts.vey")
+        self.assertEqual(Path(d["uri"].replace("file:///", "").replace("file://", "")).name, "parts.dp")
         self.assertEqual(d["range"]["start"]["line"], 2)
 
     def test_completion(self):
@@ -121,12 +121,12 @@ class Lsp(unittest.TestCase):
                               "params": {"textDocument": {"uri": self.uri}, "position": {"line": 4, "character": 26},
                                          "context": {"includeDeclaration": False}}})[0]["result"]
         lines = sorted((Path(r["uri"]).name, r["range"]["start"]["line"]) for r in refs)
-        self.assertEqual(lines, [("main.vey", 4), ("main.vey", 6), ("parts.vey", 5)])
+        self.assertEqual(lines, [("main.dp", 4), ("main.dp", 6), ("parts.dp", 5)])
 
     @unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
     def test_code_lens_counts_affected_artifacts(self):
         text = (LENS)
-        uri = path_to_uri(str(self.dir / "lens.vey"))
+        uri = path_to_uri(str(self.dir / "lens.dp"))
         self.s.handle({"jsonrpc": "2.0", "method": "textDocument/didOpen",
                        "params": {"textDocument": {"uri": uri, "text": text}}})
         lenses = self.s.handle({"jsonrpc": "2.0", "id": 9, "method": "textDocument/codeLens",
@@ -135,18 +135,18 @@ class Lsp(unittest.TestCase):
         self.assertEqual(titles, {"width": "affects 2 parts · 2 dependents", "c.bar": "affects 1 part · 1 dependent"})
         lenses = self.s.handle({"jsonrpc": "2.0", "id": 9, "method": "textDocument/codeLens",
                                 "params": {"textDocument": {"uri": self.uri}}})[0]["result"]
-        self.assertEqual(lenses, [])  # nothing in main.vey has dependents
+        self.assertEqual(lenses, [])  # nothing in main.dp has dependents
 
     def test_impact_request(self):
-        r = self.s.handle({"jsonrpc": "2.0", "id": 10, "method": "veyra/impact",
+        r = self.s.handle({"jsonrpc": "2.0", "id": 10, "method": "daponte/impact",
                            "params": {"textDocument": {"uri": self.uri}, "name": "parts.forearm",
                                       "to": "200 mm ± 0.1 mm"}})[0]["result"]
-        self.assertEqual(r["schema"], "veyra.impact/1")
+        self.assertEqual(r["schema"], "daponte.impact/1")
         self.assertEqual(r["target"]["after"], "200 mm ± 0.1 mm")
         by = {e["name"]: e for e in r["affected"]}
         self.assertEqual(by["m.x"]["status"], "changed")
         self.assertEqual(by["m.x"]["after"], "400 mm ± 0.2 mm")
-        err = self.s.handle({"jsonrpc": "2.0", "id": 11, "method": "veyra/impact",
+        err = self.s.handle({"jsonrpc": "2.0", "id": 11, "method": "daponte/impact",
                              "params": {"textDocument": {"uri": self.uri}, "position": {"line": 0, "character": 0}}})
         self.assertIn("error", err[0])
 
@@ -157,9 +157,9 @@ class Lsp(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 2, "method": "shutdown"}, {"jsonrpc": "2.0", "method": "exit"}]
         data = b"".join(f"Content-Length: {len(b)}\r\n\r\n".encode() + b
                         for b in (json.dumps(m).encode() for m in msgs))
-        r = subprocess.run([sys.executable, "-m", "veyra", "lsp"], input=data, capture_output=True,
+        r = subprocess.run([sys.executable, "-m", "daponte", "lsp"], input=data, capture_output=True,
                            env={"PYTHONPATH": str(ROOT / "src"), "SYSTEMROOT": __import__("os").environ.get("SYSTEMROOT", ""),
-                                **{k: v for k, v in __import__("os").environ.items() if k in ("HOME", "USERPROFILE", "VEYRA_HOME", "PATH")}},
+                                **{k: v for k, v in __import__("os").environ.items() if k in ("HOME", "USERPROFILE", "DAPONTE_HOME", "PATH")}},
                            timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr.decode())
         self.assertIn(b"TYPE_UNIT_MISMATCH", r.stdout)

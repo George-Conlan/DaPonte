@@ -8,7 +8,7 @@ import numpy as np
 
 from helpers import check_text, evaluate, values, wrap
 
-from veyra import suspension as S
+from daponte import suspension as S
 
 PAR = S.Corner((0.15, 0.35, 0.45), (-0.15, 0.35, 0.45), (0, 0.70, 0.45), (0.15, 0.35, 0.15), (-0.15, 0.35, 0.15),
                (0, 0.70, 0.15), (-0.12, 0.35, 0.30), (-0.12, 0.70, 0.30), (0, 0.78, 0.30), (0, 0.78, 0.0))

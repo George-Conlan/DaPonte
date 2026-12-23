@@ -10,9 +10,9 @@ from pathlib import Path
 
 from helpers import check_text, codes, wrap
 
-from veyra import provenance as pv
-from veyra.cli import main
-from veyra.driver import check_file
+from daponte import provenance as pv
+from daponte.cli import main
+from daponte.driver import check_file
 
 
 def sources(src: str, name: str) -> str:
@@ -82,7 +82,7 @@ MANIFEST = """
 name = "bot"
 version = "0.1.0"
 edition = "robotics-1"
-entry = "src/arm.vey"
+entry = "src/arm.dp"
 """
 
 ARM = """
@@ -107,14 +107,14 @@ class Policies(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         (root / "src").mkdir()
-        (root / "veyra.toml").write_text(MANIFEST + textwrap.dedent(policy), encoding="utf-8")
-        (root / "src/arm.vey").write_text(ARM.replace("KP", kp), encoding="utf-8")
+        (root / "daponte.toml").write_text(MANIFEST + textwrap.dedent(policy), encoding="utf-8")
+        (root / "src/arm.dp").write_text(ARM.replace("KP", kp), encoding="utf-8")
         return root
 
     def build(self, root: Path, *flags: str) -> tuple[int, str]:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = main(["build", str(root / "src/arm.vey"), "--out", str(root / "build"), *flags])
+            rc = main(["build", str(root / "src/arm.dp"), "--out", str(root / "build"), *flags])
         return rc, out.getvalue()
 
     POLICY = """
@@ -175,9 +175,9 @@ class Policies(unittest.TestCase):
         rc, text = self.build(root, "--policy", "flight")
         self.assertIn("declares no [provenance.flight] policy", text)
         bad = self.project('[provenance.release]\nforbid = ["made_up"]\n')
-        self.assertIn("PROVENANCE_POLICY_INVALID", check_file(bad / "src/arm.vey").diags.codes())
+        self.assertIn("PROVENANCE_POLICY_INVALID", check_file(bad / "src/arm.dp").diags.codes())
         bad = self.project('[[provenance.release.waiver]]\nvalue = "link_mass"\nallow = "synthetic"\n')
-        self.assertIn("PROVENANCE_POLICY_INVALID", check_file(bad / "src/arm.vey").diags.codes())
+        self.assertIn("PROVENANCE_POLICY_INVALID", check_file(bad / "src/arm.dp").diags.codes())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """cad.import_step and cad.bore (roadmap item 142): geometry made in another CAD tool, with named bores found by
-pointing near them, behaves like a part drawn in Veyra. Skipped without CadQuery."""
+pointing near them, behaves like a part drawn in Da Ponte. Skipped without CadQuery."""
 
 import shutil
 import tempfile
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from helpers import check_text, evaluate, values
 
-from veyra import std_cad
+from daponte import std_cad
 
 SRC = """module t {
     export @cad module parts {
@@ -48,13 +48,13 @@ class ImportStep(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def run_src(self, file="link.step", near="[200 mm, 3 mm, 0 mm]"):
-        path = self.dir / "t.vey"
+        path = self.dir / "t.dp"
         path.write_text(SRC.replace("FILE", file).replace("NEAR", near), encoding="utf-8")
         r = check_text(path.read_text(encoding="utf-8"), str(path), path)
         ev = evaluate(r) if r.ok else None
         return r, ev
 
-    def test_same_link_as_drawn_in_veyra(self):
+    def test_same_link_as_drawn_in_daponte(self):
         r, ev = self.run_src()
         v = {s.qualified: x for s, x in ev.values}
         vol = 236 * 36 * 10 - 2 * 3.141592653589793 * 11 ** 2 * 10  # mm^3
@@ -71,7 +71,7 @@ class ImportStep(unittest.TestCase):
 
     def test_a_sideways_bore(self):
         _plate(self.dir / "cross.step", sideways=True)
-        path = self.dir / "c.vey"
+        path = self.dir / "c.dp"
         path.write_text("""module c {
     export @cad module parts {
         import std.cad as cad;
@@ -114,7 +114,7 @@ class ImportStep(unittest.TestCase):
         self.assertIn("CAD_IMPORT_FAILED", self.run_src(file="broken.step")[0].diags.codes())
 
     def test_the_file_is_a_build_input(self):
-        from veyra import buildcache
+        from daponte import buildcache
 
         r, _ = self.run_src()
         sym = next(s for s in r.checker.symbols if s.qualified == "parts.link")

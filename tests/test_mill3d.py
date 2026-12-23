@@ -74,10 +74,10 @@ def boss(x, y):
 
 
 def build(source: Path, out: Path) -> str:
-    from veyra.cli import main
+    from daponte.cli import main
 
     text = io.StringIO()
-    with mock.patch.dict(os.environ, {"VEYRA_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+    with mock.patch.dict(os.environ, {"DAPONTE_EVAL": "python"}), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         code = main(["build", "--python", str(source), "--out", str(out), "--clean"])
     assert code == 0, text.getvalue()[-3000:]
     return text.getvalue()
@@ -91,7 +91,7 @@ class MillTest(unittest.TestCase):
         cls.nc, cls.sheet = {}, {}
         # the whole job for Fanuc; for LinuxCNC (its words only) a plain plate roughed
         for dialect, text in (("fanuc", SOURCE.replace(" DIALECT", "")), ("linuxcnc", PLATE)):
-            src = cls.dir / f"{dialect}.vey"
+            src = cls.dir / f"{dialect}.dp"
             src.write_text(text, encoding="utf-8")
             build(src, cls.dir / dialect)
             cls.nc[dialect] = (cls.dir / dialect / "make_job.nc").read_text(encoding="utf-8")

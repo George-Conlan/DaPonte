@@ -10,7 +10,7 @@ from pathlib import Path
 from helpers import values
 from test_blueprint import HAVE_CQ, PART, src
 
-from veyra import blueprint as B
+from daponte import blueprint as B
 
 # a plate too big for A2 at 1:1, so it is drawn at a reduced scale
 BIG = """
@@ -74,7 +74,7 @@ class Sheets(unittest.TestCase):
 @unittest.skipUnless(HAVE_CQ, "needs CadQuery")
 class SolidWorks(unittest.TestCase):
     def test_native_drawing_by_solidworks(self):
-        from veyra import solidworks
+        from daponte import solidworks
 
         if not solidworks.available():
             self.skipTest("needs SolidWorks")
@@ -89,7 +89,7 @@ class SolidWorks(unittest.TestCase):
         self.assertEqual(rep.sheets[1][3], len(plate.dxf_texts()))
 
     def test_said_when_missing(self):
-        from veyra import solidworks
+        from daponte import solidworks
 
         if solidworks.available():
             self.skipTest("SolidWorks is installed")

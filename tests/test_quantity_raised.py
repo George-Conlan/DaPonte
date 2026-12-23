@@ -9,15 +9,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from veyra import native
-from veyra.cli import main as cli_main
-from veyra.driver import check_text
+from daponte import native
+from daponte.cli import main as cli_main
+from daponte.driver import check_text
 
 CODE = "QUANTITY_RAISED"
 
 
 def codes(body: str) -> list[str]:
-    return check_text("module t {\n" + body + "\n}\n", "t.vey").diags.codes()
+    return check_text("module t {\n" + body + "\n}\n", "t.dp").diags.codes()
 
 
 REPORTED = ("const a = 0.004 m^2;", "const v = 2e-3m^3;", "const a = 5 mm^2 + 1 [mm^2];", "const f = 2 s^-1;",
@@ -38,7 +38,7 @@ class QuantityRaised(unittest.TestCase):
                 self.assertNotIn(CODE, codes(body))
 
     def test_message_names_both_readings(self):
-        r = check_text("module t {\n    const a = 0.004 m^2;\n}\n", "t.vey")
+        r = check_text("module t {\n    const a = 0.004 m^2;\n}\n", "t.dp")
         self.assertTrue(r.ok)   # a warning
         d = [d for d in r.diags if d.code == CODE][0]
         self.assertIn("it is (0.004 m)^2, not 0.004 m^2", d.message)
@@ -51,7 +51,7 @@ class BothCompilers(unittest.TestCase):
         native.compiler()
         with tempfile.TemporaryDirectory() as d:
             for k, body in enumerate(REPORTED + NOT_REPORTED):
-                f = Path(d) / f"a{k}.vey"
+                f = Path(d) / f"a{k}.dp"
                 f.write_text("module t {\n    " + body + "\n}\n", encoding="utf-8")
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

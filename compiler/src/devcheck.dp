@@ -1,0 +1,153 @@
+/// `daponte compile --check`, written in Da Ponte (roadmap item 178): the device code just written is compiled with a
+/// small program that prints every numeric, Bool and enum value of its constants, and each is compared with what
+/// the evaluator works out, as src/daponte/cli.py checks the C++ header and java.py's class.
+///
+/// What is compared: each constant's leaves, named `const.field...` (an Option's `.has` and `.value`, a Result's
+/// `.ok` and `.value` or `.error`, for C++ only); a value differs when it is further from Da Ponte's than 1e-9 of it
+/// (or of 1). A constant the evaluator in Da Ponte does not work out yet leaves the check to Python.
+module devcheck {
+    import self.types as types;
+    import self.checker as checker;
+    import self.device as device;
+    import self.eval as eval;
+    import self.values as val;
+
+    /// A value the device must give: its name, the number, and whether Da Ponte holds it as an Int (shown without a
+    /// point, as Python's repr shows an int).
+    export record Leaf { name: Text; x: Scalar; whole: Bool; }
+
+    /// The values the device must give, or that the evaluator in Da Ponte leaves them to Python.
+    export record Want { leaves: Array<Leaf>; deferred: Bool; }
+
+    const no_leaves: Array<Leaf> = [];
+
+    /// Every constant worked out as Python's evaluate() works them out (one that fails leaves nothing to compare),
+    /// then the leaves of each lowered constant that is not in `skip`. `both` keeps Options and Results (C++).
+    export fn expected(cx: eval.Cx, l: device.Low, skip: Array<Text>, both: Bool) -> Want {
+        var ev = eval.start();
+        for q in cx.ck.order {
+            const kind = match get(cx.ck.symbols, q) { some(s) => s.kind, none => "" };
+            if len(ev.error) == 0 && kind == "const" { ev = eval.constant(cx, ev, q).ev; }
+        }
+        var leaves: Array<Leaf> = [];
+        if len(ev.error) == 0 {
+            for q in cx.ck.order {
+                if any([c == q for c in l.consts]) && !any([s == q for s in skip]) {
+                    leaves = leaves + flat(cx.ck, q, match get(ev.values, q) { some(v) => v, none => val.Value.empty }, both);
+                }
+            }
+        }
+        return Want(leaves: leaves, deferred: len(ev.error) > 0 && ev.error[0].code == "NOT_EVALUATED");
+    }
+
+    fn flat(ck: checker.Ck, name: Text, v: val.Value, both: Bool) -> Array<Leaf> = match v {
+        val.Value.number(q) => [Leaf(name: name, x: q.n, whole: q.whole)],
+        val.Value.flag(b) => [Leaf(name: name, x: if b { 1.0 } else { 0.0 }, whole: false)],
+        val.Value.variant(q, tag) => [Leaf(name: name, x: 0.0 + variant_index(ck, q, tag), whole: false)],
+        val.Value.rec(names, fields) => fields_flat(ck, name, names, fields, both),
+        val.Value.opt(present, inner) => if !both { no_leaves }
+            else { [Leaf(name: name + ".has", x: if present { 1.0 } else { 0.0 }, whole: false)] + (if present && len(inner) > 0 { flat(ck, name + ".value", inner[0], both) } else { no_leaves }) },
+        val.Value.res(ok, inner) => if !both { no_leaves }
+            else { [Leaf(name: name + ".ok", x: if ok { 1.0 } else { 0.0 }, whole: false)] + flat(ck, name + (if ok { ".value" } else { ".error" }), inner, both) },
+        _ => no_leaves,
+    };
+
+    fn fields_flat(ck: checker.Ck, name: Text, names: Array<Text>, fields: Array<val.Value>, both: Bool) -> Array<Leaf> {
+        var out: Array<Leaf> = [];
+        for k in 0..len(fields) { out = out + flat(ck, name + "." + names[k], fields[k], both); }
+        return out;
+    }
+
+    fn variant_index(ck: checker.Ck, q: Text, tag: Text) -> Int {
+        const vs = device.variants_of(ck, q);
+        return match first([k for k in 0..len(vs) if vs[k].name == tag]) { some(k) => k, none => -1 };
+    }
+
+    // ---------------------------------------------------------------- the programs that print the values
+
+    /// The C++ program, as cpp.py's harness writes it: every constant but a list.
+    export fn cpp_harness(l: device.Low, header: Text) -> Text {
+        var lines = ["#include \"" + header + "\"", "#include <stdio.h>", "using namespace daponte_gen;", "",
+                     "[[maybe_unused]] static void flat(const char* name, double v) { printf(\"%s=%.17g\\n\", name, v); }", "", "int main() {"];
+        for q in l.consts {
+            const t = match get(l.const_types, q) { some(x) => x, none => types.Type.error };
+            const listed = match t { types.Type.array => true, _ => false };
+            if !listed { lines = lines + cpp_emit(q, join(split(q, "."), "__"), t); }
+        }
+        return join(lines + ["    return 0;", "}"], "\n") + "\n";
+    }
+
+    fn cpp_emit(path: Text, x: Text, t: types.Type) -> Array<Text> = match t {
+        types.Type.quantity => ["    flat(\"" + path + "\", (double)" + x + ");"],
+        types.Type.boolean => ["    flat(\"" + path + "\", " + x + " ? 1.0 : 0.0);"],
+        types.Type.enumeration => ["    flat(\"" + path + "\", (double)(int)" + x + ");"],
+        types.Type.rec(fields) => fields_emit(path, x, fields, false),
+        types.Type.option(elem) => ["    flat(\"" + path + ".has\", " + x + ".has ? 1.0 : 0.0);", "    if (" + x + ".has) {"]
+            + cpp_emit(path + ".value", x + ".value", elem) + ["    }"],
+        types.Type.result(ok: o, err: e) => ["    flat(\"" + path + ".ok\", " + x + ".ok ? 1.0 : 0.0);", "    if (" + x + ".ok) {"]
+            + cpp_emit(path + ".value", x + ".value", o) + ["    } else {"] + cpp_emit(path + ".error", x + ".error", e) + ["    }"],
+        _ => [],
+    };
+
+    fn fields_emit(path: Text, x: Text, fields: Array<types.FieldType>, in_java: Bool) -> Array<Text> {
+        var out: Array<Text> = [];
+        for f in fields {
+            out = out + (if in_java { java_emit(path + "." + f.name, x + "." + f.name, f.t) } else { cpp_emit(path + "." + f.name, x + "." + f.name, f.t) });
+        }
+        return out;
+    }
+
+    /// The Java program, as java.py's harness writes it: every number, Bool, enum and record constant translated.
+    export fn java_harness(l: device.Low, cls: Text, skip: Array<Text>) -> Text {
+        var lines = ["public final class " + cls + "Check {",
+                     "    static void flat(String n, double v) { System.out.println(n + \"=\" + Double.toString(v)); }",
+                     "    public static void main(String[] args) {"];
+        for q in l.consts {
+            if !any([s == q for s in skip]) {
+                lines = lines + java_emit(q, cls + "." + join(split(q, "."), "__"), match get(l.const_types, q) { some(x) => x, none => types.Type.error });
+            }
+        }
+        return join(lines + ["    }", "}"], "\n") + "\n";
+    }
+
+    fn java_emit(path: Text, x: Text, t: types.Type) -> Array<Text> = match t {
+        types.Type.quantity => ["        flat(\"" + path + "\", (double) " + x + ");"],
+        types.Type.boolean => ["        flat(\"" + path + "\", " + x + " ? 1.0 : 0.0);"],
+        types.Type.enumeration => ["        flat(\"" + path + "\", (double) " + x + ".ordinal());"],
+        types.Type.rec(fields) => fields_emit(path, x, fields, true),
+        _ => [],
+    };
+
+    // ---------------------------------------------------------------- comparing
+
+    /// What a program printed (NAME=NUMBER lines), compared with the values Da Ponte gives; the lines `daponte compile
+    /// --check` writes (mismatches on stderr, then the count) and its exit code.
+    export record Compared { errors: Array<Text>; line: Text; code: Int; }
+
+    export fn compared(want: Array<Leaf>, printed: Text, lang: Text, how: Text) -> Compared {
+        var got: Map<Text, Scalar> = [:];
+        for raw in split(printed, "\n") {
+            const line = trim(raw);
+            got = match find(line, "=") {
+                some(k) => match parse_number(lowered_e(slice(line, k + 1, len(line)))) { some(x) => put(got, slice(line, 0, k), x), none => got },
+                none => got,
+            };
+        }
+        var errors: Array<Text> = [];
+        var bad = 0;
+        for w in want {
+            const g = get(got, w.name);
+            const off = match g { some(x) => abs(x - w.x) > 1e-9 * max(1.0, abs(w.x)), none => true };
+            if off {
+                bad = bad + 1;
+                errors = errors + ["  MISMATCH " + w.name + ": Da Ponte " + (if w.whole { text(round(w.x)) } else { device.float_text(w.x) }) + ", " + lang + " "
+                                   + (match g { some(x) => device.float_text(x), none => "None" })];
+            }
+        }
+        return Compared(errors: errors, line: "check: compiled with " + how + "; " + text(len(want) - bad) + "/" + text(len(want)) + " values match Da Ponte",
+                        code: if bad > 0 { 1 } else { 0 });
+    }
+
+    /// Java writes 1.0E-5; parse_number reads 1.0e-5.
+    fn lowered_e(t: Text) -> Text = join(split(t, "E"), "e");
+}

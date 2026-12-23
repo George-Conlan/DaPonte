@@ -6,8 +6,8 @@ import unittest
 
 from helpers import check_text, values, wrap
 
-from veyra import realgas as R
-from veyra import std_jet as J
+from daponte import realgas as R
+from daponte import std_jet as J
 
 class RealGas(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("cantera"), "Cantera is not installed (pip install cantera)")

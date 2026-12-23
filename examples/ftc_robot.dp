@@ -1,0 +1,41 @@
+// An FTC robot: a goBILDA mecanum chassis and a two-joint arm, checked and turned into a TeleOp (item 122).
+//
+//   python -m daponte eval  examples/ftc_robot.dp    drive and arm checks against the catalog motors
+//   python -m daponte build examples/ftc_robot.dp    DaPonteTeleOp.java for TeamCode, plus the arm's MuJoCo model
+//
+// Part numbers come from std.ftc's catalog (datasheet values, recorded as catalog provenance). The chassis
+// mass and arm link masses are synthetic until weighed.
+
+module ftc_robot {
+    frame field;
+
+    export @mechanics module robot {
+        import std.mechanics as mech;
+        import std.kinematics as kin;
+        import std.ftc as ftc;
+
+        // ---- drivetrain
+        export const chassis = kin.drive(kind: "mecanum", wheel_radius: ftc.wheel("gobilda_mecanum_104"),
+                                         track: 380 mm, wheelbase: 330 mm, mass: synthetic(13 kg),
+                                         motor: ftc.motor("gobilda_5203_312"));
+        export const sprint = kin.drive_check(chassis, accel: 2.5 [m/s^2], speed: 1.5 [m/s]);
+        export const odometry_error = kin.odometry(chassis, distance: 3 m, counts_per_rev: ftc.encoder("gobilda_5203_312"),
+                                                   slip: 0.02);
+
+        // ---- arm: a shoulder on a 5:1 belt and an elbow driven directly
+        export const arm = mech.chain(base: field, joints: [
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 250 mm], lower: -30 deg, upper: 120 deg,
+                          mass: synthetic(350 g), com: [150 mm, 0 mm, 0 mm], motor: ftc.motor("gobilda_5203_117"),
+                          transmission: mech.transmission(ratio: 5, efficiency: 0.9)),
+            mech.revolute("elbow", axis: "y", offset: [300 mm, 0 mm, 0 mm], lower: -150 deg, upper: 150 deg,
+                          mass: synthetic(200 g), com: [100 mm, 0 mm, 0 mm], motor: ftc.motor("gobilda_5203_223"))
+        ], tool: [200 mm, 0 mm, 0 mm]);
+        /// Holding a game piece straight out: the worst case for both motors.
+        export const reach_out = mech.torque_check(arm, [0 deg, 0 deg], payload: 300 g);
+
+        // ---- driver control
+        export const teleop = ftc.opmode(name: "Da Ponte TeleOp", drive: chassis,
+                                         motors: ["frontLeft", "frontRight", "backLeft", "backRight"],
+                                         reversed: ["frontLeft", "backLeft"]);
+    }
+}

@@ -4,7 +4,7 @@ import unittest
 
 from helpers import check_text
 
-from veyra import cpp, ir
+from daponte import cpp, ir
 
 SRC = """/// The arm's limits.
 module m {
