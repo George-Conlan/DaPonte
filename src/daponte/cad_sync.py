@@ -40,7 +40,7 @@ def save_snapshot(out: Path, source: str, module: str, part: str, step: Path) ->
     p = snapshot_path(out)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"module": module, "part": part, "step": step.name, "source": source,
-                             "step_hash": file_hash(step), "vey_hash": file_hash(out)}, indent=1),
+                             "step_hash": file_hash(step), "dp_hash": file_hash(out)}, indent=1),
                  encoding="utf-8", newline="\n")
 
 
@@ -271,7 +271,7 @@ def synced(step: Path, out: Path, budget: float = 300.0) -> tuple[int, str]:
             return 1, f"error: {step}: no such file"
         return imported(step, out, budget=budget)
     cad = file_hash(step) != kept.get("step_hash")
-    code = file_hash(out) != kept.get("vey_hash")
+    code = file_hash(out) != kept.get("dp_hash")
     if cad and code:
         return 1, (f"error: both {step.name} and {out.name} changed since they last agreed, so neither is written; "
                    f"`daponte import {step.name}` carries the CAD change into the code where it does not clash with "

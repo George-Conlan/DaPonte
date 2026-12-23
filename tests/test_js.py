@@ -90,7 +90,7 @@ export const d = pick(3 mm, 4 mm, false);
                          encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["compile", str(f), "--target", "js", "--out", tmp]), 0)
-            out = run_node(Path(tmp), 'import { sq, root, Da Ponte } from "./prog.js";\n'
+            out = run_node(Path(tmp), 'import { sq, root, DaPonte } from "./prog.js";\n'
                                       'const seen = [];\nDaPonte.onFault = (w) => seen.push(w);\n'
                                       'console.log(String(sq(3n)), String(sq(4000000000n)), root(-4), DaPonte.faults, seen.join("|"));\n')
         self.assertEqual(out.strip(), "9 0 0 2 Int overflow|sqrt of a negative value")

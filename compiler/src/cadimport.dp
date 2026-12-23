@@ -2719,7 +2719,7 @@ module cadimport {
     /// One part's import (cad_sync.imported).
     fn part_imported(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
         const out = if out0 != "" { out0 } else { beside(step) };
-        const k = if io.exists(out) && !force { cs.kept(snapshot_path(out)) } else { cs.Kept(found: false, modname: "", part: "", source: "", step_hash: "", vey_hash: "") };
+        const k = if io.exists(out) && !force { cs.kept(snapshot_path(out)) } else { cs.Kept(found: false, modname: "", part: "", source: "", step_hash: "", dp_hash: "") };
         const problem = if !io.exists(step) { "error: " + step + ": no such file" }
             else if worker == "" { "error: daponte import needs Gmsh set up for Da Ponte (daponte setup gmsh)" }
             else if io.exists(out) && !force && !k.found { "error: " + out + " exists and was not written by daponte import (give --force to replace it, or --out another file)" }
@@ -2746,7 +2746,7 @@ module cadimport {
     fn save_snapshot(out: Text, source: Text, modname: Text, part: Text, step: Text) -> Int {
         const snap = snapshot_path(out);
         const made = io.make_dir(checker.folder_of(snap));
-        const fields = [["module", modname], ["part", part], ["step", base_name(step)], ["source", source], ["step_hash", hash_of(step)], ["vey_hash", hash_of(out)]];
+        const fields = [["module", modname], ["part", part], ["step", base_name(step)], ["source", source], ["step_hash", hash_of(step)], ["dp_hash", hash_of(out)]];
         const saved = io.write_text(snap, "{\n" + join([" " + json.ascii_quoted(f[0]) + ": " + json.ascii_quoted(f[1]) for f in fields], ",\n") + "\n}");
         return 0;
     }
@@ -2792,7 +2792,7 @@ module cadimport {
         const out = if out0 != "" { out0 } else { beside(step) };
         const k = cs.kept(snapshot_path(out));
         const cad_changed = k.found && hash_of(step) != k.step_hash;
-        const code_changed = k.found && hash_of(out) != k.vey_hash;
+        const code_changed = k.found && hash_of(out) != k.dp_hash;
         return if !k.found && !io.exists(step) { said_error("error: " + step + ": no such file") }
             else if !k.found { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget) }
             else if cad_changed && code_changed { said_error("error: both " + base_name(step) + " and " + base_name(out) + " changed since they last agreed, so neither is written; `daponte import "

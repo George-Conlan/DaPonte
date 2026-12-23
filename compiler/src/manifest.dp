@@ -635,7 +635,7 @@ module manifest {
         len(t) > 0 && !digit(t[0]) && all([digit(t[i]) || t[i] == "_" || (code(t[i]) >= 65 && code(t[i]) <= 90) || (code(t[i]) >= 97 && code(t[i]) <= 122) || code(t[i]) > 127 for i in 0..len(t)]);
 
     /// The version of Da Ponte an extension's language requirement is compared with.
-    export const language_version = "0.7.0";
+    export const language_version = "0.8.0";
 
     /// A text field of a package's [extension] ("" when it is not there).
     export fn extension_text(p: Package, key: Text) -> Text =
@@ -653,10 +653,13 @@ module manifest {
         if e == "geometry" { "creates or transforms geometry" } else if e == "offline-simulation" { "runs offline numerical models" }
         else if e == "file-output" { "writes build artifacts" } else if e == "device-access" { "talks to physical devices" } else { e };
 
-    /// The user's Da Ponte home: $DAPONTE_HOME, or ~/.daponte.
+    /// The user's Da Ponte home: $DAPONTE_HOME, or ~/.daponte (or ~/.veyra, where an install from before the rename
+    /// set its libraries up and there is no ~/.daponte yet).
     export fn daponte_home() -> Text {
         const home = if io.env("USERPROFILE") != "" { io.env("USERPROFILE") } else { io.env("HOME") };
-        return if io.env("DAPONTE_HOME") != "" { io.env("DAPONTE_HOME") } else { walk(home, ".daponte") };
+        const old = walk(home, ".veyra");
+        return if io.env("DAPONTE_HOME") != "" { io.env("DAPONTE_HOME") }
+            else if !io.exists(walk(home, ".daponte")) && io.exists(old) { old } else { walk(home, ".daponte") };
     }
 
     /// The activations recorded in the Da Ponte home, by the SHA-256 of each plugin.

@@ -19,7 +19,7 @@ module front {
     import self.setup as setup_lib;
 
     /// Da Ponte's version, as `daponte --version` says it (src/daponte/__init__.py has the same).
-    export const version = "0.7.0";
+    export const version = "0.8.0";
     export const spec_revision = "0.5";
 
     // ---------------------------------------------------------------- where things are

@@ -444,7 +444,7 @@ def call(ev, fn: str, e, env, owner):
 
         s = float(a["time"].n)
         if not s >= 0:
-            raise _fail("IO_FAILED", f"io.sleep needs a time of zero or more, not {s:g} s")
+            raise _fail("IO_FAILED", f"io.sleep needs a time of zero or more, not {s:g} s", e.span)
         time.sleep(s)
         return Q(0, units.DIMLESS)
     if fn == "watch_process":

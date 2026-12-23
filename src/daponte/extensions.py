@@ -142,7 +142,11 @@ def parse_section(section, package: str, version: str, root: Path, error) -> Ext
 
 
 def home() -> Path:
-    return Path(os.environ.get("DAPONTE_HOME") or Path.home() / ".daponte")
+    if os.environ.get("DAPONTE_HOME"):
+        return Path(os.environ["DAPONTE_HOME"])
+    # an install from before the rename keeps the libraries it set up, until there is a ~/.daponte
+    new, old = Path.home() / ".daponte", Path.home() / ".veyra"
+    return old if not new.exists() and old.exists() else new
 
 
 def _records() -> dict:

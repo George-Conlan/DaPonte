@@ -2378,7 +2378,7 @@ def _compile_java(args, result, prog, stem: str, out) -> int:
 
     from . import java
 
-    cls = "".join(p[:1].upper() + p[1:] for p in stem.replace("-", "_").split("_") if p) or "Da Ponte"
+    cls = "".join(p[:1].upper() + p[1:] for p in stem.replace("-", "_").split("_") if p) or "DaPonte"
     text, skipped = java.generate(prog, cls, args.package, f"{stem}.dp")
     path = out / f"{cls}.java"
     tmp = path.with_name(path.name + ".tmp")

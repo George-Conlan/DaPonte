@@ -108,7 +108,7 @@ module java {
         device.Ir.binop(t, op, left, right) =>
             if op == "/" { joined(l, j, [left, right], "DaPonte.div(", ")") }
             else if op == "%" { joined(l, j, [left, right], if device.is_int(t) { "DaPonte.imod(" } else { "DaPonte.mod(" }, ")") }
-            else if device.is_int(t) && (op == "+" || op == "-" || op == "*") { joined(l, j, [left, right], "Da Ponte." + (if op == "+" { "iadd" } else if op == "-" { "isub" } else { "imul" }) + "(", ")") }
+            else if device.is_int(t) && (op == "+" || op == "-" || op == "*") { joined(l, j, [left, right], "DaPonte." + (if op == "+" { "iadd" } else if op == "-" { "isub" } else { "imul" }) + "(", ")") }
             else { joined_by(l, j, [left, right], "(", ")", [" " + op + " "]) },
         device.Ir.unop(t, op, operand) => wrap(ex(l, j, operand), if op == "-" && device.is_int(t) { "DaPonte.ineg(" } else { "(" + op }, ")"),
         device.Ir.cond(c, then, otherwise) => joined_by(l, j, [c, then, otherwise], "(", ")", [" ? ", " : "]),
@@ -209,11 +209,11 @@ module java {
         return JS(lines: [ind + "if (" + c.code + ") {"] + a.lines + (if has_else { [ind + "} else {"] + b.lines } else { [] }) + [ind + "}"], j: b.j);
     }
 
-    /// The class name `daponte compile --target java` gives a source: its stem in CamelCase ("Da Ponte" when it has none).
+    /// The class name `daponte compile --target java` gives a source: its stem in CamelCase ("DaPonte" when it has none).
     export fn class_name(stem: Text) -> Text {
         const parts = [p for p in split(join(split(stem, "-"), "_"), "_") if p != ""];
         const name = join([capital(p) for p in parts], "");
-        return if name == "" { "Da Ponte" } else { name };
+        return if name == "" { "DaPonte" } else { name };
     }
 
     fn capital(p: Text) -> Text = (if code(p[0]) >= 97 && code(p[0]) <= 122 { char(code(p[0]) - 32) } else { p[0] }) + slice(p, 1, len(p));

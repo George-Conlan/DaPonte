@@ -4,7 +4,7 @@
   "description": "A language for robotics and engineering: CAD, electronics, analysis, simulation, manufacturing and firmware in one unit-checked source. Live checking, hover, completion and debugging, with Da Ponte built in.",
   "icon": "icon.png",
   "galleryBanner": {
-    "color": "#1F2A44",
+    "color": "#121617",
     "theme": "dark"
   },
   "homepage": "https://daponte.georgeconlan.com",
@@ -32,7 +32,7 @@
     "ros",
     "language server"
   ],
-  "version": "0.7.0",
+  "version": "0.8.0",
   "publisher": "georgeconlan",
   "repository": {
     "type": "git",

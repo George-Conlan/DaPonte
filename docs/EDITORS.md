@@ -44,7 +44,7 @@ FTC teams: `daponte build` on your robot's `.dp` file writes `DaPonteTeleOp.java
 In `init.lua`:
 
 ```lua
-vim.filetype.add({ extension = { vey = "daponte" } })
+vim.filetype.add({ extension = { dp = "daponte" } })
 vim.lsp.config("daponte", {
   cmd = { "daponte", "lsp" },
   filetypes = { "daponte" },

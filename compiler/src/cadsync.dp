@@ -401,17 +401,17 @@ module cadsync {
 
     // ---------------------------------------------------------------- the snapshot an import keeps
 
-    export record Kept { found: Bool; modname: Text; part: Text; source: Text; step_hash: Text; vey_hash: Text; }
+    export record Kept { found: Bool; modname: Text; part: Text; source: Text; step_hash: Text; dp_hash: Text; }
 
     /// What the snapshot at that path holds (cad_sync.load_snapshot); found is false when there is none.
     export fn kept(snapshot: Text) -> Kept {
-        const none_kept = Kept(found: false, modname: "", part: "", source: "", step_hash: "", vey_hash: "");
+        const none_kept = Kept(found: false, modname: "", part: "", source: "", step_hash: "", dp_hash: "");
         const raw = match io.read_text(snapshot) { ok(t) => t, err(_) => "" };
         return match json.parse(raw) {
             none => none_kept,
             some(v) => match json.field(v, "source") {
                 some(s) => if json.is_text(s) { Kept(found: true, modname: field_text(v, "module"), part: field_text(v, "part"), source: json.text_of(s),
-                                                     step_hash: field_text(v, "step_hash"), vey_hash: field_text(v, "vey_hash")) } else { none_kept },
+                                                     step_hash: field_text(v, "step_hash"), dp_hash: field_text(v, "dp_hash")) } else { none_kept },
                 none => none_kept,
             },
         };

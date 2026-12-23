@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "daponte-lang"  # "daponte" on PyPI is someone else's; the command and the import are still daponte
+name = "daponte"
 dynamic = ["version"]
 description = "Da Ponte: a typed, unit-checked engineering language: one source for CAD, manufacturing, FEA and CFD, simulation, vehicles, aircraft, chips and robots"
 readme = "README.md"

@@ -116,5 +116,5 @@ From the Da Ponte repository:
 
 ```sh
 python editors/vscode/build_vsix.py
-code --install-extension editors/vscode/daponte-lang-0.7.0.vsix --force
+code --install-extension editors/vscode/daponte-lang-0.8.0.vsix --force
 ```

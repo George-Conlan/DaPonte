@@ -120,10 +120,10 @@ class JavaGen:
                 return f"DaPonte.div({self.e(x.left)}, {self.e(x.right)})"
             if x.op == "%":
                 fn = "imod" if x.type.kind == "int" else "mod"
-                return f"Da Ponte.{fn}({self.e(x.left)}, {self.e(x.right)})"
+                return f"DaPonte.{fn}({self.e(x.left)}, {self.e(x.right)})"
             if x.type.kind == "int" and x.op in ("+", "-", "*"):
                 fn = {"+": "iadd", "-": "isub", "*": "imul"}[x.op]
-                return f"Da Ponte.{fn}({self.e(x.left)}, {self.e(x.right)})"
+                return f"DaPonte.{fn}({self.e(x.left)}, {self.e(x.right)})"
             return f"({self.e(x.left)} {x.op} {self.e(x.right)})"
         if isinstance(x, ir.UnOp):
             if x.op == "-" and x.type.kind == "int":
