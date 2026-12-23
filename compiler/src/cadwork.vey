@@ -931,7 +931,11 @@ module cadwork {
         const w = if at < len(t) { t[at] } else { "" };
         const synced = occ.gmshModelOccSynchronize();
         const all = edges_of(shape);
-        const bb = synced_bounds(shape);
+        // the sides' edges are those at the part's extreme, measured exactly as std_cad measures it (OpenCascade's
+        // optimal box): Gmsh's box bounds a B-spline by its control points, so after a fillet along a spline edge it
+        // stood off the part and the other side's edges were not found
+        const sided = w == "top" || w == "bottom" || w == "+x" || w == "-x" || w == "+y" || w == "-y" || w == "+z" || w == "-z";
+        const bb = if sided { tight_bounds(shape) } else { synced_bounds(shape) };
         const faces = if w == "convex" || w == "concave" { tags_of(occ.gmshModelGetBoundary(pairs(3, shape), 0, 0, 0).dim_tags) } else { [] };
         return if w == "tool" { tool_edges(t, at + 1, all.dim_tags, synced + all.ierr + bb.ierr) }
             else if w == "at" { at_edges(t, at, all.dim_tags, synced + all.ierr + bb.ierr) }

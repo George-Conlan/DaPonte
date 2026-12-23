@@ -1136,6 +1136,28 @@ class NativeCheck(unittest.TestCase):
             self.assertEqual(a, b)
             self.assertIn(want, a[1] + a[2])
 
+    def test_sides_found_after_a_fillet_along_a_spline(self):
+        """Rounding one face of a part whose outline has splines, then the other: the "+z" / "-z" sides are found
+        at the part's exact extent, as std_cad finds them (Gmsh's box bounds the spline fillet by its control
+        points, so the CAD worker once found no edges on the second side: the arm's yoke cheek)."""
+        if native.cad_worker() is None:
+            self.skipTest("needs Gmsh and Open CASCADE set up for Veyra")
+        f = self.dir / "spline_sides.vey"
+        f.write_text("module t {\nexport @cad module c {\n    import std.cad as cad;\n"
+                     "    const side = cad.outline(start: [-44 mm, 0 mm], segments: [\n"
+                     "        cad.line([44 mm, 0 mm]), cad.spline([28 mm, 61 mm], through: [[30 mm, 27.45 mm]]),\n"
+                     "        cad.arc([-28 mm, 61 mm], through: [0 mm, 89 mm]),\n"
+                     "        cad.spline([-44 mm, 0 mm], through: [[-30 mm, 27.45 mm]])]);\n"
+                     "    const plate = cad.extrude(side, 12 mm, symmetric: true);\n"
+                     "    export const up = cad.bounds(cad.fillet(cad.fillet(plate, edges: \"+z\", radius: 4 mm), edges: \"-z\", radius: 4 mm))[1];\n"
+                     "    export const down = cad.volume(cad.fillet(cad.fillet(plate, edges: \"-z\", radius: 4 mm), edges: \"+z\", radius: 4 mm));\n}\n}\n",
+                     encoding="utf-8")
+        a, b = self.run_both(["eval", str(f)])
+        self.assertEqual(a, b)
+        self.worked_out(f)
+        self.assertNotIn("no edges found", a[1] + a[2])
+        self.assertIn("58.7938 cm^3", a[1])
+
     def test_root_fillets_built_as_python_builds_them(self):
         """cad.root_fillet in Veyra: each wall's root filleted by a swept rolling-ball section (BRepFill_PipeShell's
         sweep, run by the CAD worker since Gmsh's library leaves that class out), on a flat plate and a curved hub;
