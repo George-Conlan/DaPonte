@@ -578,7 +578,7 @@ class EvaluatorInDaPonte(unittest.TestCase):
         self.assertEqual(calls, [0])  # the firmware built by the compiler written in Da Ponte, not left to Python
         vy, py = self.dir / "fw" / "vy", self.dir / "fw" / "py"
         names = sorted(p.name for p in py.iterdir() if p.is_file() and not p.name.endswith(".meta.json") and not p.name.startswith("."))
-        self.assertEqual(names, ["fw.hpp", "fw.messages.json", "daponte_runtime.hpp"])
+        self.assertEqual(names, ["daponte_runtime.hpp", "fw.hpp", "fw.messages.json"])
         for name in names:
             self.assertEqual((vy / name).read_text(encoding="utf-8"), (py / name).read_text(encoding="utf-8"), name)
 
