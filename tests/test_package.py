@@ -123,7 +123,7 @@ class Pack(unittest.TestCase):
         with zipfile.ZipFile(self.root / "dist/kit-0.1.0.zip") as z:
             names = z.namelist()
             self.assertTrue(all(i.date_time == (1980, 1, 1, 0, 0, 0) for i in z.infolist()))
-        self.assertEqual(names, ["kit-0.1.0/README.md", "kit-0.1.0/src/lib.dp", "kit-0.1.0/daponte.toml"])
+        self.assertEqual(names, ["kit-0.1.0/README.md", "kit-0.1.0/daponte.toml", "kit-0.1.0/src/lib.dp"])
 
     def test_a_failing_package_is_not_packed(self):
         (self.root / "src/lib.dp").write_text("module kit {\n    export const a: Length = 1 s;\n}\n", encoding="utf-8")
