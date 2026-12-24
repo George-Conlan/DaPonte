@@ -140,6 +140,67 @@ class Edges(unittest.TestCase):
                                "export const vol = cad.volume(f);"))
         self.assertLess(v["parts.vol"].n * 1e9, 120 * 40 * 8)
 
+    def test_a_chamfer_of_two_distances_and_of_a_distance_and_an_angle(self):
+        v = values(cad("const box = cad.extrude(cad.rect(20 mm, 20 mm), 10 mm);\n"
+                       'export const two = cad.volume(cad.chamfer(box, edges: cad.edges_at(points: [[10 mm, 0 mm, '
+                       '10 mm]]), size: 2 mm, size2: 4 mm, on: "+z"));\n'
+                       'export const flat = cad.volume(cad.chamfer(box, edges: cad.edges_at(points: [[10 mm, 0 mm, '
+                       '10 mm]]), size: 2 mm, angle: 30 deg, on: "+z"));'))
+        self.assertAlmostEqual(v["parts.two"].n * 1e9, 4000 - 2 * 4 / 2 * 20, places=6)  # 2 mm on top, 4 mm down
+        self.assertAlmostEqual(v["parts.flat"].n * 1e9, 4000 - 2 * 2 * math.tan(math.radians(30)) / 2 * 20, places=6)
+
+    def test_an_uneven_chamfer_needs_on(self):
+        src = cad("const box = cad.extrude(cad.rect(20 mm, 20 mm), 10 mm);\n"
+                  'export const c = cad.chamfer(box, edges: "top", size: 2 mm, size2: 4 mm);')
+        self.assertEqual(codes(src, evaluate_too=True), ["CAD_INVALID"])
+
+    def test_both_compilers_make_the_same_uneven_chamfers(self):
+        """The native compiler builds chamfers of two distances and of a distance and an angle as Python does
+        (Open CASCADE's BRepFilletAPI_MakeChamfer either way); skipped when the native compiler is not built."""
+        import contextlib
+        import io
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from daponte import clibs, native
+        from daponte.cli import main as cli_main
+
+        exe = ".exe" if sys.platform == "win32" else ""
+        built = native.home() / native.key()
+        if not (shutil.which("g++") and clibs.occt_ready() and (built / f"daponte{exe}").is_file()
+                and (built / f"cadwork{exe}").is_file()):
+            self.skipTest("the native compiler and its CAD worker are not built")
+        src = ("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
+               "    const box = cad.extrude(cad.rect(20 mm, 20 mm), 10 mm);\n"
+               '    export const two = cad.volume(cad.chamfer(box, edges: "bottom", size: 2 mm, size2: 4 mm, on: "-z"));\n'
+               '    export const flat = cad.volume(cad.chamfer(box, edges: "top", size: 2 mm, angle: 30 deg, on: "+z"));\n'
+               "    export const side = cad.volume(cad.chamfer(box, edges: cad.edges_at(points: [[10 mm, 0 mm, 10 mm]]), "
+               'size: 2 mm, size2: 4 mm, on: "+x"));\n'
+               '    export const named = cad.chamfer(box, edges: "vertical", size: 3 mm, angle: 60 deg, on: "+y", '
+               'name: "corners");\n}\n}\n')
+        bad = ("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
+               "    const box = cad.extrude(cad.rect(20 mm, 20 mm), 10 mm);\n"
+               '    export const c = cad.chamfer(box, edges: "top", size: 2 mm, angle: 95 deg, on: "+z");\n}\n}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("chamfers.dp", src), ("steep.dp", bad)):
+                f = Path(tmp) / name
+                f.write_text(text, encoding="utf-8")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli_main(["eval", "--python", str(f)])
+                got = native.evaluate(f)
+                with self.subTest(source=name):
+                    if name == "chamfers.dp":
+                        self.assertEqual((got.code, got.out), (code, out.getvalue()), got.errors)
+                        self.assertIn("parts.two   = 3.70133 cm^3", got.out)
+                    else:
+                        self.assertNotEqual(got.code, 0)
+                        self.assertIn("CAD_INVALID", got.errors)
+                        self.assertIn("a chamfer's angle must be between 0 and 90 deg, found 95 deg", got.errors)
+                        self.assertIn("a chamfer's angle must be between 0 and 90 deg, found 95 deg", err.getvalue())
+
     def test_edges_must_be_named(self):
         r = check_text(cad(PLATE + "const f = cad.fillet(plate, edges: \"left\", radius: 1 mm);"))
         self.assertEqual(r.diags.codes(), ["EDGE_SELECTION_INVALID"])

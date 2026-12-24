@@ -135,7 +135,10 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
              ("width", "length", True), ("name", "name", True), ("depth", "length", False), ("angle", "angle", False)),
     # edge treatments on chosen edges
     "fillet": (("part", "part", True), ("edges", "edges", True), ("radius", "length", True), ("name", "name", False)),
-    "chamfer": (("part", "part", True), ("edges", "edges", True), ("size", "length", True), ("name", "name", False)),
+    # a chamfer of two distances (size on the face `on` faces, size2 on the other) or of a distance and an angle
+    # (size on the face `on` faces, the cut at angle to that face)
+    "chamfer": (("part", "part", True), ("edges", "edges", True), ("size", "length", True), ("name", "name", False),
+                ("size2", "length", False), ("angle", "angle", False), ("on", "face_name", False)),
     # model views (spec 7.4): derived, labelled, never a substitute for the design part
     # a board from a PCB snapshot (std.pcb): outline, cutouts and named mounting holes
     "board": (("snapshot", "snapshot", True),),
@@ -432,8 +435,23 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                 raise CadError("CAD_INVALID", f"{op} size must be positive")
             solid = p.shape.val()
             chosen = _select_edges(p, a["edges"], cq)
+            uneven = op == "chamfer" and (a.get("size2") is not None or a.get("angle") is not None)
+            if op == "chamfer" and a.get("size2") is not None and a.get("angle") is not None:
+                raise CadError("CAD_INVALID", "a chamfer takes size2: or angle:, not both")
+            if uneven and a.get("on") in (None, "none"):
+                raise CadError("CAD_INVALID", "a chamfer of two distances or of a distance and an angle needs on:",
+                               help='on: names the face size is measured on, by the way it faces: on: "-z" for the '
+                                    "face of each edge that faces down")
+            if op == "chamfer" and a.get("size2") is not None and _mm(a["size2"]) <= 0:
+                raise CadError("CAD_INVALID", "chamfer size2 must be positive")
+            if op == "chamfer" and a.get("angle") is not None and not 0 < a["angle"].n < math.pi / 2:
+                raise CadError("CAD_INVALID", f"a chamfer's angle must be between 0 and 90 deg, found "
+                               f"{math.degrees(a['angle'].n):g} deg")
             try:
-                new = solid.fillet(size, chosen) if op == "fillet" else solid.chamfer(size, None, chosen)
+                if uneven:
+                    new = _uneven_chamfer(solid, chosen, size, a, cq)
+                else:
+                    new = solid.fillet(size, chosen) if op == "fillet" else solid.chamfer(size, None, chosen)
                 if not new.isValid():
                     raise ValueError("invalid result")
             except Exception as err:  # OCC raises various errors for impossible fillets and chamfers
@@ -1030,6 +1048,38 @@ def _select_edges(p: PartVal, sel, cq) -> list:
     if not chosen:
         raise CadError("CAD_INVALID", f"no edges found on {what}")
     return chosen
+
+
+def _uneven_chamfer(solid, edges: list, size: float, a: dict, cq):
+    """A chamfer of two distances or of a distance and an angle: at each edge `size` is measured on the face whose
+    outward normal at the edge's middle is nearest the direction `on` names."""
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+
+    want = {"+x": (1, 0, 0), "-x": (-1, 0, 0), "+y": (0, 1, 0), "-y": (0, -1, 0), "+z": (0, 0, 1),
+            "-z": (0, 0, -1)}[a["on"]]
+    faces_of = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, faces_of)
+    mk = BRepFilletAPI_MakeChamfer(solid.wrapped)
+    for e in edges:
+        mid = e.positionAt(0.5)
+        best, score = None, -2.0
+        for f in faces_of.FindFromKey(e.wrapped):
+            face = cq.Face(f)
+            n = face.normalAt(mid)
+            s = n.x * want[0] + n.y * want[1] + n.z * want[2]
+            if s > score + 1e-9:
+                best, score = face, s
+        if a.get("size2") is not None:
+            mk.Add(size, _mm(a["size2"]), e.wrapped, best.wrapped)
+        else:
+            mk.AddDA(size, a["angle"].n, e.wrapped, best.wrapped)
+    mk.Build()
+    if not mk.IsDone():
+        raise ValueError("the chamfer could not be made")
+    return cq.Shape.cast(mk.Shape())
 
 
 def _along(e, k: int) -> bool:

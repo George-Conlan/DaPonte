@@ -1,15 +1,22 @@
 """Onshape's own feature list as Da Ponte code (roadmap item 191i).
 
 `daponte import <Part Studio URL>` reads the Part Studio's features (GET .../features) and its solved sketches
-(GET .../sketches?includeGeometry=true) and writes each feature as Da Ponte code under its Onshape name: a sketch as
-outlines and circles, an extrude as `cad.extrude` joined to the part, cut from it or intersected with it, a full
-revolve as `cad.revolve`, and a fillet or chamfer on edges that Onshape's query names exactly. Each depth, radius and
-dimension Onshape gives as a number or a variable becomes a named const.
+(GET .../sketches?includeGeometry=true) and writes each feature as Da Ponte code under its Onshape name. A sketch
+becomes outlines and circles. Its curves may cross: they are split into regions (sketch_regions.py), and an extrude
+takes the whole sketch or the regions picked in Onshape, which its query names by the curves round them. An extrude
+may also start from a flat face an earlier extrude's cap made. Extrudes and revolves (whole turns or part of one)
+are joined to the part, cut from it or intersected with it. Fillets and chamfers (of one distance, two, or a
+distance and an angle) go on edges an extrude's cap made from a sketch curve, or swept from a sketch point. Shells,
+hole features, and linear and circular patterns and mirrors of features or of parts are written with std.cad's
+own calls. A studio of several parts writes each part as its own const. Each depth, radius and dimension Onshape
+gives as a number or a variable becomes a named const.
 
 The first feature this version cannot write stops the translation. The written code is then built and compared with
-the STEP Onshape exports, by volume and by what each solid has that the other has not. Code that fails that check is
-never written: the import then reads the part from its shape, as for any STEP file, and says which feature stopped
-the translation.
+the STEP Onshape exports, by volume and by what each solid has that the other has not. Where Onshape's answers do
+not say which way a convention goes (the face an uneven chamfer's first distance is on, which way a part of a turn
+or a pattern runs), the code is written one way, and if it does not match, the other ways are tried. Code that
+fails that check is never written: the import then reads the part from its shape, as for any STEP file, and says
+which feature stopped the translation.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .cad_import import Loop, _mm, _num
+from .cad_import import Loop, NotConverted, _mm, _num
 
 TOL = 1e-6  # mm
 
@@ -65,6 +72,7 @@ class Result:
     translated: int  # how many features were written
     total: int  # how many features the studio has
     stopped: str | None = None  # "Loft 1 (a loft isn't translated yet)"
+    parts: int = 1  # how many parts the code makes
 
 
 # ---------------------------------------------------------------------------------------------------- queries
@@ -151,6 +159,130 @@ def sketch_entity(text: str) -> tuple:
     if not op.endswith(".wireOp") or not c.end():
         raise Stop("its axis is not a line of the sketch")
     return op[:-len(".wireOp")], entity
+
+
+def query_tokens(text: str) -> list:
+    """A serialized query as tokens, in order: ("S", text) for each string (its parts looked up where it repeats
+    parts of earlier ones), ("T", None) and ("F", None) for flags, and the rest (maps, arrays, repeats of earlier
+    strings, numbers) as their letter and number. Strings and their parts are numbered as they come, type names
+    included, each dotted string's parts before the whole."""
+    t = text[1:] if text.startswith("%") else text
+    table: list = []
+    out: list = []
+    i = 0
+    head = re.compile(r"([SB])(-?[0-9a-f]+(?:\.-?[0-9a-f]+)*)\$")
+    other = re.compile(r"([RCMAD])(-?[0-9a-f.]+(?:[eE][-+]?\d+)?)")
+    while i < len(t):
+        m = head.match(t, i)
+        if m:
+            i = m.end()
+            parts = []
+            for n in m.group(2).split("."):
+                if n.startswith("-"):
+                    k = int(n[1:], 16)
+                    if k >= len(table):
+                        raise Stop("a query of a form not translated yet")
+                    parts.append(table[k])
+                else:
+                    k = int(n, 16)
+                    parts.append(t[i:i + k])
+                    i += k
+            if len(parts) > 1:
+                table += parts
+            whole = ".".join(parts)
+            table.append(whole)
+            out.append((m.group(1), whole))
+            continue
+        m = other.match(t, i)
+        if m:
+            i = m.end()
+            out.append((m.group(1), m.group(2)))
+            continue
+        out.append((t[i], None))
+        i += 1
+    return out
+
+
+def query_strings(text: str) -> list:
+    """The strings a serialized query writes out (type names left out), in order."""
+    return [v for k, v in query_tokens(decoded(text)) if k == "S"]
+
+
+def _flag(text: str, key: str):
+    """The first flag written after the string `key` (True, False, or None when there is none)."""
+    toks = query_tokens(decoded(text))
+    for j, (k, v) in enumerate(toks[:-1]):
+        if k == "S" and v == key and toks[j + 1][0] in "TF":
+            return toks[j + 1][0] == "T"
+    return None
+
+
+# words a sketch region's query may use, and nothing else
+_REGION_WORDS = {"TOPOLOGY", "ORDER", "IMPRINT", "INTERSECT", "SKETCH_ENTITY", "FACE", "EDGE", "VERTEX", "CREATION",
+                 "ORIGINAL_DEPENDENCY"}
+
+
+def region_query(text: str) -> tuple:
+    """(sketch feature id, the ids of the sketch curves it names) of a query for a sketch region picked by
+    clicking it: Onshape names the region by the curves round it. Stop for any other query."""
+    strings = query_strings(text)
+    if "FACE" not in strings or "SKETCH_ENTITY" not in strings:
+        raise Stop("it takes faces, which aren't translated yet")
+    ops = {s.rsplit(".", 1)[0] for s in strings if s.endswith((".wireOp", ".imprint"))}
+    words = {s for s in strings if re.fullmatch(r"[A-Z][A-Z_]+", s)}
+    if len(ops) != 1 or words - _REGION_WORDS or any(s.endswith("Op") and not s.endswith(".wireOp")
+                                                     for s in strings):
+        raise Stop("it takes faces, which aren't translated yet")
+    (fid,) = ops
+    return fid, strings
+
+
+def cap_face(text: str) -> dict:
+    """The face an extrude's start or end cap made, as a query names it: {extrude, start, sketch, entities}. Stop
+    for any other query."""
+    strings = query_strings(text)
+    words = {s for s in strings if re.fullmatch(r"[A-Z][A-Z_]+", s)}
+    exts = [s for s in strings if s.endswith(".opExtrude")]
+    sketches = {s[:-len(".wireOp")] for s in strings if s.endswith(".wireOp")}
+    start = _flag(text, "isStart")
+    if "CAP_FACE" not in words or len(exts) != 1 or len(sketches) > 1 or start is None \
+            or words - {"CAP_FACE", "FACE", "EDGE", "CREATION", "SKETCH_ENTITY", "ORIGINAL_DEPENDENCY"} \
+            or any(s.endswith("Op") and not s.endswith(".wireOp") for s in strings):
+        raise Stop("it takes a face of a form not translated yet")
+    return {"extrude": exts[0][:-len(".opExtrude")], "start": start, "sketch": next(iter(sketches), None),
+            "strings": strings}
+
+
+def sketch_point(text: str) -> tuple:
+    """(sketch feature id, point id) of a query for one sketch point (a hole's location); Stop otherwise."""
+    strings = query_strings(text)
+    sketches = [x for x in strings if x.endswith(".wireOp")]
+    words = {x for x in strings if re.fullmatch(r"[A-Z][A-Z_]+", x)}
+    named = [x for x in strings if x not in sketches and x not in _QUERY_KEYS and not re.fullmatch(r"[A-Z][A-Z_]+", x)]
+    if len(sketches) != 1 or len(named) != 1 or words - {"VERTEX", "CREATION", "SKETCH_ENTITY"}:
+        raise Stop("a point query of a form not translated yet")
+    return sketches[0][:-len(".wireOp")], named[0]
+
+
+# the names of the fields of a serialized query
+_QUERY_KEYS = {"disambiguationData", "disambiguationType", "originals", "entityType", "historyType", "operationId",
+               "queryType", "sketchEntityId", "isStart", "derivedFrom", "entities", "order", "instanceName",
+               "derivedFromFaces"}
+
+
+def swept_edge(text: str) -> dict:
+    """The edge an extrude swept from one sketch point (a corner of its outline), as a fillet's or chamfer's query
+    names it: {sketch, entity, extrude}. Stop for any other query."""
+    strings = query_strings(text)
+    words = {s for s in strings if re.fullmatch(r"[A-Z][A-Z_]+", s)}
+    exts = [s for s in strings if s.endswith(".opExtrude")]
+    sketches = [s for s in strings if s.endswith(".wireOp")]
+    named = [s for s in strings if not re.fullmatch(r"[A-Z][A-Z_]+", s) and s not in exts + sketches
+             and s not in _QUERY_KEYS]
+    if "SWEPT_EDGE" not in words or len(exts) != 1 or len(sketches) != 1 or len(named) != 1 \
+            or words - {"SWEPT_EDGE", "EDGE", "VERTEX", "CREATION", "SKETCH_ENTITY", "ORIGINAL_DEPENDENCY"}:
+        raise Stop("an edge query of a form not translated yet")
+    return {"sketch": sketches[0][:-len(".wireOp")], "entity": named[0], "extrude": exts[0][:-len(".opExtrude")]}
 
 
 # ------------------------------------------------------------------------------------------------ expressions
@@ -373,6 +505,7 @@ class Sketch:
     matrix: list  # 16 numbers, row major, metres
     curves: list  # Curve
     constraints: list = field(default_factory=list)
+    points: dict = field(default_factory=dict)  # sketch point id -> its (x, y): points and the ends of curves
 
     def frame(self) -> tuple:
         """(origin mm, x direction, y direction, normal) of the sketch plane in the Part Studio."""
@@ -420,7 +553,7 @@ def sketches_of(info: dict, features: dict) -> dict:
             else:
                 curves.append(Curve(t or "unknown", cid, construction=con))
         out[s.get("featureId")] = Sketch(s.get("featureId"), s.get("name", ""), s.get("sketchMatrix"), curves,
-                                         cons.get(s.get("featureId"), []))
+                                         cons.get(s.get("featureId"), []), pts)
     return out
 
 
@@ -464,93 +597,82 @@ def _inside(pt, poly) -> bool:
     return ins
 
 
-def _cross(p1, p2) -> bool:
-    """Whether two closed polygons' edges cross (or touch)."""
-    def seg(a, b, c, d):
-        def orient(p, q, r):
-            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-        o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
-        return (o1 * o2 <= 0) and (o3 * o4 <= 0)
-
-    e1 = list(zip(p1, p1[1:] + p1[:1]))
-    e2 = list(zip(p2, p2[1:] + p2[:1]))
-    for a, b in e1:
-        for c, d in e2:
-            if max(a[0], b[0]) < min(c[0], d[0]) or max(c[0], d[0]) < min(a[0], b[0]):
-                continue
-            if max(a[1], b[1]) < min(c[1], d[1]) or max(c[1], d[1]) < min(a[1], b[1]):
-                continue
-            if seg(a, b, c, d):
-                return True
-    return False
-
-
 @dataclass
 class Region:
     outer: object  # Loop or a circle Curve
     holes: list
 
 
-def regions(sk: Sketch, filter_inner: bool = True) -> list:
-    """The sketch's regions as a whole-sketch extrude takes them: each outline with the outlines directly inside it
-    as holes (an island in a hole is a region of its own). Stop when the curves do not make separate closed loops."""
+def _arrangement(sk: Sketch):
+    """The sketch's curves split where they meet, and the regions they bound (worked out once per sketch)."""
+    from . import sketch_regions as sr
+
+    if getattr(sk, "_arr", None) is not None:
+        return sk._arr
     curves = [c for c in sk.curves if not c.construction]
     if any(c.kind not in ("line", "arc", "circle") for c in curves):
         kinds = sorted({c.kind for c in curves if c.kind not in ("line", "arc", "circle")})
         raise Stop(f"{sk.name} has curves of a kind not translated yet ({', '.join(kinds)})")
-    loops: list = [c for c in curves if c.kind == "circle"]
-    open_ = [c for c in curves if c.kind != "circle"]
-    key = lambda p: (round(p[0] / 1e-6), round(p[1] / 1e-6))  # noqa: E731
-    ends: dict = {}
-    for c in open_:
-        for p in (c.a, c.b):
-            ends.setdefault(key(p), []).append(c)
-    if any(len(v) != 2 for v in ends.values()):
-        raise Stop(f"{sk.name} has curves that do not join in closed loops, or that branch")
-    used: set = set()
-    for c0 in open_:
-        if c0.id in used:
-            continue
-        start, cur, at = c0.a, c0, c0.a
-        segs, ids = [], []
-        while True:
-            used.add(cur.id)
-            ids.append(cur.id)
-            far = cur.b if key(cur.a) == key(at) else cur.a
-            if cur.kind == "line":
-                segs.append(("line", far))
-            else:
-                segs.append(("arc", far, cur.through))
-            at = far
-            if key(at) == key(start):
-                break
-            nxt = [c for c in ends[key(at)] if c.id != cur.id]
-            cur = nxt[0]
-            if cur.id in used:
-                raise Stop(f"{sk.name} has curves that do not join in closed loops")
-        lp = Loop(start=start, segments=segs)
-        lp.ids = ids
-        loops.append(lp)
-    if not loops:
+    try:
+        arr = sr.arrange(curves)
+    except sr.RegionError as why:
+        raise Stop(f"{sk.name}: {why}") from None
+    if not arr.faces:
         raise Stop(f"{sk.name} has no closed outline")
-    polys = [_poly(lp) for lp in loops]
-    for i in range(len(loops)):
-        for j in range(i + 1, len(loops)):
-            if _cross(polys[i], polys[j]):
-                raise Stop(f"{sk.name} has curves that cross, and its regions are not worked out yet")
-    depth = []
-    for i in range(len(loops)):
-        pt = polys[i][0]
-        depth.append(sum(1 for j in range(len(loops)) if j != i and _inside(pt, polys[j])))
-    out = []
-    for i, lp in enumerate(loops):
-        if depth[i] % 2:
-            continue
-        if not filter_inner and depth[i]:
-            continue
-        holes = [loops[j] for j in range(len(loops)) if depth[j] == depth[i] + 1 and _inside(polys[j][0], polys[i])]
-        out.append(Region(lp, holes if filter_inner else []))
-    return out
+    sk._arr = arr
+    return arr
+
+
+def _as_loop(ring):
+    """A region's boundary as the Loop (or circle Curve) the code is written from, each piece with its curve's id."""
+    from . import sketch_regions as sr
+
+    runs = sr.simplified(ring)
+    if len(runs) == 1 and runs[0][0] == "circle":
+        kind, centre, r, _, src, _ = runs[0]
+        return Curve("circle", src, centre, r=r)
+    lp = Loop(start=runs[0][1], segments=[("line", e) if k == "line" else ("arc", e, m) for k, _, e, m, _, _ in runs])
+    lp.ids = [src for *_, src, _ in runs]
+    return lp
+
+
+def _regions_of(faces: list) -> list:
+    """Regions taken together, joined where they meet, as Regions."""
+    from . import sketch_regions as sr
+
+    try:
+        whole = sr.merged(faces)
+    except sr.RegionError as why:
+        raise Stop(str(why)) from None
+    return [Region(_as_loop(f.outer), [_as_loop(h) for h in f.holes]) for f in whole]
+
+
+def regions(sk: Sketch, filter_inner: bool = True) -> list:
+    """The sketch's regions as a whole-sketch extrude takes them: each outline with the outlines directly inside it
+    as holes (an island in a hole is a region of its own; regions that touch are one). Curves may cross: they are
+    split where they meet. With filter_inner false, the holes are filled too."""
+    arr = _arrangement(sk)
+    faces = [f for f, d in zip(arr.faces, arr.depth) if d % 2 == 0] if filter_inner else list(arr.faces)
+    return _regions_of(faces)
+
+
+def picked_regions(sk: Sketch, named: list) -> list:
+    """The regions of the sketch picked one by one: for each pick, the ids its query names. A pick names the curves
+    round its region; the region is the one that has every named curve on its boundary."""
+    arr = _arrangement(sk)
+    ids = {c.id for c in sk.curves if not c.construction}
+    chosen = []
+    for strings in named:
+        want = {x for x in strings if x in ids}
+        if not want:
+            raise Stop(f"a region it picks names no curve of {sk.name}")
+        hits = [f for f in arr.faces if want <= f.ids()]
+        if len(hits) != 1:
+            raise Stop(f"a region it picks in {sk.name} cannot be told from the others" if hits else
+                       f"a region it picks is not a region of {sk.name} as solved")
+        if not any(h is hits[0] for h in chosen):
+            chosen.append(hits[0])
+    return _regions_of(chosen), tuple(sorted(arr.faces.index(f) for f in chosen))
 
 
 # ------------------------------------------------------------------------------------------------- translation
@@ -586,14 +708,22 @@ class Placed:
     end: float
 
 
+@dataclass(eq=False)
+class Body:
+    """One part of the Part Studio as translated: the const that holds it now, and the features that made it."""
+    name: str
+    made_by: set = field(default_factory=set)  # feature ids
+
+
 class Translator:
-    def __init__(self, studio: Studio, part: str, build=None):
+    def __init__(self, studio: Studio, part: str, build=None, flips: frozenset = frozenset()):
         self.studio = studio
         self.part = part
         self.sketches = sketches_of(studio.sketches, studio.features)
         self.taken: set = {part}
         self.lines: list = []
-        self.cur: str | None = None
+        self.bodies: list = []  # Body, in the order Onshape made them
+        self.tools: dict = {}  # feature id -> (the const of the solid it added or cut, its operation)
         self.placed: dict = {}
         self.vars: dict = {}
         self.sketch_names: dict = {}  # sketch fid -> {loop key: const name}
@@ -601,17 +731,30 @@ class Translator:
         self.pending: list = []
         self._solid_at = None
         self._build = build  # source, name -> the solid (the part so far)
+        self.flips = flips  # the conventions to take the other way round ("chamfer", "revolve", "pattern")
+        self.flippable: set = set()  # the conventions this translation used, which the check may ask to flip
         self._config()
 
+    @property
+    def cur(self) -> str | None:
+        """The part so far, when there is one part (else None)."""
+        return self.bodies[0].name if len(self.bodies) == 1 else None
+
+    def _all(self) -> str:
+        whole = self.bodies[0].name
+        for b in self.bodies[1:]:
+            whole = f"cad.union({whole}, {b.name})"
+        return whole
+
     # the part so far, built, for the features that ask about its shape
-    def solid(self):
+    def solid(self, expr: str | None = None):
+        """The part so far built (every part together), or the solid `expr` makes."""
         from .cad_import import write_source
 
-        if self._build is None or self.cur is None:
+        if self._build is None or not self.bodies:
             raise Stop("it needs the part so far, which is not built here")
-        from .cad_import import NotConverted
-
-        src = write_source(Path("x"), "probe", self.part, self.lines + [f"export const {self.part} = {self.cur};"], "")
+        src = write_source(Path("x"), "probe", self.part,
+                           self.lines + [f"export const {self.part} = {expr or self._all()};"], "")
         if self._solid_at and self._solid_at[0] == src:
             return self._solid_at[1]
         try:
@@ -672,10 +815,16 @@ class Translator:
             except Stop as why:
                 return Result(None, self.translated, total, f"{name} ({why})")
             self.translated += 1
-        if self.cur is None:
+        if not self.bodies:
             return Result(None, self.translated, total, "the end of the list (it makes no solid)")
-        self.lines.append(f"export const {self.part} = {self.cur};")
-        return Result(self.lines, self.translated, total)
+        if len(self.bodies) == 1:
+            self.lines.append(f"export const {self.part} = {self.bodies[0].name};")
+        else:
+            self.lines.append(f"// The Part Studio makes {len(self.bodies)} parts, each its own const")
+            for j, b in enumerate(self.bodies, 1):
+                self.lines.append(f"export const {self.part}_{j} = {b.name};")
+            self.lines.append(f"export const {self.part} = {self._all()};  // every part together")
+        return Result(self.lines, self.translated, total, parts=len(self.bodies))
 
     def feature(self, f: dict):
         kind = f.get("featureType", "")
@@ -708,21 +857,103 @@ class Translator:
             return self.revolve(f)
         if kind in ("fillet", "chamfer"):
             return self.edge_feature(f, kind)
+        if kind == "shell":
+            return self.shell(f)
+        if kind in ("linearPattern", "circularPattern", "mirror"):
+            return self.pattern(f, kind)
+        if kind == "hole":
+            return self.hole(f)
         raise Stop(f"{_NICE.get(kind, 'a ' + kind + ' feature')} isn't translated yet")
 
-    def _sketch_of(self, f: dict) -> tuple:
-        """The sketch and how its regions are taken, from an extrude's or revolve's `entities` query."""
+    def _profile(self, f: dict) -> tuple:
+        """The sketch (or the face, as a sketch on its plane) and the regions an extrude's or revolve's `entities`
+        query takes: (sketch, regions, a key naming that choice)."""
         qs = _params(f).get("entities", {}).get("queries", [])
-        if len(qs) != 1:
-            raise Stop("it takes regions picked one by one, which aren't translated yet")
-        m = re.fullmatch(r'\s*query\s*=\s*qSketchRegion\(id \+ "([^"]+)", (true|false)\);\s*',
-                         qs[0].get("queryString") or "")
-        if not m:
-            raise Stop("it takes regions picked one by one, or faces, which aren't translated yet")
-        sk = self.sketches.get(m.group(1))
-        if sk is None or m.group(1) not in self.sketch_names:
+        if not qs:
+            raise Stop("it takes nothing to extrude")
+        whole = [re.fullmatch(r'\s*query\s*=\s*qSketchRegion\(id \+ "([^"]+)", (true|false)\);\s*',
+                              q.get("queryString") or "") for q in qs]
+        if len(qs) == 1 and whole[0]:
+            sk = self._known_sketch(whole[0].group(1))
+            filt = whole[0].group(2) == "true"
+            return sk, regions(sk, filt), ("all", filt)
+        if any(whole):
+            raise Stop("it takes a whole sketch and more, which isn't translated yet")
+        texts = [q.get("queryString", "") for q in qs]
+        try:
+            picks = [region_query(t) for t in texts]
+        except Stop:
+            if len(texts) == 1:
+                return self._face_profile(f, texts[0])
+            raise
+        fids = {fid for fid, _ in picks}
+        if len(fids) != 1:
+            raise Stop("it picks regions of more than one sketch, which isn't translated yet")
+        sk = self._known_sketch(fids.pop())
+        regs, which = picked_regions(sk, [strings for _, strings in picks])
+        return sk, regs, ("picked",) + which
+
+    def _known_sketch(self, fid: str) -> Sketch:
+        sk = self.sketches.get(fid)
+        if sk is None or fid not in self.sketch_names:
             raise Stop("its sketch comes later or is not known")
-        return sk, m.group(2) == "true"
+        return sk
+
+    def _cap_face_on(self, text: str, solid=None) -> tuple:
+        """The flat face of the part so far that an extrude's cap made, as a face query names it: (the face, the
+        axis it is square to, where it lies along that axis)."""
+        cap = cap_face(text)
+        pl = self.placed.get(cap["extrude"])
+        if pl is None:
+            raise Stop("it extrudes a face of a feature that was not translated as an extrude")
+        off = pl.start if cap["start"] else pl.end
+        k = next(i for i in range(3) if abs(pl.d[i]) > 0.5)
+        level = pl.sketch.world((0.0, 0.0), tuple(off * v for v in pl.d))[k]
+        curves = [c for c in pl.sketch.curves if c.id in set(cap["strings"]) and not c.construction]
+        points = [pl.sketch.world(p, tuple(off * v for v in pl.d)) for c in curves for p in c.samples(3)]
+        solid = solid or self.solid()
+        import cadquery as cq
+
+        found = []
+        for face in solid.Faces():
+            if face.geomType() != "PLANE":
+                continue
+            n = face.normalAt()
+            if abs(abs((n.x, n.y, n.z)[k]) - 1) > 1e-9:
+                continue
+            if abs((face.Center().x, face.Center().y, face.Center().z)[k] - level) > 1e-6:
+                continue
+            if all(face.distance(cq.Vertex.makeVertex(*p)) < 1e-4 for p in points):
+                found.append(face)
+        if len(found) != 1:
+            raise Stop("the face it extrudes cannot be found on the part as translated" if not found else
+                       "the face it extrudes cannot be told from another on the part as translated")
+        return found[0], k, level
+
+    def _face_profile(self, f: dict, text: str) -> tuple:
+        """A flat face of the part so far, as a sketch on its plane: the face an extrude's cap made."""
+        face, k, level = self._cap_face_on(text)
+        n = face.normalAt()
+        sign = 1.0 if (n.x, n.y, n.z)[k] > 0 else -1.0
+        plane, (iu, iv), _ = _PLANES[k]
+        proj = lambda q: ((q.X(), q.Y(), q.Z())[iu], (q.X(), q.Y(), q.Z())[iv])  # noqa: E731
+        from .cad_import import _loop as wire_loop
+
+        try:
+            outer = wire_loop(face.outerWire(), proj)
+            holes = [wire_loop(w, proj) for w in face.innerWires()]
+        except NotConverted as why:
+            raise Stop(str(why)) from None
+        as_curve = lambda lp: Curve("circle", "", lp.circle[:2], r=lp.circle[2]) if lp.circle else lp  # noqa: E731
+        m = [0.0] * 16
+        m[15] = 1.0
+        for r, (i_, val) in enumerate(((iu, 1.0), (iv, 1.0))):
+            m[i_ * 4 + r] = val
+        m[k * 4 + 2] = sign
+        m[k * 4 + 3] = level / 1000.0
+        sk = Sketch("face:" + f.get("featureId", ""), f"{f.get('name')} face", m, [])
+        self.sketch_names[sk.fid] = {}
+        return sk, [Region(as_curve(outer), [as_curve(h) for h in holes])], ("face",)
 
     def _loop_text(self, sk: Sketch, loop, coords) -> str:
         """The Da Ponte sketch for a loop, in the plane coordinates `coords` maps the sketch's into."""
@@ -796,16 +1027,17 @@ class Translator:
             self.pending.append(f"const {done[key]} = {val.text};  // a dimension of {sk.name}")
         return done[key]
 
-    def _sketch_consts(self, sk: Sketch, filt: bool, coords, tag: str = "") -> list:
+    def _sketch_consts(self, sk: Sketch, regs: list, which: tuple, coords, tag: str = "", user: str = "") -> list:
         """The sketch's regions as named Da Ponte sketches, written once before the first feature that uses
         them: [(outline name, [hole names])]."""
         done = self.sketch_names.setdefault(sk.fid, {})
-        key = ("regions", filt, tag)
+        key = ("regions", which, tag)
         if key in done:
             return done[key]
-        regs = regions(sk, filt)
         self.pending = []
-        base = ident(sk.name + (f" {tag}" if tag else ""), self.taken)
+        again = len([k for k in done if k[0] == "regions"]) > 0
+        picked = which[0] == "picked" and again
+        base = ident(sk.name + (f" {tag}" if tag else "") + (" region" if picked else ""), self.taken)
         out, body = [], []
         many = len(regs) > 1 or any(r.holes for r in regs)
         for j, reg in enumerate(regs, 1):
@@ -819,7 +1051,13 @@ class Translator:
             out.append((outer, holes))
         self.taken.update(n for o, hs in out for n in [o, *hs])
         where = "" if tag else f", on {_plane_name(sk)}"
-        self.lines.append(f"// {sk.name} (an Onshape sketch{where})")
+        if which[0] == "face":
+            self.lines.append(f"// {sk.name}: {sk.name[:-5]} extrudes a face of the part, on {_plane_name(sk)}")
+        elif again:
+            self.lines.append(f"// {sk.name} again: the regions {user} picks" if user and picked else
+                              f"// {sk.name} again")
+        else:
+            self.lines.append(f"// {sk.name} (an Onshape sketch{where})")
         self.lines += self.pending + body
         self.pending = []
         done[key] = out
@@ -838,9 +1076,9 @@ class Translator:
         op = enum("operationType", "NEW")
         if op not in ("NEW", "ADD", "REMOVE", "INTERSECT"):
             raise Stop(f"an extrude that does {op} isn't translated yet")
-        sk, filt = self._sketch_of(f)
-        if op != "NEW" and self.cur is None:
-            raise Stop("it joins or cuts a part that does not exist yet")
+        if op in ("REMOVE", "INTERSECT") and not self.bodies:
+            raise Stop("it cuts a part that does not exist yet")
+        sk, regs, which = self._profile(f)
         o, x, y, nrm = sk.frame()
         ax = _axis(nrm)
         if ax is None or _axis(x) is None or _axis(y) is None:
@@ -850,10 +1088,9 @@ class Translator:
         sd = -sn if flag("oppositeDirection") else sn  # the extrude's direction along axis k
         bound = enum("endBound", "BLIND")
         sym = flag("symmetric") or bound == "SYMMETRIC"
-        regs = regions(sk, filt)
         c = o[k]
         coords = lambda p: (lambda w: (w[iu], w[iv]))(sk.world(p))  # noqa: E731
-        named = self._sketch_consts(sk, filt, coords)
+        named = self._sketch_consts(sk, regs, which, coords, user=f.get("name", ""))
         if bound in ("UP_TO_NEXT", "THROUGH_ALL") and not sym and not flag("hasSecondDirection"):
             depth_mm = self._measured_depth(sk, regs, k, sd, c, bound)
             name = ident(f"{f.get('name')} depth", self.taken)
@@ -896,7 +1133,9 @@ class Translator:
         self.placed[f.get("featureId")] = Placed(sk, dvec, start, end)
 
     def _join(self, f: dict, op: str, exprs: list, how: str):
-        """The feature's solid joined to the part, cut from it or intersected with it, named after the feature."""
+        """The feature's solid joined to the part, cut from it or intersected with it, named after the feature. A
+        new body is a part of its own; added, it joins every part it meets (a part of its own when it meets none);
+        a cut or an intersection changes the parts it reaches."""
         name = ident(f.get("name", "feature"), self.taken)
         if len(exprs) > 1:  # one const for each region, then joined
             parts = []
@@ -907,17 +1146,93 @@ class Translator:
         whole = exprs[0]
         for e in exprs[1:]:
             whole = f"cad.union({whole}, {e})"
-        what = {"NEW": "a new body", "ADD": "added to the part", "REMOVE": "cut from the part",
+        fid = f.get("featureId", "")
+        scope = self._scope(f, op)
+        reached = self._reached(whole, scope, op) if op != "NEW" else []
+        if op == "NEW" or (op == "ADD" and not reached):
+            what = "a new part" if self.bodies else "a new body"
+            if op == "ADD":
+                what += " (there is nothing yet to add it to)" if not self.bodies else " (it meets no part)"
+            self.lines.append(f"const {name} = {whole};  // {f.get('name')}: {what}{how}")
+            self.bodies.append(Body(name, {fid}))
+            self.tools[fid] = (name, op)
+            return
+        if op in ("REMOVE", "INTERSECT") and not reached:
+            raise Stop("it cuts nothing" if op == "REMOVE" else "it meets no part to intersect with")
+        what = {"ADD": "added to the part", "REMOVE": "cut from the part",
                 "INTERSECT": "intersected with the part"}[op]
-        note = f"  // {f.get('name')}: {what}{how}"
-        if self.cur is None:
-            self.lines.append(f"const {name} = {whole};{note}")
-        else:
-            fn = {"NEW": "union", "ADD": "union", "REMOVE": "cut", "INTERSECT": "intersect"}[op]
-            tool = ident(f"{f.get('name')} {'cut' if op == 'REMOVE' else 'body'}", self.taken)
-            self.lines.append(f"const {tool} = {whole};{note}")
-            self.lines.append(f"const {name} = cad.{fn}({self.cur}, {tool});")
-        self.cur = name
+        if len(self.bodies) > 1:
+            what = what.replace("the part", "the parts it meets" if op == "ADD" else "the parts it reaches")
+        tool = ident(f"{f.get('name')} {'cut' if op == 'REMOVE' else 'body'}", self.taken)
+        self.lines.append(f"const {tool} = {whole};  // {f.get('name')}: {what}{how}")
+        self.tools[fid] = (tool, op)
+        self._apply(name, op, tool, reached, fid)
+
+    def _apply(self, name: str, op: str, tool: str, reached: list, fid: str):
+        """`tool` added to, cut from or intersected with the parts reached: one const for each part changed, the
+        first named `name`."""
+        fn = {"NEW": "union", "ADD": "union", "REMOVE": "cut", "INTERSECT": "intersect"}[op]
+        if op in ("NEW", "ADD"):
+            first = reached[0]
+            whole = first.name
+            for b in reached[1:]:
+                whole = f"cad.union({whole}, {b.name})"
+                self.bodies.remove(b)
+                first.made_by |= b.made_by
+            self.lines.append(f"const {name} = cad.{fn}({whole}, {tool});")
+            first.name = name
+            first.made_by.add(fid)
+            return
+        for j, b in enumerate(reached):
+            nm = name if j == 0 else ident(f"{name} {j + 1}", self.taken)
+            self.lines.append(f"const {nm} = cad.{fn}({b.name}, {tool});")
+            b.name = nm
+            b.made_by.add(fid)
+
+    def _scope(self, f: dict, op: str) -> list:
+        """The parts a feature's boolean may change: every part, or those its merge scope names."""
+        ps = _params(f)
+        if ps.get("defaultScope", {}).get("value", True) or op == "NEW":
+            return list(self.bodies)
+        qs = ps.get("booleanScope", {}).get("queries", [])
+        found = []
+        try:
+            for q in qs:
+                b = self._body_of(q.get("queryString", ""))
+                if b not in found:
+                    found.append(b)
+        except Stop:
+            if len(self.bodies) == 1:  # the scope names a body not translated (a derived part): the one there is
+                return list(self.bodies)
+            raise Stop("its merge scope names parts this version cannot find") from None
+        return found
+
+    def _body_of(self, text: str) -> Body:
+        """The part a body query names: the part a feature made (or that a feature joined)."""
+        strings = query_strings(text)
+        words = {x for x in strings if re.fullmatch(r"[A-Z][A-Z_]+", x)}
+        ops = [x.rsplit(".", 1)[0] for x in strings if re.search(r"\.op[A-Z]\w*$", x)]
+        if "BODY" not in words or len(set(ops)) != 1 or any("." in o for o in ops):
+            raise Stop("a part query of a form not translated yet")
+        hits = [b for b in self.bodies if ops[0] in b.made_by]
+        if len(hits) != 1:
+            raise Stop("a part it names is not a part as translated")
+        return hits[0]
+
+    def _reached(self, tool: str, scope: list, op: str) -> list:
+        """The parts of `scope` the tool meets (touching counts), found by building them; every part of the scope
+        when nothing is built here."""
+        if self._build is None or not scope or (op == "REMOVE" and len(scope) == 1):
+            return list(scope)
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+        t = self.solid(tool)
+        out = []
+        for b in scope:
+            d = BRepExtrema_DistShapeShape(t.wrapped, self.solid(b.name).wrapped)
+            if d.IsDone() and d.Value() <= 1e-6:
+                out.append(b)
+        return out
 
     @staticmethod
     def _extruded(shape: str, plane: str, at: str, height: str, sym: bool) -> str:
@@ -959,14 +1274,16 @@ class Translator:
         if enum("bodyType", "SOLID") != "SOLID":
             raise Stop("a thin or surface revolve isn't translated yet")
         rtype = enum("revolveType", "FULL")
-        if rtype != "FULL":
-            raise Stop("a revolve of less than a full turn isn't translated yet")
+        if rtype not in ("FULL", "ONE_DIRECTION", "SYMMETRIC", "TWO_DIRECTIONS"):
+            raise Stop(f"a revolve of the kind {rtype.lower()} isn't translated yet")
         op = enum("operationType", "NEW")
         if op not in ("NEW", "ADD", "REMOVE", "INTERSECT"):
             raise Stop(f"a revolve that does {op} isn't translated yet")
-        if op != "NEW" and self.cur is None:
-            raise Stop("it joins or cuts a part that does not exist yet")
-        sk, filt = self._sketch_of(f)
+        if op in ("REMOVE", "INTERSECT") and not self.bodies:
+            raise Stop("it cuts a part that does not exist yet")
+        sk, regs, which = self._profile(f)
+        if which[0] == "face":
+            raise Stop("it turns a face, which isn't translated yet")
         aq = ps.get("axis", {}).get("queries", [])
         if len(aq) != 1:
             raise Stop("its axis is not one line of the sketch")
@@ -978,7 +1295,6 @@ class Translator:
         ux, uy = line.b[0] - line.a[0], line.b[1] - line.a[1]
         n = math.hypot(ux, uy)
         ux, uy = ux / n, uy / n
-        regs = regions(sk, filt)
         side = None
 
         def rh(p):
@@ -1004,17 +1320,51 @@ class Translator:
         a = _axis(axis_w)
         if a is None:
             raise Stop("its axis is not along X, Y or Z, which isn't translated yet")
-        named = self._sketch_consts(sk, filt, rh, "profile")
-        exprs = []
-        for outer, holes in named:
-            e = f"cad.revolve({outer})"
-            for h in holes:
-                e = f"cad.cut({e}, cad.revolve({h}))"
-            exprs.append(e)
-        # each made about Z, then turned onto the axis and moved to the axis line's start
         i, sg = a
         turn = {(2, 1.0): None, (2, -1.0): ("x", 180), (0, 1.0): ("y", 90), (0, -1.0): ("y", -90),
                 (1, 1.0): ("x", -90), (1, -1.0): ("x", 90)}[(i, sg)]
+        # a part of a turn: the angle, and where it starts round the axis (the profile's own half plane is at phi)
+        how, angle, begin = ", a full turn", "", None
+        if rtype != "FULL":
+            th = self.value(f, "angle", "angle", f"{f.get('name')} angle", f"the angle of {f.get('name')}")
+            back = None
+            if rtype == "TWO_DIRECTIONS":
+                back = self.value(f, "angleBack", "angle", f"{f.get('name')} angle back",
+                                  f"the second angle of {f.get('name')}")
+            total = th.v + (back.v if back else 0.0)
+            if not 0 < total <= 2 * math.pi + 1e-9:
+                raise Stop("its angle is not between 0 and a full turn")
+            w_s = (-uy * side, ux * side)
+            w = tuple(w_s[0] * x[k] + w_s[1] * y[k] for k in range(3))
+            rx = _turned((1.0, 0.0, 0.0), turn)
+            u = axis_w
+            cr = (rx[1] * w[2] - rx[2] * w[1], rx[2] * w[0] - rx[0] * w[2], rx[0] * w[1] - rx[1] * w[0])
+            phi = math.degrees(math.atan2(sum(cr[k] * u[k] for k in range(3)), sum(rx[k] * w[k] for k in range(3))))
+            forward = bool(ps.get("oppositeDirection", {}).get("value")) == ("revolve" in self.flips)
+            self.flippable.add("revolve")
+            if rtype == "SYMMETRIC":
+                begin = _angle_text(phi, [(-0.5, th.text)])
+                angle = th.text
+                how = ", turned both ways about its sketch"
+            elif rtype == "ONE_DIRECTION":
+                begin = _angle_text(phi, [] if forward else [(-1, th.text)])
+                angle = th.text
+                how = ", part of a turn"
+            else:
+                begin = _angle_text(phi, [(-1, back.text)] if forward else [(-1, th.text)])
+                angle = f"{th.text} + {back.text}"
+                how = ", part of a turn each way"
+        named = self._sketch_consts(sk, regs, which, rh, "profile")
+        exprs = []
+        arg = f", angle: {angle}" if angle else ""
+        for outer, holes in named:
+            e = f"cad.revolve({outer}{arg})"
+            for h in holes:
+                e = f"cad.cut({e}, cad.revolve({h}{arg}))"
+            if begin not in (None, "0 deg"):
+                e = f"cad.rotate({e}, axis: \"z\", angle: {begin})"
+            exprs.append(e)
+        # each made about Z, then turned onto the axis and moved to the axis line's start
         start = sk.world(line.a)
         placed = []
         for e in exprs:
@@ -1023,12 +1373,396 @@ class Translator:
             if any(abs(v) > TOL for v in start):
                 e = f"cad.translate({e}, x: {_mm(start[0])}, y: {_mm(start[1])}, z: {_mm(start[2])})"
             placed.append(e)
-        self._join(f, op, placed, ", a full turn")
+        self._join(f, op, placed, how)
+
+    # ----- patterns and mirrors
+    def _plane_of(self, text: str) -> tuple:
+        """(axis index, where along it) of a plane a query names: Onshape's Top, Front or Right plane, or a flat face
+        an extrude's cap made."""
+        strings = query_strings(text)
+        std = [x[:-len(".planeOp")] for x in strings if x.endswith(".planeOp")]
+        if std:
+            k = {"Top": 2, "Front": 1, "Right": 0}.get(std[0])
+            if k is None or len(std) != 1:
+                raise Stop("its plane is not one this version knows")
+            return k, 0.0
+        face, k, level = self._cap_face_on(text)
+        return k, level
+
+    def _line_of(self, text: str) -> tuple:
+        """(a point, a unit direction) of the line a direction or axis query names: a line of a sketch, an edge an
+        extrude's cap made from a sketch line or circle (a circle gives its axis), or the normal of Onshape's Top,
+        Front or Right plane through the origin."""
+        strings = query_strings(text)
+        std = [x[:-len(".planeOp")] for x in strings if x.endswith(".planeOp")]
+        if std:
+            d = {"Top": (0.0, 0.0, 1.0), "Front": (0.0, -1.0, 0.0), "Right": (1.0, 0.0, 0.0)}.get(std[0])
+            if d is None:
+                raise Stop("its direction is not one this version knows")
+            return (0.0, 0.0, 0.0), d
+        try:
+            sfid, eid = sketch_entity(decoded(text))
+            sk = self._known_sketch(sfid)
+            cv = next((c for c in sk.curves if c.id == eid), None)
+            off = (0.0, 0.0, 0.0)
+        except Stop:
+            e = cap_edge(decoded(text))
+            pl = self.placed.get(e["extrude"])
+            if pl is None or pl.sketch.fid != e["sketch"]:
+                raise Stop("its direction comes from a feature that was not translated as an extrude") from None
+            sk = pl.sketch
+            cv = next((c for c in sk.curves if c.id == e["entity"]), None)
+            off = tuple((pl.start if e["start"] else pl.end) * v for v in pl.d)
+        if cv is None or cv.kind not in ("line", "circle", "arc"):
+            raise Stop("its direction or axis is not a line or a circle this version can find")
+        if cv.kind == "line":
+            a, b = sk.world(cv.a, off), sk.world(cv.b, off)
+            n = math.dist(a, b)
+            return a, tuple((b[i] - a[i]) / n for i in range(3))
+        return sk.world(cv.centre if cv.kind == "arc" else cv.a, off), sk.frame()[3]
+
+    def pattern(self, f: dict, kind: str):
+        """A linear or circular pattern, or a mirror, of features (the solids they added or cut, copied and joined
+        or cut the same way) or of parts."""
+        ps = _params(f)
+        enum = lambda k, d="": ps.get(k, {}).get("value", d)  # noqa: E731
+        what = {"linearPattern": "linear pattern", "circularPattern": "circular pattern", "mirror": "mirror"}[kind]
+        ptype = enum("patternType", "PART")
+        if ptype not in ("PART", "FEATURE"):
+            raise Stop(f"a {what} of faces isn't translated yet")
+        if not self.bodies:
+            raise Stop("there is no part yet")
+        self._whole = None  # set by _moves: the pattern as one std.cad call (every instance, the original too)
+        moves = self._moves(f, kind, ps)  # each copy's move: a function of the expression it moves
+        name = f.get("name", what)
+        if ptype == "FEATURE":
+            fl = ps.get("instanceFunction", {})
+            fids = fl.get("featureIds") or [x.get("featureId") for x in fl.get("features", [])]
+            if not fids:
+                raise Stop(f"the {what} names no features")
+            for j, fid in enumerate(fids):
+                if fid not in self.tools:
+                    orig = next((x.get("name") for x in self.studio.features.get("features", [])
+                                 if x.get("featureId") == fid), fid)
+                    raise Stop(f"it repeats {orig}, which was not translated as an extrude or a revolve")
+                tool, op = self.tools[fid]
+                copies = [mv(tool) for mv in moves]
+                whole = copies[0]
+                for c in copies[1:]:
+                    whole = f"cad.union({whole}, {c})"
+                if self._whole:
+                    whole = self._whole(tool)
+                orig = next((x.get("name") for x in self.studio.features.get("features", [])
+                             if x.get("featureId") == fid), fid)
+                tag = name if len(fids) == 1 else f"{name} {orig}"
+                sub = {"name": tag, "featureId": f.get("featureId", ""), "parameters": []}
+                n = len(copies)
+                self._join(sub, op, [whole], f", {n} cop{'y' if n == 1 else 'ies'} of {orig}")
+            return
+        op = enum("operationType", "NEW")
+        if op not in ("NEW", "ADD"):
+            raise Stop(f"a {what} of parts that does {op.lower()} isn't translated yet")
+        qs = ps.get("entities", {}).get("queries", [])
+        try:
+            targets = [self._body_of(q.get("queryString", "")) for q in qs]
+        except Stop:
+            if len(self.bodies) != 1 or not qs:
+                raise
+            targets = list(self.bodies)
+        for b in dict.fromkeys(targets):
+            copies = [mv(b.name) for mv in moves]
+            if op == "NEW":
+                for j, c in enumerate(copies, 1):
+                    nm = ident(f"{name} {j}", self.taken)
+                    self.lines.append(f"const {nm} = {c};  // {name}: a new part, a copy of {b.name}")
+                    self.bodies.append(Body(nm, {f.get("featureId", "")}))
+                continue
+            whole = copies[0]
+            for c in copies[1:]:
+                whole = f"cad.union({whole}, {c})"
+            if self._whole:
+                whole = self._whole(b.name)
+            tool = ident(f"{name} copies", self.taken)
+            self.lines.append(f"const {tool} = {whole};  // {name}: copies of the part, joined to it")
+            self._apply(ident(name, self.taken), "ADD", tool, [b], f.get("featureId", ""))
+
+    def _moves(self, f: dict, kind: str, ps: dict) -> list:
+        """How each copy is placed: [a function from an expression to the same moved], the original left out."""
+        name = f.get("name", kind)
+        if kind == "mirror":
+            q = ps.get("mirrorPlane", {}).get("queries", [])
+            if len(q) != 1:
+                raise Stop("its mirror plane is not one plane")
+            k, c = self._plane_of(q[0].get("queryString", ""))
+            plane = {2: "xy", 1: "xz", 0: "yz"}[k]
+            move = f", {'xyz'[k]}: {_mm(2 * c)}" if abs(c) > TOL else ""
+
+            def mirrored(e):
+                m = f"cad.mirror({e}, plane: \"{plane}\", keep: false)"
+                return f"cad.translate({m}{move})" if move else m
+            return [mirrored]
+        if ps.get("isCentered", {}).get("value") or ps.get("isCenteredTwo", {}).get("value"):
+            raise Stop("a centred pattern isn't translated yet")
+        flip = "pattern" in self.flips
+        if kind == "linearPattern":
+            dirs = []
+            for dq, dist, count, opp, label in (("directionOne", "distance", "instanceCount", "oppositeDirection", ""),
+                                                ("directionTwo", "distanceTwo", "instanceCountTwo",
+                                                 "oppositeDirectionTwo", " second")):
+                if label and not ps.get("hasSecondDir", {}).get("value"):
+                    continue
+                q = ps.get(dq, {}).get("queries", [])
+                if len(q) != 1:
+                    raise Stop("its direction is not one edge or plane")
+                _, d = self._line_of(q[0].get("queryString", ""))
+                if bool(ps.get(opp, {}).get("value")) != flip:
+                    d = tuple(-v for v in d)
+                self.flippable.add("pattern")
+                step = self.value(f, dist, "length", f"{name}{label} distance", f"the{label} spacing of {name}")
+                n = self._count(f, count, f"{name}{label} count", f"how many{label} copies {name} makes")
+                dirs.append((d, step, n))
+            grid = [(0, 0)]
+            if len(dirs) == 2:
+                grid = [(i, j) for i in range(dirs[0][2][0]) for j in range(dirs[1][2][0])]
+            else:
+                grid = [(i, 0) for i in range(dirs[0][2][0])]
+            grid = [g for g in grid if g != (0, 0)]
+
+            def step_text(d, stp):
+                if _axis(d) is not None:
+                    i, sg = _axis(d)
+                    return "[" + ", ".join((stp.text if sg > 0 else f"-{stp.text}") if j == i else "0 mm"
+                                           for j in range(3)) + "]"
+                return "[" + ", ".join(_mm(d[j] * stp.v) for j in range(3)) + "]"
+
+            def whole(e):
+                for d, stp, (cnt, _) in dirs:
+                    if cnt > 1:
+                        e = f"cad.linear({e}, count: {cnt}, step: {step_text(d, stp)})"
+                return e
+            if any(n[0] > 1 for _, _, n in dirs):
+                self._whole = whole
+
+            def mover(g):
+                def moved(e):
+                    parts = []
+                    for i in range(3):
+                        terms = [(g[m] * dirs[m][0][i], m) for m in range(len(dirs))
+                                 if abs(g[m] * dirs[m][0][i]) > 1e-12]
+                        if not terms:
+                            continue
+                        txt = []
+                        for coef, m in terms:
+                            stp = dirs[m][1]
+                            if abs(abs(dirs[m][0][i]) - 1) < 1e-12:
+                                cnt = g[m]
+                                t = stp.text if cnt == 1 else f"{cnt} * {stp.text}"
+                                txt.append(("-" if coef < 0 else "+", t))
+                            else:
+                                txt.append(("-" if coef * stp.v < 0 else "+", _mm(abs(coef * stp.v))))
+                        out = ("-" if txt[0][0] == "-" else "") + txt[0][1]
+                        for sg, t in txt[1:]:
+                            out += f" {sg} {t}"
+                        parts.append(f"{'xyz'[i]}: {out}")
+                    return f"cad.translate({e}, {', '.join(parts)})"
+                return moved
+            return [mover(g) for g in grid]
+        # circular
+        q = ps.get("axis", {}).get("queries", [])
+        if len(q) != 1:
+            raise Stop("its axis is not one edge")
+        at, d = self._line_of(q[0].get("queryString", ""))
+        ax = _axis(d)
+        if ax is None:
+            raise Stop("its axis is not along X, Y or Z, which isn't translated yet")
+        sgn = ax[1] * (-1 if bool(ps.get("oppositeDirection", {}).get("value")) != flip else 1)
+        self.flippable.add("pattern")
+        n = self._count(f, "instanceCount", f"{name} count", f"how many copies {name} makes")[0]
+        full = evaluate(ps.get("angle", {}).get("expression", ""), self.vars, "angle")
+        whole = not about_needed(at, ax) and ps.get("equalSpace", {}).get("value", True) \
+            and abs(full.v - 2 * math.pi) < 1e-9 and n > 1
+        ang = full if whole else self.value(f, "angle", "angle", f"{name} angle", f"the angle of {name}")
+        if ps.get("equalSpace", {}).get("value", True):
+            full = abs(ang.v - 2 * math.pi) < 1e-9
+            parts = n if full else n - 1
+            step = ang.text if parts == 1 else f"{ang.text} / {parts}"
+        else:
+            step = ang.text
+        about = ""
+        if any(abs(at[i]) > TOL for i in range(3) if i != ax[0]):
+            about = ", about: [" + ", ".join(_mm(v if i != ax[0] else 0.0) for i, v in enumerate(at)) + "]"
+        axis = "xyz"[ax[0]]
+        if whole:
+            self._whole = lambda e: f"cad.circular({e}, count: {n}, axis: \"{axis}\")"  # noqa: E731
+
+        def turner(k):
+            def turned(e):
+                a = step if k == 1 else f"{k} * ({step})" if " " in step else f"{k} * {step}"
+                a = a if sgn > 0 else f"-{a}" if " " not in a else f"-({a})"
+                return f"cad.rotate({e}, axis: \"{axis}\", angle: {a}{about})"
+            return turned
+        return [turner(k) for k in range(1, n)]
+
+    def _count(self, f: dict, pid: str, const: str, what: str) -> tuple:
+        """A pattern's count (the original included), as (count, its text)."""
+        p = _params(f).get(pid)
+        if p is None:
+            raise Stop(f"it has no {what}")
+        if "expression" in p:
+            val = evaluate(p["expression"], self.vars, "number")
+            n = val.v
+        else:
+            n = p.get("value", 0)
+        if abs(n - round(n)) > 1e-9 or round(n) < 1:
+            raise Stop(f"{what} is not a whole number")
+        return int(round(n)), str(int(round(n)))
+
+    def hole(self, f: dict):
+        """A hole feature as cad.hole (or cad.holes, one for each point): plain, counterbored or countersunk,
+        through or blind, drilled square into the part's outermost face from sketch points on that face."""
+        ps = _params(f)
+        enum = lambda k, d="": ps.get(k, {}).get("value", d)  # noqa: E731
+        if len(self.bodies) != 1:
+            raise Stop("a hole in a studio of several parts isn't translated yet" if self.bodies else
+                       "there is no part yet")
+        style = enum("style", "SIMPLE")
+        end = enum("endStyle", "THROUGH")
+        if style not in ("SIMPLE", "C_BORE", "C_SINK"):
+            raise Stop(f"a hole of the style {style.lower()} isn't translated yet")
+        if end not in ("THROUGH", "BLIND"):
+            raise Stop(f"a hole that ends {end.lower().replace('_', ' ')} isn't translated yet")
+        if enum("isTappedHole", False) or enum("tapped", False):
+            raise Stop("a tapped hole isn't translated yet")
+        name = f.get("name", "hole")
+        extra = []
+        dia = self.value(f, "holeDiameter", "length", f"{name} diameter", f"the diameter of {name}")
+        if end == "BLIND":
+            tip = evaluate(ps.get("tipAngle", {}).get("expression", "118 deg"), self.vars, "angle")
+            if abs(math.degrees(tip.v) - 118) > 1e-6:
+                raise Stop("a blind hole whose drill point is not 118 deg isn't translated yet")
+            extra.append(f"depth: {self.value(f, 'holeDepth', 'length', f'{name} depth', f'the depth of {name}').text}")
+        if style == "C_BORE":
+            cb = self.value(f, "cBoreDiameter", "length", f"{name} counterbore", f"the counterbore of {name}")
+            cbd = self.value(f, "cBoreDepth", "length", f"{name} counterbore depth",
+                             f"the counterbore depth of {name}")
+            extra += [f"counterbore: {cb.text}", f"counterbore_depth: {cbd.text}"]
+        elif style == "C_SINK":
+            ang = evaluate(ps.get("cSinkAngle", {}).get("expression", "90 deg"), self.vars, "angle")
+            if abs(math.degrees(ang.v) - 90) > 1e-6:
+                raise Stop("a countersink of other than 90 deg isn't translated yet")
+            cs = self.value(f, "cSinkDiameter", "length", f"{name} countersink", f"the countersink of {name}")
+            extra.append(f"countersink: {cs.text}")
+        qs = ps.get("locations", {}).get("queries", [])
+        if not qs:
+            raise Stop("it has no points to drill at")
+        pts, normal = [], None
+        for q in qs:
+            sfid, pid = sketch_point(q.get("queryString", ""))
+            sk = self._known_sketch(sfid)
+            if pid not in sk.points:
+                raise Stop(f"a point it drills at is not a point of {sk.name}")
+            n = sk.frame()[3]
+            if normal is not None and any(abs(n[i] - normal[i]) > 1e-9 for i in range(3)):
+                raise Stop("its points lie on sketches facing different ways")
+            normal = n
+            pts.append(sk.world(sk.points[pid]))
+        ax = _axis(normal)
+        if ax is None:
+            raise Stop("its sketch is on a tilted plane, which isn't translated yet")
+        k, sg = ax
+        if enum("oppositeDirection", False):
+            sg = -sg
+        face = ("+" if sg > 0 else "-") + "xyz"[k]
+        bb = self.solid().BoundingBox()
+        top = (bb.xmax, bb.ymax, bb.zmax)[k] if sg > 0 else (bb.xmin, bb.ymin, bb.zmin)[k]
+        if any(abs(p[k] - top) > 1e-6 for p in pts):
+            raise Stop("a hole that does not start on the part's outermost face that way isn't translated yet")
+        from .cad_shapes import _FACE_X
+
+        xd = _FACE_X[face]
+        nv = tuple(sg if i == k else 0.0 for i in range(3))
+        yd = (nv[1] * xd[2] - nv[2] * xd[1], nv[2] * xd[0] - nv[0] * xd[2], nv[0] * xd[1] - nv[1] * xd[0])
+        local = [(sum(p[i] * xd[i] for i in range(3)), sum(p[i] * yd[i] for i in range(3))) for p in pts]
+        body = self.bodies[0]
+        res = ident(name, self.taken)
+        fname = feature_name(name)
+        where = "" if face == "+z" else f', face: "{face}"'
+        args = ", ".join([f"diameter: {dia.text}"] + extra)
+        if len(local) == 1:
+            x, y = local[0]
+            self.lines.append(f"const {res} = cad.hole({body.name}, x: {_mm(x)}, y: {_mm(y)}, {args}, "
+                              f"name: \"{fname}\"{where});  // Onshape: {name}")
+        else:
+            at = ", ".join(f"[{_mm(x)}, {_mm(y)}]" for x, y in local)
+            self.lines.append(f"const {res} = cad.holes({body.name}, at: [{at}], {args}, name: \"{fname}\"{where});"
+                              f"  // Onshape: {name}, one hole at each point ({fname}_1 on)")
+        body.name = res
+        body.made_by.add(f.get("featureId", ""))
+
+    def shell(self, f: dict):
+        """A shell: the part hollowed to a wall thickness, open on the face it removes (one outermost flat face, as
+        cad.shell opens one) or closed."""
+        ps = _params(f)
+        if len(self.bodies) != 1:
+            raise Stop("a shell of a studio of several parts isn't translated yet" if self.bodies else
+                       "there is no part yet")
+        if ps.get("oppositeDirection", {}).get("value"):
+            raise Stop("a shell that grows outward isn't translated yet")
+        th = self.value(f, "thickness", "length", f"{f.get('name')} thickness", f"the wall of {f.get('name')}")
+        qs = ps.get("entities", {}).get("queries", [])
+        if len(qs) > 1:
+            raise Stop("a shell open on more than one face isn't translated yet")
+        body = self.bodies[0]
+        open_ = ""
+        if qs:
+            import cadquery as cq
+
+            solid = self.solid(body.name)
+            face, k, level = self._cap_face_on(qs[0].get("queryString", ""), solid)
+            n = face.normalAt()
+            side = ("+" if (n.x, n.y, n.z)[k] > 0 else "-") + "xyz"[k]
+            sel = {"+x": ">X", "-x": "<X", "+y": ">Y", "-y": "<Y", "+z": ">Z", "-z": "<Z"}[side]
+            got = cq.Workplane("XY").newObject([solid]).faces(sel).vals()
+            if len(got) != 1 or not got[0].isSame(face):
+                raise Stop("the face it opens is not the part's outermost face that way, as cad.shell opens")
+            open_ = f', open: "{side}"'
+        res = ident(f.get("name", "shell"), self.taken)
+        self.lines.append(f"const {res} = cad.shell({body.name}, thickness: {th.text}{open_});  // {f.get('name')}"
+                          + (f": open on its {open_[9:-1]} face" if open_ else ": closed inside"))
+        body.name = res
+        body.made_by.add(f.get("featureId", ""))
+
+    def _edge_samples(self, text: str) -> tuple:
+        """Points along the edge an edge query names, on the part as translated, and the outward normal of the cap
+        it lies on (None for a side edge): an edge an extrude's cap made from a sketch curve, or the edge an
+        extrude swept from a sketch point."""
+        try:
+            e = cap_edge(decoded(text))
+            swept = False
+        except Stop:
+            e = swept_edge(text)
+            swept = True
+        pl = self.placed.get(e["extrude"])
+        if pl is None or pl.sketch.fid != e["sketch"]:
+            raise Stop("its edges come from a feature that was not translated as an extrude")
+        if swept:
+            at = pl.sketch.points.get(e["entity"])
+            if at is None:
+                raise Stop("its edges come from a sketch point this version cannot find")
+            ts = [pl.start + (pl.end - pl.start) * (j + 1) / 8 for j in range(7)]
+            return [pl.sketch.world(at, tuple(t * v for v in pl.d)) for t in ts], None
+        cv = next((c for c in pl.sketch.curves if c.id == e["entity"]), None)
+        if cv is None:
+            raise Stop("its edges come from a sketch curve this version cannot find")
+        off = pl.start if e["start"] else pl.end
+        nrm = tuple((-v if e["start"] else v) for v in pl.d)
+        return [pl.sketch.world(p, tuple(off * v for v in pl.d)) for p in cv.samples()], nrm
 
     def edge_feature(self, f: dict, kind: str):
         ps = _params(f)
+        uneven = None
         enum = lambda k, d="": ps.get(k, {}).get("value", d)  # noqa: E731
-        if self.cur is None:
+        if not self.bodies:
             raise Stop("there is no part yet")
         if kind == "fillet":
             if enum("filletType", "EDGE") != "EDGE" or enum("crossSection", "CIRCULAR") != "CIRCULAR" \
@@ -1043,41 +1777,70 @@ class Translator:
             elif ct == "TWO_OFFSETS":
                 w1 = evaluate(ps.get("width1", {}).get("expression", ""), self.vars, "length")
                 w2 = evaluate(ps.get("width2", {}).get("expression", ""), self.vars, "length")
+                size = self.value(f, "width1", "length", f"{f.get('name')} size", f"the first distance of "
+                                  f"{f.get('name')}")
                 if abs(w1.v - w2.v) > 1e-9:
-                    raise Stop("a chamfer with two different distances isn't translated yet")
-                size = self.value(f, "width1", "length", f"{f.get('name')} size", f"the size of {f.get('name')}")
+                    uneven = ("size2", self.value(f, "width2", "length", f"{f.get('name')} size2",
+                                                  f"the second distance of {f.get('name')}"))
+            elif ct == "OFFSET_ANGLE":
+                size = self.value(f, "width", "length", f"{f.get('name')} size", f"the distance of {f.get('name')}")
+                uneven = ("angle", self.value(f, "angle", "angle", f"{f.get('name')} angle",
+                                              f"the angle of {f.get('name')}"))
             else:
-                raise Stop("a chamfer set by a distance and an angle isn't translated yet")
+                raise Stop(f"a chamfer of the kind {ct.lower()} isn't translated yet")
         qs = ps.get("entities", {}).get("queries", [])
         if not qs:
             raise Stop("it names no edges")
-        curves = []
+        curves, caps = [], set()
         for q in qs:
-            e = cap_edge(decoded(q.get("queryString", "")))
-            pl = self.placed.get(e["extrude"])
-            if pl is None or pl.sketch.fid != e["sketch"]:
-                raise Stop("its edges come from a feature that was not translated as an extrude")
-            cv = next((c for c in pl.sketch.curves if c.id == e["entity"]), None)
-            if cv is None:
-                raise Stop("its edges come from a sketch curve this version cannot find")
-            off = pl.start if e["start"] else pl.end
-            curves.append([pl.sketch.world(p, tuple(off * v for v in pl.d)) for p in cv.samples()])
-        points = self._edge_points(curves)
-        sel = self._named_edges(points)
+            samples, cap = self._edge_samples(q.get("queryString", ""))
+            curves.append(samples)
+            caps.add(cap)
+        on = ""
+        if uneven:
+            # the first distance is measured on the extrude's cap face (the other way when Onshape's flip is set,
+            # and the other way again when the check against Onshape's STEP asked for it)
+            if len(caps) != 1 or None in caps:
+                raise Stop("a chamfer of two distances or a distance and an angle on edges of more than one cap "
+                           "isn't translated yet")
+            nrm = caps.pop()
+            flip = bool(ps.get("oppositeDirection", {}).get("value")) != ("chamfer" in self.flips)
+            k = next(i for i in range(3) if abs(nrm[i]) > 0.5)
+            sign = nrm[k]
+            if flip and uneven[0] == "angle":
+                raise Stop("a flipped chamfer of a distance and an angle isn't translated yet")
+            if flip:  # the distances change places
+                size, uneven = uneven[1], (uneven[0], size)
+            on = f", {uneven[0]}: {uneven[1].text}, on: \"{'+' if sign > 0 else '-'}{'xyz'[k]}\""
+            self.flippable.add("chamfer")
+        body, points = self._edge_body(curves)
+        sel = self._named_edges(points, body)
         text = sel or ("cad.edges_at(points: [" + ", ".join(f"[{_mm(p[0])}, {_mm(p[1])}, {_mm(p[2])}]"
                                                           for p in points) + "])")
         res = ident(f.get("name", kind), self.taken)
         arg = "radius" if kind == "fillet" else "size"
         fname = feature_name(f.get("name", kind))
         note = f"  // Onshape: {f.get('name')}" if fname != f.get("name") else ""
-        self.lines.append(f"const {res} = cad.{kind}({self.cur}, edges: {text}, {arg}: {size.text}, "
+        self.lines.append(f"const {res} = cad.{kind}({body.name}, edges: {text}, {arg}: {size.text}{on}, "
                           f"name: \"{fname}\");{note}")
-        self.cur = res
+        body.name = res
+        body.made_by.add(f.get("featureId", ""))
 
-    def _edge_points(self, curves: list) -> list:
-        """One point on each edge of the part so far that the named curves lie along: every sample of a curve on
-        exactly one edge, and every curve on some edge."""
-        solid = self.solid()
+    def _edge_body(self, curves: list) -> tuple:
+        """The part whose edges the named curves lie along, and a point on each of those edges."""
+        if len(self.bodies) == 1:
+            return self.bodies[0], self._edge_points(curves, self.bodies[0])
+        for b in self.bodies:
+            try:
+                return b, self._edge_points(curves, b)
+            except Stop:
+                continue
+        raise Stop("an edge it names is not an edge of a part as translated")
+
+    def _edge_points(self, curves: list, body: Body) -> list:
+        """One point on each edge of the part that the named curves lie along: every sample of a curve on exactly
+        one edge, and every curve on some edge."""
+        solid = self.solid(body.name)
         import cadquery as cq
 
         edges = solid.Edges()
@@ -1098,13 +1861,13 @@ class Translator:
         self._chosen = chosen
         return points
 
-    def _named_edges(self, points: list) -> str | None:
+    def _named_edges(self, points: list, body: Body) -> str | None:
         """A named edge set (`"top"`, `"vertical"`, ...) that is exactly the chosen edges, when there is one."""
         import cadquery as cq
 
         from .std_cad import CadError, _select_edges
 
-        solid = self.solid()
+        solid = self.solid(body.name)
 
         class _P:
             shape = cq.Workplane("XY").newObject([solid])
@@ -1118,6 +1881,35 @@ class Translator:
             if len(got) == len(self._chosen) and all(any(g.isSame(c) for c in self._chosen) for g in got):
                 return f'"{name}"'
         return None
+
+
+def about_needed(at: tuple, ax: tuple) -> bool:
+    """Whether an axis through `at` along coordinate axis ax[0] misses the origin."""
+    return any(abs(at[i]) > TOL for i in range(3) if i != ax[0])
+
+
+def _turned(v: tuple, turn) -> tuple:
+    """v turned as cad.rotate turns it: about X or Y by the angle (right-handed), or not at all."""
+    if not turn:
+        return v
+    a = math.radians(turn[1])
+    c, s_ = math.cos(a), math.sin(a)
+    x, y, z = v
+    if turn[0] == "x":
+        return (x, y * c - z * s_, y * s_ + z * c)
+    return (x * c + z * s_, y, -x * s_ + z * c)
+
+
+def _angle_text(c_deg: float, terms: list) -> str:
+    """c degrees plus scaled names: `90 deg - revolve_1_angle`, `-0.5 * angle`."""
+    out = f"{_fmt(c_deg)} deg" if abs(c_deg) > 1e-9 or not terms else ""
+    for k, name in terms:
+        t = name if abs(abs(k) - 1) < 1e-12 else f"{_fmt(abs(k))} * {name}"
+        if not out:
+            out = t if k > 0 else f"-{t}"
+        else:
+            out += f" + {t}" if k > 0 else f" - {t}"
+    return out
 
 
 def _plane_name(sk: Sketch) -> str:
@@ -1179,31 +1971,85 @@ def _interior(reg: Region, n: int = 9) -> list:
 # -------------------------------------------------------------------------------------------------- the import
 
 
+def _solids(step: Path) -> list:
+    import cadquery as cq
+
+    return cq.importers.importStep(str(step)).solids().vals()
+
+
+def _compared(originals: list, src: str, part: str, n: int) -> dict:
+    """The rebuilt parts against Onshape's: one part as compare() does; several, each matched with the STEP solid
+    nearest it in volume and compared, their volumes and differences added up."""
+    from .cad_import import NotConverted, _built, compare, matches
+
+    if n == 1:
+        if len(originals) != 1:
+            raise NotConverted(f"Onshape's STEP holds {len(originals)} solids and the code makes one")
+        return compare(originals[0], _built(src, part))
+    if len(originals) != n:
+        raise NotConverted(f"Onshape's STEP holds {len(originals)} solids and the code makes {n} parts")
+    left = list(originals)
+    total = {"volume": 0.0, "rebuilt_volume": 0.0, "extra": 0.0, "missing": 0.0, "box": 0.0}
+    for j in range(1, n + 1):
+        mine = _built(src, f"{part}_{j}")
+        best = None
+        for o in left:
+            c = compare(o, mine)
+            if best is None or (matches(c), -abs(c["volume"] - c["rebuilt_volume"])) > \
+                    (matches(best[1]), -abs(best[1]["volume"] - best[1]["rebuilt_volume"])):
+                best = (o, c)
+        left.remove(best[0])
+        c = best[1]
+        if not matches(c):
+            return c
+        for k in ("volume", "rebuilt_volume", "extra", "missing"):
+            total[k] += c[k]
+        total["box"] = max(total["box"], c["box"])
+    return total
+
+
 def translate(studio: Studio, step: Path, module: str, part: str, title: str = "") -> tuple:
     """The Part Studio's features as Da Ponte source, checked against Onshape's STEP of it: (source, comparison,
     what was done) when the rebuild matches, else (None, None, why it was not used)."""
-    from .cad_import import NotConverted, _built, _solid, compare, matches, write_source
+    from .cad_import import NotConverted, _built, matches, write_source
 
     def build(src, name):
         return _built(src, name)
 
-    t = Translator(studio, part, build=build)
-    try:
-        r = t.run()
-    except NotConverted as why:
-        return None, None, f"the part so far does not build ({why})"
-    if r.source is None:
-        return None, None, f"stopped at {r.stopped}"
     note = (f"{part}, translated from Onshape's feature list{(' for ' + title) if title else ''} by `daponte "
             f"import` (roadmap item 191i): each value is named after its Onshape feature.")
-    src = write_source(Path(step), module, part, r.source, note)
-    try:
-        c = compare(_solid(Path(step)), _built(src, part))
-    except NotConverted as why:
-        return None, None, f"the translated code does not build the part ({why})"
-    if not matches(c):
-        return None, None, (f"the translated code builds a different part from Onshape's (volume "
-                            f"{c['rebuilt_volume']:.6g} against {c['volume']:.6g} mm^3)")
+    originals = _solids(Path(step))
+    tried: list = [frozenset()]
+    first = None  # why the first translation was not used
+    while tried:
+        flips = tried.pop(0)
+        t = Translator(studio, part, build=build, flips=flips)
+        try:
+            r = t.run()
+        except NotConverted as why:
+            if first is None:
+                return None, None, f"the part so far does not build ({why})"
+            continue
+        if r.source is None:
+            if first is None:
+                return None, None, f"stopped at {r.stopped}"
+            continue  # that convention the other way round is not one this version writes
+        src = write_source(Path(step), module, part, r.source, note)
+        try:
+            c = _compared(originals, src, part, r.parts)
+        except NotConverted as why:
+            if first is None:
+                return None, None, f"the translated code does not build the part ({why})"
+            continue
+        if matches(c):
+            break
+        if first is None:  # the conventions Onshape's answers leave open, each tried the other way round
+            first = (f"the translated code builds a different part from Onshape's (volume "
+                     f"{c['rebuilt_volume']:.6g} against {c['volume']:.6g} mm^3)")
+            used = sorted(t.flippable)
+            tried = [frozenset(x for k, x in enumerate(used) if m >> k & 1) for m in range(1, 1 << len(used))]
+    else:
+        return None, None, first
     n = r.translated
     src = src.replace("\nmodule ", f"\n// Checked: rebuilt from this source, volume {c['volume']:.9g} mm^3 as "
                       f"Onshape's STEP, nothing one has that the other has not.\nmodule ", 1)
@@ -1211,5 +2057,6 @@ def translate(studio: Studio, step: Path, module: str, part: str, title: str = "
                     f"matches Onshape's STEP (volume {c['volume']:.6g} mm^3)")
 
 
-__all__ = ["Result", "Stop", "Studio", "Translator", "cap_edge", "decoded", "evaluate", "ident", "regions",
-           "sketch_entity", "sketches_of", "translate"]
+__all__ = ["Result", "Stop", "Studio", "Translator", "cap_edge", "cap_face", "decoded", "evaluate", "ident",
+           "picked_regions", "query_strings", "query_tokens", "region_query", "regions", "sketch_entity",
+           "sketch_point", "sketches_of", "swept_edge", "translate"]

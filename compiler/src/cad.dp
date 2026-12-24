@@ -2527,11 +2527,23 @@ module cad {
         const extra = if named == "" { [] } else { [Feat(name: named, kind: op, x: zero(), y: zero(), diameter: [q(a, if op == "fillet" { "radius" } else { "size" })], width: [], length: [], depth: [],
                                                          tool: "", outline: "", angle: 0.0, thread: "", axis: [0.0, 0.0, 1.0])] };
         const choice = if is_feat { "tool " + f.tool } else if is_at { val.text_value(val.member_of(sel, "@at")) } else if any([w == word for w in edge_words]) { word } else { "straight" };
+        // a chamfer of two distances or of a distance and an angle (std_cad._uneven_chamfer)
+        const two = op == "chamfer" && given(a, "size2");
+        const da = op == "chamfer" && given(a, "angle");
+        const on = if op == "chamfer" && given(a, "on") { val.text_value(mech.arg(a, "on")) } else { "none" };
+        const size2 = if two { mm(q(a, "size2")) } else { 0.0 };
+        const angle = if da { q(a, "angle").n } else { 0.0 };
+        const how = if two || da { "chamfer2 " + n(size) + " " + n(size2) + " " + n(angle) + " " + on } else { op + " " + n(size) };
         return if size <= 0.0 { mech.fail("CAD_INVALID", op + " size must be positive") }
             else if is_feat && !own { mech.fail("FEATURE_REFERENCE_INVALID", "edges: feature '" + f.name + "' belongs to a different part than the one given" + mech.help_mark + "use this part's own feature: part.features." + f.name) }
             else if is_feat && f.tool == "" { mech.fail("CAD_INVALID", "feature '" + f.name + "' has no recorded geometry to select edges from") }
+            else if two && da { mech.fail("CAD_INVALID", "a chamfer takes size2: or angle:, not both") }
+            else if (two || da) && on == "none" { mech.fail("CAD_INVALID", "a chamfer of two distances or of a distance and an angle needs on:" + mech.help_mark
+                                                            + "on: names the face size is measured on, by the way it faces: on: \"-z\" for the face of each edge that faces down") }
+            else if two && size2 <= 0.0 { mech.fail("CAD_INVALID", "chamfer size2 must be positive") }
+            else if da && !(0.0 < angle && angle < pi / 2.0) { mech.fail("CAD_INVALID", "a chamfer's angle must be between 0 and 90 deg, found " + g(angle * 180.0 / pi) + " deg") }
             else if named != "" && any([x.name == named for x in p.feats]) { mech.fail("FEATURE_DUPLICATE", "the part already has a feature named '" + named + "'") }
-            else { edge_failed(op, choice, edited(op, op + " " + n(size) + " " + choice + " " + p.shape, p.feats + extra, [p], worker)) };
+            else { edge_failed(op, choice, edited(op, how + " " + choice + " " + p.shape, p.feats + extra, [p], worker)) };
     }
 
     /// A fillet or chamfer OpenCascade could not make, said as Python says it (its StdFail_NotDone, then the help).

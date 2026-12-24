@@ -102,6 +102,12 @@
 //       turn round the wire), made a face again; the scratch model removed and the face handed to the model `back`;
 //       its value is the face's tag, or -2 when no corner is sharp, -(1000 + n) when rounding n corners fails,
 //       -(2000 + n) when it leaves no valid face, -1 when the profile cannot be read (or ok is 0)
+//   vy_occt_chamfer(solid, d1, d2, angle, wx, wy, wz, points, &tags)   cad.chamfer of two distances (d2 > 0) or of a
+//       distance and an angle (radians), as std_cad._uneven_chamfer makes it: the solid of Gmsh's current model with
+//       this volume and centre (4 numbers), at each edge through one of the points (x y z each, within 1e-4 mm) d1
+//       measured on the face whose outward normal at the edge's middle is nearest (wx, wy, wz), the result handed to
+//       the model; its value is the number of solids and their tags, -1 when the model, a solid or an edge is not
+//       found, or -2 when Open CASCADE cannot make the chamfer or it is not valid
 //   vy_occt_props(&nums)   each solid of Gmsh's current model measured as std_cad.volume_props measures it: 17 numbers
 //       a solid, Open CASCADE's own volume and centre (4, which Gmsh's getMass and getCenterOfMass give, so the
 //       solid can be matched to its tag), then its volume, centre and matrix of inertia about the centre (4 + 9)
@@ -3021,6 +3027,89 @@ static inline int64_t vy_occt_import_topo(double** nums, size_t* nnums) {
     *nums = (double*)std::malloc(sizeof(double) * (out.size() > 0 ? out.size() : 1));
     for (size_t k = 0; k < out.size(); ++k) (*nums)[k] = out[k];
     return solids;
+}
+
+// vy_occt_chamfer(solid, d1, d2, angle, wx, wy, wz, points, &tags): see the top of this header
+#include <BRepFilletAPI_MakeChamfer.hxx>
+static inline int64_t vy_occt_chamfer(const double* solid, size_t nsolid, double d1, double d2, double angle, double wx, double wy,
+                                      double wz, const double* points, size_t npoints, int64_t** tags, size_t* ntags) {
+    *ntags = 0;
+    *tags = (int64_t*)std::malloc(sizeof(int64_t));
+    if (nsolid < 4 || npoints < 3) return -1;
+    int ierr = 0;
+    std::string file = vy_occt_scratch("chamfer");
+    gmshWrite(file.c_str(), &ierr);
+    TopoDS_Shape model;
+    BRep_Builder builder;
+    bool read = ierr == 0 && BRepTools::Read(model, file.c_str(), builder);
+    std::remove(file.c_str());
+    if (!read) return -1;
+    TopoDS_Shape s = vy_occt_matching(model, solid);
+    if (s.IsNull()) return -1;
+    TopTools_IndexedMapOfShape edges;
+    TopExp::MapShapes(s, TopAbs_EDGE, edges);
+    TopTools_IndexedDataMapOfShapeListOfShape faces_of;
+    TopExp::MapShapesAndAncestors(s, TopAbs_EDGE, TopAbs_FACE, faces_of);
+    TopoDS_Shape out;
+    try {
+        BRepFilletAPI_MakeChamfer* mk = new BRepFilletAPI_MakeChamfer(s);
+        for (size_t k = 0; k + 2 < npoints; k += 3) {
+            // the solid's edge through the point
+            TopoDS_Vertex at = (new BRepBuilderAPI_MakeVertex(gp_Pnt(points[k], points[k + 1], points[k + 2])))->Vertex();
+            int found = 0;
+            double nearest = 1e-4;
+            for (int i = 1; i <= edges.Extent(); ++i) {
+                BRepExtrema_DistShapeShape* d = new BRepExtrema_DistShapeShape(at, edges(i));
+                if (d->IsDone() && d->Value() < nearest) { nearest = d->Value(); found = i; }
+            }
+            if (found == 0) return -1;
+            TopoDS_Edge e = TopoDS::Edge(edges(found));
+            // the face of the edge whose outward normal at the edge's middle (by length) is nearest the direction
+            BRepAdaptor_Curve* c = new BRepAdaptor_Curve(e);
+            gp_Pnt mid = vy_occt_at(c, GCPnts_AbscissaPoint::Length(*c), 0.5);
+            TopoDS_Face best;
+            double score = -2.0;
+            for (TopTools_ListIteratorOfListOfShape it(faces_of.FindFromKey(e)); it.More(); it.Next()) {
+                TopoDS_Face f = TopoDS::Face(it.Value());
+                Handle(Geom_Surface) surf = BRep_Tool::Surface(f);
+                GeomAPI_ProjectPointOnSurf* proj = new GeomAPI_ProjectPointOnSurf(mid, surf);
+                if (!proj->IsDone() || proj->NbPoints() < 1) continue;
+                double u = 0, v = 0;
+                proj->LowerDistanceParameters(u, v);
+                gp_Pnt p;
+                gp_Vec du, dv;
+                surf->D1(u, v, p, du, dv);
+                gp_Vec n = du.Crossed(dv);
+                if (f.Orientation() == TopAbs_REVERSED) n.Reverse();
+                if (n.Magnitude() <= 0) continue;
+                n.Normalize();
+                double sc = n.X() * wx + n.Y() * wy + n.Z() * wz;
+                if (sc > score + 1e-9) { best = f; score = sc; }
+            }
+            if (best.IsNull()) return -1;
+            if (d2 > 0) mk->Add(d1, d2, e, best);
+            else mk->AddDA(d1, angle, e, best);
+        }
+        mk->Build();
+        if (!mk->IsDone()) return -2;
+        out = mk->Shape();
+    } catch (...) {
+        return -2;
+    }
+    if (out.IsNull() || !vy_occt_valid(out)) return -2;
+    int* dim_tags = nullptr;
+    size_t n = 0;
+    vy_occt_import(out, &dim_tags, &n, &ierr);
+    std::vector<int64_t> solids;
+    for (size_t k = 0; k + 1 < n; k += 2)
+        if (dim_tags[k] == 3) solids.push_back(dim_tags[k + 1]);
+    if (dim_tags != nullptr) gmshFree(dim_tags);
+    if (ierr != 0 || solids.empty()) return -1;
+    std::free(*tags);
+    *tags = (int64_t*)std::malloc(solids.size() * sizeof(int64_t));
+    for (size_t k = 0; k < solids.size(); ++k) (*tags)[k] = solids[k];
+    *ntags = solids.size();
+    return (int64_t)solids.size();
 }
 
 }  // extern "C++"

@@ -176,6 +176,85 @@ def edge_feature(kind, fid, name, size, *qs):
     return {"btType": "BTMFeature-134", "featureType": kind, "name": name, "featureId": fid, "parameters": ps}
 
 
+def wrap(body):
+    return f'query=qCompressed(1.0,"{body}",id);'
+
+
+def plane_query(name):
+    """Onshape's Top, Front or Right plane, as the recorded Sketch 2 names its plane."""
+    return wrap("%B5$QueryM4Sa$entityTypeBa$EntityTypeS4$FACESb$historyTypeS8$CREATIONSb$operationIdB2$IdA1"
+                + _s(f"{name}.planeOp") + "S9$queryTypeS5$DUMMY")
+
+
+def recorded_query(feature, param, k=0):
+    f = load("wheel_module_features.json")
+    x = next(x for x in f["features"] if x["name"] == feature)
+    qs = [q for p in x["parameters"] if p["parameterId"] == param for q in p["queries"]]
+    return decoded(qs[k]["queryString"])
+
+
+def pick_query(sk_fid, a, b):
+    """A region picked by clicking it, in the form of the recorded Extrude 3's pick: the region next to curve a,
+    told from the others by curve b."""
+    t = recorded_query("Extrude 3", "entities")
+    for old, new in (("F7oZirgLxzlirn8_1.wireOp", sk_fid + ".wireOp"), ("zCTTuReKcnT6", a), ("clRoGDWeG6f7", b)):
+        assert _s(old) in t
+        t = t.replace(_s(old), _s(new))
+    return wrap(t)
+
+
+def cap_face_query(sk_fid, sides, ext_fid, start=False):
+    """The face an extrude's cap made from four sketch curves, in the form of the recorded Sketch 1's plane. The
+    last two curves' ids end in .MirrorCS, as the recorded ones do (the form names that part of the id once)."""
+    t = recorded_query("Sketch 1", "sketchPlane")
+    a, b, c, d = sides
+    assert c.endswith(".MirrorCS") and d.endswith(".MirrorCS")
+    for old, new in (("F7oZirgLxzlirn8_1.wireOp", sk_fid + ".wireOp"), ("H7Fqu0ZJHsuv", a), ("8DNRqM8BN1hf", b),
+                     ("SLOGMEtk4wJL0.MirrorCS", c), ("FSj2srUeH36c4L4_1.opExtrude", ext_fid + ".opExtrude")):
+        assert _s(old) in t, old
+        t = t.replace(_s(old), _s(new))
+    t = t.replace("Sd.-15$37Bbv3hYmHU50", f"S{len(d) - 9:x}.-15${d[:-9]}")
+    if start:
+        t = t.replace("S7$isStartF", "S7$isStartT")
+    return wrap(t)
+
+
+def point_query(sk_fid, point):
+    """One sketch point, in the form of a sketch curve's query (the revolve axis above) with VERTEX for EDGE: this
+    form is not from a recorded answer."""
+    return wrap("%B5$QueryM5Sa$entityTypeBa$EntityTypeS6$VERTEXSb$historyTypeS8$CREATIONSb$operationIdB2$IdA1"
+                + _s(sk_fid + ".wireOp") + "S9$queryTypeSd$SKETCH_ENTITYSe$sketchEntityId" + _s(point))
+
+
+def swept_query(sk_fid, point, ext_fid):
+    """The edge an extrude swept from one sketch point, in the form of the recorded cap edge queries with the
+    point for the curve and SWEPT_EDGE for CAP_EDGE: this form is not from a recorded answer."""
+    return wrap("%B5$QueryM5S12$disambiguationDataA1M2S12$disambiguationTypeS13$ORIGINAL_DEPENDENCYS9$originalsA1C0M5"
+                "Sa$entityTypeBa$EntityTypeS6$VERTEXSb$historyTypeS8$CREATIONSb$operationIdB2$IdA1"
+                + _s(sk_fid + ".wireOp") + "S9$queryTypeSd$SKETCH_ENTITYSe$sketchEntityId" + _s(point)
+                + "R4R5R6R7R8CbA1" + _s(ext_fid + ".opExtrude") + "RbSa$SWEPT_EDGE")
+
+
+def body_query(fid, op="opExtrude"):
+    """The part a feature made, in the form of the body in the recorded merge scopes (SWEPT_BODY)."""
+    return wrap("%B5$QueryM4Sa$entityTypeBa$EntityTypeS4$BODYSb$historyTypeS8$CREATIONSb$operationIdB2$IdA1"
+                + _s(f"{fid}.{op}") + "S9$queryTypeSa$SWEPT_BODY")
+
+
+def feature(kind, fid, name, *ps):
+    return {"btType": "BTMFeature-134", "featureType": kind, "name": name, "featureId": fid, "parameters": list(ps)}
+
+
+def features_list(*fids):
+    return {"btType": "BTMParameterFeatureList-1749", "parameterId": "instanceFunction", "featureIds": list(fids)}
+
+
+def picked(fid, name, *qs, depth="5 mm", op="NEW", opposite=False):
+    e = extrude(fid, name, "unused", depth, op=op, opposite=opposite)
+    e["parameters"][2] = queries("entities", *qs)
+    return e
+
+
 def studio(sketches, features):
     return Studio({"features": features, "featureStates": {}}, {"sketches": [s.info() for s in sketches]})
 
@@ -332,8 +411,27 @@ class Sketches(unittest.TestCase):
         self.assertEqual(len(ring), 1)
         self.assertEqual((ring[0].outer.r, [h.r for h in ring[0].holes]), (16.0, [7.0]))
         self.assertEqual(len(of.regions(by["Screw Head Inset"])), 4)  # four hexagons
-        with self.assertRaisesRegex(Stop, "do not join in closed loops"):
-            of.regions(by["Sketch 2"])  # arcs that end on a circle: its regions are not worked out yet
+
+    def test_the_wheel_sketch_whose_arcs_end_on_an_arc_splits_into_regions(self):
+        st = real("wheel_module")
+        sk = next(s for s in of.sketches_of(st.sketches, st.features).values() if s.name == "Sketch 2")
+        arr = of._arrangement(sk)
+        self.assertTrue(arr.crossing)
+        # the outline with its four notches (four screw holes and the bore as holes), the three pieces each notch
+        # arc cuts off the outer arc, the four screw holes, the bore and the ring round it
+        self.assertEqual(len(arr.faces), 10)
+        self.assertEqual(sorted(len(f.holes) for f in arr.faces), [0] * 8 + [1, 5])
+        # the two regions Extrude 2 picks, taken together: the outline with the bore as its one hole, the screw
+        # holes, and the notches cut into the outer arc
+        ext2 = next(x for x in st.features["features"] if x["name"] == "Extrude 2")
+        picks = [of.region_query(q["queryString"]) for p in ext2["parameters"] if p["parameterId"] == "entities"
+                 for q in p["queries"]]
+        regs, which = of.picked_regions(sk, [strings for _, strings in picks])
+        self.assertEqual(len(which), 2)
+        (reg,) = regs
+        self.assertEqual(len(reg.outer.segments), 8)  # four notch arcs and four pieces of the outer arc
+        self.assertTrue(all(seg[0] == "arc" for seg in reg.outer.segments))
+        self.assertEqual(sorted(round(h.r, 6) for h in reg.holes), [2.0, 2.0, 2.0, 2.0, 7.0])
 
     def test_an_arc_is_written_through_its_middle(self):
         s = Sk("S", "Slot", TOP)
@@ -371,12 +469,35 @@ class RealParts(unittest.TestCase):
         self.assertEqual((r.translated, r.total), (0, 10))
         self.assertEqual(r.stopped, "Derived 1 (a derived part isn't translated yet)")
 
-    def test_without_the_derived_part_it_stops_at_a_face_extrude(self):
+    def test_without_the_derived_part_every_feature_translates(self):
         st = real("wheel_module")
         st.features = dict(st.features, features=st.features["features"][1:])
         r = Translator(st, "wheel", build=built).run()
-        self.assertEqual(r.stopped, "Extrude 3 (it takes regions picked one by one, or faces, which aren't "
-                                    "translated yet)")
+        self.assertIsNone(r.stopped)
+        self.assertEqual((r.translated, r.total), (9, 9))
+        src = "\n".join(r.source)
+        self.assertIn("// Extrude 3: a new body (there is nothing yet to add it to)", src)
+        self.assertIn("const extrude_2 = cad.union(extrude_3, extrude_2_body);", src)
+        self.assertIn("size: chamfer_1_size, size2: chamfer_1_size2, on: \"-z\", name: \"Chamfer_1\"", src)
+        self.assertIn("const chamfer_1_size2 = 10 mm;", src)
+        self.assertIn("const extrude_4 = cad.cut(fillet_1, extrude_4_cut);", src)
+
+    def test_without_the_derived_part_it_rebuilds_the_part_below_it(self):
+        """The derived part (a pulley from another document) stands on z = 0; below it the part is the Wheel
+        Module's own features. Onshape's STEP of the studio, cut at z = 0, is the recorded wheel_module_lower.step."""
+        from daponte.cad_import import compare, write_source
+
+        st = real("wheel_module")
+        st.features = dict(st.features, features=st.features["features"][1:])
+        r = Translator(st, "wheel", build=built).run()
+        mine = built(write_source(Path("x"), "wheel", "wheel", r.source, ""), "wheel")
+        self.assertAlmostEqual(mine.BoundingBox().zmax, 0.0, places=5)
+        c = compare(cq.importers.importStep(str(FIX / "wheel_module_lower.step")).val(), mine)
+        # the same part to within 0.11 mm^3 of 21566: the chamfer's cones, made by Open CASCADE and by Onshape's
+        # Parasolid, are not quite the same surface (both the cut each way finds no difference wider than 0.1 um)
+        self.assertLess(abs(c["volume"] - c["rebuilt_volume"]), 1e-5 * c["volume"])
+        self.assertEqual((c["extra"], c["missing"]), (0.0, 0.0))
+        self.assertLess(c["box"], 1e-5)
 
     def test_the_wheel_ring_with_its_fillet_rebuilds(self):
         st, part = ring_from_wheel()
@@ -479,12 +600,12 @@ class Features(unittest.TestCase):
             r = Translator(studio([a], [a.feature(), e]), "x").run()
             self.assertIn(why, r.stopped)
 
-    def test_a_chamfer_of_two_distances_stops(self):
+    def test_a_chamfer_on_edges_of_another_feature_stops(self):
         st = real("wheel_module")
         ch = next(x for x in st.features["features"] if x["name"] == "Chamfer 1")
         a = Sk("SA", "Square", TOP).rect("s", -10, -10, 10, 10)
         r = Translator(studio([a], [a.feature(), extrude("EA", "Block", "SA", "10 mm"), ch]), "x").run()
-        self.assertEqual(r.stopped, "Chamfer 1 (a chamfer with two different distances isn't translated yet)")
+        self.assertEqual(r.stopped, "Chamfer 1 (its edges come from a feature that was not translated as an extrude)")
 
     def test_code_that_builds_another_part_is_not_used(self):
         st, _ = tube()
@@ -492,6 +613,302 @@ class Features(unittest.TestCase):
         src, c, done = of.translate(st, step_of(other, self.dir, "tube"), "tube", "tube")
         self.assertIsNone(src)
         self.assertIn("builds a different part from Onshape's", done)
+
+
+@needs_cad
+@unittest.skipUnless(FIX.is_dir(), "the recorded Onshape answers are kept privately")
+class RoundTwo(unittest.TestCase):
+    """Round two of 191i: regions of curves that cross, faces, uneven chamfers, partial revolves, shells,
+    patterns, mirrors, hole features and studios of several parts. Each feature list is written in Onshape's form
+    and checked against the same part made by CadQuery."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def check(self, st, part, name="p"):
+        src, c, done = of.translate(st, step_of(part, self.dir, name), name, name)
+        self.assertIsNotNone(src, done)
+        return src
+
+    def block(self, w=20, h=20, t=10):
+        a = Sk("SA", "Base", TOP)
+        a.line("b1", (-w / 2, -h / 2), (w / 2, -h / 2)).line("b2", (w / 2, -h / 2), (w / 2, h / 2))
+        a.line("b3.MirrorCS", (w / 2, h / 2), (-w / 2, h / 2)).line("b4.MirrorCS", (-w / 2, h / 2), (-w / 2, -h / 2))
+        return a, extrude("EA", "Block", "SA", f"{t} mm")
+
+    # --- regions
+    def test_a_whole_sketch_of_curves_that_cross_is_their_union(self):
+        a = Sk("SA", "Keyhole", TOP).rect("s", -10, -10, 10, 10).circle("c", (10, 0), 6)
+        st = studio([a], [a.feature(), extrude("EA", "Plate", "SA", "5 mm")])
+        part = cq.Workplane("XY").rect(20, 20).extrude(5).union(cq.Workplane("XY").center(10, 0).circle(6).extrude(5))
+        src = self.check(st, part)
+        self.assertIn("const keyhole = cad.outline(", src)  # one outline round both
+
+    def test_a_picked_region_of_curves_that_cross(self):
+        a = Sk("SA", "Keyhole", TOP).rect("s", -10, -10, 10, 10).circle("c", (10, 0), 6)
+        st = studio([a], [a.feature(), picked("EA", "Plate", pick_query("SA", "s.left", "c"))])
+        part = cq.Workplane("XY").rect(20, 20).extrude(5).cut(cq.Workplane("XY").center(10, 0).circle(6).extrude(5))
+        src = self.check(st, part)
+        self.assertIn("cad.arc(", src)
+
+    def test_a_pick_that_names_two_regions_stops(self):
+        a = Sk("SA", "Keyhole", TOP).rect("s", -10, -10, 10, 10).circle("c", (10, 0), 6)
+        st = studio([a], [a.feature(), picked("EA", "Plate", pick_query("SA", "s.right", "c"))])
+        r = Translator(st, "p", build=built).run()
+        self.assertEqual(r.stopped, "Plate (a region it picks in Keyhole cannot be told from the others)")
+
+    def test_a_line_across_a_circle_makes_two_half_discs(self):
+        a = Sk("SA", "Split", TOP).circle("c", (0, 0), 10).line("l", (-12, 0), (12, 0))
+        sk = of.sketches_of({"sketches": [a.info()]}, {"features": []})["SA"]
+        self.assertEqual(len(of._arrangement(sk).faces), 2)
+        st = studio([a], [a.feature(), picked("EA", "Half", pick_query("SA", "c", "l"), depth="4 mm")])
+        r = Translator(st, "p", build=built).run()
+        self.assertIn("cannot be told", r.stopped)  # both halves are next to the circle and the line
+
+    # --- a face
+    def test_an_extrude_from_a_cap_face(self):
+        a, ea = self.block()
+        up = picked("EF", "Raise", cap_face_query("SA", ["b1", "b2", "b3.MirrorCS", "b4.MirrorCS"], "EA"),
+                    depth="5 mm", op="ADD")
+        st = studio([a], [a.feature(), ea, up])
+        src = self.check(st, cq.Workplane("XY").box(20, 20, 15, centered=(True, True, False)))
+        self.assertIn("// Raise face: Raise extrudes a face of the part, on a plane at z = 10 mm", src)
+        self.assertIn("const raise = cad.union(block, raise_body);", src)
+
+    # --- chamfers
+    def uneven(self, ct, **sizes):
+        a, ea = self.block()
+        ps = [queries("entities", cap_query("SA", "b2", "EA")), enum("chamferType", ct)]
+        ps += [qty(k, v) for k, v in sizes.items()]
+        return studio([a], [a.feature(), ea, feature("chamfer", "CH", "Chamfer 1", *ps)])
+
+    @staticmethod
+    def cut_edge(across, down):
+        """The block with its top edge at x = 10 cut back `across` on the top and `down` the side."""
+        tri = cq.Workplane("XZ").polyline([(10, 10), (10 - across, 10), (10, 10 - down)]).close().extrude(-21)
+        return cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).cut(tri.translate((0, -10.5, 0)))
+
+    def test_a_chamfer_of_two_distances(self):
+        src = self.check(self.uneven("TWO_OFFSETS", width1="2 mm", width2="4 mm"), self.cut_edge(2, 4))
+        self.assertIn('size: chamfer_1_size, size2: chamfer_1_size2, on: "+z"', src)
+
+    def test_a_chamfer_of_two_distances_the_other_way_is_found_by_the_check(self):
+        src = self.check(self.uneven("TWO_OFFSETS", width1="2 mm", width2="4 mm"), self.cut_edge(4, 2))
+        self.assertIn('size: chamfer_1_size2, size2: chamfer_1_size, on: "+z"', src)  # 4 mm on the top
+
+    def test_a_chamfer_of_a_distance_and_an_angle(self):
+        src = self.check(self.uneven("OFFSET_ANGLE", width="2 mm", angle="30 deg"),
+                         self.cut_edge(2, 2 * math.tan(math.radians(30))))
+        self.assertIn('size: chamfer_1_size, angle: chamfer_1_angle, on: "+z"', src)
+
+    def test_a_fillet_on_the_edges_an_extrude_swept_from_corners(self):
+        a, ea = self.block()
+        corners = ["b1.start", "b2.start", "b3.MirrorCS.start", "b4.MirrorCS.start"]
+        fl = edge_feature("fillet", "FL", "Corners", "3 mm", *[swept_query("SA", c, "EA") for c in corners])
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).edges("|Z").fillet(3)
+        src = self.check(studio([a], [a.feature(), ea, fl]), part)
+        self.assertIn('const corners = cad.fillet(block, edges: "vertical", radius: corners_radius, name: "Corners");',
+                      src)
+
+    def test_a_fillet_on_one_swept_edge(self):
+        a, ea = self.block()
+        fl = edge_feature("fillet", "FL", "Corner", "3 mm", swept_query("SA", "b2.start", "EA"))
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False))
+        part = part.edges(cq.selectors.NearestToPointSelector((10, -10, 5))).fillet(3)
+        src = self.check(studio([a], [a.feature(), ea, fl]), part)
+        self.assertIn("cad.edges_at(points: [[10 mm, -10 mm, ", src)
+
+    # --- revolves
+    def revolve(self, kind, **ang):
+        s = Sk("SV", "Profile", FRONT).rect("p", 5, 0, 10, 20).line("axis", (0, 0), (0, 1), construction=True)
+        ps = [enum("operationType", "NEW"), region("SV"), queries("axis", axis_query("SV", "axis")),
+              enum("revolveType", kind)] + [qty(k, v) for k, v in ang.items()]
+        return studio([s], [s.feature(), feature("revolve", "RV", "Revolve 1", *ps)])
+
+    @staticmethod
+    def arc_ring(a0, a1):
+        ring = cq.Workplane("XZ").polyline([(5, 0), (10, 0), (10, 20), (5, 20)]).close().revolve(
+            a1 - a0, (0, 0, 0), (0, 1, 0))
+        return ring.rotate((0, 0, 0), (0, 0, 1), a0)
+
+    def test_a_revolve_of_part_of_a_turn(self):
+        src = self.check(self.revolve("ONE_DIRECTION", angle="90 deg"), self.arc_ring(0, 90))
+        self.assertIn("cad.revolve(profile_profile, angle: revolve_1_angle)", src)
+
+    def test_a_revolve_the_other_way_round_is_found_by_the_check(self):
+        self.check(self.revolve("ONE_DIRECTION", angle="90 deg"), self.arc_ring(-90, 0))
+
+    def test_symmetric_and_two_way_revolves(self):
+        self.check(self.revolve("SYMMETRIC", angle="90 deg"), self.arc_ring(-45, 45), "sym")
+        src = self.check(self.revolve("TWO_DIRECTIONS", angle="60 deg", angleBack="30 deg"), self.arc_ring(-30, 60),
+                         "two")
+        self.assertIn("angle: revolve_1_angle + revolve_1_angle_back", src)
+
+    # --- shell
+    def test_a_shell_open_at_the_top(self):
+        a, ea = self.block()
+        sh = feature("shell", "SH", "Shell 1", queries("entities", cap_face_query(
+            "SA", ["b1", "b2", "b3.MirrorCS", "b4.MirrorCS"], "EA")), qty("thickness", "2 mm"))
+        st = studio([a], [a.feature(), ea, sh])
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).faces(">Z").shell(-2)
+        src = self.check(st, cq.Workplane().newObject(part.val().Solids()))
+        self.assertIn('const shell_1 = cad.shell(block, thickness: shell_1_thickness, open: "+z");', src)
+
+    # --- patterns and mirrors
+    def drilled(self):
+        """A 40 x 20 x 10 block with a 4 mm hole cut down through it at x = -15."""
+        a, ea = self.block(40, 20, 10)
+        h = Sk("SH", "Hole sketch", at_z(10)).circle("h", (-15, 0), 2)
+        return [a, h], [a.feature(), ea, h.feature(), extrude("EH", "Hole", "SH", "10 mm", op="REMOVE",
+                                                              opposite=True)]
+
+    def test_a_linear_pattern_of_a_cut(self):
+        sks, feats = self.drilled()
+        pat = feature("linearPattern", "LP", "Linear pattern 1", enum("patternType", "FEATURE"),
+                      features_list("EH"), queries("directionOne", plane_query("Right")), qty("distance", "10 mm"),
+                      qty("instanceCount", "4"), boolean("oppositeDirection", False))
+        part = cq.Workplane("XY").box(40, 20, 10, centered=(True, True, False))
+        part = part.faces(">Z").workplane().pushPoints([(x, 0) for x in (-15, -5, 5, 15)]).hole(4)
+        src = self.check(studio(sks, feats + [pat]), part)
+        self.assertIn("cad.linear(hole_cut, count: 4, step: [linear_pattern_1_distance, 0 mm, 0 mm])", src)
+        self.assertIn("const linear_pattern_1 = cad.cut(hole, linear_pattern_1_cut);", src)
+
+    def test_a_grid_pattern(self):
+        sks, feats = self.drilled()
+        pat = feature("linearPattern", "LP", "Grid", enum("patternType", "FEATURE"), features_list("EH"),
+                      queries("directionOne", plane_query("Right")), qty("distance", "10 mm"),
+                      qty("instanceCount", "3"), boolean("hasSecondDir", True),
+                      queries("directionTwo", plane_query("Front")), qty("distanceTwo", "6 mm"),
+                      qty("instanceCountTwo", "2"), boolean("oppositeDirectionTwo", True))
+        part = cq.Workplane("XY").box(40, 20, 10, centered=(True, True, False))
+        part = part.faces(">Z").workplane().pushPoints([(x, y) for x in (-15, -5, 5) for y in (0, 6)]).hole(4)
+        self.check(studio(sks, feats + [pat]), part)
+
+    def test_a_circular_pattern_about_a_sketch_line(self):
+        a = Sk("SA", "Disc", TOP).circle("d", (0, 0), 20).line("ax", (0, 0), (0, 0), construction=True)
+        b = Sk("SB", "Side view", FRONT).line("axis", (0, 0), (0, 10), construction=True)
+        h = Sk("SH", "Hole sketch", at_z(5)).circle("h", (12, 0), 2)
+        pat = feature("circularPattern", "CP", "Circular pattern 1", enum("patternType", "FEATURE"),
+                      features_list("EH"), queries("axis", axis_query("SB", "axis")), qty("angle", "360 deg"),
+                      qty("instanceCount", "6"), boolean("equalSpace", True))
+        st = studio([a, b, h], [a.feature(), extrude("EA", "Disc", "SA", "5 mm"), b.feature(), h.feature(),
+                                extrude("EH", "Hole", "SH", "5 mm", op="REMOVE", opposite=True), pat])
+        part = cq.Workplane("XY").circle(20).extrude(5).faces(">Z").workplane().polarArray(12, 0, 360, 6).hole(4)
+        src = self.check(st, part)
+        self.assertIn('const circular_pattern_1_cut = cad.circular(hole_cut, count: 6, axis: "z");', src)
+        self.assertNotIn("circular_pattern_1_angle", src)
+
+    def test_a_circular_pattern_over_part_of_a_turn_about_an_edge(self):
+        a, ea = self.block(40, 40, 5)
+        h = Sk("SH", "Hole sketch", at_z(5)).circle("h", (15, 5), 1.5)
+        pat = feature("circularPattern", "CP", "Fan", enum("patternType", "FEATURE"), features_list("EH"),
+                      queries("axis", cap_query("SA", "b2", "EA")), qty("angle", "30 deg"),
+                      qty("instanceCount", "3"), boolean("equalSpace", False))
+        st = studio([a, h], [a.feature(), ea, h.feature(),
+                             extrude("EH", "Hole", "SH", "5 mm", op="REMOVE", opposite=True), pat])
+        # the axis is the block's top edge at x = 20 (along Y), so the copies swing down into the block's side
+        tool = cq.Workplane("XY").center(15, 5).circle(1.5).extrude(5)
+        part = cq.Workplane("XY").box(40, 40, 5, centered=(True, True, False)).cut(tool)
+        for k in (1, 2):
+            for sg in (1,):
+                part = part.cut(tool.rotate((20, 0, 5), (20, 1, 5), sg * 30 * k))
+        src = self.check(st, part)
+        self.assertIn('about: [20 mm, 0 mm, 5 mm]', src)
+
+    def test_a_mirror_of_a_boss_about_the_right_plane(self):
+        a, ea = self.block(40, 20, 10)
+        bs = Sk("SO", "Boss sketch", at_z(10)).circle("o", (12, 0), 4)
+        mir = feature("mirror", "MI", "Mirror 1", enum("patternType", "FEATURE"), features_list("EO"),
+                      queries("mirrorPlane", plane_query("Right")))
+        st = studio([a, bs], [a.feature(), ea, bs.feature(), extrude("EO", "Boss", "SO", "5 mm", op="ADD"), mir])
+        part = cq.Workplane("XY").box(40, 20, 10, centered=(True, True, False))
+        for x in (12, -12):
+            part = part.union(cq.Workplane("XY").workplane(offset=10).center(x, 0).circle(4).extrude(5))
+        src = self.check(st, part)
+        self.assertIn('cad.mirror(boss_body, plane: "yz", keep: false)', src)
+
+    def test_a_mirror_of_the_part_about_its_top_face(self):
+        a, ea = self.block()
+        mir = feature("mirror", "MI", "Mirror 1", enum("patternType", "PART"), enum("operationType", "ADD"),
+                      queries("entities", body_query("EA")), queries("mirrorPlane", cap_face_query(
+                          "SA", ["b1", "b2", "b3.MirrorCS", "b4.MirrorCS"], "EA")))
+        st = studio([a], [a.feature(), ea, mir])
+        src = self.check(st, cq.Workplane("XY").box(20, 20, 20, centered=(True, True, False)))
+        self.assertIn('cad.translate(cad.mirror(block, plane: "xy", keep: false), z: 20 mm)', src)
+
+    # --- holes
+    def test_hole_features(self):
+        a, ea = self.block(60, 20, 10)
+        pts = Sk("SP", "Hole points", at_z(10))
+        for pid, p in (("p1", (-20, 0)), ("p2", (-5, 0)), ("p3", (5, 0)), ("p4", (20, 0))):
+            pts._pt(pid, p)
+        through = feature("hole", "H1", "Hole 1", enum("style", "SIMPLE"), enum("endStyle", "THROUGH"),
+                          qty("holeDiameter", "5 mm"), queries("locations", point_query("SP", "p1")))
+        bore = feature("hole", "H2", "Counterbore", enum("style", "C_BORE"), enum("endStyle", "BLIND"),
+                       qty("holeDiameter", "3 mm"), qty("holeDepth", "6 mm"), qty("tipAngle", "118 deg"),
+                       qty("cBoreDiameter", "6 mm"), qty("cBoreDepth", "2 mm"),
+                       queries("locations", point_query("SP", "p2"), point_query("SP", "p3")))
+        sink = feature("hole", "H3", "Countersink", enum("style", "C_SINK"), enum("endStyle", "THROUGH"),
+                       qty("holeDiameter", "4 mm"), qty("cSinkDiameter", "8 mm"), qty("cSinkAngle", "90 deg"),
+                       queries("locations", point_query("SP", "p4")))
+        st = studio([a, pts], [a.feature(), ea, pts.feature(), through, bore, sink])
+        part = cq.Workplane("XY").box(60, 20, 10, centered=(True, True, False))
+        part = part.faces(">Z").workplane().center(-20, 0).hole(5)
+        tip = 1.5 / math.tan(math.radians(59))
+        for x in (-5, 5):
+            tool = cq.Solid.makeCylinder(1.5, 6, cq.Vector(x, 0, 4)).fuse(
+                cq.Solid.makeCone(0, 1.5, tip, cq.Vector(x, 0, 4 - tip)))
+            tool = tool.fuse(cq.Solid.makeCylinder(3, 2, cq.Vector(x, 0, 8)))
+            part = part.cut(cq.Workplane().newObject([tool]))
+        part = part.cut(cq.Workplane().newObject([cq.Solid.makeCylinder(2, 10, cq.Vector(20, 0, 0)).fuse(
+            cq.Solid.makeCone(2, 4, 2, cq.Vector(20, 0, 8)))]))
+        src = self.check(st, part)
+        self.assertIn('const hole_1 = cad.hole(block, x: -20 mm, y: 0 mm, diameter: hole_1_diameter, name: "Hole_1");',
+                      src)
+        self.assertIn("cad.holes(hole_1, at: [[-5 mm, 0 mm], [5 mm, 0 mm]], diameter: counterbore_diameter, "
+                      "depth: counterbore_depth, counterbore: counterbore_counterbore, counterbore_depth: "
+                      "counterbore_counterbore_depth, name: \"Counterbore\")", src)
+        self.assertIn("countersink: countersink_countersink", src)
+
+    def test_a_hole_below_the_top_stops(self):
+        a, ea = self.block()
+        pts = Sk("SP", "Hole points", at_z(5))
+        pts._pt("p1", (0, 0))
+        h = feature("hole", "H1", "Hole 1", qty("holeDiameter", "5 mm"), queries("locations", point_query("SP", "p1")))
+        r = Translator(studio([a, pts], [a.feature(), ea, pts.feature(), h]), "p", build=built).run()
+        self.assertIn("does not start on the part's outermost face", r.stopped)
+
+    # --- several parts
+    def test_a_studio_of_two_parts(self):
+        a = Sk("SA", "Left", TOP).rect("l", -30, -5, -10, 5)
+        b = Sk("SB", "Right", TOP).rect("r", 10, -5, 30, 5)
+        c = Sk("SC", "Pin", TOP).circle("c", (20, 0), 2)
+        st = studio([a, b, c], [a.feature(), extrude("EA", "Left block", "SA", "10 mm"), b.feature(),
+                                extrude("EB", "Right block", "SB", "6 mm", op="ADD"), c.feature(),
+                                extrude("EC", "Pin hole", "SC", "6 mm", op="REMOVE")])
+        left = cq.Solid.makeBox(20, 10, 10, cq.Vector(-30, -5, 0))
+        right = cq.Solid.makeBox(20, 10, 6, cq.Vector(10, -5, 0)).cut(cq.Solid.makeCylinder(2, 6, cq.Vector(20, 0, 0)))
+        part = cq.Workplane().newObject([cq.Compound.makeCompound([left, right])])
+        src = self.check(st, part)
+        self.assertIn("// Right block: a new part (it meets no part)", src)
+        self.assertIn("const pin_hole = cad.cut(right_block, pin_hole_cut);", src)
+        self.assertIn("export const p_1 = left_block;", src)
+        self.assertIn("export const p_2 = pin_hole;", src)
+
+    def test_a_pattern_of_a_part_makes_new_parts(self):
+        a, ea = self.block(10, 10, 5)
+        pat = feature("linearPattern", "LP", "Copies", enum("patternType", "PART"), enum("operationType", "NEW"),
+                      queries("entities", body_query("EA")), queries("directionOne", plane_query("Right")),
+                      qty("distance", "20 mm"), qty("instanceCount", "3"))
+        st = studio([a], [a.feature(), ea, pat])
+        part = cq.Workplane().newObject([cq.Compound.makeCompound(
+            [cq.Solid.makeBox(10, 10, 5, cq.Vector(x - 5, -5, 0)) for x in (0, 20, 40)])])
+        src = self.check(st, part)
+        self.assertIn("export const p_3 = copies_2;", src)
 
 
 class _Answer(io.BytesIO):

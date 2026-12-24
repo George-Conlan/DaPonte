@@ -587,6 +587,11 @@ Give a fillet or chamfer a name and it becomes a feature of the part, like a hol
 has a `size`). Using a name twice is an error (`FEATURE_DUPLICATE`). `daponte import` names each one it writes
 (`fillet_1`, `chamfer_2`, `round_1`), or by its name in SolidWorks when it reads a SolidWorks part.
 
+A chamfer can cut back further on one face than the other. `cad.chamfer(part, edges: "bottom", size: 6 mm, size2:
+10 mm, on: "-z")` cuts 6 mm into the face that faces down and 10 mm up the other face. `on:` names the face `size`
+is measured on, by the way it faces. With `angle:` in place of `size2:` the cut leaves that face at the angle given:
+`cad.chamfer(part, edges: "top", size: 2 mm, angle: 30 deg, on: "+z")`.
+
 Blades, ribs and fins standing on a base are joined with `cad.root_fillet(base: hub, walls: blades, radius: 1.5 mm)`:
 a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends.
 It is exact on a flat base; on a curved hub each round is the rolling ball for the hub's tightest curvature along
@@ -1711,11 +1716,18 @@ same way. It needs your Onshape API keys. Make a pair in Onshape under My accoun
 `ONSHAPE_ACCESS_KEY` and `ONSHAPE_SECRET_KEY`. Other programs still go through their STEP export.
 
 Onshape also gives its feature list, so the import first writes the part from that, feature by feature. Each
-sketch, extrude, revolve, fillet and chamfer becomes a line named after its Onshape feature (`Extrude 1` is
-`extrude_1`), and each depth and dimension is a named const. Extrudes can add, cut or intersect. Fillets and
-chamfers are kept when their edges come from a sketch curve. The code is built and checked against Onshape's STEP
-before it is written. When the list has a feature this version cannot write, such as a loft, the part is read from
-its shape as above, and the output says which feature stopped it.
+feature becomes a line named after its Onshape feature (`Extrude 1` is `extrude_1`), and each depth and dimension is
+a named const. It writes sketches, extrudes and revolves (whole turns or part of one), fillets, chamfers (of one
+distance, two distances, or a distance and an angle), shells, hole features, and linear and circular patterns and
+mirrors of features or parts. A sketch's curves may cross. The import splits them into regions, and an extrude may
+take the whole sketch or only the regions you clicked in Onshape. An extrude may also start from a flat face of the
+part. Extrudes can add, cut or intersect. A Part Studio with several parts gives each part its own const
+(`bracket_1`, `bracket_2`), and `bracket` is all of them together.
+
+The code is built and checked against Onshape's STEP before it is written. A few of Onshape's choices do not show in
+its feature list, such as which way a part of a turn goes. The import tries each way and keeps the one that matches
+the STEP. When the list has a feature this version cannot write, such as a loft or a derived part, the part is read
+from its shape as above, and the output says which feature stopped it.
 
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without
 losing yours: constants you renamed, comments and lines you added stay, a moved hole takes its new place and a hole
