@@ -4,6 +4,10 @@ Onshape exports the Part Studio as STEP and lists its feature tree, and each fil
 takes the name it has in Onshape, as for a SolidWorks part. Nothing is installed: it is plain HTTPS to Onshape with
 your API keys, read from ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY. Make a pair in Onshape under My account > Developer >
 API keys. The keys are sent to Onshape only, and never printed.
+
+The import first writes the part from Onshape's own feature list (onshape_features.py, item 191i), and reads it
+from the STEP's shape only when that stops or does not rebuild the part. It costs four or five requests and the
+export's polls, each counted against the account's API limit.
 """
 
 from __future__ import annotations
@@ -93,8 +97,12 @@ def tree_of(features_json: dict, step: Path) -> Tree:
 
 
 def named_from_tree(text: str, tree: Tree) -> tuple:
-    """As solidworks.named_from_tree, with Onshape's fillet and chamfer types."""
-    return _named(text, tree, FILLET_TYPES, CHAMFER_TYPES)
+    """As solidworks.named_from_tree, with Onshape's fillet and chamfer types. A feature name must be a plain name
+    in Da Ponte, so "Fillet 1" is written Fillet_1."""
+    from .onshape_features import feature_name
+
+    plain = Tree(tree.step, [(feature_name(n), k, s) for n, k, s in tree.features])
+    return _named(text, plain, FILLET_TYPES, CHAMFER_TYPES)
 
 
 class Client:
@@ -134,7 +142,15 @@ class Client:
     def features(self, did, wvm, wvmid, eid) -> dict:
         return self.json("GET", f"/partstudios/d/{did}/{wvm}/{wvmid}/e/{eid}/features")
 
-    def step(self, did, wvm, wvmid, eid, target: Path, wait: float = 300.0, every: float = 1.0) -> Path:
+    def sketches(self, did, wvm, wvmid, eid) -> dict:
+        """Each sketch's solved curves, in its own plane, and the plane (roadmap item 191i)."""
+        return self.json("GET", f"/partstudios/d/{did}/{wvm}/{wvmid}/e/{eid}/sketches?includeGeometry=true")
+
+    def configuration(self, did, wvm, wvmid, eid) -> dict:
+        """The Part Studio's configuration inputs and their defaults."""
+        return self.json("GET", f"/elements/d/{did}/{wvm}/{wvmid}/e/{eid}/configuration")
+
+    def step(self, did, wvm, wvmid, eid, target: Path, wait: float = 300.0, every: float = 2.0) -> Path:
         """Have Onshape translate the Part Studio to STEP, wait for it, and save it at `target`."""
         t = self.json("POST", f"/partstudios/d/{did}/{wvm}/{wvmid}/e/{eid}/translations",
                       {"formatName": "STEP", "storeInDocument": False, "includeExportIds": False})
@@ -143,6 +159,7 @@ class Client:
             if time.monotonic() > end:
                 raise OnshapeError(f"Onshape's STEP export did not finish in {wait:.0f} s")
             time.sleep(every)
+            every = min(every * 1.5, 10.0)  # each request counts against the account's yearly API limit
             t = self.json("GET", f"/translations/{t['id']}")
         if t.get("requestState") != "DONE" or not t.get("resultExternalDataIds"):
             raise OnshapeError(f"Onshape could not export the Part Studio as STEP: {t.get('failureReason', '')}")
@@ -162,5 +179,38 @@ def feature_tree(url: str, step_path: Path, client: Client | None = None) -> Tre
     return tree
 
 
+def needs_configuration(features_json: dict) -> bool:
+    """Whether an expression uses a #variable that no variable feature in the list sets: a configuration input."""
+    own = set()
+    used = set()
+    for f in features_json.get("features", []):
+        f = _msg(f)
+        for p in f.get("parameters", []):
+            p = _msg(p)
+            if f.get("featureType") == "assignVariable" and p.get("parameterId") == "name":
+                own.add(str(p.get("value", "")))
+            used |= set(re.findall(r"#([A-Za-z_]\w*)", str(p.get("expression", ""))))
+        for c in f.get("constraints", []):
+            for p in _msg(c).get("parameters", []):
+                used |= set(re.findall(r"#([A-Za-z_]\w*)", str(_msg(p).get("expression", ""))))
+    return bool(used - own)
+
+
+def studio(url: str, step_path: Path, client: Client | None = None):
+    """The Part Studio at `url` for `daponte import`: its feature tree, and what the feature translator reads (its
+    features, solved sketches and, when the features use one, its configuration), with its STEP saved at
+    `step_path`. Three or four requests, then the STEP export's."""
+    from .onshape_features import Studio
+
+    did, wvm, wvmid, eid = parse_url(url)
+    client = client or Client(_base(url))
+    feats = client.features(did, wvm, wvmid, eid)
+    tree = tree_of(feats, Path(step_path))
+    sketches = client.sketches(did, wvm, wvmid, eid)
+    config = client.configuration(did, wvm, wvmid, eid) if needs_configuration(feats) else None
+    client.step(did, wvm, wvmid, eid, Path(step_path))
+    return tree, Studio(feats, sketches, config)
+
+
 __all__ = ["CHAMFER_TYPES", "Client", "FILLET_TYPES", "OnshapeError", "feature_tree", "is_url", "mm",
-           "named_from_tree", "parse_url", "tree_of"]
+           "named_from_tree", "needs_configuration", "parse_url", "studio", "tree_of"]

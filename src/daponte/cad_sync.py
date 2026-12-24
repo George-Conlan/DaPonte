@@ -204,9 +204,10 @@ def _ident(step: Path) -> str:
 
 
 def imported(step: Path, out: Path, module: str | None = None, part: str | None = None,
-             force: bool = False, budget: float = 300.0, rename=None) -> tuple[int, str]:
+             force: bool = False, budget: float = 300.0, rename=None, direct=None) -> tuple[int, str]:
     """`daponte import`: a new file, or one an earlier import wrote updated from the changed STEP file (the exit code
-    and what was done)."""
+    and what was done). `direct(step, module, part)` translates the CAD program's own feature list first (Onshape,
+    191i): it gives (source, comparison, what was done), or (None, None, why not) and the shape is read instead."""
     from .cad_import import NotConverted, _built, _solid, compare, convert, matches
 
     kept = load_snapshot(out) if out.exists() and not force else None
@@ -215,9 +216,17 @@ def imported(step: Path, out: Path, module: str | None = None, part: str | None 
                    "another file)")
     module = module or (kept or {}).get("module") or _ident(step)
     part = part or (kept or {}).get("part") or _ident(step)
-    src, c, done = convert(step, module=module, part=part, out=out, budget=budget, isolate=True)
-    if rename is not None:  # names from the CAD program's own feature tree (SolidWorks, 191g)
-        src = rename(src)
+    src = None
+    if direct is not None:
+        src, c, done = direct(step, module, part)
+        if src is None:
+            why = done
+    if src is None:
+        src, c, done = convert(step, module=module, part=part, out=out, budget=budget, isolate=True)
+        if rename is not None:  # names from the CAD program's own feature tree (SolidWorks, 191g)
+            src = rename(src)
+        if direct is not None:
+            done = f"{why}; {'converted' if c is not None else 'read'} from the shape instead: {done}"
     if kept is None:
         out.write_text(src, encoding="utf-8", newline="\n")
         save_snapshot(out, src, module, part, step)

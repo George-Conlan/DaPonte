@@ -91,9 +91,10 @@ class Features(unittest.TestCase):
 
     def test_each_round_takes_the_onshape_name_of_its_kind_and_size(self):
         text, done = named_from_tree(WRITTEN, tree_of(FEATURES, Path("x.step")))
-        self.assertEqual(done, [("chamfer_1", "Chamfer 1"), ("fillet_2", "Edge round")])
-        self.assertIn('size: 1 mm, name: "Chamfer 1")', text)
-        self.assertIn('radius: 4 mm, name: "Edge round")', text)
+        # a Da Ponte feature name is a plain name, so the spaces in Onshape's names become underscores
+        self.assertEqual(done, [("chamfer_1", "Chamfer_1"), ("fillet_2", "Edge_round")])
+        self.assertIn('size: 1 mm, name: "Chamfer_1")', text)
+        self.assertIn('radius: 4 mm, name: "Edge_round")', text)
 
     def test_a_round_no_feature_matches_keeps_its_name(self):
         off = json.loads(json.dumps(FEATURES).replace('"1 mm"', '"1.01 mm"').replace("0.15748031496062992 in",
@@ -199,8 +200,9 @@ class ThroughOnshape(unittest.TestCase):
                                 str(out)], env=env, capture_output=True, text=True, timeout=900)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("features in Onshape's tree", r.stdout)
-            self.assertRegex(r.stdout, r"fillet_\d+ is .+ in Onshape")
-            self.assertIn("the rebuild matches the file", r.stdout)
+            # written from Onshape's feature list (191i), or else from the shape with the fillet renamed
+            self.assertRegex(r.stdout, r"translated from Onshape's feature list|fillet_\d+ is .+ in Onshape")
+            self.assertRegex(r.stdout, "the rebuild matches (the file|Onshape's STEP)")
 
 
 if __name__ == "__main__":

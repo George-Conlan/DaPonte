@@ -1710,6 +1710,13 @@ exports its STEP and lists its features, and the fillets and chamfers take their
 same way. It needs your Onshape API keys. Make a pair in Onshape under My account > Developer > API keys (reading your documents is enough), then set
 `ONSHAPE_ACCESS_KEY` and `ONSHAPE_SECRET_KEY`. Other programs still go through their STEP export.
 
+Onshape also gives its feature list, so the import first writes the part from that, feature by feature. Each
+sketch, extrude, revolve, fillet and chamfer becomes a line named after its Onshape feature (`Extrude 1` is
+`extrude_1`), and each depth and dimension is a named const. Extrudes can add, cut or intersect. Fillets and
+chamfers are kept when their edges come from a sketch curve. The code is built and checked against Onshape's STEP
+before it is written. When the list has a feature this version cannot write, such as a loft, the part is read from
+its shape as above, and the output says which feature stopped it.
+
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without
 losing yours: constants you renamed, comments and lines you added stay, a moved hole takes its new place and a hole
 added in the CAD program arrives as code. If you and the CAD program changed the same number, nothing is written

@@ -819,13 +819,19 @@ def cmd_import(args) -> int:
         print("error: daponte import needs CadQuery (pip install cadquery)", file=sys.stderr)
         return 1
     out = Path(args.out) if args.out else step.with_suffix(".dp")
-    rename = None
+    rename = direct = None
     if web:  # an Onshape Part Studio: Onshape exports its STEP and lists its feature tree (191g)
         try:
-            tree = onshape.feature_tree(args.step, out.parent / ".daponte" / "import" / (out.stem + ".step"))
+            tree, studio = onshape.studio(args.step, out.parent / ".daponte" / "import" / (out.stem + ".step"))
         except onshape.OnshapeError as err:
             print(f"error: {err}", file=sys.stderr)
             return 1
+
+        def direct(step, module, part):  # Onshape's features written one by one, checked against its STEP (191i)
+            from . import onshape_features
+
+            return onshape_features.translate(studio, step, module, part)
+
         rounds = [f"{n} ({k})" for n, k, _ in tree.features if k in onshape.FILLET_TYPES + onshape.CHAMFER_TYPES]
         print(f"{out.stem}: {len(tree.features)} features in Onshape's tree"
               + (f"; fillets and chamfers: {', '.join(rounds)}" if rounds else ""))
@@ -868,7 +874,7 @@ def cmd_import(args) -> int:
         print(f"error: {err}", file=sys.stderr)
         return 1
     rc, said = cad_sync.imported(step, out, module=args.module, part=args.part, force=args.force, budget=args.time,
-                                 rename=rename)
+                                 rename=rename, direct=direct)
     print(said, file=sys.stderr if rc else sys.stdout)
     if rc == 0 and args.cnc:
         import re
