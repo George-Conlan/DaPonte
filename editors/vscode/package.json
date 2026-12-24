@@ -1,6 +1,6 @@
 {
-  "name": "daponte-lang",
-  "displayName": "Da Ponte Language: Robotics, CAD & Electronics",
+  "name": "daponte",
+  "displayName": "Da Ponte: Robotics, CAD & Electronics",
   "description": "A language for robotics and engineering: CAD, electronics, analysis, simulation, manufacturing and firmware in one unit-checked source. Live checking, hover, completion and debugging, with Da Ponte built in.",
   "icon": "icon.png",
   "galleryBanner": {

@@ -1,4 +1,4 @@
-# Da Ponte Language
+# Da Ponte for VS Code
 
 **Describe a machine once.** [Da Ponte](https://github.com/George-Conlan/DaPonte) is a programming language for robotics and engineering. In one source, checked for units as you type, you design a machine's parts and electronics, analyse them, simulate them, plan how they're made and program the boards that run them. Every stage shares the same objects, units, coordinate frames and tolerances. Change one dimension and Da Ponte shows what moves and which checks now fail, before anything is built.
 
@@ -116,5 +116,5 @@ From the Da Ponte repository:
 
 ```sh
 python editors/vscode/build_vsix.py
-code --install-extension editors/vscode/daponte-lang-0.8.0.vsix --force
+code --install-extension editors/vscode/daponte-0.8.0.vsix --force
 ```

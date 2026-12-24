@@ -180,7 +180,7 @@ The VS Code extension (`editors/vscode`) talks to `daponte lsp`. It shows errors
 
 Two commands let you edit with the mouse. **Da Ponte: Edit Model in 3D** opens the model next to its source with a handle on each dimension. Drag a handle and the number changes in the file, and when you save the file the view updates. **Da Ponte: Sketch Outline** opens a 2D sketcher for the `cad.outline(...)` under the cursor, and what you draw is written back into the code.
 
-Each system's extension package has Da Ponte built in, so you don't need to install anything else. Search for "Da Ponte Language" in the Marketplace, or download `daponte-lang-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
+Each system's extension package has Da Ponte built in, so you don't need to install anything else. Search for "Da Ponte" in the Marketplace, or download `daponte-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
 
 ## Language basics
 

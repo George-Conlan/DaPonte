@@ -21,7 +21,7 @@ Python stage 0.
   the native back ends and device code is fixed, or decided and documented.
 - Da Ponte on its own: `daponte` is one program written in Da Ponte, with its standard library, runtime and workers
   beside it, and no Python needed to run it; releases for Windows, Linux and macOS, installers, and a VS Code
-  extension with Da Ponte inside, released as v0.5.0 (2026-12-14); the extension is on the VS Code Marketplace as Da Ponte Language (georgeconlan.daponte-lang). On Linux the CAD worker links the system's Open CASCADE, shipped beside it.
+  extension with Da Ponte inside, released as v0.5.0 (2026-12-14); the extension is on the VS Code Marketplace as Da Ponte (georgeconlan.daponte). On Linux the CAD worker links the system's Open CASCADE, shipped beside it.
 - Engines start to finish (2026-12-15): blade shapes from a stage's flow angles (airfoils, blade sections, lofts,
   root fillets); `std.lathe` (facing, drilling, boring, roughing, finishing, grooving, threading, parting off);
   `std.mill3d` (3D roughing, scallop-height finishing, waterline walls, checked by replaying the G-code);

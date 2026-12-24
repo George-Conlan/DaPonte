@@ -15,13 +15,13 @@ project's root is the folder holding its `daponte.toml`.
 
 | Editor | How | Checked here |
 |---|---|---|
-| VS Code, Cursor, VSCodium | the Da Ponte extension (Marketplace: `georgeconlan.daponte-lang`) | yes |
+| VS Code, Cursor, VSCodium | the Da Ponte extension (Marketplace: `georgeconlan.daponte`) | yes |
 | Android Studio, IntelliJ IDEA, CLion, PyCharm, GoLand, Rider, WebStorm | the Da Ponte plugin (below) | yes: tests in the IDE without a window, and JetBrains' Plugin Verifier against Android Studio 2026.2 and IntelliJ IDEA 2025.3 |
 | Neovim, Vim, Emacs, Helix, Sublime Text, Eclipse | the settings below | no: written from each editor's own language-server instructions |
 
 ## VS Code
 
-Install **Da Ponte** from the Extensions view (search `@id:georgeconlan.daponte-lang`). It carries its own copy of Da Ponte for
+Install **Da Ponte** from the Extensions view (search `@id:georgeconlan.daponte`). It carries its own copy of Da Ponte for
 Windows, macOS (Apple silicon) and Linux, so nothing else is needed.
 
 ## Android Studio and the other JetBrains IDEs
