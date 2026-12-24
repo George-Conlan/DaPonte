@@ -981,7 +981,7 @@ def _blended(solid, name: str):
                 arg = "radius" if op_ == "fillet" else "size"
                 nxt = name if k == len(order) else f"{op_}ed_{k}"
                 lines.append(f"{'export ' if k == len(order) else ''}const {nxt} = "
-                             f"cad.{op_}({cur}, edges: \"{sel}\", {arg}: {_mm(size)});")
+                             f"cad.{op_}({cur}, edges: \"{sel}\", {arg}: {_mm(size)}, name: \"{op_}_{k}\");")
                 cur = nxt
             yield lines
     # else each fillet and chamfer on the very edges it replaced: the edges of the part without them that are not
@@ -1012,7 +1012,7 @@ def _blended(solid, name: str):
             pts = ", ".join("[" + ", ".join(_mm(c) for c in q) + "]"
                             for q in sorted(edges_of[g], key=lambda q: tuple(math.floor(c / TOL + 0.5) for c in q)))
             lines.append(f"{'export ' if k == len(order) else ''}const {nxt} = "
-                         f"cad.{op_}({cur}, edges: cad.edges_at(points: [{pts}]), {arg}: {_mm(size)});")
+                         f"cad.{op_}({cur}, edges: cad.edges_at(points: [{pts}]), {arg}: {_mm(size)}, name: \"{op_}_{k}\");")
             cur = nxt
         yield lines
 
@@ -1889,7 +1889,7 @@ def _off_axis(solid, name: str):
     for k, (r, pts) in enumerate(sorted(edge_rounds.values()), 1):
         tail.append("// rounds along tilted edges: on the edges they replaced, each found by a point on it")
         at = ", ".join("[" + ", ".join(_mm(c) for c in q) + "]" for q in pts)
-        tail.append(f"const rounded_{k} = cad.fillet({cur}, edges: cad.edges_at(points: [{at}]), radius: {_mm(r)});")
+        tail.append(f"const rounded_{k} = cad.fillet({cur}, edges: cad.edges_at(points: [{at}]), radius: {_mm(r)}, name: \"round_{k}\");")
         cur = f"rounded_{k}"
     tail[-1] = tail[-1].replace(f"const {cur} = ", f"export const {name} = ", 1)
     rounds_n = sum(len(pts) for _, pts in edge_rounds.values())

@@ -52,15 +52,18 @@ module cad {
 
     export fn feat_value(f: Feat) -> val.Value =
         val.Value.thing(cls: "Feature", shown: feat_shown(f),
-                        names: ["name", "kind", "x", "y", "diameter", "width", "length", "depth", "@tool", "@outline", "@angle", "@thread", "@axis"],
+                        names: ["name", "kind", "x", "y", size_slot(f.kind), "width", "length", "depth", "@tool", "@outline", "@angle", "@thread", "@axis"],
                         fields: [val.Value.words(t: f.name), val.Value.words(t: f.kind), val.number(f.x), val.number(f.y), opt_value(f.diameter),
                                  opt_value(f.width), opt_value(f.length), opt_value(f.depth), val.Value.words(t: f.tool),
                                  val.Value.words(t: f.outline), val.number(val.scalar(f.angle)), val.Value.words(t: f.thread),
                                  val.Value.seq(items: [val.number(val.scalar(c)) for c in f.axis])]);
 
+    /// The name a feature's one size goes by: a fillet's radius, a chamfer's size, otherwise a bore's diameter.
+    fn size_slot(kind: Text) -> Text = if kind == "fillet" { "radius" } else if kind == "chamfer" { "size" } else { "diameter" };
+
     export fn feat_of(v: val.Value) -> Feat {
         return Feat(name: val.text_value(val.member_of(v, "name")), kind: val.text_value(val.member_of(v, "kind")),
-                    x: val.q_of(val.member_of(v, "x")), y: val.q_of(val.member_of(v, "y")), diameter: opt_q(val.member_of(v, "diameter")),
+                    x: val.q_of(val.member_of(v, "x")), y: val.q_of(val.member_of(v, "y")), diameter: opt_q(val.member_of(v, size_slot(val.text_value(val.member_of(v, "kind"))))),
                     width: opt_q(val.member_of(v, "width")), length: opt_q(val.member_of(v, "length")), depth: opt_q(val.member_of(v, "depth")),
                     tool: val.text_value(val.member_of(v, "@tool")), outline: val.text_value(val.member_of(v, "@outline")),
                     angle: val.q_of(val.member_of(v, "@angle")).n, thread: val.text_value(val.member_of(v, "@thread")),
@@ -2520,11 +2523,15 @@ module cad {
                                                          outline: "", angle: 0.0, thread: "", axis: [0.0, 0.0, 1.0]) };
         const mine = [x for x in p.feats if x.name == f.name];
         const own = len(mine) > 0 && feat_shown(mine[0]) == feat_shown(f) && mine[0].tool == f.tool;
+        const named = if has(a, "name") { val.text_value(mech.arg(a, "name")) } else { "" };
+        const extra = if named == "" { [] } else { [Feat(name: named, kind: op, x: zero(), y: zero(), diameter: [q(a, if op == "fillet" { "radius" } else { "size" })], width: [], length: [], depth: [],
+                                                         tool: "", outline: "", angle: 0.0, thread: "", axis: [0.0, 0.0, 1.0])] };
         const choice = if is_feat { "tool " + f.tool } else if is_at { val.text_value(val.member_of(sel, "@at")) } else if any([w == word for w in edge_words]) { word } else { "straight" };
         return if size <= 0.0 { mech.fail("CAD_INVALID", op + " size must be positive") }
             else if is_feat && !own { mech.fail("FEATURE_REFERENCE_INVALID", "edges: feature '" + f.name + "' belongs to a different part than the one given" + mech.help_mark + "use this part's own feature: part.features." + f.name) }
             else if is_feat && f.tool == "" { mech.fail("CAD_INVALID", "feature '" + f.name + "' has no recorded geometry to select edges from") }
-            else { edge_failed(op, choice, edited(op, op + " " + n(size) + " " + choice + " " + p.shape, p.feats, [p], worker)) };
+            else if named != "" && any([x.name == named for x in p.feats]) { mech.fail("FEATURE_DUPLICATE", "the part already has a feature named '" + named + "'") }
+            else { edge_failed(op, choice, edited(op, op + " " + n(size) + " " + choice + " " + p.shape, p.feats + extra, [p], worker)) };
     }
 
     /// A fillet or chamfer OpenCascade could not make, said as Python says it (its StdFail_NotDone, then the help).

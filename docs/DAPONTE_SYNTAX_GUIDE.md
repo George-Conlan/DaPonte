@@ -582,6 +582,11 @@ edge of the part (`EDGE_SELECTION_INVALID` names the point otherwise), so a dime
 written is caught instead of rounding some other edge. This is how `daponte import` writes fillets and chamfers of
 several sizes.
 
+Give a fillet or chamfer a name and it becomes a feature of the part, like a hole: `cad.fillet(plate, edges:
+"vertical", radius: 4 mm, name: "corners")` makes `plate.features.corners`, whose `radius` you can read (a chamfer
+has a `size`). Using a name twice is an error (`FEATURE_DUPLICATE`). `daponte import` names each one it writes
+(`fillet_1`, `chamfer_2`, `round_1`), or by its name in SolidWorks when it reads a SolidWorks part.
+
 Blades, ribs and fins standing on a base are joined with `cad.root_fillet(base: hub, walls: blades, radius: 1.5 mm)`:
 a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends.
 It is exact on a flat base; on a curved hub each round is the rolling ball for the hub's tightest curvature along
@@ -1694,6 +1699,16 @@ file is built again and compared with the STEP file (the volumes, the boxes, and
 not); a part that cannot be written exactly, such as a freeform surface, is written as `cad.import_step("part.step")`
 with a comment saying why, so it still joins the design. The written file is the part from then on: change a number
 and the part changes.
+
+**A SolidWorks part.** `daponte import part.SLDPRT` opens the part in SolidWorks, which saves its STEP and lists the
+part's feature tree. The STEP is imported as above, and each fillet and chamfer in the code takes the name it has
+in SolidWorks (`Fillet1`, `Chamfer2`) when its kind and size match a feature in the tree. This needs SolidWorks
+installed.
+
+**An Onshape part.** `daponte import https://cad.onshape.com/documents/.../e/...` takes a Part Studio's URL. Onshape
+exports its STEP and lists its features, and the fillets and chamfers take their Onshape names (`Fillet 1`) in the
+same way. It needs your Onshape API keys. Make a pair at dev-portal.onshape.com under API keys, then set
+`ONSHAPE_ACCESS_KEY` and `ONSHAPE_SECRET_KEY`. Other programs still go through their STEP export.
 
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without
 losing yours: constants you renamed, comments and lines you added stay, a moved hole takes its new place and a hole

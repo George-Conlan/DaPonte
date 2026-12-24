@@ -4575,7 +4575,7 @@ module checker {
             else if fn_name == "collision" { ok(ck, types.Type.dom(cls: "View", kind: "collision", detail: "", frame: "", elems: [part], names: [], tags: [], count: -1, flag: false)) }
             else if fn_name == "as_built" { as_built_ret(ck, bound, args, ts) }
             else if fn_name == "translate" || fn_name == "fillet_edges" { ok(ck, part) }
-            else if fn_name == "fillet" || fn_name == "chamfer" { edge_ret(ck, fn_name, part, bound_t(bound, ts, "edges"), bound_arg(bound, args, "edges")) }
+            else if fn_name == "fillet" || fn_name == "chamfer" { rounded_ret(ck, fn_name, part, bound, args, ts) }
             else if fn_name == "cut" { ok(ck, bound_t(bound, ts, "a")) }
             else if fn_name == "intersect" { ok(ck, blank_part) }
             else if fn_name == "union" { union_ret(ck, span, bound_t(bound, ts, "a"), bound_t(bound, ts, "b")) }
@@ -4587,6 +4587,12 @@ module checker {
     fn shape_keeps(fn_name: Text, bound: Map<Text, Int>, args: Array<ast.Arg>) -> Bool =
         fn_name == "shell" || fn_name == "circular" || fn_name == "linear"
         || (fn_name == "mirror" && !(has(bound, "keep") && match bound_arg(bound, args, "keep").value { ast.Expr.boolean(value) => !value, _ => false }));
+
+    /// A fillet or chamfer keeps the part's features; given a name, it is a feature of its own (roadmap item 191h).
+    fn rounded_ret(ck: Ck, fn_name: Text, part: types.Type, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {
+        const r = edge_ret(ck, fn_name, part, bound_t(bound, ts, "edges"), bound_arg(bound, args, "edges"));
+        return if has(bound, "name") && types.is_dom(r.t, "Part") { named_feature(r.ck, part, fn_name, bound, args) } else { r };
+    }
 
     fn edge_ret(ck: Ck, fn_name: Text, part: types.Type, sel: types.Type, a: ast.Arg) -> TI =
         if types.is_dom(sel, "Feature") && !any([n == feature_name(sel) for n in dom_names(part)]) {
@@ -4621,7 +4627,7 @@ module checker {
             else { ok(ck, part_t(dom_names(part) + [name], dom_tags(part) + [kind], "")) };
     }
 
-    fn feature_dims(kind: Text) -> Array<Text> = if kind == "pocket" || kind == "slot" { ["x", "y", "width", "length", "depth"] } else { ["x", "y", "diameter"] };
+    fn feature_dims(kind: Text) -> Array<Text> = if kind == "pocket" || kind == "slot" { ["x", "y", "width", "length", "depth"] } else if kind == "fillet" { ["radius"] } else if kind == "chamfer" { ["size"] } else { ["x", "y", "diameter"] };
 
     fn as_built_ret(ck: Ck, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {
         const base = bound_t(bound, ts, "part");

@@ -167,5 +167,37 @@ const step = cnc.drill(parts.s.features.a, t);
                                evaluate_too=True), ["CAD_OPERATION_FAILED"])
 
 
+
+@unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
+class NamedRounds(unittest.TestCase):
+    """Roadmap item 191h: a fillet or chamfer given a name is a feature of the part, so later steps can refer to it,
+    and `daponte import` names each one it writes."""
+
+    SRC = (PLATE + 'const r = cad.fillet(plate, edges: "vertical", radius: 4 mm, name: "corners");\n'
+           'export const c = cad.chamfer(r, edges: "top", size: 0.8 mm, name: "top_edge");\n'
+           "export const rad = c.features.corners.radius;\n"
+           "export const sz = c.features.top_edge.size;\n"
+           'export const plain = cad.fillet(plate, edges: "vertical", radius: 4 mm);\n')
+
+    def test_the_named_round_is_a_feature_with_its_size(self):
+        v = values(cad(self.SRC))
+        self.assertAlmostEqual(v["parts.rad"].n, 0.004, places=12)
+        self.assertAlmostEqual(v["parts.sz"].n, 0.0008, places=12)
+        self.assertEqual(sorted(v["parts.c"].features), ["corners", "top_edge"])
+        self.assertEqual(sorted(v["parts.plain"].features), [])  # no name, no feature
+        self.assertAlmostEqual(v["parts.c"].features["corners"].radius.n, 0.004, places=12)
+
+    def test_a_fillet_has_a_radius_and_nothing_else(self):
+        self.assertIn("MEMBER_UNDEFINED", codes(cad(self.SRC + "export const bad = c.features.corners.diameter;")))
+        self.assertIn("MEMBER_UNDEFINED", codes(cad(self.SRC + "export const bad = c.features.top_edge.radius;")))
+
+    def test_a_name_used_twice_is_refused(self):
+        self.assertIn("FEATURE_DUPLICATE", codes(cad(self.SRC + 'export const again = cad.fillet(c, edges: "bottom", '
+                                                             'radius: 1 mm, name: "corners");')))
+        self.assertIn("FEATURE_DUPLICATE", codes(cad(PLATE + 'const h = cad.hole(plate, x: 0 mm, y: 0 mm, diameter: 5 mm, '
+                                                     'name: "a");\nexport const f = cad.chamfer(h, edges: "top", '
+                                                     'size: 1 mm, name: "a");')))
+
+
 if __name__ == "__main__":
     unittest.main()

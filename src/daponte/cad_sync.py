@@ -204,7 +204,7 @@ def _ident(step: Path) -> str:
 
 
 def imported(step: Path, out: Path, module: str | None = None, part: str | None = None,
-             force: bool = False, budget: float = 300.0) -> tuple[int, str]:
+             force: bool = False, budget: float = 300.0, rename=None) -> tuple[int, str]:
     """`daponte import`: a new file, or one an earlier import wrote updated from the changed STEP file (the exit code
     and what was done)."""
     from .cad_import import NotConverted, _built, _solid, compare, convert, matches
@@ -216,6 +216,8 @@ def imported(step: Path, out: Path, module: str | None = None, part: str | None 
     module = module or (kept or {}).get("module") or _ident(step)
     part = part or (kept or {}).get("part") or _ident(step)
     src, c, done = convert(step, module=module, part=part, out=out, budget=budget, isolate=True)
+    if rename is not None:  # names from the CAD program's own feature tree (SolidWorks, 191g)
+        src = rename(src)
     if kept is None:
         out.write_text(src, encoding="utf-8", newline="\n")
         save_snapshot(out, src, module, part, step)

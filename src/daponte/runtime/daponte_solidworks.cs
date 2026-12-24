@@ -269,6 +269,34 @@ static class DaPonteSolidWorks
         Say("source " + (source as string ?? ""));
     }
 
+    /// A part's feature tree (one "@@feature NAME\tTYPE\tSIZES" a feature, sizes in mm), then its body saved as STEP
+    /// (solidworks.feature_tree, roadmap item 191g).
+    static void Tree(object sw, string doc, string step)
+    {
+        var open = new object[] { doc, 1, 1, "", 0, 0 };  // a part, silent
+        object model = Call(sw, "OpenDoc6", open, 4, 5);
+        if (model == null) throw new Exception("SolidWorks could not open " + Path.GetFileName(doc) + " (error " + open[4] + ")");
+        Is(model, doc);
+        object f = Get(model, "FirstFeature");
+        while (f != null)
+        {
+            var sizes = new List<string>();
+            object d = Get(f, "GetFirstDisplayDimension");
+            while (d != null)
+            {
+                object dim = Get(d, "GetDimension2", 0);
+                sizes.Add((Convert.ToDouble(Get(dim, "SystemValue")) * 1000).ToString("R", C));
+                d = Get(f, "GetNextDisplayDimension", d);
+            }
+            Say("feature " + (string)Get(f, "Name") + "\t" + (string)Get(f, "GetTypeName2") + "\t" + string.Join(" ", sizes));
+            f = Get(f, "GetNextFeature");
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(step));
+        if (File.Exists(step)) File.Delete(step);
+        Save(model, step);
+        Say("step " + step);
+    }
+
     /// The SolidWorks component that is an instance: of the instance's part, placed where the instance is.
     static string ComponentOf(string part, double[] at, List<Tuple<string, double[]>> comps)
     {
@@ -565,6 +593,10 @@ static class DaPonteSolidWorks
             else if (head[0] == "pull")
             {
                 Pull(sw, head[1]);
+            }
+            else if (head[0] == "tree")
+            {
+                Tree(sw, head[1], head[2]);
             }
             else if (head[0] == "bands")
             {

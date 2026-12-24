@@ -82,6 +82,73 @@ module sworks {
     /// file it was built from (its "Da Ponte source" property), or why it could not be read.
     export record Read { equations: Array<Text>; length_unit: Int; source: Text; problem: Text; }
 
+    /// A SolidWorks part's feature tree (solidworks.Tree): each feature's name, type and sizes (mm), in tree order,
+    /// and the STEP SolidWorks wrote of its body.
+    export record Feature { name: Text; kind: Text; sizes: Array<Scalar>; }
+    export record Tree { step: Text; features: Array<Feature>; problem: Text; }
+
+    export fn tree(doc: Text, step: Text, runtime: Text, work: Text) -> Tree {
+        const said = if !available() { ["@@fail SolidWorks is not installed here"] } else { drive(["tree\t" + doc + "\t" + step], runtime, work) };
+        const fails = [words_after(x, 7) for x in said if starts_with(x, "@@fail ")];
+        const feats = [feature_of(words_after(x, 10)) for x in said if starts_with(x, "@@feature ")];
+        return Tree(step: step, features: feats, problem: if len(fails) > 0 { fails[0] } else { "" });
+    }
+
+    fn feature_of(line: Text) -> Feature {
+        const w = split(line, "\t");
+        return Feature(name: w[0], kind: if len(w) > 1 { w[1] } else { "" },
+                       sizes: if len(w) > 2 { [match parse_number(s) { some(x) => x, none => 0.0 } for s in split(w[2], " ") if s != ""] } else { [] });
+    }
+
+    export const fillet_types = ["Fillet", "VarFillet", "FullRoundFillet", "FaceFillet"];
+    export const chamfer_types = ["Chamfer"];
+
+    /// The renamed source and the renames (solidworks.named_from_tree): each `name: "fillet_N"` (chamfer_N, round_N)
+    /// the import wrote, renamed to the SolidWorks feature of the same kind whose first size is within 1e-6 mm.
+    export record Renamed { text: Text; olds: Array<Text>; news: Array<Text>; }
+
+    export fn named_from_tree(text: Text, t: Tree) -> Renamed {
+        var olds: Array<Text> = [];
+        var news: Array<Text> = [];
+        for line in split(text, "\n") {
+            const fil = match find(line, "cad.fillet(") { some(_) => true, none => false };
+            const cha = match find(line, "cad.chamfer(") { some(_) => true, none => false };
+            const key = if fil { "radius: " } else { "size: " };
+            const old = written_name(line);
+            const size = size_in(line, key);
+            if (fil || cha) && old != "" && size.found {
+                const pool = [f for f in t.features if (fil && any([k == f.kind for k in fillet_types])) || (cha && any([k == f.kind for k in chamfer_types]))];
+                const free = [f for f in pool if !any([n == f.name for n in news]) && len(f.sizes) > 0 && abs(f.sizes[0] - size.x) < 1.0e-6];
+                if len(free) > 0 { olds = olds + [old]; news = news + [free[0].name]; }
+            }
+        }
+        var out = text;
+        for i in 0..len(olds) { out = replace_once(out, "name: \"" + olds[i] + "\")", "name: \"" + news[i] + "\")"); }
+        return Renamed(text: out, olds: olds, news: news);
+    }
+
+    record Sized { found: Bool; x: Scalar; }
+
+    fn size_in(line: Text, key: Text) -> Sized {
+        const at = match find(line, key) { some(i) => i + len(key), none => -1 };
+        const rest = if at < 0 { "" } else { slice(line, at, len(line)) };
+        const num = match find(rest, " mm") { some(j) => slice(rest, 0, j), none => "" };
+        return match parse_number(num) { some(x) => Sized(found: at >= 0, x: x), none => Sized(found: false, x: 0.0) };
+    }
+
+    /// The import's own name on a line: fillet_N, chamfer_N or round_N in `name: "..."`, else "".
+    fn written_name(line: Text) -> Text {
+        const at = match find(line, "name: \"") { some(i) => i + 7, none => -1 };
+        const rest = if at < 0 { "" } else { slice(line, at, len(line)) };
+        const nm = match find(rest, "\")") { some(j) => slice(rest, 0, j), none => "" };
+        const pre = [p for p in ["fillet_", "chamfer_", "round_"] if starts_with(nm, p) && len(nm) > len(p) && all([is_digit(nm[i]) for i in len(p)..len(nm)])];
+        return if len(pre) > 0 { nm } else { "" };
+    }
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn replace_once(t: Text, a: Text, b: Text) -> Text = match find(t, a) { some(i) => slice(t, 0, i) + b + slice(t, i + len(a), len(t)), none => t };
+
     export fn read(doc: Text, runtime: Text, work: Text) -> Read {
         const said = if !available() { ["@@fail SolidWorks is not installed here"] } else { drive(["pull\t" + doc + "\t" + doc], runtime, work) };
         const fails = [words_after(x, 7) for x in said if starts_with(x, "@@fail ")];

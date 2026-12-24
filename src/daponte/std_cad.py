@@ -134,8 +134,8 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "slot": (("part", "part", True), ("x", "length", True), ("y", "length", True), ("length", "length", True),
              ("width", "length", True), ("name", "name", True), ("depth", "length", False), ("angle", "angle", False)),
     # edge treatments on chosen edges
-    "fillet": (("part", "part", True), ("edges", "edges", True), ("radius", "length", True)),
-    "chamfer": (("part", "part", True), ("edges", "edges", True), ("size", "length", True)),
+    "fillet": (("part", "part", True), ("edges", "edges", True), ("radius", "length", True), ("name", "name", False)),
+    "chamfer": (("part", "part", True), ("edges", "edges", True), ("size", "length", True), ("name", "name", False)),
     # model views (spec 7.4): derived, labelled, never a substitute for the design part
     # a board from a PCB snapshot (std.pcb): outline, cutouts and named mounting holes
     "board": (("snapshot", "snapshot", True),),
@@ -156,7 +156,7 @@ RETURNS = {"volume": "volume", "mass": "mass"}  # everything else returns a part
 SKETCHES = ("rect", "circle", "polygon")
 EDGE_SETS = _shapes.EDGE_SETS
 FEATURE_DIMENSIONS = {"bore": ("x", "y", "diameter"), "pocket": ("x", "y", "width", "length", "depth"),
-                      "slot": ("x", "y", "width", "length", "depth")}
+                      "slot": ("x", "y", "width", "length", "depth"), "fillet": ("radius",), "chamfer": ("size",)}
 
 
 # ------------------------------------------------------------------ values
@@ -171,6 +171,8 @@ class FeatureVal:
     x: object  # Q
     y: object  # Q
     diameter: object = None  # Q (bores)
+    radius: object = None  # Q (named fillets)
+    size: object = None  # Q (named chamfers)
     width: object = None  # Q (pockets: extent along x; slots: across the slot)
     length: object = None  # Q (pockets: extent along y; slots: end to end)
     depth: object = None  # Q (pockets, slots)
@@ -439,7 +441,17 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                          "cad.root_fillet(base:, walls:, radius:) before joining them.") if a["edges"] == "concave" else ""
                 raise CadError("CAD_OPERATION_FAILED", f"{op} of {size:g} mm failed on {len(chosen)} edge(s) ({err})",
                                help=f"a {op} must be smaller than the faces next to the edges it changes.{walls}")
-            return PartVal(cq.Workplane("XY").newObject([new]), dict(p.features))
+            feats = dict(p.features)
+            if a.get("name"):  # a named fillet or chamfer is a feature that later steps can refer to
+                from .evaluator import Q
+                nm = a["name"]
+                if nm in feats:
+                    raise CadError("FEATURE_DUPLICATE", f"the part already has a feature named '{nm}'")
+                zero = Q(0.0, units.dim(L=1))
+                dim = a["radius" if op == "fillet" else "size"]
+                feats[nm] = FeatureVal(nm, op, zero, zero, radius=dim if op == "fillet" else None,
+                                       size=dim if op == "chamfer" else None)
+            return PartVal(cq.Workplane("XY").newObject([new]), feats)
         if op == "root_fillet":
             from .cad_shapes import root_fillet
 
@@ -1452,6 +1464,12 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
                            f"{fn}: feature '{sel_t.feature}' is not a feature of this part", sel.span,
                            notes=[f"features of this part: {', '.join(sorted(part_t.features)) or 'none'}"])  # type: ignore[attr-defined]
             return T.ERROR
+        if "name" in bound:
+            nm = bound["name"][0].value.value  # type: ignore[attr-defined]
+            if nm in part_t.features:  # type: ignore[attr-defined]
+                ck.diags.error("FEATURE_DUPLICATE", f"the part already has a feature named '{nm}'", bound["name"][0].span)
+                return T.ERROR
+            return T.PartType(part_t.features | {nm}, part_t.kinds | {(nm, fn)})  # type: ignore[attr-defined]
         return part_t
     if fn == "cut":
         return bound["a"][1]

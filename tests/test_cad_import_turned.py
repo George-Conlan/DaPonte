@@ -131,12 +131,12 @@ class Turned(unittest.TestCase):
         block = cq.Workplane("XY").box(30, 20, 10).edges("|Z").fillet(3).edges(">Z").chamfer(1)
         f, src, done = self.convert(block, "block")
         self.assertIn("straight, with fillets and chamfers", done)
-        self.assertIn('export const block = cad.chamfer(plain, edges: "top", size: 1 mm);', src)
+        self.assertIn('export const block = cad.chamfer(plain, edges: "top", size: 1 mm, name: "chamfer_1");', src)
         both = (cq.Workplane("XY").box(50, 40, 10).faces(">Z").workplane().hole(10).edges(">Z").fillet(1.5)
                 .edges("<Z").chamfer(0.5))
         f2, src2, _ = self.convert(both, "both")
-        self.assertIn('const chamfered_1 = cad.chamfer(plain, edges: "bottom", size: 0.5 mm);', src2)
-        self.assertIn('export const both = cad.fillet(chamfered_1, edges: "top", radius: 1.5 mm);', src2)
+        self.assertIn('const chamfered_1 = cad.chamfer(plain, edges: "bottom", size: 0.5 mm, name: "chamfer_1");', src2)
+        self.assertIn('export const both = cad.fillet(chamfered_1, edges: "top", radius: 1.5 mm, name: "fillet_2");', src2)
         # planted: a fillet 0.01 mm too big, a chamfer on the wrong side
         for bad, orig, part in ((src2.replace("radius: 1.5 mm", "radius: 1.51 mm"), f2, "both"),
                                 (src.replace('edges: "top", size: 1 mm', 'edges: "bottom", size: 1 mm'), f, "block")):

@@ -615,7 +615,93 @@ def _save(doc, target: Path, VARIANT, pythoncom) -> None:
         raise SolidWorksError(f"SolidWorks could not save {target.name} (error {errs.value})")
 
 
-__all__ = ["available", "convert", "drawing", "DrawingReport", "Report", "SolidWorksError"]
+@dataclass
+class Tree:
+    """A SolidWorks part's feature tree, as SolidWorks lists it: each feature's name, its type and its dimensions
+    (lengths in mm), in tree order."""
+
+    step: Path
+    features: list = field(default_factory=list)  # (name, type, [sizes])
+
+
+# The feature types (IFeature.GetTypeName2) that are fillets, chamfers and holes on a part's edges and faces
+FILLET_TYPES = ("Fillet", "VarFillet", "FullRoundFillet", "FaceFillet")
+CHAMFER_TYPES = ("Chamfer",)
+
+
+def feature_tree(doc: Path, step: Path) -> Tree:
+    """Open a SolidWorks part, save its body as STEP at `step` (SolidWorks writes it) and list its feature tree, so
+    `daponte import PART.SLDPRT` can give each fillet and chamfer it writes the name it has in SolidWorks (roadmap
+    item 191g)."""
+    if not available():
+        raise SolidWorksError("SolidWorks is not installed here (or pywin32 is missing)")
+    import pythoncom
+    import win32com.client
+    from win32com.client import VARIANT
+
+    step.parent.mkdir(parents=True, exist_ok=True)
+    ours = [doc, step]
+    sw, shared = start(pythoncom, win32com, ours)
+    try:
+        err = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        warn = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        model = sw.OpenDoc6(str(doc), 1, 1, "", err, warn)  # a part, silent
+        if model is None:
+            raise SolidWorksError(f"SolidWorks could not open {doc.name} (error {err.value})")
+        _is(model, doc)
+        feats = []
+        f = model.FirstFeature
+        while f is not None:
+            kind = str(f.GetTypeName2)
+            sizes = []
+            d = f.GetFirstDisplayDimension
+            while d is not None:
+                dim = d.GetDimension2(0)
+                sizes.append(float(dim.SystemValue) * 1000)  # metres to mm (an angle's radians come out x1000: unused)
+                d = f.GetNextDisplayDimension(d)
+            feats.append((str(f.Name), kind, sizes))
+            f = f.GetNextFeature
+        step.unlink(missing_ok=True)
+        _save(model, step, VARIANT, pythoncom)
+        return Tree(step, feats)
+    finally:
+        close_ours(sw, shared, ours)
+        pythoncom.CoUninitialize()
+
+
+def named_from_tree(text: str, tree: Tree, fillets: tuple = FILLET_TYPES, chamfers: tuple = CHAMFER_TYPES
+                    ) -> tuple[str, list]:
+    """The source `daponte import` wrote, with each fillet and chamfer it named (fillet_1, chamfer_2, round_1) renamed
+    to the CAD program's feature of the same kind and size; a round no feature matches keeps its name. `fillets` and
+    `chamfers` are the program's feature types for each kind (SolidWorks' by default; Onshape passes its own).
+    Returns the text and the (old, new) renames."""
+    import re
+
+    pool = {"fillet": [f for f in tree.features if f[1] in fillets],
+            "chamfer": [f for f in tree.features if f[1] in chamfers]}
+    taken: set = set()
+    renames = []
+
+    def sized(m):
+        return float(m.group(1)) if m else None
+
+    for line in text.splitlines():
+        m = re.search(r'cad\.(fillet|chamfer)\(.*?(?:radius|size): ([-0-9.e]+) mm, name: "((?:fillet|chamfer|round)_\d+)"\)', line)
+        if not m:
+            continue
+        kind, size, old = m.group(1), float(m.group(2)), m.group(3)
+        for name, _, sizes in pool[kind]:
+            if name not in taken and sizes and abs(sizes[0] - size) < 1e-6:
+                taken.add(name)
+                renames.append((old, name))
+                break
+    for old, new in renames:
+        text = text.replace(f'name: "{old}")', f'name: "{new}")', 1)
+    return text, renames
+
+
+__all__ = ["available", "convert", "drawing", "DrawingReport", "Report", "SolidWorksError", "feature_tree",
+           "named_from_tree", "Tree"]
 
 
 SOURCE_PROPERTY = "Da Ponte source"

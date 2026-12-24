@@ -17,7 +17,9 @@ project's root is the folder holding its `daponte.toml`.
 |---|---|---|
 | VS Code, Cursor, VSCodium | the Da Ponte extension (Marketplace: `georgeconlan.daponte`) | yes |
 | Android Studio, IntelliJ IDEA, CLion, PyCharm, GoLand, Rider, WebStorm | the Da Ponte plugin (below) | yes: tests in the IDE without a window, and JetBrains' Plugin Verifier against Android Studio 2026.2 and IntelliJ IDEA 2025.3 |
-| Neovim, Vim, Emacs, Helix, Sublime Text, Eclipse | the settings below | no: written from each editor's own language-server instructions |
+| Neovim | the settings below | yes: Neovim 0.13 starts the server for a `.dp` file and shows its errors |
+| Helix | the settings below | partly: Helix 25.07 loads them and finds the server (`hx --health daponte`) |
+| Vim, Emacs, Sublime Text, Eclipse | the settings below | no: written from each editor's own language-server instructions |
 
 ## VS Code
 

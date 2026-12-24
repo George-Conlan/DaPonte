@@ -806,8 +806,11 @@ def cmd_import(args) -> int:
     import wrote is updated instead, the CAD change carried in and the person's edits kept (191f)."""
     from pathlib import Path
 
-    step = Path(args.step)
-    if not step.is_file():
+    from . import onshape
+
+    web = onshape.is_url(args.step)
+    step = Path("part" if web else args.step)
+    if not web and not step.is_file():
         print(f"error: {args.step}: no such file", file=sys.stderr)
         return 1
     try:
@@ -816,6 +819,43 @@ def cmd_import(args) -> int:
         print("error: daponte import needs CadQuery (pip install cadquery)", file=sys.stderr)
         return 1
     out = Path(args.out) if args.out else step.with_suffix(".dp")
+    rename = None
+    if web:  # an Onshape Part Studio: Onshape exports its STEP and lists its feature tree (191g)
+        try:
+            tree = onshape.feature_tree(args.step, out.parent / ".daponte" / "import" / (out.stem + ".step"))
+        except onshape.OnshapeError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
+        rounds = [f"{n} ({k})" for n, k, _ in tree.features if k in onshape.FILLET_TYPES + onshape.CHAMFER_TYPES]
+        print(f"{out.stem}: {len(tree.features)} features in Onshape's tree"
+              + (f"; fillets and chamfers: {', '.join(rounds)}" if rounds else ""))
+
+        def rename(src: str) -> str:
+            text, done = onshape.named_from_tree(src, tree)
+            for old, new in done:
+                print(f"  {old} is {new} in Onshape")
+            return text
+
+        step = tree.step
+    if step.suffix.lower() == ".sldprt":  # a SolidWorks part: SolidWorks writes its STEP and lists its feature tree (191g)
+        from . import solidworks
+
+        try:
+            tree = solidworks.feature_tree(step.resolve(), out.parent / ".daponte" / "import" / (step.stem + ".step"))
+        except solidworks.SolidWorksError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
+        rounds = [f"{n} ({k})" for n, k, _ in tree.features if k in solidworks.FILLET_TYPES + solidworks.CHAMFER_TYPES]
+        print(f"{step.name}: {len(tree.features)} features in SolidWorks' tree"
+              + (f"; fillets and chamfers: {', '.join(rounds)}" if rounds else ""))
+
+        def rename(src: str) -> str:
+            text, done = solidworks.named_from_tree(src, tree)
+            for old, new in done:
+                print(f"  {old} is {new} in SolidWorks")
+            return text
+
+        step = tree.step
     from . import cad_assembly
 
     try:
@@ -827,7 +867,8 @@ def cmd_import(args) -> int:
     except (FileExistsError, RuntimeError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
-    rc, said = cad_sync.imported(step, out, module=args.module, part=args.part, force=args.force, budget=args.time)
+    rc, said = cad_sync.imported(step, out, module=args.module, part=args.part, force=args.force, budget=args.time,
+                                 rename=rename)
     print(said, file=sys.stderr if rc else sys.stdout)
     if rc == 0 and args.cnc:
         import re
@@ -2750,7 +2791,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     im = sub.add_parser("import", help="write a part from another CAD program (a STEP file) as Da Ponte source")
     im.add_argument("step", help="the .step or .stp file: one part, or a whole assembly (a file of its parts and "
-                    "one placing them)")
+                    "one placing them); or a SolidWorks .sldprt, or an Onshape Part Studio's URL")
     im.add_argument("--out", help="the .dp file to write (default: beside the STEP file)")
     im.add_argument("--cnc", action="store_true", help="also write PART_cnc.dp beside each part: a 3-axis milling "
                     "job for it, a start to edit (an existing one is kept)")

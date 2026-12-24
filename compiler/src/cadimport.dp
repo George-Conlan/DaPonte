@@ -25,6 +25,7 @@ module cadimport {
     import self.schematic as sch;
     import self.kicad as kc;
     import self.json as json;
+    import self.sworks as sworks;
     import self.sha256 as sha;
     import self.syntax as ast;
     import self.cadsync as cs;
@@ -1489,7 +1490,7 @@ module cadimport {
             rounds_n = rounds_n + len(R.pts);
             tail = tail + ["// rounds along tilted edges: on the edges they replaced, each found by a point on it",
                            "const rounded_" + text(k + 1) + " = cad.fillet(" + cur + ", edges: cad.edges_at(points: [" + join(["[" + mm(q[0]) + ", " + mm(q[1]) + ", " + mm(q[2]) + "]" for q in R.pts], ", ")
-                           + "]), radius: " + mm(R.r) + ");"];
+                           + "]), radius: " + mm(R.r) + ", name: \"round_" + text(k + 1) + "\");"];
             cur = "rounded_" + text(k + 1);
         }
         if len(tail) > 0 {
@@ -2019,8 +2020,9 @@ module cadimport {
     }
 
     /// The line `const NEXT = cad.OP(CUR, edges: EDGES, ARG: SIZE);`, exported when it is the last.
-    fn blend_line(op: Text, cur: Text, nxt: Text, edges: Text, size: Scalar, last: Bool) -> Text =
-        (if last { "export " } else { "" }) + "const " + nxt + " = cad." + op + "(" + cur + ", edges: " + edges + ", " + (if op == "fillet" { "radius" } else { "size" }) + ": " + mm(size) + ");";
+    fn blend_line(op: Text, cur: Text, nxt: Text, edges: Text, size: Scalar, last: Bool, k: Int) -> Text =
+        (if last { "export " } else { "" }) + "const " + nxt + " = cad." + op + "(" + cur + ", edges: " + edges + ", " + (if op == "fillet" { "radius" } else { "size" }) + ": " + mm(size)
+        + ", name: \"" + op + "_" + text(k) + "\");";
 
     fn renamed_plain(lines: Array<Text>, to: Text) -> Array<Text> = [join(split(ln, "export const plain = "), to) for ln in lines];
 
@@ -2063,7 +2065,7 @@ module cadimport {
                                     const g = order[k];
                                     const last = k == len(order) - 1;
                                     const nxt = if last { name } else { bl.ops[g] + "ed_" + text(k + 1) };
-                                    lines = lines + [blend_line(bl.ops[g], cur, nxt, "\"" + selectors[sels[k]] + "\"", bl.sizes[g], last)];
+                                    lines = lines + [blend_line(bl.ops[g], cur, nxt, "\"" + selectors[sels[k]] + "\"", bl.sizes[g], last, k + 1)];
                                     cur = nxt;
                                 }
                                 out = out + [lines];
@@ -2110,7 +2112,7 @@ module cadimport {
                     const last = k == n - 1;
                     const nxt = if last { name } else { bl.ops[g] + "ed_" + text(k + 1) };
                     const at = join(["[" + join([mm(c) for c in q], ", ") + "]" for q in points_sorted(pts[g])], ", ");
-                    lines = lines + [blend_line(bl.ops[g], cur, nxt, "cad.edges_at(points: [" + at + "])", bl.sizes[g], last)];
+                    lines = lines + [blend_line(bl.ops[g], cur, nxt, "cad.edges_at(points: [" + at + "])", bl.sizes[g], last, k + 1)];
                     cur = nxt;
                 }
                 out = out + [lines];
@@ -2714,6 +2716,41 @@ module cadimport {
             else if several { assembled(step, out, t, force, cnc, worker, mesher, stdlib, backends, work, budget) }
             else { part_imported(step, out, module0, part0, force, worker, mesher, stdlib, backends, work, budget) };
         return if code == 0 && cnc && !several { part_cnc(out, step, worker) } else { code };
+    }
+
+    export fn is_sldprt(p: Text) -> Bool = ends_with(lowered(p), ".sldprt");
+
+    /// `daponte import PART.SLDPRT` (cli.cmd_import, roadmap item 191g): SolidWorks writes the part's STEP (in
+    /// .daponte/import beside the .dp file) and lists its feature tree; the STEP is imported, and each fillet and
+    /// chamfer written takes the name it has in SolidWorks (sworks.named_from_tree).
+    export fn sw_imported(doc: Text, out0: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
+                          work: Text, budget: Scalar, runtime: Text) -> Int {
+        const out = if out0 != "" { out0 } else { beside(doc) };
+        const folder = folder_or_here(out) + "/.daponte/import";
+        const made = io.make_dir(folder);
+        const t = sworks.tree(checker.whole_path(doc), checker.whole_path(folder + "/" + stem_of(doc) + ".step"), runtime, work);
+        const rounds = [f.name + " (" + f.kind + ")" for f in t.features if any([k == f.kind for k in sworks.fillet_types + sworks.chamfer_types])];
+        return if t.problem != "" { said_error("error: " + t.problem) }
+            else { sw_then(t, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget,
+                           io.print(base_name(doc) + ": " + text(len(t.features)) + " features in SolidWorks' tree" + (if len(rounds) > 0 { "; fillets and chamfers: " + join(rounds, ", ") } else { "" }))) };
+    }
+
+    fn sw_then(t: sworks.Tree, out: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
+               work: Text, budget: Scalar, shown: Int) -> Int {
+        const c = imported(t.step, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget);
+        return if c != 0 { c } else { sw_renamed(out, t) };
+    }
+
+    fn sw_renamed(out: Text, t: sworks.Tree) -> Int {
+        const now = match io.read_text(out) { ok(x) => x, err(_) => "" };
+        const r = sworks.named_from_tree(now, t);
+        for i in 0..len(r.olds) { const s = io.print("  " + r.olds[i] + " is " + r.news[i] + " in SolidWorks"); }
+        if len(r.olds) > 0 {
+            const k = cs.kept(snapshot_path(out));
+            const wrote = io.write_text(out, r.text);
+            const saved = save_snapshot(out, sworks.named_from_tree(k.source, t).text, k.modname, k.part, t.step);
+        }
+        return 0;
     }
 
     /// One part's import (cad_sync.imported).
