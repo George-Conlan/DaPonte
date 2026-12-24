@@ -19,7 +19,7 @@ public final class DaPonteServerFactory implements LanguageServerFactory {
         if (daponte == null) {
             NotificationGroupManager.getInstance().getNotificationGroup("Da Ponte").createNotification(
                     "Da Ponte was not found",
-                    "Install it from daponte.georgeconlan.com, or set its path in Settings > Languages & Frameworks > Da Ponte.",
+                    "Install it from dapontelang.com, or set its path in Settings > Languages & Frameworks > Da Ponte.",
                     NotificationType.WARNING).notify(project);
         }
         GeneralCommandLine line = new GeneralCommandLine(daponte == null ? "daponte" : daponte.toString(), "lsp");

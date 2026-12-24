@@ -21,7 +21,7 @@ public final class DaPonteSettings implements Configurable {
         field = new TextFieldWithBrowseButton();
         field.addBrowseFolderListener(null, FileChooserDescriptorFactory.singleFile());
         java.nio.file.Path found = DaPonteLocator.find();
-        String note = found == null ? "Da Ponte was not found: install it from daponte.georgeconlan.com, or give its path."
+        String note = found == null ? "Da Ponte was not found: install it from dapontelang.com, or give its path."
                                     : "Using " + found + ". Leave empty to find it on the PATH or where the installer put it.";
         return FormBuilder.createFormBuilder()
                 .addLabeledComponent("Path to daponte:", field)

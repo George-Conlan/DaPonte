@@ -2,7 +2,7 @@
 
 > Da Ponte was called Veyra until version 0.7. Your `.vey` files still run when you name them; rename them to `.dp` and they work everywhere.
 >
-> Da Ponte is only published at [github.com/George-Conlan/DaPonte](https://github.com/George-Conlan/DaPonte), [daponte.georgeconlan.com](https://daponte.georgeconlan.com) and under the publisher `georgeconlan` on the VS Code Marketplace. It has no connection to daponte.com or any other site using the name.
+> Da Ponte is only published at [github.com/George-Conlan/DaPonte](https://github.com/George-Conlan/DaPonte), [dapontelang.com](https://dapontelang.com) and under the publisher `georgeconlan` on the VS Code Marketplace. It has no connection to daponte.com or any other site using the name.
 
 **Describe a machine once.** Da Ponte is a programming language for engineering. In one typed, unit-checked source you design parts, plan their manufacture, analyse them, simulate them and program them. Every stage shares the same objects, units, coordinate frames, tolerances, provenance and revisions. Change a forearm length, a battery cell or a wing chord, and `daponte impact` shows what moves and which checks newly fail, before anything is built.
 

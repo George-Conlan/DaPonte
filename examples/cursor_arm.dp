@@ -1,4 +1,4 @@
-// The robot arm on daponte.georgeconlan.com: three links in a plane, following the mouse.
+// The robot arm on dapontelang.com: three links in a plane, following the mouse.
 // The page sends the cursor's position (measured from the arm's base) 60 times a second; this
 // controller works out the joint angles and moves each joint toward them at a limited speed.
 // `daponte compile --target js` turns it into JavaScript, which the page runs in your browser.

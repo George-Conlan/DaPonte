@@ -9,7 +9,7 @@ output. Any editor that can start a language server gets:
 - completion (after a `.` too);
 - code lenses: each constant's worked-out value above it.
 
-Install Da Ponte first (daponte.georgeconlan.com, or `install.ps1` / `install.sh` in this repository), and check that
+Install Da Ponte first (dapontelang.com, or `install.ps1` / `install.sh` in this repository), and check that
 `daponte --version` works in a new terminal. Every setup below starts `daponte lsp` for files ending in `.dp`; a
 project's root is the folder holding its `daponte.toml`.
 
