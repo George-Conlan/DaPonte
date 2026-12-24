@@ -92,11 +92,21 @@ module front {
     export fn worker(name: Text) -> Text {
         const gmsh = name == "cadwork" || name == "meshwork";
         var found = "";
+        const mine = walk(walk(here(), "workers"), exe(name));
+        if gmsh && is_file(mine) && has_gmsh(c_lib()) { refreshed(mine, walk(c_lib(), exe(name))); }
         for folder in [walk(here(), "workers"), c_lib()] {
             const p = walk(folder, exe(name));
             if found == "" && is_file(p) && (!gmsh || has_gmsh(folder)) { found = p; }
         }
         return found;
+    }
+
+    /// A worker that loads Gmsh runs from the Da Ponte home's c/lib, where `daponte setup gmsh` put Gmsh. A copy left
+    /// there by an older version doesn't know this version's questions, so it is replaced by the one beside this program.
+    fn refreshed(src: Text, dst: Text) -> Bool {
+        const same = io.exists(dst) && match io.size(dst) { ok(a) => match io.size(src) { ok(b) => a == b, err(_) => false }, err(_) => false };
+        const cleared = same || !io.exists(dst) || match io.remove(dst) { ok(_) => true, err(_) => false };
+        return same || (cleared && match io.copy(src, dst) { ok(_) => true, err(_) => false });
     }
 
     fn worker_args() -> Array<Text> {
