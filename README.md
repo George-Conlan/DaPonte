@@ -1,14 +1,14 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/daponte-wordmark-dark.png"><img alt="Da Ponte" src="docs/media/daponte-wordmark-light.png" width="440"></picture></h1>
 
-> Da Ponte was called Veyra until version 0.7. Your `.vey` files still run when you name them; rename them to `.dp` and they work everywhere.
+> Da Ponte was called Veyra until version 0.7. Old `.vey` files still run if you name them on the command line. Rename them to `.dp` and everything picks them up.
 >
-> Da Ponte is only published at [github.com/George-Conlan/DaPonte](https://github.com/George-Conlan/DaPonte), [dapontelang.com](https://dapontelang.com) and under the publisher `georgeconlan` on the VS Code Marketplace. It has no connection to daponte.com or any other site using the name.
+> The only official places for Da Ponte are this repository, [dapontelang.com](https://dapontelang.com) and the `georgeconlan` publisher on the VS Code Marketplace. It has nothing to do with daponte.com.
 
-**Describe a machine once.** Da Ponte is a programming language for engineering. In one typed, unit-checked source you design parts, plan their manufacture, analyse them, simulate them and program them. Every stage shares the same objects, units, coordinate frames, tolerances, provenance and revisions. Change a forearm length, a battery cell or a wing chord, and `daponte impact` shows what moves and which checks newly fail, before anything is built.
+Da Ponte is a programming language for designing robots and other machines. You write the parts, the manufacturing plan, the analysis, the simulation and the robot's code in one program, and every number in it carries its units. Because it's all one program, a change to one value reaches everything that depends on it. If you make a forearm 20 mm longer, `daponte impact` lists what moves and which checks start to fail before you build anything.
 
 ![Changing the forearm's length in forearm.dp: the CAD part, its mass and its printer check update](docs/media/forearm.gif)
 
-*Change one number and the part, its mass and its checks follow ([examples/forearm](examples/forearm/src/forearm.dp)). A 27-second overview: [docs/media/daponte_overview.mp4](docs/media/daponte_overview.mp4).*
+*Changing the forearm's length in [examples/forearm](examples/forearm/src/forearm.dp). There's also a 27-second overview video: [docs/media/daponte_overview.mp4](docs/media/daponte_overview.mp4).*
 
 ```daponte
 module bracket {
@@ -27,37 +27,59 @@ module bracket {
 }
 ```
 
-`daponte eval` reports `strong_enough = unknown: safety factor 2.13 on a mesh that has not converged ... likely a stress singularity` because the clamped corner is a singularity. Da Ponte never turns an unconverged number into a pass.
+Running `daponte eval` on this prints `strong_enough = unknown: safety factor 2.13 on a mesh that has not converged ... likely a stress singularity`. The stress at the clamped corner keeps rising as the mesh gets finer, so the 2.13 can't be trusted, and the check says `unknown` instead of `pass`.
 
-**Measured, against Python at its best:** on 18 engineering mistakes, three of them real accidents (Mars Climate Orbiter, the Gimli Glider, Korean Air 6316), Da Ponte caught or prevented all 18 before anything ran, with no false alarm on the corrected versions. Python with the pint units library caught 11, six of them only when the faulty line ran; plain Python caught 2. On 15 unit, sign, frame and timing bugs fixed in real flight-control and robot code (ArduPilot, PX4, ROS), Da Ponte caught 14, pint 5 and plain Python none; six of them are every bug in the published ROBUST dataset of ROS bugs that a checker could catch, and two of those six were caught only after a check was added for them ([all 35 of its physics bugs, and why 29 are out of reach](benchmarks/ROBUST.md)). And on 1016 mistakes planted at random in Da Ponte's own examples, the checker caught every one; its first run caught 96.9% and exposed a real hole, now fixed ([results and limitations](benchmarks/RESULTS.md), [mutation](benchmarks/MUTATION.md), [method](docs/EVALUATION.md)).
+### How well it catches mistakes
 
-The language is defined by [the specification](DaPonte_Unified_Robotics_Specification.md), revision 1.0. This repository is its reference implementation: a compiler written in Da Ponte, first built by a stage-0 compiler in Python 3.12+ that runs only when the release is made. Every spec test ID has a passing test; see [conformance](tools/conformance.py). GitHub's language bar counts only the Python and C++, because it does not recognise `.dp` files: the code is about 89,000 lines of Da Ponte (the compiler's 71,000 among them), 69,000 lines of the Python stage 0 and 34,000 lines of Python tests. The compiler rebuilds itself to a fixed point: stage 2 and stage 3 write the same C++, byte for byte ([test_bootstrap.py](tests/test_bootstrap.py)).
+I compared Da Ponte against Python with the pint units library, which is the best Python has for this, and against plain Python.
 
-## See it work
+- **18 engineering mistakes.** Three of them caused real accidents: the Mars Climate Orbiter, the Gimli Glider and Korean Air 6316. Da Ponte caught all 18 before the program ran, and it raised no false alarms on the corrected versions. Python with pint caught 11, and six of those only when the bad line actually ran. Plain Python caught 2. I wrote these cases myself, so I knew what Da Ponte could catch when I wrote them.
+- **15 real bugs** taken from the fix history of ArduPilot, PX4 and ROS code. They're unit, sign, frame and timing bugs. Da Ponte caught 14, pint caught 5 and plain Python caught none. Six of the 15 come from ROBUST, a published dataset of ROS bugs. They're every bug in it that a checker could find without running the robot. Two of the six were only caught after I added a check for them. [ROBUST.md](benchmarks/ROBUST.md) goes through all 35 of its physics bugs and explains why the other 29 are out of reach.
+- **1016 mistakes planted at random** in Da Ponte's own examples. The checker now catches every one. The first run caught 96.9%, and the misses showed a real gap in the checker, which is fixed.
 
-Each picture below comes from the Da Ponte source beside it: the errors and numbers are what Da Ponte printed, and the parts, programs and boards are the files `daponte build` wrote.
+The details are in [RESULTS.md](benchmarks/RESULTS.md), [MUTATION.md](benchmarks/MUTATION.md) and [EVALUATION.md](docs/EVALUATION.md), along with how to rerun them.
 
-**Units are checked as you type.** Adding a length to a time, or putting a force where a torque belongs, is an error before anything runs. Fixed, the file evaluates.
+### How it's built
+
+[The specification](DaPonte_Unified_Robotics_Specification.md) (revision 1.0) defines the language, and this repository is its reference implementation. The compiler is written in Da Ponte. A small first-stage compiler in Python 3.12+ builds it when a release is made, and you never need Python to use the release. Every test ID in the spec has a passing test ([conformance](tools/conformance.py)).
+
+GitHub's language bar only shows Python and C++ because it doesn't know `.dp` files. The code is about 89,000 lines of Da Ponte, 71,000 of which are the compiler. There are also 69,000 lines in the Python first stage and 34,000 lines of Python tests. The compiler can rebuild itself, and the second and third rebuilds write the same C++ byte for byte ([test_bootstrap.py](tests/test_bootstrap.py)).
+
+## Examples in pictures
+
+Each picture was made from the Da Ponte file linked beside it. The errors and numbers are what Da Ponte printed, and the parts, programs and boards are files that `daponte build` wrote.
+
+### Unit checking
+
+If you add a length to a time, or pass a force where a torque should go, the editor marks it as you type. Here two mistakes get fixed and then the file runs.
 
 ![Typing a small arm in Da Ponte: two unit mistakes are caught as they are typed, fixed, and the file evaluates](docs/media/units.gif)
 
-**CAD, saved by SolidWorks.** Parts and assemblies are modelled in Da Ponte, with their materials and colours, built to STEP and STL, and saved as native `.SLDPRT` and `.SLDASM` files by SolidWorks itself ([examples/actuator.dp](examples/actuator.dp): a robot joint actuator on its bracket, 25 components, with an overlap check that no two parts collide). The file's dimensions go to SolidWorks as global variables: change one there, run `daponte pull`, and the number changes in the Da Ponte file.
+### CAD in SolidWorks
+
+This is a robot joint actuator on its bracket, 25 parts in all ([examples/actuator.dp](examples/actuator.dp)). The parts and their materials are written in Da Ponte, which builds them to STEP and STL. It can also have SolidWorks save them as its own `.SLDPRT` and `.SLDASM` files. An overlap check makes sure no two parts collide. The dimensions show up in SolidWorks as global variables, so you can change one there, run `daponte pull`, and the number changes in the Da Ponte file too.
 
 ![A robot joint actuator modelled in Da Ponte, turning in SolidWorks](docs/media/solidworks.gif)
 
-**CNC from the same part.** The machining plan reads like a machinist's. `daponte build` writes the G-code and a setup sheet from it, including turning the part over ([examples/forearm/src/machining.dp](examples/forearm/src/machining.dp)).
+### CNC
+
+The forearm's machining plan is written in the order a machinist would do the work, including flipping the part over for the second side ([examples/forearm/src/machining.dp](examples/forearm/src/machining.dp)). `daponte build` turns it into G-code and a setup sheet.
 
 ![The forearm's machining plan beside its G-code, with the toolpath drawn as the program runs](docs/media/cnc.gif)
 
-**Electronics in KiCad.** A schematic is written from KiCad's own parts, and the board is laid out from it. KiCad reads both back, and its netlist must be exactly the nets in the code ([examples/schematics.dp](examples/schematics.dp)).
+### Electronics in KiCad
+
+The schematic uses KiCad's own part libraries, and the board layout comes from it ([examples/schematics.dp](examples/schematics.dp)). KiCad opens both files, and the test fails unless KiCad's netlist matches the nets in the code exactly.
 
 ![A schematic and circuit board written in Da Ponte, shown in KiCad](docs/media/kicad.gif)
 
-**Walking robots.** A tripod gait is checked at every sample for reach, joint limits and balance, then walked in MuJoCo, and the walk is recorded. The picture is drawn by [a Da Ponte program](examples/spider_film/film.dp) that ray traces each frame and writes the GIF itself ([examples/spider_film](examples/spider_film/src/spider.dp)).
+### Walking robots
+
+This hexapod's tripod gait is checked at every step for reach, joint limits and balance before it walks in MuJoCo ([examples/spider_film](examples/spider_film/src/spider.dp)). The animation itself was made by [a Da Ponte program](examples/spider_film/film.dp) that ray traces each frame and writes the GIF.
 
 ![A hexapod's tripod gait in Da Ponte beside the walk, simulated and rendered by Da Ponte](docs/media/spider.gif)
 
-## What you can design with it
+## What's in the standard library
 
 | Area | What Da Ponte does | Namespaces |
 |---|---|---|
@@ -71,11 +93,11 @@ Each picture below comes from the Da Ponte source beside it: the errors and numb
 | **Space** | Orbits and transfers, sunlight and temperatures, solar sails, megastructure scaling | `std.space` |
 | **Sensing and control** | Sensors, cameras, Kalman estimation, run logs, controllers at declared rates (compiled to C++ for boards, Java for FTC, JavaScript for the web), devices and deployment, teleoperation, `daponte teach` and `daponte diff` | `std.sensor`, `std.vision`, `std.estimate`, `std.control`, `std.device`, `std.deploy`, `std.teleop` |
 
-Da Ponte has no CAD kernel or solver of its own. It owns the model, units, provenance and verdicts, and drives established tools: Open CASCADE (via CadQuery), MuJoCo, Gmsh, CalculiX, OpenFOAM, PrusaSlicer, Yosys, Icarus Verilog, Verilator and OpenSTA. A missing tool is reported, never silently skipped.
+Da Ponte doesn't have its own CAD kernel or solvers. It keeps the model, the units and the results, and it runs established tools to do the heavy work: Open CASCADE (through CadQuery), MuJoCo, Gmsh, CalculiX, OpenFOAM, PrusaSlicer, Yosys, Icarus Verilog, Verilator and OpenSTA. If one of them isn't installed, Da Ponte tells you instead of skipping the step.
 
-## Reference projects
+## Example projects
 
-Each one is a single file that checks and runs, with a test comparing its numbers to theory or published data.
+Each of these is one file that type-checks and runs. Each has a test that compares its numbers with theory or published data.
 
 | Project | File | What it shows |
 |---|---|---|
@@ -114,11 +136,11 @@ Each one is a single file that checks and runs, with a test comparing its number
 | Single-board computer | `examples/sbc_enclosure.dp` | 50-ohm traces, decoupling, fan and junction temperatures |
 | Dyson swarm | `examples/dyson_swarm.dp` | Why a rigid shell fails; what a swarm costs |
 
-Each project includes a design that fails before the final one passes: an 8 mm turbojet spool that runs through a critical speed, spar caps that fail at 0.79x, a decoupling network that resonates above target. These are real iterations, and the language catches them.
+Most of these projects also keep an earlier version of the design that fails. The turbojet has an 8 mm shaft that runs through a critical speed, the electric aircraft has spar caps that fail at 0.79 of their load, and the single-board computer has a decoupling network that resonates above its target. I kept them because they were real mistakes made along the way, and the checks caught them.
 
 ## Install
 
-Da Ponte is one program with no other requirements: its compiler is written in Da Ponte.
+Da Ponte is a single program and doesn't need Python or anything else to run.
 
 **Windows** (PowerShell):
 
@@ -139,9 +161,9 @@ daponte eval examples/arm_reach.dp      # the examples are in this repository
 daponte setup gmsh                       # once, for CAD (@cad, std.cad, std.fea): fetches Gmsh from gmsh.info
 ```
 
-`daponte run` and `daponte compile --program` build native programs, so they need a C++ compiler (g++ or clang; on Windows, MinGW-w64). On Linux, CAD also uses the system's GLU and X libraries that Gmsh loads (on Ubuntu: `apt install libglu1-mesa libxcursor1 libxinerama1 libxft2`); `daponte setup gmsh` says so. Working on Da Ponte's own compiler is the one thing that uses Python: see [CONTRIBUTING.md](CONTRIBUTING.md).
+`daponte run` and `daponte compile --program` build native programs, so they need a C++ compiler. That's g++ or clang, or MinGW-w64 on Windows. On Linux, Gmsh also needs a few system libraries for CAD. On Ubuntu that's `apt install libglu1-mesa libxcursor1 libxinerama1 libxft2`, and `daponte setup gmsh` will remind you. You only need Python if you want to work on the compiler itself ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
-Optional tools, found automatically and reported when missing:
+Some features use other tools. Da Ponte finds them on its own and tells you when one is missing.
 
 | For | Install |
 |---|---|
@@ -152,19 +174,29 @@ Optional tools, found automatically and reported when missing:
 | C++ checks / Java (FTC) | g++, or a JDK |
 | Firmware (`std.firmware`; CAN drives need a CAN transceiver on the ESP32) | PlatformIO Core (platformio.org's installer); its platforms (ESP32; `raspberrypi` for the Pico; `atmelavr` for the Uno, Nano and Mega), and AccelStepper, ESP32Encoder and Servo libraries, download on the first build |
 
-The VS Code extension (`editors/vscode`) is a language-server client for `daponte lsp`. It gives diagnostics, hover with units, tolerances and provenance, go-to-definition, completion and impact code lenses, and **Da Ponte: Edit Model in 3D**, which shows a model beside its source with a handle on each dimension: dragging one rewrites that number in the file, and saving the file updates the view; and **Da Ponte: Sketch Outline**, a 2D sketcher for the `cad.outline(...)` at the cursor, whose drags and names are written into the source. Its package for each system has Da Ponte inside it, so it needs nothing else: install it from the Marketplace (search for "Da Ponte Language"), or download `daponte-lang-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
+### VS Code
 
-## The language in five minutes
+The VS Code extension (`editors/vscode`) talks to `daponte lsp`. It shows errors as you type, and hovering over a value shows its units, tolerance and where it came from. It also has go-to-definition, completion, and a note above each value showing what a change to it would affect.
 
-- **Modules and annotations.** A file holds one root module. Nested modules are private unless exported. An annotation selects a domain: `@cad`, `@mechanics`, `@motion`, `@sim`, `@test`, `@fabricate(process: cnc)` and 14 more. Most engineering namespaces (`std.fea`, `std.vehicle`, `std.aircraft`...) work in any module.
-- **Units are part of the type.** `180 mm`, `9.81 [m/s^2]`, `0.5 [N*m]`. Torque is not energy, an angle is not a plain number, and absolute temperatures are not temperature differences. Compound units go in brackets.
-- **Tolerances are values.** `220 mm ± 0.15 mm` propagates through arithmetic, kinematics and CAD, and reports worst-case, RSS and Monte Carlo spreads with each contributor's share.
-- **Provenance is typed.** `measured(...)`, `catalog(...)`, `synthetic(...)`, `fitted(...)`. Deployment policies refuse synthetic data on hardware.
-- **Checks have three outcomes.** `pass`, `fail`, or `unknown`, for example on an unconverged mesh. An `unknown` is never reported as a pass.
-- **Every analysis states its model.** Each report says what was assumed: linear elastic, vortex lattice, single-zone cycle, illustrative cell library, and so on.
-- **Core language.** `Int`, records, enums, `Option`/`Result` with exhaustive `match`, generics, frames and transforms, quaternions, clocks and timestamps, rate-typed signals, `choose` for open design values resolved by search.
+Two commands let you edit with the mouse. **Da Ponte: Edit Model in 3D** opens the model next to its source with a handle on each dimension. Drag a handle and the number changes in the file, and when you save the file the view updates. **Da Ponte: Sketch Outline** opens a 2D sketcher for the `cad.outline(...)` under the cursor, and what you draw is written back into the code.
 
-For models and tools learning Da Ponte, [docs/DAPONTE_FOR_AI.md](docs/DAPONTE_FOR_AI.md) is a compact reference with the rules that most often trip up new code.
+Each system's extension package has Da Ponte built in, so you don't need to install anything else. Search for "Da Ponte Language" in the Marketplace, or download `daponte-lang-<system>-<version>.vsix` from a release and run `code --install-extension` on it.
+
+## Language basics
+
+A file holds one root module, and modules nested inside it are private unless you export them. An annotation on a module says what kind of work it does. There are 21 of them, including `@cad`, `@mechanics`, `@motion`, `@sim`, `@test` and `@fabricate(process: cnc)`. Most of the engineering libraries, like `std.fea` or `std.vehicle`, can be used in any module.
+
+Units are part of a value's type. You write `180 mm`, `9.81 [m/s^2]` or `0.5 [N*m]`, with compound units in brackets. The checker knows that torque and energy are different things even though both are N·m. It also knows an angle isn't a plain number and an absolute temperature isn't a temperature difference.
+
+A tolerance is part of a value too. `220 mm ± 0.15 mm` carries through arithmetic, kinematics and CAD. At the end you get the worst case, the RSS and a Monte Carlo spread, along with how much each input contributed.
+
+Values can record where they came from: `measured(...)`, `catalog(...)`, `synthetic(...)` or `fitted(...)`. A deployment policy can then refuse to send made-up data to real hardware.
+
+A check returns `pass`, `fail` or `unknown`. You get `unknown` when the answer can't be trusted, for example when an FEA mesh hasn't converged, and it's never counted as a pass. Each analysis also states the model it used, such as linear elastic or vortex lattice, so you can see what was assumed.
+
+The rest is a normal typed language. It has `Int`, records, enums, `Option` and `Result` with exhaustive `match`, and generics. It also has coordinate frames and transforms, quaternions, clocks and timestamps, and signals typed by their rate. `choose` leaves a design value open and lets a search pick it.
+
+If you're an AI model or a tool learning the language, [docs/DAPONTE_FOR_AI.md](docs/DAPONTE_FOR_AI.md) is a short reference that covers the rules new code gets wrong most often.
 
 ## Commands
 
@@ -191,8 +223,9 @@ For models and tools learning Da Ponte, [docs/DAPONTE_FOR_AI.md](docs/DAPONTE_FO
 
 ## Status and limits
 
-- **Done:** roadmap Phases 1-19, apart from the hardware items. 74/74 spec test IDs and every diagnostic code are tested, and all 21 annotations are supported (the 21st, `@native`, calls C functions). The commit gate runs over 1,000 unit tests, a bug benchmark, the conformance index and every example.
-- **Honest limits:** these are engineering estimates with stated assumptions, not certification. Several reference data sets (alloy creep curves, composite ply data, the generic chip cell library) are labelled approximate or illustrative. Not included: chip power grids and sign-off DRC/LVS, explicit-dynamics impact, and general five-axis machining.
+Phases 1 to 19 of the roadmap are done, except the items that need hardware I don't have. All 74 test IDs in the spec and every diagnostic code have tests. All 21 annotations work, including `@native`, which calls C functions. Before each commit, more than 1,000 unit tests run, along with the bug benchmark, the conformance index and every example.
+
+The results are engineering estimates with their assumptions stated. They aren't a certification. Some of the reference data is marked approximate or illustrative, such as the alloy creep curves, the composite ply data and the generic chip cell library. Da Ponte doesn't do chip power grids, sign-off DRC/LVS, explicit-dynamics impact or general five-axis machining yet.
 
 ## Tests
 
@@ -201,7 +234,7 @@ python tests/run_all.py          # the commit gate: unit tests, bug benchmark, c
 cd tests && python -m unittest   # unit tests only
 ```
 
-Examples that need a missing optional tool are skipped, and the skip is named. CI (`.github/workflows/ci.yml`) runs on Linux and Windows, with and without the optional backends.
+If an example needs a tool that isn't installed, it's skipped and the skip is reported by name. CI (`.github/workflows/ci.yml`) runs on Linux and Windows, with and without the optional tools.
 
 ## Repository layout
 
@@ -221,4 +254,4 @@ editors/vscode/   the VS Code extension
 
 ## License
 
-Apache License 2.0: see [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).
