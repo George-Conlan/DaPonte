@@ -2,7 +2,7 @@
 
 Onshape exports the Part Studio as STEP and lists its feature tree, and each fillet and chamfer the import writes
 takes the name it has in Onshape, as for a SolidWorks part. Nothing is installed: it is plain HTTPS to Onshape with
-your API keys, read from ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY. Make a pair at dev-portal.onshape.com under
+your API keys, read from ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY. Make a pair in Onshape under My account > Developer >
 API keys. The keys are sent to Onshape only, and never printed.
 """
 
@@ -104,7 +104,7 @@ class Client:
         access = access if access is not None else os.environ.get("ONSHAPE_ACCESS_KEY", "")
         secret = secret if secret is not None else os.environ.get("ONSHAPE_SECRET_KEY", "")
         if not access or not secret:
-            raise OnshapeError("Onshape needs API keys: make a pair at dev-portal.onshape.com (API keys), then set "
+            raise OnshapeError("Onshape needs API keys: make a pair in Onshape under My account > Developer > API keys, then set "
                                "ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY")
         self.base = base.rstrip("/")
         self._auth = "Basic " + base64.b64encode(f"{access}:{secret}".encode()).decode()

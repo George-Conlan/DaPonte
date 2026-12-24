@@ -635,7 +635,7 @@ module manifest {
         len(t) > 0 && !digit(t[0]) && all([digit(t[i]) || t[i] == "_" || (code(t[i]) >= 65 && code(t[i]) <= 90) || (code(t[i]) >= 97 && code(t[i]) <= 122) || code(t[i]) > 127 for i in 0..len(t)]);
 
     /// The version of Da Ponte an extension's language requirement is compared with.
-    export const language_version = "0.8.0";
+    export const language_version = "0.8.1";
 
     /// A text field of a package's [extension] ("" when it is not there).
     export fn extension_text(p: Package, key: Text) -> Text =

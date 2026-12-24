@@ -173,7 +173,7 @@ class Flow(unittest.TestCase):
     def test_no_keys_says_how_to_make_them(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ONSHAPE_")}
         with mock.patch.dict(os.environ, env, clear=True):
-            with self.assertRaisesRegex(OnshapeError, "dev-portal.onshape.com.*ONSHAPE_ACCESS_KEY.*ONSHAPE_SECRET_KEY"):
+            with self.assertRaisesRegex(OnshapeError, "My account > Developer > API keys.*ONSHAPE_ACCESS_KEY.*ONSHAPE_SECRET_KEY"):
                 onshape.Client()
 
     def test_the_cli_reports_missing_keys(self):
@@ -183,7 +183,7 @@ class Flow(unittest.TestCase):
             r = subprocess.run([sys.executable, "-m", "daponte", "import", URL, "--out", str(Path(d) / "p.dp")],
                                env=env, capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("dev-portal.onshape.com", r.stderr)
+        self.assertIn("My account > Developer > API keys", r.stderr)
 
 
 @unittest.skipUnless(os.environ.get("ONSHAPE_ACCESS_KEY") and os.environ.get("ONSHAPE_SECRET_KEY")

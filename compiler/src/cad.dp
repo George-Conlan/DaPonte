@@ -1483,7 +1483,7 @@ module cad {
     }
 
     /// The version of Da Ponte its files say made them (src/daponte/__init__.py's __version__).
-    export const daponte_version = "0.8.0";
+    export const daponte_version = "0.8.1";
 
     /// A part as 3MF, as CadQuery's exporter writes it and std_cad._finish_3mf finishes it: the part triangulated
     /// (0.01 mm, 0.1 rad) as one mesh object inside a component, with its title, Da Ponte's version and a description

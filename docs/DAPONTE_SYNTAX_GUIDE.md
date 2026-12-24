@@ -1707,7 +1707,7 @@ installed.
 
 **An Onshape part.** `daponte import https://cad.onshape.com/documents/.../e/...` takes a Part Studio's URL. Onshape
 exports its STEP and lists its features, and the fillets and chamfers take their Onshape names (`Fillet 1`) in the
-same way. It needs your Onshape API keys. Make a pair at dev-portal.onshape.com under API keys, then set
+same way. It needs your Onshape API keys. Make a pair in Onshape under My account > Developer > API keys (reading your documents is enough), then set
 `ONSHAPE_ACCESS_KEY` and `ONSHAPE_SECRET_KEY`. Other programs still go through their STEP export.
 
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without
