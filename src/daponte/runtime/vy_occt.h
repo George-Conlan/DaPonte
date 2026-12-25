@@ -1909,11 +1909,19 @@ static inline bool vy_occt_same_oriented(const TopoDS_Shape& face, const TopoDS_
 }
 // CadQuery's Solid.sweep of a wire along a path (BRepOffsetAPI_MakePipeShell, corrected Frenet, the profile kept
 // where it is) and MakeSolid: Gmsh's library has the sweep BRepFill_PipeShell runs, not that class, so it is run
-// here as the class runs it, with the ends closed by plane faces on the sweep's free boundaries
-static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wire& path, BRepFill_TransitionStyle mode) {
+// here as the class runs it, with the ends closed by plane faces on the sweep's free boundaries. For a path of several
+// edges (joined) the location law is first transformed for the corners as the class's Prepare does it (made
+// continuous for a transformed corner, made compatible to 0.01 rad for a mitred or round one); the root fillet's
+// single-edge paths leave it out
+static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wire& path, BRepFill_TransitionStyle mode, bool joined = false) {
     Handle(GeomFill_TrihedronLaw) frenet = new GeomFill_CorrectedFrenet();
     Handle(GeomFill_CurveAndTrihedron) law = new GeomFill_CurveAndTrihedron(frenet);
     Handle(BRepFill_LocationLaw) loc = new BRepFill_Edge3DLaw(path, law);
+    if (joined) {
+        loc->DeleteTransform();
+        if (mode == BRepFill_Modified) loc->TransformInG0Law();
+        else loc->TransformInCompatibleLaw(1.0e-2);
+    }
     BRepFill_SectionPlacement* place = new BRepFill_SectionPlacement(loc, ring, Standard_False, Standard_False);
     TopoDS_Wire placed = TopoDS::Wire((new BRepBuilderAPI_Transform(ring, place->Transformation(), Standard_True))->Shape());
     Handle(BRepFill_SectionLaw) section = new BRepFill_ShapeLaw(placed, Standard_True);
@@ -1975,7 +1983,7 @@ static inline int64_t vy_occt_sweep() {
     TopoDS_Shape made;
     for (BRepFill_TransitionStyle mode : {BRepFill_Right, BRepFill_Round, BRepFill_Modified}) {
         try {
-            made = vy_occt_pipe(ring, path, mode);
+            made = vy_occt_pipe(ring, path, mode, true);
         } catch (...) {
             made = TopoDS_Shape();
         }

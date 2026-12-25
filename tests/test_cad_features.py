@@ -497,6 +497,13 @@ class PathSweeps(unittest.TestCase):
                        "export const s = cad.volume(cad.sweep(cad.rect(6 mm, 4 mm), along: bent));"))
         self.assertGreater(v["parts.s"].n * 1e9, 24 * (30 + 10 * math.pi + 40))
 
+    def test_a_sharp_corner_is_mitred(self):
+        # a 6 x 4 mm bar bent square: mitred, it holds its section times the centre line's length
+        v = values(cad("const corner = cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [0 mm, 30 mm]), "
+                       "cad.line(to: [30 mm, 30 mm])]), plane: \"xz\");\n"
+                       "export const s = cad.volume(cad.sweep(cad.rect(6 mm, 4 mm), along: corner));"))
+        self.assertAlmostEqual(v["parts.s"].n * 1e9, 24 * 60, places=3)
+
     def test_a_path_is_open(self):
         path = "cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [10 mm, 0 mm]), cad.line(to: [10 mm, 10 mm])])"
         for body in (f"export const p = cad.extrude({path}, 5 mm);",
@@ -533,7 +540,10 @@ class PathSweeps(unittest.TestCase):
                "    export const raised = cad.bounds(cad.sweep(cad.on(cad.circle(2 mm, y: 3 mm), plane: \"yz\"), along: clip));\n"
                "    const bent = cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [0 mm, 30 mm]), "
                "cad.tangent(to: [20 mm, 50 mm]), cad.spline(to: [60 mm, 40 mm], through: [[40 mm, 55 mm]])]), plane: \"xz\");\n"
-               "    export const pipe = cad.volume(cad.sweep(cad.rect(6 mm, 4 mm), along: bent));\n}\n}\n")
+               "    export const pipe = cad.volume(cad.sweep(cad.rect(6 mm, 4 mm), along: bent));\n"
+               "    const corner = cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [0 mm, 30 mm]), "
+               "cad.line(to: [30 mm, 30 mm])]), plane: \"xz\");\n"
+               "    export const bar = cad.volume(cad.sweep(cad.rect(6 mm, 4 mm), along: corner));\n}\n}\n")
         bad = ("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
                "    export const p = cad.extrude(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [10 mm, 0 mm]), "
                "cad.line(to: [10 mm, 10 mm])]), 5 mm);\n}\n}\n")
@@ -549,6 +559,7 @@ class PathSweeps(unittest.TestCase):
                     if name == "clip.dp":
                         self.assertEqual((got.code, got.out), (code, out.getvalue()), got.errors)
                         self.assertIn("parts.vol    = 1.9906 cm^3", got.out)
+                        self.assertIn("parts.bar    = 1.44 cm^3", got.out)
                     else:
                         self.assertNotEqual(got.code, 0)
                         self.assertIn("cad.extrude needs a closed sketch, and a cad.path is open", got.errors)
