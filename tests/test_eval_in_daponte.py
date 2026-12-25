@@ -480,6 +480,8 @@ class EvaluatorInDaPonte(unittest.TestCase):
                   ["build", str(STD_SOURCES / "sim.dp")],
                   ["build", str(STD_SOURCES / "board.dp")],
                   ["build", str(STD_SOURCES / "board_from_schematic.dp")],
+                  ["build", str(STD_SOURCES / "board_layers.dp")],  # four layers, a pour, a blind via, parts on the bottom
+                  ["build", str(STD_SOURCES / "board_bottom_schematic.dp")],
                   ["build", str(STD_SOURCES / "print3d.dp")],
                   ["build", str(STD_SOURCES / "lpbf.dp")],  # std.lpbf, written in Da Ponte: the same build sheet
                   ["build", str(STD_SOURCES / "mill3d.dp")],  # std.mill3d: a block and a rotary bar, the same G-code

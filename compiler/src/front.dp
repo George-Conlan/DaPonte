@@ -458,6 +458,7 @@ module front {
     fn unreadable_or(c: Cmd, g: Given) -> Int {
         const path = path_of(c, g);
         const problem = if path == "" || path == "-" { "" }
+            else if c.name == "import" && (starts_with(path, "https://") || starts_with(path, "http://")) { "" }  // an Onshape Part Studio's URL
             else if !io.exists(path) { path + ": no such file or folder" }
             else if is_dir(path) && any([x == c.name for x in one_file]) && !(c.name == "run" && given(g, "--target")) { path + " is a folder; give a .dp file" }
             else if ends_with(path, ".dp") { match io.read_text(path) { ok(_) => "", err(why) => path + " cannot be read: " + why } }
@@ -579,7 +580,7 @@ module front {
             + (if given(g, "--time") { ["--time", value(g, "--time", "")] } else { [] })
             + (if given(g, "--force") { ["--force"] } else { [] })
             + (if given(g, "--cnc") { ["--cnc"] } else { [] });
-        const code = attached(["--import", whole(g.pos[0]), stdlib()] + named + tools(work));
+        const code = attached(["--import", if starts_with(g.pos[0], "https://") || starts_with(g.pos[0], "http://") { g.pos[0] } else { whole(g.pos[0]) }, stdlib()] + named + tools(work));
         const gone = io.remove_tree(work);
         return refused(code);
     }

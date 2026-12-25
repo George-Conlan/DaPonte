@@ -5627,7 +5627,10 @@ module checker {
 
     fn board_ret(ck: Ck, span: ast.Span, fn_name: Text, c: SC) -> TI {
         const lists = [["parts", "Placement", "place"], ["nets", "BoardNet", "net"], ["tracks", "Track", "track"], ["vias", "Via", "via"],
-                       ["holes", "BoardHole", "hole"], ["places", "PlaceAt", "at"]];
+                       ["holes", "BoardHole", "hole"], ["places", "PlaceAt", "at"], ["pours", "Pour", "pour"]];
+        const layers = ["top", "bottom", "in1", "in2", "in3", "in4", "in5", "in6"];  // the most an 8-layer board has
+        const layer_help = " is \"top\", \"bottom\" or an inner layer \"in1\" to \"in6\"";
+        const side = one_of(c, "side", ["top", "bottom"], "side is \"top\" or \"bottom\"");
         return if fn_name == "net" { ok(ck, opaque_t("BoardNet")) }
             else if fn_name == "pad" {
                 rules_ret(ck, span, c, [one_of(c, "shape", ["rect", "circle", "oval"], "shape is one of \"rect\", \"circle\" or \"oval\"")], opaque_t("Pad")) }
@@ -5636,12 +5639,13 @@ module checker {
             else if fn_name == "chip" {
                 rules_ret(ck, span, c, [one_of(c, "size", ["0402", "0603", "0805", "1206"], "size is one of: 0402, 0603, 0805, 1206")], opaque_t("Footprint")) }
             else if fn_name == "place" {
-                rules_ret(ck, span, c, [made_found(c, "footprint", "Footprint", "std.board: 'footprint' must be a footprint, e.g. brd.header(pins: 3)")],
+                rules_ret(ck, span, c, [side, made_found(c, "footprint", "Footprint", "std.board: 'footprint' must be a footprint, e.g. brd.header(pins: 3)")],
                           opaque_t("Placement")) }
-            else if fn_name == "track" { rules_ret(ck, span, c, [one_of(c, "layer", ["top", "bottom"], "layer is \"top\" or \"bottom\"")], opaque_t("Track")) }
-            else if fn_name == "via" { ok(ck, opaque_t("Via")) }
+            else if fn_name == "track" { rules_ret(ck, span, c, [one_of(c, "layer", layers, "layer" + layer_help)], opaque_t("Track")) }
+            else if fn_name == "via" { rules_ret(ck, span, c, [one_of(c, "from", layers, "from" + layer_help), one_of(c, "to", layers, "to" + layer_help)], opaque_t("Via")) }
+            else if fn_name == "pour" { rules_ret(ck, span, c, [one_of(c, "layer", layers, "layer" + layer_help)], opaque_t("Pour")) }
             else if fn_name == "hole" { ok(ck, opaque_t("BoardHole")) }
-            else if fn_name == "at" { ok(ck, opaque_t("PlaceAt")) }
+            else if fn_name == "at" { rules_ret(ck, span, c, [side], opaque_t("PlaceAt")) }
             else if fn_name == "board" {
                 rules_ret(ck, span, c, [made_by(c, "schematic", "Schematic", "std.board: 'schematic' must be sch.schematic(...)")]
                           + [list_made_by(c, l[0], l[1], "std.board: '" + l[0] + "' must be a list of brd." + l[2] + "(...)") for l in lists],

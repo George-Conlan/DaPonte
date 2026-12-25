@@ -34,6 +34,23 @@ feed); every net's pads joined by its copper; copper and holes inside the outlin
 part courtyards (pads plus 0.25 mm) not overlapping; and each through-hole pad's annular ring (0.15 mm). Vias carry
 current too, but IPC-2221 does not cover their barrels: a high-current net through a via is listed, not checked.
 
+Layers. A board has 2, 4, 6 or 8 copper layers (layers:, default 2): top, in1 ... in6, bottom (KiCad's F.Cu,
+In1.Cu ..., B.Cu), with a stackup of the board's copper and FR4 between. A track is on one layer; a through-hole pad,
+a hole and a through via are on all of them, and a via given from: and to: (blind or buried) on those between. A track
+on an inner layer is sized with IPC-2221's internal k (0.024 rather than 0.048).
+
+Pours. brd.pour(net, layer, outline (the board's), clearance (the board's), thermal (true)) is written as a KiCad zone;
+Da Ponte does not fill it, KiCad does (drc runs kicad-cli with --refill-zones, and the Gerbers are plotted with the
+zones refilled), and the fill stops at the board edge, so an outline may reach it or run past it. In the rule check a
+pour joins the pads and vias of its net on its layer whose centres lie inside its outline, and copper of other nets
+is not measured against it (the fill keeps its clearance from them). A cut-off island of fill, or a pad the thermal
+spokes cannot reach, only KiCad's check finds.
+
+Sides. place(..., side: "bottom") puts a part on the bottom: turned by its rotation as on the top, then flipped over
+(x mirrored), as KiCad flips a footprint. Its surface-mount pads are on the bottom layer, and courtyards only collide
+with parts on the same side. In the KiCad file the footprint is on B.Cu at 180 minus its turn, its items' y negated in
+the footprint's own frame and their layers moved to the back.
+
 KiCad's check (drc) writes the board and its rules (clearance, minimum width, edge clearance) to a KiCad project and
 runs `kicad-cli pcb drc` on it: its errors and unconnected items fail it, and without KiCad the result is unknown,
 never pass.
@@ -53,16 +70,28 @@ from . import units
 MM = 1e-3
 L_ = units.dim(L=1)
 
-for _k in ("BoardNet", "Footprint", "Pad", "Placement", "Track", "Via", "BoardHole"):
+for _k in ("BoardNet", "Footprint", "Pad", "Placement", "Track", "Via", "BoardHole", "Pour"):
     T.OPAQUE_MEMBERS[_k] = {"report": T.TEXT}
 T.OPAQUE_MEMBERS["Board"] = {"report": T.TEXT, "area": T.QType(units.dim(L=2)), "width": T.QType(L_),
                              "height": T.QType(L_)}
-T.NAMEABLE_OPAQUE.update({"BoardNet", "Footprint", "Pad", "Placement", "Track", "Via", "BoardHole", "Board"})
+T.NAMEABLE_OPAQUE.update({"BoardNet", "Footprint", "Pad", "Placement", "Track", "Via", "BoardHole", "Pour", "Board"})
 
 # KiCad's chip lands (R_xxxx_Metric): pad centre from the middle, pad width (x) and height (y), in mm
 CHIPS = {"0402": (0.485, 0.59, 0.64), "0603": (0.825, 0.8, 0.95), "0805": (0.9125, 1.025, 1.4),
          "1206": (1.4625, 1.125, 1.75)}
 SHAPES = ("rect", "circle", "oval")
+LAYER_COUNTS = (2, 4, 6, 8)
+LAYER_NAMES = ("top", "bottom", "in1", "in2", "in3", "in4", "in5", "in6")  # the most an 8-layer board has
+SIDES = ("top", "bottom")
+
+
+def stack(n: int) -> list:
+    """The copper layers of an n-layer board, top to bottom: top, in1, in2, ..., bottom."""
+    return ["top"] + [f"in{k}" for k in range(1, n - 1)] + ["bottom"]
+
+
+def kicad_layer(name: str) -> str:
+    return "F.Cu" if name == "top" else "B.Cu" if name == "bottom" else f"In{name[2:]}.Cu"
 
 SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "net": (("name", "text", True), ("current", "current", False)),
@@ -75,20 +104,23 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "soic": (("pins", "count", True),),
     "chip": (("size", "text_literal", True),),
     "place": (("ref", "text", True), ("footprint", "any", True), ("at", "length2", True),
-              ("rotation", "angle", False), ("nets", "textlist", False)),
+              ("rotation", "angle", False), ("nets", "textlist", False), ("side", "text_literal", False)),
     "track": (("net", "text", True), ("points", "points2", False), ("width", "length", True),
               ("layer", "text_literal", False), ("current", "current", False), ("from", "text", False),
               ("to", "text", False), ("via", "points2", False)),
     "via": (("net", "text", True), ("at", "length2", True), ("diameter", "length", False),
-            ("drill", "length", False)),
+            ("drill", "length", False), ("from", "text_literal", False), ("to", "text_literal", False)),
+    "pour": (("net", "text", True), ("layer", "text_literal", True), ("outline", "points2", False),
+             ("clearance", "length", False), ("thermal", "bool", False)),
     "hole": (("at", "length2", True), ("diameter", "length", True)),
-    "at": (("ref", "text", True), ("at", "length2", True), ("rotation", "angle", False)),
+    "at": (("ref", "text", True), ("at", "length2", True), ("rotation", "angle", False), ("side", "text_literal", False)),
     "board": (("name", "text_literal", True), ("outline", "points2", True), ("parts", "any", False),
               ("schematic", "any", False), ("places", "any", False),
               ("nets", "any", False), ("tracks", "any", False), ("vias", "any", False), ("holes", "any", False),
               ("thickness", "length", False), ("copper", "length", False), ("clearance", "length", False),
               ("edge_clearance", "length", False), ("hole_clearance", "length", False),
-              ("min_width", "length", False), ("temp_rise", "any", False)),
+              ("min_width", "length", False), ("temp_rise", "any", False), ("layers", "count", False),
+              ("pours", "any", False)),
     "check": (("board", "any", True),),
     "drc": (("board", "any", True),),
 }
@@ -166,19 +198,27 @@ class FootprintVal(_Simple):
 
 
 class PlacementVal(_Simple):
-    KEY = ("ref", "fp", "x", "y", "rot", "nets")
+    KEY = ("ref", "fp", "x", "y", "rot", "nets", "side")
 
-    def __init__(self, ref, fp, x, y, rot, nets):
-        self.ref, self.fp, self.x, self.y, self.rot, self.nets = ref, fp, x, y, rot, nets
+    def __init__(self, ref, fp, x, y, rot, nets, side="top"):
+        self.ref, self.fp, self.x, self.y, self.rot, self.nets, self.side = ref, fp, x, y, rot, nets, side
         self.symbol, self.value, self.pad_nets = None, fp.name, {}  # from a schematic: its symbol, value, nets
+
+    @property
+    def mirror(self) -> float:
+        """-1 for a part on the bottom: turned as on the top, then flipped over (its x mirrored), as KiCad flips it."""
+        return -1.0 if self.side == "bottom" else 1.0
 
     def to_board(self, lx, ly):
         c, s = math.cos(self.rot), math.sin(self.rot)
+        if self.side == "bottom":
+            return self.x - (c * lx - s * ly), self.y + s * lx + c * ly
         return self.x + c * lx - s * ly, self.y + s * lx + c * ly
 
     def daponte_fmt(self):
         return (f"Placement({self.ref}: {self.fp.name} at ({self.x / MM:g}, {self.y / MM:g}) mm"
-                + (f", turned {math.degrees(self.rot):g} deg)" if self.rot else ")"))
+                + (f", turned {math.degrees(self.rot):g} deg" if self.rot else "")
+                + (", on the bottom)" if self.side == "bottom" else ")"))
 
 
 class TrackVal(_Simple):
@@ -192,17 +232,42 @@ class TrackVal(_Simple):
         return sum(math.dist(a, b) for a, b in zip(self.points, self.points[1:]))
 
     def daponte_fmt(self):
-        return f"Track({self.net}, {self.width / MM:g} mm wide, {self.length() / MM:.4g} mm long on the {self.layer})"
+        on = f"the {self.layer}" if self.layer in SIDES else self.layer
+        return f"Track({self.net}, {self.width / MM:g} mm wide, {self.length() / MM:.4g} mm long on {on})"
 
 
 class ViaVal(_Simple):
-    KEY = ("net", "x", "y", "d", "drill")
+    KEY = ("net", "x", "y", "d", "drill", "start", "end")
 
-    def __init__(self, net, x, y, d, drill):
+    def __init__(self, net, x, y, d, drill, start="top", end="bottom"):
         self.net, self.x, self.y, self.d, self.drill = net, x, y, d, drill
+        self.start, self.end = start, end  # the layers it joins: top to bottom, or a blind or buried span
+
+    @property
+    def through(self) -> bool:
+        return (self.start, self.end) in (("top", "bottom"), ("bottom", "top"))
+
+    def layers(self, n: int) -> list:
+        """The copper layers it passes through on an n-layer board, in stack order."""
+        st = stack(n)
+        i, j = sorted((st.index(self.start), st.index(self.end)))
+        return st[i:j + 1]
 
     def daponte_fmt(self):
-        return f"Via({self.net} at ({self.x / MM:g}, {self.y / MM:g}) mm, {self.d / MM:g}/{self.drill / MM:g} mm)"
+        span = "" if self.through else f", {self.start} to {self.end}"
+        return f"Via({self.net} at ({self.x / MM:g}, {self.y / MM:g}) mm, {self.d / MM:g}/{self.drill / MM:g} mm{span})"
+
+
+class PourVal(_Simple):
+    KEY = ("net", "layer", "outline", "clearance", "thermal")
+
+    def __init__(self, net, layer, outline, clearance, thermal):
+        self.net, self.layer, self.thermal = net, layer, thermal
+        self.outline, self.clearance = outline, clearance  # None: the board's outline, the board's clearance
+
+    def daponte_fmt(self):
+        on = f"the {self.layer}" if self.layer in SIDES else self.layer
+        return f"Pour({self.net} on {on}" + ("" if self.thermal else ", pads joined solid") + ")"
 
 
 class HoleVal(_Simple):
@@ -217,10 +282,10 @@ class HoleVal(_Simple):
 
 class BoardVal(_Simple):
     KEY = ("name", "outline", "parts", "nets", "tracks", "vias", "holes", "thickness", "copper", "clearance",
-           "edge", "hole_clearance", "min_width", "rise")
+           "edge", "hole_clearance", "min_width", "rise", "layers", "pours")
 
     def __init__(self, **kw):
-        self.schematic = None
+        self.schematic, self.layers, self.pours = None, 2, []
         for k, v in kw.items():
             setattr(self, k, v)
 
@@ -247,8 +312,10 @@ class BoardVal(_Simple):
 
     def daponte_fmt(self):
         w, h = self.extent()
-        return (f"Board({self.name}: {w / MM:g} x {h / MM:g} mm, {len(self.parts)} parts, {len(self.nets)} nets, "
-                f"{len(self.tracks)} tracks, {len(self.vias)} vias, {len(self.holes)} holes)")
+        layers = f", {self.layers} layers" if self.layers != 2 else ""
+        pours = f", {len(self.pours)} pour{'s' if len(self.pours) != 1 else ''}" if self.pours else ""
+        return (f"Board({self.name}: {w / MM:g} x {h / MM:g} mm{layers}, {len(self.parts)} parts, {len(self.nets)} nets, "
+                f"{len(self.tracks)} tracks, {len(self.vias)} vias, {len(self.holes)} holes{pours})")
 
 
 # ---------------------------------------------------------------- footprints
@@ -326,8 +393,9 @@ def _inside(p, poly):
 class Cu:
     """A piece of copper (or a hole): segments (a point is a segment of no length) or a polygon, grown by r."""
 
-    def __init__(self, what, net, layers, segs, r=0.0, poly=None):
+    def __init__(self, what, net, layers, segs, r=0.0, poly=None, centre=None):
         self.what, self.net, self.layers, self.segs, self.r, self.poly = what, net, layers, segs, r, poly
+        self.centre = centre  # a pad's or a via's centre (what a pour joins); None for a track
 
     def points(self):
         return [p for s in self.segs for p in s]
@@ -342,53 +410,59 @@ def gap(A: Cu, B: Cu) -> float:
     return d - A.r - B.r
 
 
-def _pad_shape(pl: PlacementVal, p: PadVal, net):
+def _pad_shape(pl: PlacementVal, p: PadVal, net, layers_n: int = 2):
     cx, cy = pl.to_board(p.x, p.y)
     c, s = math.cos(pl.rot + p.rot), math.sin(pl.rot + p.rot)
-    layers = frozenset(("top", "bottom")) if p.drill else frozenset(("top",))
+    m = pl.mirror  # a part on the bottom is flipped over: each offset's x mirrored
+    # a through-hole pad is on every copper layer; a surface-mount pad on its part's side
+    layers = frozenset(stack(layers_n)) if p.drill else frozenset((pl.side,))
     what = f"{pl.ref} pad {p.name}"
     if p.shape == "circle":
-        return Cu(what, net, layers, [((cx, cy), (cx, cy))], p.w / 2)
+        return Cu(what, net, layers, [((cx, cy), (cx, cy))], p.w / 2, centre=(cx, cy))
     if p.shape == "oval":
         along = (p.w - p.h) / 2 if p.w >= p.h else (p.h - p.w) / 2
         ux, uy = (c, s) if p.w >= p.h else (-s, c)
+        ux = -ux if m < 0 else ux
         a, b = (cx - ux * along, cy - uy * along), (cx + ux * along, cy + uy * along)
-        return Cu(what, net, layers, [(a, b)], min(p.w, p.h) / 2)
-    corners = [(cx + c * x - s * y, cy + s * x + c * y) for x, y in
-               ((-p.w / 2, -p.h / 2), (p.w / 2, -p.h / 2), (p.w / 2, p.h / 2), (-p.w / 2, p.h / 2))]
-    return Cu(what, net, layers, list(zip(corners, corners[1:] + corners[:1])), 0.0, corners)
+        return Cu(what, net, layers, [(a, b)], min(p.w, p.h) / 2, centre=(cx, cy))
+    box = ((-p.w / 2, -p.h / 2), (p.w / 2, -p.h / 2), (p.w / 2, p.h / 2), (-p.w / 2, p.h / 2))
+    if m < 0:
+        corners = [(cx - (c * x - s * y), cy + s * x + c * y) for x, y in box]
+    else:
+        corners = [(cx + c * x - s * y, cy + s * x + c * y) for x, y in box]
+    return Cu(what, net, layers, list(zip(corners, corners[1:] + corners[:1])), 0.0, corners, centre=(cx, cy))
 
 
 def copper(b: BoardVal) -> list:
     out = []
     for pl in b.parts:
         for k, p in enumerate(pl.fp.pads):
-            out.append(_pad_shape(pl, p, pl.nets[k] or None))
+            out.append(_pad_shape(pl, p, pl.nets[k] or None, b.layers))
     for t in b.tracks:
         for k, (a, c) in enumerate(zip(t.points, t.points[1:])):
             out.append(Cu(f"track {t.net} ({k + 1})", t.net, frozenset((t.layer,)), [(a, c)], t.width / 2))
     for v in b.vias:
-        out.append(Cu(f"via {v.net} at ({v.x / MM:g}, {v.y / MM:g}) mm", v.net, frozenset(("top", "bottom")),
-                      [((v.x, v.y), (v.x, v.y))], v.d / 2))
+        out.append(Cu(f"via {v.net} at ({v.x / MM:g}, {v.y / MM:g}) mm", v.net, frozenset(v.layers(b.layers)),
+                      [((v.x, v.y), (v.x, v.y))], v.d / 2, centre=(v.x, v.y)))
     return out
 
 
 def holes(b: BoardVal) -> list:
-    return [Cu(f"hole at ({h.x / MM:g}, {h.y / MM:g}) mm", None, frozenset(("top", "bottom")),
+    return [Cu(f"hole at ({h.x / MM:g}, {h.y / MM:g}) mm", None, frozenset(stack(b.layers)),
                [((h.x, h.y), (h.x, h.y))], h.d / 2) for h in b.holes]
 
 
 def courtyard(pl: PlacementVal) -> Cu:
     x0, y0, x1, y1 = pl.fp.courtyard()
     pts = [pl.to_board(x, y) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
-    return Cu(f"{pl.ref}'s courtyard", None, frozenset(("top",)), list(zip(pts, pts[1:] + pts[:1])), 0.0, pts)
+    return Cu(f"{pl.ref}'s courtyard", None, frozenset((pl.side,)), list(zip(pts, pts[1:] + pts[:1])), 0.0, pts)
 
 
 # ---------------------------------------------------------------- the rule check
 
-def ipc_width(current: float, copper_t: float, rise: float) -> float:
+def ipc_width(current: float, copper_t: float, rise: float, internal: bool = False) -> float:
     from .electronics import width_for_current
-    return width_for_current(current, copper_t, rise, internal=False) if current > 0 else 0.0
+    return width_for_current(current, copper_t, rise, internal=internal) if current > 0 else 0.0
 
 
 def check(b: BoardVal):
@@ -431,7 +505,7 @@ def check(b: BoardVal):
             continue
         def need(t, name=name):
             i = cur[name] if t.current is None else t.current
-            return max(ipc_width(i, b.copper, b.rise), b.min_width), i
+            return max(ipc_width(i, b.copper, b.rise, t.layer not in SIDES), b.min_width), i
 
         t = min(ts, key=lambda t: t.width - need(t)[0])  # the track with the least margin speaks for the net
         w, i = need(t)
@@ -439,6 +513,8 @@ def check(b: BoardVal):
         ok = ok and good
         if i:
             why = f"IPC-2221 for {i:g} A at {b.rise:g} K rise in {b.copper / 1e-6:g} um copper"
+            if t.layer not in SIDES:
+                why += " on an inner layer"
             if t.current is not None:
                 why += ", the current given for this track"
         else:
@@ -472,6 +548,16 @@ def check(b: BoardVal):
                 parent[find(i)] = find(j)
             elif A.net is not None and A.net == B.net and " pad " in A.what and A.what == B.what                     and A.what.split(" pad ")[0] in jumpers:
                 parent[find(i)] = find(j)  # pads of one number its footprint declares joined inside the part
+    # a pour joins the pads and vias of its net on its layer whose centres it covers (as KiCad will fill it)
+    poured = []
+    for pour in b.pours:
+        members = [i for i, c in enumerate(cu) if c.net == pour.net and c.centre is not None
+                   and pour.layer in c.layers and _inside(c.centre, pour.outline)]
+        for i in members[1:]:
+            parent[find(i)] = find(members[0])
+        on = f"the {pour.layer}" if pour.layer in SIDES else pour.layer
+        poured.append(f"- the {pour.net} pour on {on} joins the {len(members)} pads and vias of {pour.net} inside it. "
+                      "KiCad fills it; only brd.drc finds a pad the fill cannot reach")
     for name in b.net_names:
         pads = [i for i, c in enumerate(cu) if c.net == name and " pad " in c.what]
         groups: dict = {}
@@ -484,6 +570,7 @@ def check(b: BoardVal):
                          f"{', '.join(w for g in parts[1:] for w in g)}")
     if all(len({find(i) for i, c in enumerate(cu) if c.net == n and " pad " in c.what}) <= 1 for n in b.net_names):
         lines.append(f"✓ every net's pads are joined ({len(b.nets)} nets)")
+    lines += poured
     # the outline
     edges = [(a, c) for a, c in zip(b.outline, b.outline[1:] + b.outline[:1])]
     edge = Cu("the board edge", None, frozenset(("top", "bottom")), edges)
@@ -501,7 +588,7 @@ def check(b: BoardVal):
     # courtyards
     cys = [courtyard(pl) for pl in b.parts]
     clash = [(cys[i].what, cys[j].what) for i in range(len(cys)) for j in range(i + 1, len(cys))
-             if gap(cys[i], cys[j]) < 0 or _seg_overlap(cys[i], cys[j])]
+             if cys[i].layers & cys[j].layers and (gap(cys[i], cys[j]) < 0 or _seg_overlap(cys[i], cys[j]))]
     clash += [(h.what, cy.what) for h in hs for cy in cys if gap(h, cy) < 0]
     if clash:
         ok = False
@@ -535,6 +622,56 @@ def _xy(x, y) -> str:
     return f"{_n(x)} {_n(-y)}"  # KiCad's y points down
 
 
+def _local(pl, x, y) -> str:
+    """A point of a placed footprint in the file's footprint frame: KiCad keeps a flipped footprint's items flipped
+    (their y negated), so on the bottom a point is written as it is in Da Ponte's y-up frame."""
+    return _xy(x, y) if pl.side == "top" else _xy(x, -y)
+
+
+def _deg(a: float) -> float:
+    """An angle in degrees in KiCad's range, above -180 and up to 180."""
+    return a - 360.0 * math.ceil((a - 180.0) / 360.0)
+
+
+def _fp_angle(pl) -> float:
+    """The angle KiCad writes for a placed footprint: its turn on the top; flipped to the bottom, KiCad's flip makes
+    it 180 minus the turn."""
+    rot = math.degrees(pl.rot)
+    return rot if pl.side == "top" else _deg(180.0 - rot)
+
+
+def _layer_table(n: int) -> list:
+    inner = "".join(f' ({k} "In{k}.Cu" signal)' for k in range(1, n - 1))
+    return [f'  (layers (0 "F.Cu" signal){inner} (31 "B.Cu" signal) (34 "B.Paste" user) (35 "F.Paste" user)',
+            '          (36 "B.SilkS" user) (37 "F.SilkS" user) (38 "B.Mask" user) (39 "F.Mask" user)',
+            '          (44 "Edge.Cuts" user) (45 "Margin" user) (46 "B.CrtYd" user) (47 "F.CrtYd" user)',
+            '          (48 "B.Fab" user) (49 "F.Fab" user))']
+
+
+MASK = 0.01 * MM  # solder mask thickness in the stackup
+
+
+def _setup(b) -> list:
+    """The board's setup; with more than two layers, its stackup: copper layers of the board's copper weight with
+    FR4 between them (prepreg and core in turn), together as thick as the board."""
+    if b.layers == 2:
+        return ["  (setup (pad_to_mask_clearance 0))"]
+    gap = (b.thickness - b.layers * b.copper - 2 * MASK) / (b.layers - 1)
+    o = ["  (setup", "    (stackup", '      (layer "F.SilkS" (type "Top Silk Screen"))',
+         '      (layer "F.Paste" (type "Top Solder Paste"))',
+         f'      (layer "F.Mask" (type "Top Solder Mask") (thickness {_n(MASK)}))']
+    for k, name in enumerate(stack(b.layers)):
+        o.append(f'      (layer "{kicad_layer(name)}" (type "copper") (thickness {_n(b.copper)}))')
+        if k < b.layers - 1:
+            kind = "prepreg" if k % 2 == 0 else "core"
+            o.append(f'      (layer "dielectric {k + 1}" (type "{kind}") (thickness {_n(gap)}) (material "FR4") '
+                     '(epsilon_r 4.5) (loss_tangent 0.02))')
+    o += [f'      (layer "B.Mask" (type "Bottom Solder Mask") (thickness {_n(MASK)}))',
+          '      (layer "B.Paste" (type "Bottom Solder Paste"))', '      (layer "B.SilkS" (type "Bottom Silk Screen"))',
+          '      (copper_finish "None")', "      (dielectric_constraints no))", "    (pad_to_mask_clearance 0))"]
+    return o
+
+
 def kicad_pcb(b: BoardVal, names: dict | None = None) -> str:
     """The board as KiCad's file. `names` (from KiCad's netlist of the schematic) gives each net KiCad's own name
     and each unused pad its "unconnected" net, so the board matches the schematic exactly."""
@@ -547,36 +684,34 @@ def kicad_pcb(b: BoardVal, names: dict | None = None) -> str:
         nets.setdefault(n, nets[rename.get(n, n)])
     o = ['(kicad_pcb (version 20240108) (generator "daponte") (generator_version "1")',
          f"  (general (thickness {_n(b.thickness)}))",
-         '  (paper "A4")',
-         '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (34 "B.Paste" user) (35 "F.Paste" user)',
-         '          (36 "B.SilkS" user) (37 "F.SilkS" user) (38 "B.Mask" user) (39 "F.Mask" user)',
-         '          (44 "Edge.Cuts" user) (45 "Margin" user) (46 "B.CrtYd" user) (47 "F.CrtYd" user)',
-         '          (48 "B.Fab" user) (49 "F.Fab" user))',
-         "  (setup (pad_to_mask_clearance 0))",
-         '  (net 0 "")']
+         '  (paper "A4")'] + _layer_table(b.layers) + _setup(b) + ['  (net 0 "")']
     o += [f'  (net {nets[name]} "{name}")' for name in all_names]  # each net once, by KiCad's name
     pts = " ".join(f"(xy {_xy(x, y)})" for x, y in b.outline)
     o.append(f'  (gr_poly (pts {pts}) (stroke (width 0.05) (type solid)) (fill none) (layer "Edge.Cuts"))')
     font = "(effects (font (size 1 1) (thickness 0.15)))"
     for pl in b.parts:
-        rot = math.degrees(pl.rot)
+        rot = _fp_angle(pl)
         if pl.fp.kicad:
             o.append("  " + _real_footprint(b, pl, nets, pad_net, rename))
             continue
         x0, y0, x1, y1 = pl.fp.courtyard()
-        o.append(f'  (footprint "{pl.fp.name}" (layer "F.Cu") (at {_xy(pl.x, pl.y)} {rot:g})')
-        o.append(f'    (property "Reference" "{pl.ref}" (at {_xy(0, y1 + 1.0 * MM)} {rot:g}) (layer "F.SilkS") {font})')
-        o.append(f'    (property "Value" "{pl.fp.name}" (at {_xy(0, y0 - 1.0 * MM)} {rot:g}) (layer "F.Fab") {font})')
-        o.append(f'    (fp_rect (start {_xy(x0, y0)}) (end {_xy(x1, y1)}) (stroke (width 0.05) (type solid)) '
-                 '(fill none) (layer "F.CrtYd"))')
+        f = "F" if pl.side == "top" else "B"
+        text = font if pl.side == "top" else font[:-1] + " (justify mirror))"  # text on the bottom reads mirrored
+        o.append(f'  (footprint "{pl.fp.name}" (layer "{f}.Cu") (at {_xy(pl.x, pl.y)} {rot:g})')
+        o.append(f'    (property "Reference" "{pl.ref}" (at {_local(pl, 0, y1 + 1.0 * MM)} {rot:g}) (layer "{f}.SilkS") '
+                 f'{text})')
+        o.append(f'    (property "Value" "{pl.fp.name}" (at {_local(pl, 0, y0 - 1.0 * MM)} {rot:g}) (layer "{f}.Fab") '
+                 f'{text})')
+        o.append(f'    (fp_rect (start {_local(pl, x0, y0)}) (end {_local(pl, x1, y1)}) (stroke (width 0.05) '
+                 f'(type solid)) (fill none) (layer "{f}.CrtYd"))')
         for k, p in enumerate(pl.fp.pads):
             net = pl.nets[k]
             kind = "thru_hole" if p.drill else "smd"
-            layers = '"*.Cu" "*.Mask"' if p.drill else '"F.Cu" "F.Paste" "F.Mask"'
+            layers = '"*.Cu" "*.Mask"' if p.drill else f'"{f}.Cu" "{f}.Paste" "{f}.Mask"'
             drill = f" (drill {_n(p.drill)})" if p.drill else ""
             netp = f' (net {nets[net]} "{net}")' if net else ""
-            o.append(f'    (pad "{p.name}" {kind} {p.shape} (at {_xy(p.x, p.y)} {rot:g}) (size {_n(p.w)} {_n(p.h)})'
-                     f"{drill} (layers {layers}){netp})")
+            o.append(f'    (pad "{p.name}" {kind} {p.shape} (at {_local(pl, p.x, p.y)} {rot:g}) '
+                     f"(size {_n(p.w)} {_n(p.h)}){drill} (layers {layers}){netp})")
         o.append("  )")
     for k, h in enumerate(b.holes):
         o.append(f'  (footprint "MountingHole_{_n(h.d)}mm" (layer "F.Cu") (at {_xy(h.x, h.y)})')
@@ -592,20 +727,33 @@ def kicad_pcb(b: BoardVal, names: dict | None = None) -> str:
                  '(layers "*.Cu" "*.Mask"))')
         o.append("  )")
     for t in b.tracks:
-        layer = "F.Cu" if t.layer == "top" else "B.Cu"
+        layer = kicad_layer(t.layer)
         for a, c in zip(t.points, t.points[1:]):
             o.append(f'  (segment (start {_xy(*a)}) (end {_xy(*c)}) (width {_n(t.width)}) (layer "{layer}") '
                      f"(net {nets[rename.get(t.net, t.net)]}))")
     for v in b.vias:
-        o.append(f'  (via (at {_xy(v.x, v.y)}) (size {_n(v.d)}) (drill {_n(v.drill)}) (layers "F.Cu" "B.Cu") '
-                 f"(net {nets[rename.get(v.net, v.net)]}))")
+        span = v.layers(b.layers)
+        kind = "" if v.through else "blind "  # KiCad's word for a blind or a buried via
+        o.append(f'  (via {kind}(at {_xy(v.x, v.y)}) (size {_n(v.d)}) (drill {_n(v.drill)}) '
+                 f'(layers "{kicad_layer(span[0])}" "{kicad_layer(span[-1])}") (net {nets[rename.get(v.net, v.net)]}))')
+    for z in b.pours:
+        name = rename.get(z.net, z.net)
+        pts = " ".join(f"(xy {_xy(x, y)})" for x, y in z.outline)
+        joined = "" if z.thermal else "yes "  # thermal reliefs, or pads joined solid
+        bridge = max(0.5 * MM, b.min_width)
+        o.append(f'  (zone (net {nets[name]}) (net_name "{name}") (layer "{kicad_layer(z.layer)}") (hatch edge 0.5)')
+        o.append(f"    (connect_pads {joined}(clearance {_n(z.clearance)}))")
+        o.append(f"    (min_thickness {_n(b.min_width)}) (filled_areas_thickness no)")
+        o.append(f"    (fill (thermal_gap {_n(max(0.5 * MM, z.clearance))}) (thermal_bridge_width {_n(bridge)}))")
+        o.append(f"    (polygon (pts {pts})))")
     o.append(")")
     return "\n".join(o) + "\n"
 
 
-def _turned(at: list, rot: float) -> list:
-    """A footprint item's (at x y [angle] [unlocked]) turned by the footprint's rotation. The angle is optional, and
-    KiCad may follow it (or the coordinates) with flags such as `unlocked`, which are kept as they are."""
+def _turned(at: list, rot: float, flipped: bool = False) -> list:
+    """A footprint item's (at x y [angle] [unlocked]) turned by the footprint's rotation (on a flipped footprint, the
+    footprint's angle less the item's own, as KiCad's flip leaves it). The angle is optional, and KiCad may follow it
+    (or the coordinates) with flags such as `unlocked`, which are kept as they are."""
     rest = list(at[3:])
     angle = 0.0
     if rest:
@@ -614,7 +762,47 @@ def _turned(at: list, rot: float) -> list:
             rest = rest[1:]
         except (TypeError, ValueError):
             pass  # no angle: the first word is a flag
-    return ["at", at[1], at[2], f"{angle + rot:g}", *rest]
+    return ["at", at[1], at[2], f"{rot - angle if flipped else angle + rot:g}", *rest]
+
+
+def _other_side(name: str) -> str:
+    return "B." + name[2:] if name.startswith("F.") else "F." + name[2:] if name.startswith("B.") else name
+
+
+def _negated(word: str) -> str:
+    """A number as KiCad wrote it, negated without rewriting it (0 stays 0)."""
+    if float(word) == 0:
+        return word
+    return word[1:] if word.startswith("-") else "-" + word
+
+
+POINTS = ("at", "start", "end", "center", "mid", "xy", "offset")
+
+
+def _flipped(x):
+    """A footprint item flipped to the bottom as KiCad flips it: every point's y negated (the footprint's own frame),
+    each front layer the back one and back the front, and its texts mirrored. A 3D model stays as it is: KiCad
+    turns it over with the footprint."""
+    from . import kicad_lib as K
+
+    if not isinstance(x, list) or not x or x[0] == "model":
+        return x
+    x = [_flipped(c) for c in x]
+    if x[0] in POINTS and len(x) > 2:
+        x[2] = _negated(str(x[2]))
+    elif x[0] == "layer" and len(x) > 1:
+        x[1] = K.Str(_other_side(str(x[1])))
+    elif x[0] == "layers":
+        x = [x[0]] + [K.Str(_other_side(str(c))) for c in x[1:]]
+    elif x[0] == "effects":
+        j = K.kid(x, "justify")
+        if j is None:
+            x.append(["justify", "mirror"])
+        elif "mirror" in j[1:]:
+            x[x.index(j)] = [w for w in j if w != "mirror"]
+        else:
+            x[x.index(j)] = j + ["mirror"]
+    return x
 
 
 def _modern(k: list) -> list:
@@ -646,18 +834,22 @@ def _real_footprint(b, pl, nets, pad_net, rename) -> str:
 
     lib, name = pl.fp.kicad.split(":", 1)
     tree = K.parse(K.Libraries().footprint_path(f"{lib}:{name}").read_text(encoding="utf-8"))
-    rot = math.degrees(pl.rot)
+    rot = _fp_angle(pl)
+    bottom = pl.side == "bottom"
     sch_name = b.schematic.circuit.name
     sym = pl.symbol
     fields = {"Reference": pl.ref, "Value": pl.value, "Datasheet": sym.properties.get("Datasheet", ""),
               "Description": sym.properties.get("Description", "")}
-    out = ["footprint", K.Str(pl.fp.kicad), ["layer", K.Str("F.Cu")], ["uuid", K.Str(_u(sch_name, f"fp:{pl.ref}"))],
+    out = ["footprint", K.Str(pl.fp.kicad), ["layer", K.Str("B.Cu" if bottom else "F.Cu")],
+           ["uuid", K.Str(_u(sch_name, f"fp:{pl.ref}"))],
            ["at", _n(pl.x), _n(-pl.y), f"{rot:g}"]]
     have = set()
     for k in tree[2:]:
         if not isinstance(k, list) or k[0] in ("version", "generator", "generator_version", "layer"):
             continue
         k = _modern(list(k))
+        if bottom:
+            k = _flipped(k)
         if k[0] == "property" and str(k[1]) in fields:
             k[2] = K.Str(fields[str(k[1])])
             have.add(str(k[1]))
@@ -665,7 +857,7 @@ def _real_footprint(b, pl, nets, pad_net, rename) -> str:
             at = K.kid(k, "at")
             if at is not None:
                 i = k.index(at)
-                k[i] = _turned(at, rot)
+                k[i] = _turned(at, rot, bottom)
         if k[0] == "pad":
             n = pad_net.get((pl.ref, str(k[1])))
             if n is None:
@@ -676,8 +868,8 @@ def _real_footprint(b, pl, nets, pad_net, rename) -> str:
         out.append(k)
     for f in ("Datasheet", "Description"):
         if f not in have:  # a footprint file without the field carries the symbol's
-            out.insert(5, ["property", K.Str(f), K.Str(fields[f]), ["at", "0", "0", "0"], ["layer", K.Str("F.Fab")],
-                           ["hide", "yes"]])
+            out.insert(5, ["property", K.Str(f), K.Str(fields[f]), ["at", "0", "0", "0"],
+                           ["layer", K.Str("B.Fab" if bottom else "F.Fab")], ["hide", "yes"]])
     out += [["path", K.Str(f"/{_u(sch_name, f'sym:{pl.ref}:1')}")], ["sheetname", K.Str("Root")],
             ["sheetfile", K.Str(f"{sch_name}.kicad_sch")]]
     return K.dump(out, 1)
@@ -761,6 +953,7 @@ def run_drc(b: BoardVal):
         pcb = write_project(b, Path(tmp))
         report = Path(tmp) / "drc.json"
         parity = ["--schematic-parity"] if b.schematic is not None else []
+        parity += ["--refill-zones"] if b.pours else []  # Da Ponte does not fill its pours: KiCad fills them first
         proc = subprocess.run([exe, "pcb", "drc", "--format", "json", "--severity-all", "--units", "mm", *parity,
                                "--output", str(report), str(pcb)], capture_output=True, text=True, timeout=600)
         version = subprocess.run([exe, "version"], capture_output=True, text=True).stdout.strip()
@@ -806,6 +999,13 @@ def _strip_dates(path: Path) -> None:
     path.write_text(out, encoding="utf-8", newline="")
 
 
+def gerber_layers(b: BoardVal) -> str:
+    """The layers a fab house needs, as kicad-cli names them: the copper top to bottom, then paste, silk, mask and
+    the outline."""
+    return ",".join([kicad_layer(x) for x in stack(b.layers)]
+                    + ["F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "Edge.Cuts"])
+
+
 def build(b: BoardVal, folder: Path) -> list:
     """Write the KiCad project and, with KiCad, Gerbers, a drill file and a zip of both. Returns the files."""
     import shutil
@@ -822,8 +1022,8 @@ def build(b: BoardVal, folder: Path) -> list:
     if fab.exists():
         shutil.rmtree(fab)
     fab.mkdir()
-    for cmd in (["pcb", "export", "gerbers", "-l", "F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts",
-                 "--no-protel-ext", "-o", str(fab) + "/", str(pcb)],
+    for cmd in (["pcb", "export", "gerbers", "-l", gerber_layers(b), "--no-protel-ext"]
+                + (["--check-zones"] if b.pours else []) + ["-o", str(fab) + "/", str(pcb)],
                 ["pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th", "-o", str(fab) + "/",
                  str(pcb)]):
         proc = subprocess.run([exe] + cmd, capture_output=True, text=True, timeout=600)
@@ -847,13 +1047,14 @@ def build(b: BoardVal, folder: Path) -> list:
 # ---------------------------------------------------------------- a board from a schematic
 
 class PlaceAt(_Simple):
-    KEY = ("ref", "x", "y", "rot")
+    KEY = ("ref", "x", "y", "rot", "side")
 
-    def __init__(self, ref, x, y, rot):
-        self.ref, self.x, self.y, self.rot = ref, x, y, rot
+    def __init__(self, ref, x, y, rot, side="top"):
+        self.ref, self.x, self.y, self.rot, self.side = ref, x, y, rot, side
 
     def daponte_fmt(self):
-        return f"PlaceAt({self.ref} at ({self.x / MM:g}, {self.y / MM:g}) mm, {math.degrees(self.rot):g} deg)"
+        return (f"PlaceAt({self.ref} at ({self.x / MM:g}, {self.y / MM:g}) mm, {math.degrees(self.rot):g} deg"
+                + (", on the bottom)" if self.side == "bottom" else ")"))
 
 
 T.OPAQUE_MEMBERS["PlaceAt"] = {"report": T.TEXT}
@@ -955,7 +1156,7 @@ def from_schematic(sv, places: list, board_name: str):
     for part in [p for p in c.parts if p.on_board]:
         fp = real_footprint(part.footprint)
         pin_nets = [owner.get((part.ref, p.name), "") for p in fp.pads]
-        pl = PlacementVal(part.ref, fp, at[part.ref].x, at[part.ref].y, at[part.ref].rot, pin_nets)
+        pl = PlacementVal(part.ref, fp, at[part.ref].x, at[part.ref].y, at[part.ref].rot, pin_nets, at[part.ref].side)
         pl.symbol, pl.value = part.symbol, part.value
         pl.pad_nets = {p.name: owner.get((part.ref, p.name)) for p in fp.pads}
         out.append(pl)
@@ -974,7 +1175,15 @@ def _is_list_of(t, kind) -> bool:
 
 
 LISTS = {"parts": ("Placement", "place"), "nets": ("BoardNet", "net"), "tracks": ("Track", "track"),
-         "vias": ("Via", "via"), "holes": ("BoardHole", "hole"), "places": ("PlaceAt", "at")}
+         "vias": ("Via", "via"), "holes": ("BoardHole", "hole"), "places": ("PlaceAt", "at"), "pours": ("Pour", "pour")}
+LAYER_HELP = 'layer is "top", "bottom" or an inner layer "in1" to "in6"'
+
+
+def _one_of(ck, bound, key, allowed, message) -> bool:
+    if key in bound and bound[key][0].value.value not in allowed:
+        ck.diags.error("TYPE_MISMATCH", message, bound[key][0].span)
+        return False
+    return True
 
 
 def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
@@ -1007,19 +1216,22 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
             return T.ERROR
         return T.OpaqueType("Footprint")
     if fn == "place":
+        if not _one_of(ck, bound, "side", SIDES, 'side is "top" or "bottom"'):
+            return T.ERROR
         return T.OpaqueType("Placement") if need("footprint", "Footprint", "a footprint, e.g. brd.header(pins: 3)") \
             else T.ERROR
     if fn == "track":
-        if "layer" in bound and bound["layer"][0].value.value not in ("top", "bottom"):
-            ck.diags.error("TYPE_MISMATCH", 'layer is "top" or "bottom"', bound["layer"][0].span)
-            return T.ERROR
-        return T.OpaqueType("Track")
+        return T.OpaqueType("Track") if _one_of(ck, bound, "layer", LAYER_NAMES, LAYER_HELP) else T.ERROR
     if fn == "via":
-        return T.OpaqueType("Via")
+        ok = _one_of(ck, bound, "from", LAYER_NAMES, LAYER_HELP.replace("layer is", "from is")) and \
+            _one_of(ck, bound, "to", LAYER_NAMES, LAYER_HELP.replace("layer is", "to is"))
+        return T.OpaqueType("Via") if ok else T.ERROR
+    if fn == "pour":
+        return T.OpaqueType("Pour") if _one_of(ck, bound, "layer", LAYER_NAMES, LAYER_HELP) else T.ERROR
     if fn == "hole":
         return T.OpaqueType("BoardHole")
     if fn == "at":
-        return T.OpaqueType("PlaceAt")
+        return T.OpaqueType("PlaceAt") if _one_of(ck, bound, "side", SIDES, 'side is "top" or "bottom"') else T.ERROR
     if fn == "board":
         if "schematic" in bound and not (isinstance(bound["schematic"][1], T.OpaqueType)
                                          and bound["schematic"][1].kind == "Schematic"):
@@ -1094,7 +1306,8 @@ def call(ev, fn: str, e, env, owner):
                 raise BoardError(f"{a['ref']}: {len(nets)} nets for {len(fp.pads)} pads")
             nets += [""] * (len(fp.pads) - len(nets))
             x, y = xy(a["at"])
-            return PlacementVal(a["ref"], fp, x, y, n(a["rotation"]) if "rotation" in a else 0.0, nets)
+            return PlacementVal(a["ref"], fp, x, y, n(a["rotation"]) if "rotation" in a else 0.0, nets,
+                                a.get("side", "top"))
         if fn == "track":
             if ("points" in a) == ("from" in a or "to" in a) or ("from" in a) != ("to" in a):
                 raise BoardError("a track is points: [[x, y], ...], or from: \"J1.1\" to: \"U1.3\" (with via: "
@@ -1112,8 +1325,20 @@ def call(ev, fn: str, e, env, owner):
             d, dr = n(a.get("diameter", 0.8 * MM)), n(a.get("drill", 0.4 * MM))
             if not 0 < dr < d:
                 raise BoardError("a via's drill must be positive and smaller than its diameter")
+            start, end = a.get("from", "top"), a.get("to", "bottom")
+            if start == end:
+                raise BoardError(f"a via joins two layers: from: and to: are both {start}",
+                                 help='a through via needs neither; a blind via is e.g. from: "top", to: "in1"')
             x, y = xy(a["at"])
-            return ViaVal(a["net"], x, y, d, dr)
+            return ViaVal(a["net"], x, y, d, dr, start, end)
+        if fn == "pour":
+            outline = [xy(p) for p in a["outline"]] if "outline" in a else None
+            if outline is not None and len(outline) < 3:
+                raise BoardError("a pour's outline needs at least three corners")
+            clearance = n(a["clearance"]) if "clearance" in a else None
+            if clearance is not None and clearance <= 0:
+                raise BoardError("a pour's clearance must be positive")
+            return PourVal(a["net"], a["layer"], outline, clearance, bool(a.get("thermal", True)))
         if fn == "hole":
             x, y = xy(a["at"])
             if n(a["diameter"]) <= 0:
@@ -1121,7 +1346,7 @@ def call(ev, fn: str, e, env, owner):
             return HoleVal(x, y, n(a["diameter"]))
         if fn == "at":
             x, y = xy(a["at"])
-            return PlaceAt(a["ref"], x, y, n(a["rotation"]) if "rotation" in a else 0.0)
+            return PlaceAt(a["ref"], x, y, n(a["rotation"]) if "rotation" in a else 0.0, a.get("side", "top"))
         if fn == "board":
             name = a["name"]
             if ("schematic" in a) == ("parts" in a):
@@ -1147,30 +1372,48 @@ def call(ev, fn: str, e, env, owner):
                 dup = sorted({r for r in refs if refs.count(r) > 1})
                 raise BoardError(f"each part has its own reference; {', '.join(dup)} is used twice")
             used = [(p.ref, x) for p in parts for x in p.nets if x] + \
-                   [("a track", t.net) for t in a.get("tracks", [])] + [("a via", v.net) for v in a.get("vias", [])]
+                   [("a track", t.net) for t in a.get("tracks", [])] + [("a via", v.net) for v in a.get("vias", [])] + \
+                   [("a pour", z.net) for z in a.get("pours", [])]
             for who, x in used:
                 if x not in names:
                     raise BoardError(f"{who} is on net '{x}', which is not in the board's nets",
                                      help=f'add brd.net("{x}") to nets:')
+            layers = count(a.get("layers", 2))
+            if layers not in LAYER_COUNTS:
+                raise BoardError(f"a board has 2, 4, 6 or 8 copper layers, not {layers}",
+                                 help="a 4-layer board has two inner layers, in1 and in2")
+            st = stack(layers)
+            on = [(f"a track on {t.net}", t.layer) for t in a.get("tracks", [])] + \
+                 [(f"a via on {v.net}", x) for v in a.get("vias", []) for x in (v.start, v.end)] + \
+                 [(f"the pour on {z.net}", z.layer) for z in a.get("pours", [])]
+            for who, x in on:
+                if x not in st:
+                    raise BoardError(f"{who} is on {x}, which a {layers}-layer board does not have "
+                                     f"(its layers: {', '.join(st)})",
+                                     help=f"use one of its layers, or give the board layers: {int(x[2:]) + 2 + int(x[2:]) % 2}")
             tracks = [_resolve_track(t, parts) for t in a.get("tracks", [])]
             a = dict(a)
             a["tracks"] = tracks
             rise = a.get("temp_rise")
             if rise is not None and getattr(rise, "kind", None) != units.TEMP_DIFF:
                 raise BoardError("temp_rise is a temperature difference, e.g. 10 delta_K")
+            clearance = n(a.get("clearance", 0.2 * MM))
+            pours = [PourVal(z.net, z.layer, z.outline or outline, z.clearance or clearance, z.thermal)
+                     for z in a.get("pours", [])]
             return BoardVal(name=name, outline=outline, parts=parts, nets=nets, tracks=list(a.get("tracks", [])),
-                            schematic=a.get("schematic"),
+                            schematic=a.get("schematic"), layers=layers, pours=pours,
                             vias=list(a.get("vias", [])), holes=list(a.get("holes", [])),
                             thickness=n(a.get("thickness", 1.6 * MM)), copper=n(a.get("copper", 35e-6)),
-                            clearance=n(a.get("clearance", 0.2 * MM)), edge=n(a.get("edge_clearance", 0.3 * MM)),
+                            clearance=clearance, edge=n(a.get("edge_clearance", 0.3 * MM)),
                             hole_clearance=n(a.get("hole_clearance", 0.25 * MM)),
                             min_width=n(a.get("min_width", 0.2 * MM)), rise=n(rise) if rise is not None else 10.0)
         b: BoardVal = a["board"]
         if fn == "check":
             ok, lines = check(b)
             st = "pass" if ok else "fail"
+            widths = "external-layer widths" if b.layers == 2 else "external- and internal-layer widths"
             return TestVal(st, "\n".join([f"{b.name}: {st} (Da Ponte's rule check: exact copper geometry, IPC-2221 "
-                                          "external-layer widths)"] + ["  " + x for x in lines]))
+                                          f"{widths})"] + ["  " + x for x in lines]))
         st, lines = run_drc(b)
         return TestVal(st, "\n".join([f"{b.name}: {st}"] + ["  " + x for x in lines]))
     except BoardError as err:

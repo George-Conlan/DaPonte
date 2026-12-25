@@ -1203,6 +1203,20 @@ Extension records & The files its plugin's \texttt{lower} gives (section 15e) \\
 
 A schematic is written with \texttt{std.schematic}: parts from KiCad's own libraries, nets by pin (\texttt{"U1.VI"}), every pin in a net or declared unused, and KiCad's netlist of the result checked against it. A circuit board can be laid out in Da Ponte with \texttt{std.board} (parts, tracks, vias and holes, checked for clearance and for track widths against each net's current), or designed in KiCad and read with \texttt{std.pcb} to check it against the mechanics. A board can take its parts and nets from the schematic (\texttt{brd.board(schematic: s, places: [...])}), with KiCad's real footprints and tracks routed pad to pad; KiCad's parity check confirms the board is the schematic.
 
+A board has two copper layers unless it says otherwise. \texttt{layers: 4} (or 6 or 8) adds inner layers named \texttt{in1}, \texttt{in2} and so on, which KiCad calls In1.Cu, In2.Cu. A track names its layer (\texttt{layer: "in1"}). Through-hole pads and vias reach every layer. A via can stop part-way: \texttt{brd.via("SCL", at: {[}x, y{]}, from: "in2", to: "bottom")} is a blind via, and one between two inner layers is buried. A copper pour fills an area with one net:
+
+\begin{verbatim}
+export const tracker = brd.board(name: "tracker", layers: 4, outline: [...], nets: [...],
+    parts: [brd.place("U1", brd.soic(pins: 8), at: [22 mm, 15 mm], side: "bottom", nets: [...]), ...],
+    tracks: [brd.track("SDA", layer: "in1", points: [...], width: 0.25 mm), ...],
+    vias: [brd.via("GND", at: [24.475 mm, 11.3 mm]), ...],
+    pours: [brd.pour(net: "GND", layer: "in1")]);
+\end{verbatim}
+
+A pour covers the board's outline unless you give it its own (\texttt{outline: {[}{[}x, y{]}, ...{]}}). It keeps the board's clearance unless you set \texttt{clearance:}, and it joins pads through thermal reliefs unless you write \texttt{thermal: false}. Da Ponte does not compute the fill. It writes the pour as a KiCad zone, and KiCad fills it: \texttt{brd.drc} runs \texttt{kicad-cli pcb drc --refill-zones}, and the Gerbers are plotted with the zones refilled. KiCad clips the fill to the board edge, so an outline may run up to the edge or past it. Da Ponte's own check counts a pad or via of the pour's net as joined to the pour when it is on the pour's layer and its centre is inside the outline. Items of other nets are not measured against the pour, since the fill keeps its clearance from them. A piece of the fill cut off from the rest, or a pad its thermal spokes cannot reach, is something only KiCad's check finds.
+
+\texttt{side: "bottom"} puts a part on the bottom (it works in \texttt{brd.at(...)} too, for a board drawn from a schematic). The part is turned by its \texttt{rotation} as on the top and then flipped over, so its x is mirrored. That is how KiCad flips a footprint: its file has the part on B.Cu with its pads on B.Cu, B.Paste and B.Mask. Surface-mount pads of a bottom part are on the bottom layer for the rule check, and courtyards only collide with parts on the same side.
+
 \textbf{Changing a part in SolidWorks.} \texttt{daponte build FILE --format solidworks} also writes the file's dimensions into the SolidWorks part or assembly as global variables: every constant written as a number with a unit of length or angle (\texttt{const width = 30 mm;}, or the nominal of a toleranced one), named as the constant (\texttt{module.name} when two modules use the same name, and \texttt{thickness\_} for a name SolidWorks keeps for itself). Change them in SolidWorks (Tools > Equations), save, then run
 
 \begin{verbatim}

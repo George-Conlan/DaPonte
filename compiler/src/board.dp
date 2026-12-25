@@ -1,7 +1,8 @@
 /// std.board worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_board.py works it out:
 /// printed circuit boards of an outline, placed footprints, nets, tracks, vias and holes; Da Ponte's own rule check
 /// (exact copper geometry, IPC-2221 widths), and KiCad's: the board written as a KiCad project and checked by
-/// kicad-cli's DRC (with the schematic beside it, when the board is drawn from one).
+/// kicad-cli's DRC (with the schematic beside it, when the board is drawn from one). A board has 2 to 8 copper layers
+/// (top, in1 ... bottom), copper pours KiCad fills, and parts on either side.
 module board {
     import std.io as io;
     import self.values as val;
@@ -19,14 +20,45 @@ module board {
 
     record Pad { name: Text; x: Scalar; y: Scalar; w: Scalar; h: Scalar; shape: Text; drill: Scalar; rot: Scalar; }
     record Fp { name: Text; pads: Array<Pad>; kicad: Text; crtyd: Array<Scalar>; jumpers: Bool; }
-    record Pl { ref: Text; fp: Fp; x: Scalar; y: Scalar; rot: Scalar; nets: Array<Text>; value: Text; datasheet: Text; description: Text; }
+    record Pl { ref: Text; fp: Fp; x: Scalar; y: Scalar; rot: Scalar; nets: Array<Text>; value: Text; datasheet: Text; description: Text; side: Text; }
     record Tr { net: Text; pts: Array<Array<Scalar>>; width: Scalar; layer: Text; current: Array<Scalar>; }
-    record Vi { net: Text; x: Scalar; y: Scalar; d: Scalar; drill: Scalar; }
+    /// A via joins the layers from `start` to `end`: top to bottom, or a blind or buried span.
+    record Vi { net: Text; x: Scalar; y: Scalar; d: Scalar; drill: Scalar; start: Text; end: Text; }
+    /// A copper pour: KiCad fills it. Its outline and clearance are the board's unless it gives its own.
+    record Po { net: Text; layer: Text; outline: Array<Array<Scalar>>; clearance: Scalar; thermal: Bool; }
     record Ho { x: Scalar; y: Scalar; d: Scalar; }
     record BNet { name: Text; current: Scalar; }
     record Board { name: Text; outline: Array<Array<Scalar>>; parts: Array<Pl>; nets: Array<BNet>; tracks: Array<Tr>; vias: Array<Vi>; holes: Array<Ho>;
                    thickness: Scalar; copper: Scalar; clearance: Scalar; edge: Scalar; hole_clearance: Scalar; min_width: Scalar; rise: Scalar;
-                   sch: val.Value; has_sch: Bool; }
+                   sch: val.Value; has_sch: Bool; layers: Int; pours: Array<Po>; }
+
+    const sides = ["top", "bottom"];
+
+    /// The copper layers of an n-layer board, top to bottom: top, in1, in2, ..., bottom.
+    fn stack(n: Int) -> Array<Text> = ["top"] + ["in" + text(k) for k in 1..n - 1] + ["bottom"];
+
+    fn kicad_layer(name: Text) -> Text = if name == "top" { "F.Cu" } else if name == "bottom" { "B.Cu" } else { "In" + slice(name, 2, len(name)) + ".Cu" };
+
+    fn on_side(layer: Text) -> Bool = layer == "top" || layer == "bottom";
+
+    /// "the top", "the bottom", or an inner layer by its name.
+    fn layer_said(layer: Text) -> Text = if on_side(layer) { "the " + layer } else { layer };
+
+    fn index_of(xs: Array<Text>, x: Text) -> Int {
+        var at = -1;
+        for k in 0..len(xs) { if at < 0 && xs[k] == x { at = k; } }
+        return at;
+    }
+
+    fn through(v: Vi) -> Bool = (v.start == "top" && v.end == "bottom") || (v.start == "bottom" && v.end == "top");
+
+    /// The copper layers a via passes through on an n-layer board, in stack order.
+    fn via_layers(v: Vi, n: Int) -> Array<Text> {
+        const st = stack(n);
+        const i = index_of(st, v.start);
+        const j = index_of(st, v.end);
+        return [st[k] for k in min(i, j)..max(i, j) + 1];
+    }
 
     fn bad(message: Text) -> mech.Out = mech.fail("BOARD_INVALID", message);
 
@@ -99,13 +131,14 @@ module board {
 
     fn pl_v(p: Pl) -> val.Value {
         const shown = "Placement(" + p.ref + ": " + p.fp.name + " at (" + g(p.x / mm) + ", " + g(p.y / mm) + ") mm"
-            + (if p.rot != 0.0 { ", turned " + g(degrees(p.rot)) + " deg)" } else { ")" });
+            + (if p.rot != 0.0 { ", turned " + g(degrees(p.rot)) + " deg" } else { "" }) + (if p.side == "bottom" { ", on the bottom)" } else { ")" });
         return val.thing("Placement", shown, ["report": words(shown), "@ref": words(p.ref), "@fp": fp_v(p.fp), "@x": num_v(p.x), "@y": num_v(p.y), "@rot": num_v(p.rot),
-                                             "@nets": texts_v(p.nets), "@value": words(p.value), "@datasheet": words(p.datasheet), "@description": words(p.description)]);
+                                             "@nets": texts_v(p.nets), "@value": words(p.value), "@datasheet": words(p.datasheet), "@description": words(p.description),
+                                             "@side": words(p.side)]);
     }
 
     fn pl_of(v: val.Value) -> Pl = Pl(ref: ht(v, "ref"), fp: fp_of(hid(v, "fp")), x: hn(v, "x"), y: hn(v, "y"), rot: hn(v, "rot"), nets: htexts(v, "nets"),
-                                      value: ht(v, "value"), datasheet: ht(v, "datasheet"), description: ht(v, "description"));
+                                      value: ht(v, "value"), datasheet: ht(v, "datasheet"), description: ht(v, "description"), side: ht(v, "side"));
 
     fn track_length(pts: Array<Array<Scalar>>) -> Scalar {
         var s = 0.0;
@@ -114,7 +147,7 @@ module board {
     }
 
     fn tr_v(t: Tr, from: Text, to: Text) -> val.Value {
-        const shown = "Track(" + t.net + ", " + g(t.width / mm) + " mm wide, " + val.g_sig(track_length(t.pts) / mm, 4) + " mm long on the " + t.layer + ")";
+        const shown = "Track(" + t.net + ", " + g(t.width / mm) + " mm wide, " + val.g_sig(track_length(t.pts) / mm, 4) + " mm long on " + layer_said(t.layer) + ")";
         return val.thing("Track", shown, ["report": words(shown), "@net": words(t.net), "@pts": pts_v(t.pts), "@width": num_v(t.width), "@layer": words(t.layer),
                                          "@current": nums_v(t.current), "@from": words(from), "@to": words(to)]);
     }
@@ -122,11 +155,22 @@ module board {
     fn tr_of(v: val.Value) -> Tr = Tr(net: ht(v, "net"), pts: hpts(v, "pts"), width: hn(v, "width"), layer: ht(v, "layer"), current: hnums(v, "current"));
 
     fn via_v(x: Vi) -> val.Value {
-        const shown = "Via(" + x.net + " at (" + g(x.x / mm) + ", " + g(x.y / mm) + ") mm, " + g(x.d / mm) + "/" + g(x.drill / mm) + " mm)";
-        return val.thing("Via", shown, ["report": words(shown), "@net": words(x.net), "@x": num_v(x.x), "@y": num_v(x.y), "@d": num_v(x.d), "@drill": num_v(x.drill)]);
+        const span = if through(x) { "" } else { ", " + x.start + " to " + x.end };
+        const shown = "Via(" + x.net + " at (" + g(x.x / mm) + ", " + g(x.y / mm) + ") mm, " + g(x.d / mm) + "/" + g(x.drill / mm) + " mm" + span + ")";
+        return val.thing("Via", shown, ["report": words(shown), "@net": words(x.net), "@x": num_v(x.x), "@y": num_v(x.y), "@d": num_v(x.d), "@drill": num_v(x.drill),
+                                       "@start": words(x.start), "@end": words(x.end)]);
     }
 
-    fn via_of(v: val.Value) -> Vi = Vi(net: ht(v, "net"), x: hn(v, "x"), y: hn(v, "y"), d: hn(v, "d"), drill: hn(v, "drill"));
+    fn via_of(v: val.Value) -> Vi = Vi(net: ht(v, "net"), x: hn(v, "x"), y: hn(v, "y"), d: hn(v, "d"), drill: hn(v, "drill"), start: ht(v, "start"), end: ht(v, "end"));
+
+    /// A pour as brd.pour gives it: an outline or clearance it does not give is empty (the board's, once on a board).
+    fn pour_v(z: Po) -> val.Value {
+        const shown = "Pour(" + z.net + " on " + layer_said(z.layer) + (if z.thermal { "" } else { ", pads joined solid" }) + ")";
+        return val.thing("Pour", shown, ["report": words(shown), "@net": words(z.net), "@layer": words(z.layer), "@outline": pts_v(z.outline),
+                                        "@clearance": num_v(z.clearance), "@thermal": val.Value.flag(b: z.thermal)]);
+    }
+
+    fn pour_of(v: val.Value) -> Po = Po(net: ht(v, "net"), layer: ht(v, "layer"), outline: hpts(v, "outline"), clearance: hn(v, "clearance"), thermal: val.bool_of(hid(v, "thermal")));
 
     fn hole_v(h: Ho) -> val.Value {
         const shown = "Hole(" + g(h.d / mm) + " mm at (" + g(h.x / mm) + ", " + g(h.y / mm) + ") mm)";
@@ -165,26 +209,30 @@ module board {
     const area_dim = units.Dim(m: 2, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0);
 
     fn board_v(b: Board) -> val.Value {
-        const shown = "Board(" + b.name + ": " + g(extent(b, 0) / mm) + " x " + g(extent(b, 1) / mm) + " mm, " + text(len(b.parts)) + " parts, " + text(len(b.nets)) + " nets, "
-            + text(len(b.tracks)) + " tracks, " + text(len(b.vias)) + " vias, " + text(len(b.holes)) + " holes)";
+        const layers = if b.layers != 2 { ", " + text(b.layers) + " layers" } else { "" };
+        const pours = if len(b.pours) > 0 { ", " + text(len(b.pours)) + " pour" + (if len(b.pours) != 1 { "s" } else { "" }) } else { "" };
+        const shown = "Board(" + b.name + ": " + g(extent(b, 0) / mm) + " x " + g(extent(b, 1) / mm) + " mm" + layers + ", " + text(len(b.parts)) + " parts, " + text(len(b.nets)) + " nets, "
+            + text(len(b.tracks)) + " tracks, " + text(len(b.vias)) + " vias, " + text(len(b.holes)) + " holes" + pours + ")";
         return val.thing("Board", shown, ["report": words(shown), "area": val.number(val.Q(val.scalar(area(b)), dim: area_dim)),
             "width": val.number(val.Q(val.scalar(extent(b, 0)), dim: length_dim)), "height": val.number(val.Q(val.scalar(extent(b, 1)), dim: length_dim)),
             "@name": words(b.name), "@outline": pts_v(b.outline), "@parts": val.Value.seq(items: [pl_v(p) for p in b.parts]),
             "@nets": val.Value.seq(items: [net_v(n) for n in b.nets]), "@tracks": val.Value.seq(items: [tr_v(t, "", "") for t in b.tracks]),
             "@vias": val.Value.seq(items: [via_v(x) for x in b.vias]), "@holes": val.Value.seq(items: [hole_v(h) for h in b.holes]),
             "@thickness": num_v(b.thickness), "@copper": num_v(b.copper), "@clearance": num_v(b.clearance), "@edge": num_v(b.edge),
-            "@hole_clearance": num_v(b.hole_clearance), "@min_width": num_v(b.min_width), "@rise": num_v(b.rise), "@schematic": b.sch, "@has_sch": val.Value.flag(b: b.has_sch)]);
+            "@hole_clearance": num_v(b.hole_clearance), "@min_width": num_v(b.min_width), "@rise": num_v(b.rise), "@schematic": b.sch, "@has_sch": val.Value.flag(b: b.has_sch),
+            "@layers": num_v(0.0 + b.layers), "@pours": val.Value.seq(items: [pour_v(z) for z in b.pours])]);
     }
 
     fn board_of(v: val.Value) -> Board =
         Board(name: ht(v, "name"), outline: hpts(v, "outline"), parts: [pl_of(p) for p in val.items_of(hid(v, "parts"))], nets: [net_of(n) for n in val.items_of(hid(v, "nets"))],
               tracks: [tr_of(t) for t in val.items_of(hid(v, "tracks"))], vias: [via_of(x) for x in val.items_of(hid(v, "vias"))], holes: [hole_of(h) for h in val.items_of(hid(v, "holes"))],
               thickness: hn(v, "thickness"), copper: hn(v, "copper"), clearance: hn(v, "clearance"), edge: hn(v, "edge"), hole_clearance: hn(v, "hole_clearance"),
-              min_width: hn(v, "min_width"), rise: hn(v, "rise"), sch: hid(v, "schematic"), has_sch: val.bool_of(hid(v, "has_sch")));
+              min_width: hn(v, "min_width"), rise: hn(v, "rise"), sch: hid(v, "schematic"), has_sch: val.bool_of(hid(v, "has_sch")),
+              layers: val.whole_part(hn(v, "layers")), pours: [pour_of(z) for z in val.items_of(hid(v, "pours"))]);
 
     // ---------------------------------------------------------------- footprints
 
-    fn through(name: Text, x: Scalar, y: Scalar, size: Scalar, drill: Scalar, square: Bool) -> Pad =
+    fn through_pad(name: Text, x: Scalar, y: Scalar, size: Scalar, drill: Scalar, square: Bool) -> Pad =
         Pad(name: name, x: x, y: y, w: size, h: size, shape: if square { "rect" } else { "circle" }, drill: drill, rot: 0.0);
 
     fn two_digits(n: Int) -> Text = if n < 10 { "0" + text(n) } else { text(n) };
@@ -194,7 +242,7 @@ module board {
         for k in 0..pins {
             const col = k % rows;
             const row = if rows == 1 { k } else { shift_right(k, 1) };
-            pads = pads + [through(text(k + 1), (0.0 + col) * pitch, (0.0 + (0 - row)) * pitch, 1.7 * mm, 1.0 * mm, k == 0)];
+            pads = pads + [through_pad(text(k + 1), (0.0 + col) * pitch, (0.0 + (0 - row)) * pitch, 1.7 * mm, 1.0 * mm, k == 0)];
         }
         return Fp(name: "PinHeader_" + text(rows) + "x" + text(if rows == 1 { pins } else { shift_right(pins, 1) }) + "_P" + g(pitch / mm) + "mm", pads: pads, kicad: "", crtyd: [], jumpers: false);
     }
@@ -206,7 +254,7 @@ module board {
            kicad: "", crtyd: [], jumpers: false);
 
     fn terminal(pins: Int, pitch: Scalar) -> Fp =
-        Fp(name: "TerminalBlock_1x" + two_digits(pins) + "_P" + g(pitch / mm) + "mm", pads: [through(text(k + 1), (0.0 + k) * pitch, 0.0, 2.6 * mm, 1.3 * mm, k == 0) for k in 0..pins],
+        Fp(name: "TerminalBlock_1x" + two_digits(pins) + "_P" + g(pitch / mm) + "mm", pads: [through_pad(text(k + 1), (0.0 + k) * pitch, 0.0, 2.6 * mm, 1.3 * mm, k == 0) for k in 0..pins],
            kicad: "", crtyd: [], jumpers: false);
 
     fn soic(pins: Int) -> Fp {
@@ -285,8 +333,9 @@ module board {
         return into;
     }
 
-    /// A piece of copper (or a hole): segments (a point is a segment of no length) or a polygon, grown by r.
-    record Cu { what: Text; net: Text; layers: Array<Text>; segs: Array<Array<Scalar>>; r: Scalar; poly: Array<Array<Scalar>>; }
+    /// A piece of copper (or a hole): segments (a point is a segment of no length) or a polygon, grown by r. A pad's
+    /// or a via's centre is what a pour joins (empty for a track).
+    record Cu { what: Text; net: Text; layers: Array<Text>; segs: Array<Array<Scalar>>; r: Scalar; poly: Array<Array<Scalar>>; centre: Array<Scalar>; }
 
     fn no_poly() -> Array<Array<Scalar>> = [];
 
@@ -315,68 +364,75 @@ module board {
         return if within { -(a.r + b.r) - 1e-9 } else { d - a.r - b.r };
     }
 
+    /// A footprint's point on the board. A part on the bottom is turned as on the top, then flipped over (its x
+    /// mirrored), as KiCad flips it.
     fn to_board(p: Pl, lx: Scalar, ly: Scalar) -> Array<Scalar> {
         const c = mech.r_cos(p.rot);
         const s = mech.r_sin(p.rot);
-        return [p.x + c * lx - s * ly, p.y + s * lx + c * ly];
+        return if p.side == "bottom" { [p.x - (c * lx - s * ly), p.y + s * lx + c * ly] } else { [p.x + c * lx - s * ly, p.y + s * lx + c * ly] };
     }
 
     fn ring_of(pts: Array<Array<Scalar>>) -> Array<Array<Scalar>> =
         [[pts[k][0], pts[k][1], pts[(k + 1) % len(pts)][0], pts[(k + 1) % len(pts)][1]] for k in 0..len(pts)];
 
-    fn pad_shape(pl: Pl, p: Pad, net: Text) -> Cu {
+    fn pad_shape(pl: Pl, p: Pad, net: Text, n: Int) -> Cu {
         const at = to_board(pl, p.x, p.y);
         const cx = at[0];
         const cy = at[1];
         const c = mech.r_cos(pl.rot + p.rot);
         const s = mech.r_sin(pl.rot + p.rot);
-        const layers = if p.drill > 0.0 { ["top", "bottom"] } else { ["top"] };
+        const bottom = pl.side == "bottom";  // flipped over: each offset's x mirrored
+        // a through-hole pad is on every copper layer; a surface-mount pad on its part's side
+        const layers = if p.drill > 0.0 { stack(n) } else { [pl.side] };
         const what = pl.ref + " pad " + p.name;
         const wide = p.w >= p.h;
         const along = if wide { (p.w - p.h) / 2.0 } else { (p.h - p.w) / 2.0 };
-        const ux = if wide { c } else { -s };
+        const ux0 = if wide { c } else { -s };
+        const ux = if bottom { -ux0 } else { ux0 };
         const uy = if wide { s } else { c };
-        const corners = [[cx + c * x[0] - s * x[1], cy + s * x[0] + c * x[1]]
-                         for x in [[-p.w / 2.0, -p.h / 2.0], [p.w / 2.0, -p.h / 2.0], [p.w / 2.0, p.h / 2.0], [-p.w / 2.0, p.h / 2.0]]];
-        return if p.shape == "circle" { Cu(what: what, net: net, layers: layers, segs: [[cx, cy, cx, cy]], r: p.w / 2.0, poly: no_poly()) }
-            else if p.shape == "oval" { Cu(what: what, net: net, layers: layers, segs: [[cx - ux * along, cy - uy * along, cx + ux * along, cy + uy * along]], r: min(p.w, p.h) / 2.0, poly: no_poly()) }
-            else { Cu(what: what, net: net, layers: layers, segs: ring_of(corners), r: 0.0, poly: corners) };
+        const box = [[-p.w / 2.0, -p.h / 2.0], [p.w / 2.0, -p.h / 2.0], [p.w / 2.0, p.h / 2.0], [-p.w / 2.0, p.h / 2.0]];
+        const corners = if bottom { [[cx - (c * x[0] - s * x[1]), cy + s * x[0] + c * x[1]] for x in box] }
+                        else { [[cx + c * x[0] - s * x[1], cy + s * x[0] + c * x[1]] for x in box] };
+        return if p.shape == "circle" { Cu(what: what, net: net, layers: layers, segs: [[cx, cy, cx, cy]], r: p.w / 2.0, poly: no_poly(), centre: [cx, cy]) }
+            else if p.shape == "oval" { Cu(what: what, net: net, layers: layers, segs: [[cx - ux * along, cy - uy * along, cx + ux * along, cy + uy * along]], r: min(p.w, p.h) / 2.0, poly: no_poly(), centre: [cx, cy]) }
+            else { Cu(what: what, net: net, layers: layers, segs: ring_of(corners), r: 0.0, poly: corners, centre: [cx, cy]) };
     }
 
     fn copper(b: Board) -> Array<Cu> {
         var out: Array<Cu> = [];
         for pl in b.parts {
-            for k in 0..len(pl.fp.pads) { out = out + [pad_shape(pl, pl.fp.pads[k], pl.nets[k])]; }
+            for k in 0..len(pl.fp.pads) { out = out + [pad_shape(pl, pl.fp.pads[k], pl.nets[k], b.layers)]; }
         }
         for t in b.tracks {
             for k in 1..len(t.pts) {
                 out = out + [Cu(what: "track " + t.net + " (" + text(k) + ")", net: t.net, layers: [t.layer], segs: [[t.pts[k - 1][0], t.pts[k - 1][1], t.pts[k][0], t.pts[k][1]]],
-                                r: t.width / 2.0, poly: no_poly())];
+                                r: t.width / 2.0, poly: no_poly(), centre: no_nums())];
             }
         }
         for v in b.vias {
-            out = out + [Cu(what: "via " + v.net + " at (" + g(v.x / mm) + ", " + g(v.y / mm) + ") mm", net: v.net, layers: ["top", "bottom"], segs: [[v.x, v.y, v.x, v.y]],
-                            r: v.d / 2.0, poly: no_poly())];
+            out = out + [Cu(what: "via " + v.net + " at (" + g(v.x / mm) + ", " + g(v.y / mm) + ") mm", net: v.net, layers: via_layers(v, b.layers), segs: [[v.x, v.y, v.x, v.y]],
+                            r: v.d / 2.0, poly: no_poly(), centre: [v.x, v.y])];
         }
         return out;
     }
 
     fn holes(b: Board) -> Array<Cu> =
-        [Cu(what: "hole at (" + g(h.x / mm) + ", " + g(h.y / mm) + ") mm", net: "", layers: ["top", "bottom"], segs: [[h.x, h.y, h.x, h.y]], r: h.d / 2.0, poly: no_poly())
+        [Cu(what: "hole at (" + g(h.x / mm) + ", " + g(h.y / mm) + ") mm", net: "", layers: stack(b.layers), segs: [[h.x, h.y, h.x, h.y]], r: h.d / 2.0, poly: no_poly(), centre: no_nums())
          for h in b.holes];
 
     fn courtyard(pl: Pl) -> Cu {
         const bx = courtyard_box(pl.fp);
         const pts = [to_board(pl, q[0], q[1]) for q in [[bx[0], bx[1]], [bx[2], bx[1]], [bx[2], bx[3]], [bx[0], bx[3]]]];
-        return Cu(what: pl.ref + "'s courtyard", net: "", layers: ["top"], segs: ring_of(pts), r: 0.0, poly: pts);
+        return Cu(what: pl.ref + "'s courtyard", net: "", layers: [pl.side], segs: ring_of(pts), r: 0.0, poly: pts, centre: no_nums());
     }
 
     // ---------------------------------------------------------------- the rule check
 
     fn pw(x: Scalar, y: Scalar) -> Scalar = if x == 0.0 { 0.0 } else { exp(y * ln(x)) };
 
-    fn ipc_width(current: Scalar, thickness: Scalar, rise: Scalar) -> Scalar =
-        if current > 0.0 { pw(current / (0.048 * pw(rise, 0.44)), 1.0 / 0.725) / (thickness / 25.4e-6) * 25.4e-6 } else { 0.0 };
+    /// IPC-2221's width for a current: k is 0.048 on an outer layer, 0.024 on an inner one.
+    fn ipc_width(current: Scalar, thickness: Scalar, rise: Scalar, internal: Bool) -> Scalar =
+        if current > 0.0 { pw(current / ((if internal { 0.024 } else { 0.048 }) * pw(rise, 0.44)), 1.0 / 0.725) / (thickness / 25.4e-6) * 25.4e-6 } else { 0.0 };
 
     record Clash { g: Scalar; a: Text; c: Text; na: Text; nb: Text; need: Scalar; }
 
@@ -410,7 +466,7 @@ module board {
 
     fn track_current(b: Board, t: Tr) -> Scalar = if len(t.current) > 0 { t.current[0] } else { current_of(b, t.net) };
 
-    fn need_of(b: Board, t: Tr) -> Scalar = max(ipc_width(track_current(b, t), b.copper, b.rise), b.min_width);
+    fn need_of(b: Board, t: Tr) -> Scalar = max(ipc_width(track_current(b, t), b.copper, b.rise, !on_side(t.layer)), b.min_width);
 
     fn part_of(what: Text) -> Text = match find(what, " pad ") { some(k) => slice(what, 0, k), none => what };
 
@@ -463,6 +519,7 @@ module board {
                 const good = t.width >= w - 1e-12;
                 ok = ok && good;
                 const why = if i != 0.0 { "IPC-2221 for " + g(i) + " A at " + g(b.rise) + " K rise in " + g(b.copper / 1e-6) + " um copper"
+                                          + (if !on_side(t.layer) { " on an inner layer" } else { "" })
                                           + (if len(t.current) > 0 { ", the current given for this track" } else { "" }) }
                             else { "the board's minimum" };
                 lines = lines + [(if good { "✓" } else { "✗" }) + " " + n.name + ": " + g(t.width / mm) + " mm track" + (if good { "" } else { " too narrow" })
@@ -470,13 +527,13 @@ module board {
             }
         }
         for v in b.vias {
-            const at = Cu(what: "", net: v.net, layers: ["top", "bottom"], segs: [[v.x, v.y, v.x, v.y]], r: v.d / 2.0, poly: no_poly());
+            const at = Cu(what: "", net: v.net, layers: ["top", "bottom"], segs: [[v.x, v.y, v.x, v.y]], r: v.d / 2.0, poly: no_poly(), centre: no_nums());
             var carried: Array<Scalar> = [];
             for t in b.tracks {
                 if t.net == v.net {
                     var touches = false;
                     for k in 1..len(t.pts) {
-                        const seg = Cu(what: "", net: t.net, layers: [t.layer], segs: [[t.pts[k - 1][0], t.pts[k - 1][1], t.pts[k][0], t.pts[k][1]]], r: t.width / 2.0, poly: no_poly());
+                        const seg = Cu(what: "", net: t.net, layers: [t.layer], segs: [[t.pts[k - 1][0], t.pts[k - 1][1], t.pts[k][0], t.pts[k][1]]], r: t.width / 2.0, poly: no_poly(), centre: no_nums());
                         if gap(at, seg) <= 1e-9 { touches = true; }
                     }
                     if touches { carried = carried + [track_current(b, t)]; }
@@ -497,6 +554,14 @@ module board {
                     || (same && is_pad(a) && a.what == c.what && among(jumpers, part_of(a.what)));
                 if joined { parent = put_int(parent, root(parent, i), root(parent, j)); }
             }
+        }
+        // a pour joins the pads and vias of its net on its layer whose centres it covers (as KiCad will fill it)
+        var poured: Array<Text> = [];
+        for z in b.pours {
+            const members = [i for i in 0..len(cu) if cu[i].net == z.net && len(cu[i].centre) == 2 && among(cu[i].layers, z.layer) && inside(cu[i].centre[0], cu[i].centre[1], z.outline)];
+            for k in 1..len(members) { parent = put_int(parent, root(parent, members[k]), root(parent, members[0])); }
+            poured = poured + ["- the " + z.net + " pour on " + layer_said(z.layer) + " joins the " + text(len(members)) + " pads and vias of " + z.net
+                               + " inside it. KiCad fills it; only brd.drc finds a pad the fill cannot reach"];
         }
         var all_joined = true;
         for n in b.nets {
@@ -530,12 +595,13 @@ module board {
             }
         }
         if all_joined { lines = lines + ["✓ every net's pads are joined (" + text(len(b.nets)) + " nets)"]; }
+        lines = lines + poured;
         // the outline
-        const edge = Cu(what: "the board edge", net: "", layers: ["top", "bottom"], segs: ring_of(b.outline), r: 0.0, poly: no_poly());
+        const edge = Cu(what: "the board edge", net: "", layers: ["top", "bottom"], segs: ring_of(b.outline), r: 0.0, poly: no_poly(), centre: no_nums());
         var far: Array<Text> = [];
         for c in items {
             const into = inside(c.segs[0][0], c.segs[0][1], b.outline);
-            const gp = gap(Cu(what: "", net: "", layers: c.layers, segs: c.segs, r: c.r, poly: no_poly()), edge);
+            const gp = gap(Cu(what: "", net: "", layers: c.layers, segs: c.segs, r: c.r, poly: no_poly(), centre: no_nums()), edge);
             if !into || gp < b.edge - 1e-9 {
                 far = far + [c.what + " is " + (if !into { "outside the board" } else { val.g_sig(gp / mm, 3) + " mm from the edge" })];
             }
@@ -553,7 +619,8 @@ module board {
             for j in i + 1..len(cys) {
                 var touching = false;
                 for s in cys[i].segs { for t in cys[j].segs { if seg_seg(s, t) == 0.0 { touching = true; } } }
-                if gap(cys[i], cys[j]) < 0.0 || touching { clash = clash + [[cys[i].what, cys[j].what]]; }
+                // only parts on the same side can collide
+                if shares(cys[i].layers, cys[j].layers) && (gap(cys[i], cys[j]) < 0.0 || touching) { clash = clash + [[cys[i].what, cys[j].what]]; }
             }
         }
         for h in hs { for cy in cys { if gap(h, cy) < 0.0 { clash = clash + [[h.what, cy.what]]; } } }
@@ -668,7 +735,7 @@ module board {
                     const at = [p for p in places if place_ref(p) == part.ref][0];
                     out = out + [Pl(ref: part.ref, fp: fp, x: hn(at, "x"), y: hn(at, "y"), rot: hn(at, "rot"),
                                     nets: [match get(cn.owner, part.ref + "\t" + p.name) { some(n) => n, none => "" } for p in fp.pads],
-                                    value: part.value, datasheet: kc.prop(part.sym, "Datasheet"), description: kc.prop(part.sym, "Description"))];
+                                    value: part.value, datasheet: kc.prop(part.sym, "Datasheet"), description: kc.prop(part.sym, "Description"), side: ht(at, "side"))];
                 }
             }
         }
@@ -729,7 +796,7 @@ module board {
         const at = xy_of(mech.arg(a, "at"));
         return if len(nets) > len(fp.pads) { bad(ref + ": " + text(len(nets)) + " nets for " + text(len(fp.pads)) + " pads") }
             else { mech.gave(pl_v(Pl(ref: ref, fp: fp, x: at[0], y: at[1], rot: n_of(a, "rotation", 0.0), nets: nets + ["" for _ in len(nets)..len(fp.pads)],
-                                     value: fp.name, datasheet: "", description: ""))) };
+                                     value: fp.name, datasheet: "", description: "", side: text_of(a, "side", "top")))) };
     }
 
     fn made_track(a: Map<Text, val.Value>) -> mech.Out {
@@ -748,16 +815,29 @@ module board {
         const d = n_of(a, "diameter", 0.8 * mm);
         const dr = n_of(a, "drill", 0.4 * mm);
         const at = xy_of(mech.arg(a, "at"));
+        const start = text_of(a, "from", "top");
+        const end = text_of(a, "to", "bottom");
         return if !(0.0 < dr && dr < d) { bad("a via's drill must be positive and smaller than its diameter") }
-            else { mech.gave(via_v(Vi(net: text_of(a, "net", ""), x: at[0], y: at[1], d: d, drill: dr))) };
+            else if start == end { bad("a via joins two layers: from: and to: are both " + start + mech.help_mark + "a through via needs neither; a blind via is e.g. from: \"top\", to: \"in1\"") }
+            else { mech.gave(via_v(Vi(net: text_of(a, "net", ""), x: at[0], y: at[1], d: d, drill: dr, start: start, end: end))) };
+    }
+
+    fn made_pour(a: Map<Text, val.Value>) -> mech.Out {
+        const outline = if given(a, "outline") { pts_of(a, "outline") } else { no_poly() };
+        const clearance = n_of(a, "clearance", 0.0);
+        return if given(a, "outline") && len(outline) < 3 { bad("a pour's outline needs at least three corners") }
+            else if given(a, "clearance") && clearance <= 0.0 { bad("a pour's clearance must be positive") }
+            else { mech.gave(pour_v(Po(net: text_of(a, "net", ""), layer: text_of(a, "layer", "top"), outline: outline, clearance: clearance,
+                                       thermal: if given(a, "thermal") { val.bool_of(mech.arg(a, "thermal")) } else { true }))) };
     }
 
     fn made_at(a: Map<Text, val.Value>) -> mech.Out {
         const at = xy_of(mech.arg(a, "at"));
         const rot = n_of(a, "rotation", 0.0);
         const ref = text_of(a, "ref", "");
-        const shown = "PlaceAt(" + ref + " at (" + g(at[0] / mm) + ", " + g(at[1] / mm) + ") mm, " + g(degrees(rot)) + " deg)";
-        return mech.gave(val.thing("PlaceAt", shown, ["report": words(shown), "@ref": words(ref), "@x": num_v(at[0]), "@y": num_v(at[1]), "@rot": num_v(rot)]));
+        const side = text_of(a, "side", "top");
+        const shown = "PlaceAt(" + ref + " at (" + g(at[0] / mm) + ", " + g(at[1] / mm) + ") mm, " + g(degrees(rot)) + " deg" + (if side == "bottom" { ", on the bottom)" } else { ")" });
+        return mech.gave(val.thing("PlaceAt", shown, ["report": words(shown), "@ref": words(ref), "@x": num_v(at[0]), "@y": num_v(at[1]), "@rot": num_v(rot), "@side": words(side)]));
     }
 
     record Ends { pts: Array<Array<Scalar>>; message: Text; }
@@ -824,8 +904,28 @@ module board {
         for p in parts { for x in p.nets { if stray == "" && x != "" && !among(names, x) { stray = p.ref + " is on net '" + x + "', which is not in the board's nets" + mech.help_mark + "add brd.net(\"" + x + "\") to nets:"; } } }
         for t in val.items_of(mech.arg(a, "tracks")) { if stray == "" && !among(names, ht(t, "net")) { stray = "a track is on net '" + ht(t, "net") + "', which is not in the board's nets" + mech.help_mark + "add brd.net(\"" + ht(t, "net") + "\") to nets:"; } }
         for v in val.items_of(mech.arg(a, "vias")) { if stray == "" && !among(names, ht(v, "net")) { stray = "a via is on net '" + ht(v, "net") + "', which is not in the board's nets" + mech.help_mark + "add brd.net(\"" + ht(v, "net") + "\") to nets:"; } }
+        for z in val.items_of(mech.arg(a, "pours")) { if stray == "" && !among(names, ht(z, "net")) { stray = "a pour is on net '" + ht(z, "net") + "', which is not in the board's nets" + mech.help_mark + "add brd.net(\"" + ht(z, "net") + "\") to nets:"; } }
+        const layers_bad = bad_count(a, "layers");
+        const n = count_of(a, "layers", 2);
+        const st = stack(n);
+        var on: Array<Array<Text>> = [];
+        for t in val.items_of(mech.arg(a, "tracks")) { on = on + [["a track on " + ht(t, "net"), ht(t, "layer")]]; }
+        for v in val.items_of(mech.arg(a, "vias")) { on = on + [["a via on " + ht(v, "net"), ht(v, "start")], ["a via on " + ht(v, "net"), ht(v, "end")]]; }
+        for z in val.items_of(mech.arg(a, "pours")) { on = on + [["the pour on " + ht(z, "net"), ht(z, "layer")]]; }
+        var off = "";
+        for w in on {
+            if off == "" && !among(st, w[1]) {
+                const k = match parse_number(slice(w[1], 2, len(w[1]))) { some(x) => val.whole_part(x), none => 0 };
+                off = w[0] + " is on " + w[1] + ", which a " + text(n) + "-layer board does not have (its layers: " + join(st, ", ") + ")"
+                    + mech.help_mark + "use one of its layers, or give the board layers: " + text(k + 2 + k % 2);
+            }
+        }
         const outline = pts_of(a, "outline");
-        const early = !one_of || fs.message != "" || sch.bad_file(name) || len(outline) < 3 || len(uniq(names)) != len(names) || len(dup) > 0 || stray != "";
+        const clearance = n_of(a, "clearance", 0.2 * mm);
+        const pours = [Po(net: z.net, layer: z.layer, outline: if len(z.outline) > 0 { z.outline } else { outline }, clearance: if z.clearance > 0.0 { z.clearance } else { clearance },
+                          thermal: z.thermal) for z in [pour_of(x) for x in val.items_of(mech.arg(a, "pours"))]];
+        const early = !one_of || fs.message != "" || sch.bad_file(name) || len(outline) < 3 || len(uniq(names)) != len(names) || len(dup) > 0 || stray != ""
+            || layers_bad != "" || !(n == 2 || n == 4 || n == 6 || n == 8) || off != "";
         const rs = if early { Resolved(tracks: [], message: "") } else { resolve_tracks(val.items_of(mech.arg(a, "tracks")), parts) };
         return if !one_of { bad("a board takes its parts from a schematic (schematic: ..., places: [...]) or lists them (parts: [...]), one of the two") }
             else if fs.message != "" { bad(fs.message) }
@@ -834,12 +934,15 @@ module board {
             else if len(uniq(names)) != len(names) { bad("each net is declared once") }
             else if len(dup) > 0 { bad("each part has its own reference; " + join(dup, ", ") + " is used twice") }
             else if stray != "" { bad(stray) }
+            else if layers_bad != "" { bad(layers_bad) }
+            else if !(n == 2 || n == 4 || n == 6 || n == 8) { bad("a board has 2, 4, 6 or 8 copper layers, not " + text(n) + mech.help_mark + "a 4-layer board has two inner layers, in1 and in2") }
+            else if off != "" { bad(off) }
             else if rs.message != "" { bad(rs.message) }
             else { mech.gave(board_v(Board(name: name, outline: outline, parts: parts, nets: nets, tracks: rs.tracks, vias: [via_of(v) for v in val.items_of(mech.arg(a, "vias"))],
                                            holes: [hole_of(h) for h in val.items_of(mech.arg(a, "holes"))], thickness: n_of(a, "thickness", 1.6 * mm), copper: n_of(a, "copper", 35e-6),
-                                           clearance: n_of(a, "clearance", 0.2 * mm), edge: n_of(a, "edge_clearance", 0.3 * mm), hole_clearance: n_of(a, "hole_clearance", 0.25 * mm),
+                                           clearance: clearance, edge: n_of(a, "edge_clearance", 0.3 * mm), hole_clearance: n_of(a, "hole_clearance", 0.25 * mm),
                                            min_width: n_of(a, "min_width", 0.2 * mm), rise: n_of(a, "temp_rise", 10.0),
-                                           sch: if from_sch { mech.arg(a, "schematic") } else { val.Value.empty }, has_sch: from_sch))) };
+                                           sch: if from_sch { mech.arg(a, "schematic") } else { val.Value.empty }, has_sch: from_sch, layers: n, pours: pours))) };
     }
 
     // ---------------------------------------------------------------- KiCad files
@@ -866,6 +969,44 @@ module board {
 
     fn xy(x: Scalar, y: Scalar) -> Text = nm(x) + " " + nm(-y);
 
+    /// A point of a placed footprint in the file's footprint frame: KiCad keeps a flipped footprint's items flipped
+    /// (their y negated), so on the bottom a point is written as it is in Da Ponte's y-up frame.
+    fn local(pl: Pl, x: Scalar, y: Scalar) -> Text = if pl.side == "top" { xy(x, y) } else { xy(x, -y) };
+
+    /// An angle in degrees in KiCad's range, above -180 and up to 180.
+    fn kicad_deg(a: Scalar) -> Scalar = a - 360.0 * (0.0 + ceil((a - 180.0) / 360.0));
+
+    /// The angle KiCad writes for a placed footprint: its turn on the top; flipped to the bottom, KiCad's flip makes
+    /// it 180 minus the turn.
+    fn fp_angle(pl: Pl) -> Scalar = if pl.side == "top" { degrees(pl.rot) } else { kicad_deg(180.0 - degrees(pl.rot)) };
+
+    fn layer_table(n: Int) -> Array<Text> =
+        ["  (layers (0 \"F.Cu\" signal)" + join([" (" + text(k) + " \"In" + text(k) + ".Cu\" signal)" for k in 1..n - 1], "") + " (31 \"B.Cu\" signal) (34 \"B.Paste\" user) (35 \"F.Paste\" user)",
+         "          (36 \"B.SilkS\" user) (37 \"F.SilkS\" user) (38 \"B.Mask\" user) (39 \"F.Mask\" user)",
+         "          (44 \"Edge.Cuts\" user) (45 \"Margin\" user) (46 \"B.CrtYd\" user) (47 \"F.CrtYd\" user)",
+         "          (48 \"B.Fab\" user) (49 \"F.Fab\" user))"];
+
+    const mask = 0.01 * mm;  // solder mask thickness in the stackup
+
+    /// The board's setup; with more than two layers, its stackup: copper layers of the board's copper weight with
+    /// FR4 between them (prepreg and core in turn), together as thick as the board.
+    fn setup(b: Board) -> Array<Text> {
+        const gap_t = (b.thickness - (0.0 + b.layers) * b.copper - 2.0 * mask) / (0.0 + (b.layers - 1));
+        const st = stack(b.layers);
+        var o = ["  (setup", "    (stackup", "      (layer \"F.SilkS\" (type \"Top Silk Screen\"))", "      (layer \"F.Paste\" (type \"Top Solder Paste\"))",
+                 "      (layer \"F.Mask\" (type \"Top Solder Mask\") (thickness " + nm(mask) + "))"];
+        for k in 0..len(st) {
+            o = o + ["      (layer \"" + kicad_layer(st[k]) + "\" (type \"copper\") (thickness " + nm(b.copper) + "))"];
+            if k < b.layers - 1 {
+                o = o + ["      (layer \"dielectric " + text(k + 1) + "\" (type \"" + (if k % 2 == 0 { "prepreg" } else { "core" }) + "\") (thickness " + nm(gap_t)
+                         + ") (material \"FR4\") (epsilon_r 4.5) (loss_tangent 0.02))"];
+            }
+        }
+        o = o + ["      (layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness " + nm(mask) + "))", "      (layer \"B.Paste\" (type \"Bottom Solder Paste\"))",
+                 "      (layer \"B.SilkS\" (type \"Bottom Silk Screen\"))", "      (copper_finish \"None\")", "      (dielectric_constraints no))", "    (pad_to_mask_clearance 0))"];
+        return if b.layers == 2 { ["  (setup (pad_to_mask_clearance 0))"] } else { o };
+    }
+
     record Names { pads: Map<Text, Text>; rename: Map<Text, Text>; }
 
     fn renamed(nm_: Names, n: Text) -> Text = match get(nm_.rename, n) { some(r) => r, none => n };
@@ -883,32 +1024,28 @@ module board {
         for n in b.nets { if match get(nets, n.name) { some(_) => false, none => true } { nets = put(nets, n.name, match get(nets, renamed(names, n.name)) { some(k) => k, none => 0 }); } }
         var o = ["(kicad_pcb (version 20240108) (generator \"daponte\") (generator_version \"1\")",
                  "  (general (thickness " + nm(b.thickness) + "))",
-                 "  (paper \"A4\")",
-                 "  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (34 \"B.Paste\" user) (35 \"F.Paste\" user)",
-                 "          (36 \"B.SilkS\" user) (37 \"F.SilkS\" user) (38 \"B.Mask\" user) (39 \"F.Mask\" user)",
-                 "          (44 \"Edge.Cuts\" user) (45 \"Margin\" user) (46 \"B.CrtYd\" user) (47 \"F.CrtYd\" user)",
-                 "          (48 \"B.Fab\" user) (49 \"F.Fab\" user))",
-                 "  (setup (pad_to_mask_clearance 0))",
-                 "  (net 0 \"\")"];
+                 "  (paper \"A4\")"] + layer_table(b.layers) + setup(b) + ["  (net 0 \"\")"];
         o = o + ["  (net " + net_no(nets, n) + " \"" + n + "\")" for n in all];
         o = o + ["  (gr_poly (pts " + join(["(xy " + xy(p[0], p[1]) + ")" for p in b.outline], " ") + ") (stroke (width 0.05) (type solid)) (fill none) (layer \"Edge.Cuts\"))"];
         const font = "(effects (font (size 1 1) (thickness 0.15)))";
         for pl in b.parts {
-            const rot = g(degrees(pl.rot));
+            const rot = g(fp_angle(pl));
             if pl.fp.kicad != "" {
                 o = o + ["  " + real_footprint_text(b, pl, nets, names, l)];
             } else {
                 const bx = courtyard_box(pl.fp);
-                o = o + ["  (footprint \"" + pl.fp.name + "\" (layer \"F.Cu\") (at " + xy(pl.x, pl.y) + " " + rot + ")",
-                         "    (property \"Reference\" \"" + pl.ref + "\" (at " + xy(0.0, bx[3] + 1.0 * mm) + " " + rot + ") (layer \"F.SilkS\") " + font + ")",
-                         "    (property \"Value\" \"" + pl.fp.name + "\" (at " + xy(0.0, bx[1] - 1.0 * mm) + " " + rot + ") (layer \"F.Fab\") " + font + ")",
-                         "    (fp_rect (start " + xy(bx[0], bx[1]) + ") (end " + xy(bx[2], bx[3]) + ") (stroke (width 0.05) (type solid)) (fill none) (layer \"F.CrtYd\"))"];
+                const f = if pl.side == "top" { "F" } else { "B" };
+                const words_ = if pl.side == "top" { font } else { "(effects (font (size 1 1) (thickness 0.15)) (justify mirror))" };  // text on the bottom reads mirrored
+                o = o + ["  (footprint \"" + pl.fp.name + "\" (layer \"" + f + ".Cu\") (at " + xy(pl.x, pl.y) + " " + rot + ")",
+                         "    (property \"Reference\" \"" + pl.ref + "\" (at " + local(pl, 0.0, bx[3] + 1.0 * mm) + " " + rot + ") (layer \"" + f + ".SilkS\") " + words_ + ")",
+                         "    (property \"Value\" \"" + pl.fp.name + "\" (at " + local(pl, 0.0, bx[1] - 1.0 * mm) + " " + rot + ") (layer \"" + f + ".Fab\") " + words_ + ")",
+                         "    (fp_rect (start " + local(pl, bx[0], bx[1]) + ") (end " + local(pl, bx[2], bx[3]) + ") (stroke (width 0.05) (type solid)) (fill none) (layer \"" + f + ".CrtYd\"))"];
                 for k in 0..len(pl.fp.pads) {
                     const p = pl.fp.pads[k];
                     const net = pl.nets[k];
                     const th = p.drill > 0.0;
-                    o = o + ["    (pad \"" + p.name + "\" " + (if th { "thru_hole" } else { "smd" }) + " " + p.shape + " (at " + xy(p.x, p.y) + " " + rot + ") (size " + nm(p.w) + " " + nm(p.h) + ")"
-                             + (if th { " (drill " + nm(p.drill) + ")" } else { "" }) + " (layers " + (if th { "\"*.Cu\" \"*.Mask\"" } else { "\"F.Cu\" \"F.Paste\" \"F.Mask\"" }) + ")"
+                    o = o + ["    (pad \"" + p.name + "\" " + (if th { "thru_hole" } else { "smd" }) + " " + p.shape + " (at " + local(pl, p.x, p.y) + " " + rot + ") (size " + nm(p.w) + " " + nm(p.h) + ")"
+                             + (if th { " (drill " + nm(p.drill) + ")" } else { "" }) + " (layers " + (if th { "\"*.Cu\" \"*.Mask\"" } else { "\"" + f + ".Cu\" \"" + f + ".Paste\" \"" + f + ".Mask\"" }) + ")"
                              + (if net != "" { " (net " + net_no(nets, net) + " \"" + net + "\")" } else { "" }) + ")"];
                 }
                 o = o + ["  )"];
@@ -925,14 +1062,26 @@ module board {
                      "  )"];
         }
         for t in b.tracks {
-            const layer = if t.layer == "top" { "F.Cu" } else { "B.Cu" };
+            const layer = kicad_layer(t.layer);
             for k in 1..len(t.pts) {
                 o = o + ["  (segment (start " + xy(t.pts[k - 1][0], t.pts[k - 1][1]) + ") (end " + xy(t.pts[k][0], t.pts[k][1]) + ") (width " + nm(t.width) + ") (layer \"" + layer + "\") (net "
                          + net_no(nets, renamed(names, t.net)) + "))"];
             }
         }
         for v in b.vias {
-            o = o + ["  (via (at " + xy(v.x, v.y) + ") (size " + nm(v.d) + ") (drill " + nm(v.drill) + ") (layers \"F.Cu\" \"B.Cu\") (net " + net_no(nets, renamed(names, v.net)) + "))"];
+            const span = via_layers(v, b.layers);
+            const kind = if through(v) { "" } else { "blind " };  // KiCad's word for a blind or a buried via
+            o = o + ["  (via " + kind + "(at " + xy(v.x, v.y) + ") (size " + nm(v.d) + ") (drill " + nm(v.drill) + ") (layers \"" + kicad_layer(span[0]) + "\" \""
+                     + kicad_layer(span[len(span) - 1]) + "\") (net " + net_no(nets, renamed(names, v.net)) + "))"];
+        }
+        for z in b.pours {
+            const name = renamed(names, z.net);
+            const joined = if z.thermal { "" } else { "yes " };  // thermal reliefs, or pads joined solid
+            o = o + ["  (zone (net " + net_no(nets, name) + ") (net_name \"" + name + "\") (layer \"" + kicad_layer(z.layer) + "\") (hatch edge 0.5)",
+                     "    (connect_pads " + joined + "(clearance " + nm(z.clearance) + "))",
+                     "    (min_thickness " + nm(b.min_width) + ") (filled_areas_thickness no)",
+                     "    (fill (thermal_gap " + nm(max(0.5 * mm, z.clearance)) + ") (thermal_bridge_width " + nm(max(0.5 * mm, b.min_width)) + "))",
+                     "    (polygon (pts " + join(["(xy " + xy(p[0], p[1]) + ")" for p in z.outline], " ") + ")))"];
         }
         o = o + [")"];
         return join(o, "\n") + "\n";
@@ -964,23 +1113,58 @@ module board {
             else { k };
     }
 
-    /// A footprint item's (at x y [angle] [flags]) turned by the footprint's rotation.
-    fn turned(at: kc.Sx, rot: Scalar) -> kc.Sx {
+    /// A footprint item's (at x y [angle] [flags]) turned by the footprint's rotation (on a flipped footprint, the
+    /// footprint's angle less the item's own, as KiCad's flip leaves it).
+    fn turned(at: kc.Sx, rot: Scalar, flip: Bool) -> kc.Sx {
         const xs = kc.items(at);
         const rest = from_index(xs, 3);
         const angle = if len(rest) > 0 && !kc.is_list(rest[0]) { match parse_number(kc.word(rest[0])) { some(v) => [v], none => [] } } else { [] };
         const after = if len(angle) > 0 { from_index(rest, 1) } else { rest };
-        return sx([atom("at"), xs[1], xs[2], atom(g((if len(angle) > 0 { angle[0] } else { 0.0 }) + rot))] + after);
+        const a = if len(angle) > 0 { angle[0] } else { 0.0 };
+        return sx([atom("at"), xs[1], xs[2], atom(g(if flip { rot - a } else { a + rot }))] + after);
     }
 
-    fn with_at_turned(k: kc.Sx, rot: Scalar) -> kc.Sx {
+    fn with_at_turned(k: kc.Sx, rot: Scalar, flip: Bool) -> kc.Sx {
         const xs = kc.items(k);
         var done = false;
         var out: Array<kc.Sx> = [];
         for x in xs {
-            if !done && kc.is_list(x) && kc.head(x) == "at" { out = out + [turned(x, rot)]; done = true; } else { out = out + [x]; }
+            if !done && kc.is_list(x) && kc.head(x) == "at" { out = out + [turned(x, rot, flip)]; done = true; } else { out = out + [x]; }
         }
         return sx(out);
+    }
+
+    fn other_side(name: Text) -> Text =
+        if starts_with(name, "F.") { "B." + slice(name, 2, len(name)) } else if starts_with(name, "B.") { "F." + slice(name, 2, len(name)) } else { name };
+
+    /// A number as KiCad wrote it, negated without rewriting it (0 stays 0).
+    fn negated(w: Text) -> Text =
+        if match parse_number(w) { some(v) => v == 0.0, none => false } { w } else if starts_with(w, "-") { slice(w, 1, len(w)) } else { "-" + w };
+
+    const point_heads = ["at", "start", "end", "center", "mid", "xy", "offset"];
+
+    /// A footprint item flipped to the bottom as KiCad flips it: every point's y negated (the footprint's own frame),
+    /// each front layer the back one and back the front, and its texts mirrored. A 3D model stays as it is: KiCad
+    /// turns it over with the footprint.
+    fn flipped(s0: kc.Sx) -> kc.Sx {
+        const xs0 = kc.items(s0);
+        const h = kc.head(s0);
+        const keep = !kc.is_list(s0) || len(xs0) == 0 || h == "model";
+        const xs = if keep { xs0 } else { [flipped(x) for x in xs0] };
+        const j = [x for x in xs if kc.is_list(x) && kc.head(x) == "justify"];
+        const mirrored = len(j) > 0 && any([word_is(w, "mirror") for w in from_index(kc.items(j[0]), 1)]);
+        const jx = if len(j) == 0 { sx([]) } else if mirrored { sx([w for w in kc.items(j[0]) if !word_is(w, "mirror")]) } else { sx(kc.items(j[0]) + [atom("mirror")]) };
+        var done = false;
+        var just: Array<kc.Sx> = [];
+        for x in xs {
+            if !done && kc.is_list(x) && kc.head(x) == "justify" { just = just + [jx]; done = true; } else { just = just + [x]; }
+        }
+        return if keep { s0 }
+            else if among(point_heads, h) && len(xs) > 2 { sx([if k == 2 { atom(negated(kc.word(xs[2]))) } else { xs[k] } for k in 0..len(xs)]) }
+            else if h == "layer" && len(xs) > 1 { sx([if k == 1 { quoted(other_side(kc.word(xs[1]))) } else { xs[k] } for k in 0..len(xs)]) }
+            else if h == "layers" { sx([xs[0]] + [quoted(other_side(kc.word(x))) for x in from_index(xs, 1)]) }
+            else if h == "effects" { if len(j) == 0 { sx(xs + [sx([atom("justify"), atom("mirror")])]) } else { sx(just) } }
+            else { sx(xs) };
     }
 
     fn pad_own_net(pl: Pl, pad: Text) -> Text {
@@ -994,18 +1178,19 @@ module board {
 
     fn real_footprint_text(b: Board, pl: Pl, nets: Map<Text, Int>, names: Names, l: kc.Libs) -> Text {
         const tree = kc.parse(read(kc.footprint_path(l, pl.fp.kicad).path));
-        const rot = degrees(pl.rot);
+        const rot = fp_angle(pl);
+        const bottom = pl.side == "bottom";
         const sch_name = sch_name_of(b);
         const field_names = ["Reference", "Value", "Datasheet", "Description"];
         const field_values = [pl.ref, pl.value, pl.datasheet, pl.description];
-        var out = [atom("footprint"), quoted(pl.fp.kicad), sx([atom("layer"), quoted("F.Cu")]), sx([atom("uuid"), quoted(uuid_of(sch_name, "fp:" + pl.ref))]),
+        var out = [atom("footprint"), quoted(pl.fp.kicad), sx([atom("layer"), quoted(if bottom { "B.Cu" } else { "F.Cu" })]), sx([atom("uuid"), quoted(uuid_of(sch_name, "fp:" + pl.ref))]),
                    sx([atom("at"), atom(nm(pl.x)), atom(nm(-pl.y)), atom(g(rot))])];
         var have: Array<Text> = [];
         const xs = kc.items(tree);
         for k0 in from_index(xs, 2) {
             const h0 = kc.head(k0);
             if kc.is_list(k0) && h0 != "version" && h0 != "generator" && h0 != "generator_version" && h0 != "layer" {
-                var k = modern(k0);
+                var k = if bottom { flipped(modern(k0)) } else { modern(k0) };
                 const h = kc.head(k);
                 if h == "property" && among(field_names, kc.at(k, 1)) {
                     const f = kc.at(k, 1);
@@ -1014,7 +1199,7 @@ module board {
                     k = sx([ks[0], ks[1], quoted(fv)] + from_index(ks, 3));
                     have = have + [f];
                 }
-                if (h == "property" || h == "fp_text" || h == "pad") && kc.has(k, "at") { k = with_at_turned(k, rot); }
+                if (h == "property" || h == "fp_text" || h == "pad") && kc.has(k, "at") { k = with_at_turned(k, rot, bottom); }
                 if h == "pad" {
                     const pin = kc.at(k, 1);
                     const theirs = match get(names.pads, pl.ref + "\t" + pin) { some(n) => [n], none => [] };
@@ -1028,7 +1213,7 @@ module board {
         for f in ["Datasheet", "Description"] {
             if !among(have, f) {
                 const fv = if f == "Datasheet" { pl.datasheet } else { pl.description };
-                const item = sx([atom("property"), quoted(f), quoted(fv), sx([atom("at"), atom("0"), atom("0"), atom("0")]), sx([atom("layer"), quoted("F.Fab")]), sx([atom("hide"), atom("yes")])]);
+                const item = sx([atom("property"), quoted(f), quoted(fv), sx([atom("at"), atom("0"), atom("0"), atom("0")]), sx([atom("layer"), quoted(if bottom { "B.Fab" } else { "F.Fab" })]), sx([atom("hide"), atom("yes")])]);
                 out = upto(out, 5) + [item] + from_index(out, 5);
             }
         }
@@ -1116,7 +1301,8 @@ module board {
         if b.has_sch { wrote = write(d + "/" + b.name + ".kicad_sch", schematic_text(made.c, kd.libs)) && wrote; }
         const names = if b.has_sch { kicad_names(made.c, kd) } else { Names(pads: [:], rename: [:]) };
         wrote = write(pcb, kicad_pcb(b, names, kd.libs)) && write(d + "/" + b.name + ".kicad_pro", kicad_pro(b)) && write(report, "") && wrote;
-        const parity = if b.has_sch { ["--schematic-parity"] } else { no_texts() };
+        // Da Ponte does not fill its pours: KiCad fills them first
+        const parity = (if b.has_sch { ["--schematic-parity"] } else { no_texts() }) + (if len(b.pours) > 0 { ["--refill-zones"] } else { no_texts() });
         const ran = io.run(kd.cli, args: ["pcb", "drc", "--format", "json", "--severity-all", "--units", "mm"] + parity + ["--output", report, pcb], limit: 600 s);
         const version = match io.run(kd.cli, args: ["version"], limit: 600 s) { ok(r) => trim(r.output), err(_) => "" };
         const status = match ran { ok(r) => r.status, err(_) => -1 };
@@ -1156,7 +1342,7 @@ module board {
     export fn call(op: Text, a: Map<Text, val.Value>, kd: sch.Kicad) -> mech.Out {
         const b = if op == "check" || op == "drc" { board_of(mech.arg(a, "board")) }
                   else { Board(name: "", outline: [], parts: [], nets: [], tracks: [], vias: [], holes: [], thickness: 0.0, copper: 0.0, clearance: 0.0, edge: 0.0,
-                               hole_clearance: 0.0, min_width: 0.0, rise: 0.0, sch: val.Value.empty, has_sch: false) };
+                               hole_clearance: 0.0, min_width: 0.0, rise: 0.0, sch: val.Value.empty, has_sch: false, layers: 2, pours: []) };
         const name = text_of(a, "name", "");
         const cur = n_of(a, "current", 0.0);
         return if op == "net" { if name == "" || cur < 0.0 { bad("a net needs a name, and its current cannot be negative") } else { mech.gave(net_v(BNet(name: name, current: cur))) } }
@@ -1167,6 +1353,7 @@ module board {
             else if op == "place" { made_place(a) }
             else if op == "track" { made_track(a) }
             else if op == "via" { made_via(a) }
+            else if op == "pour" { made_pour(a) }
             else if op == "hole" { hole_made(a) }
             else if op == "at" { made_at(a) }
             else if op == "board" { made_board(a, kd) }
@@ -1192,7 +1379,8 @@ module board {
     fn checked_out(b: Board) -> mech.Out {
         const ch = check(b);
         const st = if ch.ok { "pass" } else { "fail" };
-        return mech.gave(val.Value.verdict(status: st, message: join([b.name + ": " + st + " (Da Ponte's rule check: exact copper geometry, IPC-2221 external-layer widths)"]
+        const widths = if b.layers == 2 { "external-layer widths" } else { "external- and internal-layer widths" };
+        return mech.gave(val.Value.verdict(status: st, message: join([b.name + ": " + st + " (Da Ponte's rule check: exact copper geometry, IPC-2221 " + widths + ")"]
                                                                      + ["  " + x for x in ch.lines], "\n")));
     }
 
@@ -1286,7 +1474,9 @@ module board {
         var cleared = true;
         for x in old { cleared = cleared && match io.remove(gerbers + "/" + x) { ok(_) => true, err(_) => false }; }
         const ready = cleared && match io.make_dir(gerbers) { ok(_) => true, err(_) => false };
-        const cmds = [["pcb", "export", "gerbers", "-l", "F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts", "--no-protel-ext", "-o", gerbers + "/", pcb],
+        // the layers a fab house needs: the copper top to bottom, then paste, silk, mask and the outline
+        const layers = join([kicad_layer(x) for x in stack(b.layers)] + ["F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "Edge.Cuts"], ",");
+        const cmds = [["pcb", "export", "gerbers", "-l", layers, "--no-protel-ext"] + (if len(b.pours) > 0 { ["--check-zones"] } else { no_texts() }) + ["-o", gerbers + "/", pcb],
                       ["pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th", "-o", gerbers + "/", pcb]];
         var problem = if ready { "" } else { "could not empty " + gerbers };
         for c in cmds {

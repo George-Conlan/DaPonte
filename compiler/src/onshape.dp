@@ -1,0 +1,194 @@
+/// Onshape, through its REST API (onshape.py): `daponte import https://cad.onshape.com/documents/...` (roadmap
+/// item 191g). Onshape exports the Part Studio as STEP and lists its feature tree, and each fillet and chamfer the
+/// import writes takes the name it has in Onshape, as for a SolidWorks part. The calls are plain HTTPS made by curl
+/// (on Windows 10 and later, macOS and Linux), with the API keys read from ONSHAPE_ACCESS_KEY and
+/// ONSHAPE_SECRET_KEY. The keys go to curl in a file that is removed after each call, never on its command line, and
+/// they are never printed.
+module onshape {
+    import std.io as io;
+    import self.json as json;
+    import self.sworks as sworks;
+
+    /// The Onshape feature types that are fillets and chamfers on a part's edges.
+    export const fillet_types = ["fillet"];
+    export const chamfer_types = ["chamfer"];
+
+    export fn is_url(s: Text) -> Bool = (starts_with(s, "https://") || starts_with(s, "http://")) && contains(s, "onshape.com/documents/");
+
+    /// A Part Studio's address: the API's base, the document, "w", "v" or "m" and its id, and the element.
+    export record Ref { base: Text; did: Text; wvm: Text; wvmid: Text; eid: Text; ok: Bool; }
+
+    fn contains(t: Text, part: Text) -> Bool = match find(t, part) { some(_) => true, none => false };
+
+    fn hex(s: Text) -> Bool = len(s) > 0 && all([contains("0123456789abcdefABCDEF", s[i]) for i in 0..len(s)]);
+
+    export fn parse_url(url: Text) -> Ref {
+        const w = split(url, "/");
+        const good = len(w) >= 9 && (w[0] == "https:" || w[0] == "http:") && w[1] == "" && w[3] == "documents" && hex(w[4])
+            && (w[5] == "w" || w[5] == "v" || w[5] == "m") && hex(w[6]) && w[7] == "e" && hex(first_word(w[8]));
+        return if good { Ref(base: w[0] + "//" + w[2] + "/api/v10", did: w[4], wvm: w[5], wvmid: w[6], eid: first_word(w[8]), ok: true) }
+            else { Ref(base: "", did: "", wvm: "", wvmid: "", eid: "", ok: false) };
+    }
+
+    /// An element id as the URL gives it, without a ?query or #fragment after it.
+    fn first_word(s: Text) -> Text {
+        const q = match find(s, "?") { some(i) => i, none => len(s) };
+        const h = match find(s, "#") { some(i) => i, none => len(s) };
+        return slice(s, 0, if q < h { q } else { h });
+    }
+
+    fn lowered(s: Text) -> Text = join([if code(s[k]) >= 65 && code(s[k]) <= 90 { char(code(s[k]) + 32) } else { s[k] } for k in 0..len(s)], "");
+
+    /// Length units in Onshape expressions, in mm.
+    fn unit_mm(u: Text) -> Scalar {
+        const names = [["mm", "millimeter", "millimeters"], ["cm", "centimeter", "centimeters"], ["m", "meter", "meters"], ["in", "inch", "inches"],
+                       ["ft", "foot", "feet"], ["yd", "yard", "yards"], ["um", "micron", "microns"]];
+        const sizes = [1.0, 10.0, 1000.0, 25.4, 304.8, 914.4, 0.001];
+        const hit = [k for k in 0..len(names) if any([n == u for n in names[k]])];
+        return if len(hit) > 0 { sizes[hit[0]] } else { -1.0 };
+    }
+
+    /// A length expression as Onshape writes it ("4 mm", "0.25 in", "1m") in mm, or none when it is not a plain
+    /// number and unit (a variable or a formula).
+    export fn mm(expression: Text) -> Option<Scalar> {
+        const t = trim(expression);
+        const cut = number_end(t, 0);
+        const digits = slice(t, 0, cut);
+        const rest = trim(slice(t, cut, len(t)));
+        const unit = if rest == "" { "mm" } else { lowered(rest) };
+        const k = unit_mm(unit);
+        return if k < 0.0 || !all([contains("abcdefghijklmnopqrstuvwxyz", unit[i]) for i in 0..len(unit)]) { none }
+            else { match parse_number(digits) { some(x) => some(x * k), none => none } };
+    }
+
+    /// Where the number at the start of `t` ends: its digits, sign, point and exponent.
+    fn number_end(t: Text, k: Int) -> Int = if k < len(t) && contains("0123456789.+-eE", t[k]) && !(t[k] == "e" && k + 1 < len(t) && !contains("0123456789+-", t[k + 1])) { number_end(t, k + 1) } else { k };
+
+    /// An Onshape feature's name as a Da Ponte feature name, which must be a plain name: "Fillet 1" -> Fillet_1.
+    export fn feature_name(name: Text) -> Text {
+        const word = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+        var out = "";
+        var gap = false;
+        for i in 0..len(name) {
+            if contains(word, name[i]) { out = out + (if gap && out != "" { "_" } else { "" }) + name[i]; gap = false; } else { gap = true; }
+        }
+        const s = if out == "" { "feature" } else { out };
+        return if contains("0123456789", s[0]) { "f_" + s } else { s };
+    }
+
+    fn text_field(v: json.Value, name: Text) -> Text = match json.field(v, name) { some(x) => if json.is_text(x) { json.text_of(x) } else { "" }, none => "" };
+
+    /// The parameter holding a feature's size, in the order looked for.
+    fn size_params(kind: Text) -> Array<Text> = if kind == "fillet" { ["radius"] } else if kind == "chamfer" { ["width", "width1", "distance", "width2"] } else { [] };
+
+    /// The feature tree of a Part Studio's GET .../features answer: each feature's name, its featureType and its
+    /// size in mm.
+    export fn tree_of(features: json.Value, step: Text) -> sworks.Tree {
+        var out: Array<sworks.Feature> = [];
+        for f0 in json.items_of(match json.field(features, "features") { some(x) => x, none => json.Value.null_value }) {
+            const f = match json.field(f0, "message") { some(m) => m, none => f0 };
+            const kind = text_field(f, "featureType");
+            const ps = [match json.field(p, "message") { some(m) => m, none => p } for p in json.items_of(match json.field(f, "parameters") { some(x) => x, none => json.Value.null_value })];
+            var sizes: Array<Scalar> = [];
+            for pid in size_params(kind) {
+                for p in ps {
+                    if text_field(p, "parameterId") == pid {
+                        sizes = sizes + (match mm(text_field(p, "expression")) { some(x) => [x], none => [] });
+                    }
+                }
+            }
+            out = out + [sworks.Feature(name: feature_name(text_field(f, "name")), kind: kind, sizes: sizes)];
+        }
+        return sworks.Tree(step: step, features: out, problem: "");
+    }
+
+    /// What an Onshape call gave: its body (or the file it was saved in) and why it failed ("" when it did not).
+    record Answer { body: Text; why: Text; }
+
+    fn refused(code: Text) -> Text =
+        if code == "401" { "the API keys were refused (check ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY)" }
+        else if code == "403" { "these API keys may not open this document" }
+        else if code == "404" { "Onshape has no such document or element" }
+        else { "HTTP " + code };
+
+    /// One call to Onshape through curl: `method` and `path` (after the API's base), a JSON `body` ("" for none),
+    /// and the file to save the answer in ("" to keep it as text). The keys are written to a curl config file in
+    /// `work` for this call alone.
+    fn call(r: Ref, method: Text, path: Text, body: Text, save: Text, work: Text) -> Answer {
+        const access = io.env("ONSHAPE_ACCESS_KEY");
+        const secret = io.env("ONSHAPE_SECRET_KEY");
+        const cfg = work + "/onshape.curl";
+        const quoted = "\"" + join(split(join(split(access + ":" + secret, "\\"), "\\\\"), "\""), "\\\"") + "\"";
+        const wrote = if access == "" || secret == "" { err("no keys") } else { io.write_text(cfg, "user = " + quoted + "\n") };
+        const accept = if save != "" { "application/octet-stream" } else { "application/json" };
+        const args = ["-sS", "-L", "-K", cfg, "-X", method, "-H", "Accept: " + accept, "-w", "\n%{http_code}"]
+            + (if body != "" { ["-H", "Content-Type: application/json", "--data-binary", body] } else { [] })
+            + (if save != "" { ["-o", save] } else { [] }) + [r.base + path];
+        const ran = match wrote { ok(_) => io.run("curl", args: args, limit: 300 s), err(why) => err(why) };
+        const gone = io.remove(cfg);
+        return match ran {
+            ok(x) => answered(x.output, x.status, trim(x.errors), save),
+            err(why) => if access == "" || secret == "" { Answer(body: "", why: "Onshape needs API keys: make a pair in Onshape under My account > Developer > API keys, then set ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY") }
+                        else { Answer(body: "", why: "could not run curl to reach Onshape: " + why) },
+        };
+    }
+
+    fn answered(output: Text, status: Int, errors: Text, save: Text) -> Answer {
+        const lines = split(output, "\n");
+        const code = if len(lines) > 0 { trim(lines[len(lines) - 1]) } else { "" };
+        const body = join([lines[k] for k in 0..len(lines) - 1], "\n");
+        return if status != 0 { Answer(body: "", why: "could not reach Onshape: " + errors) }
+            else if !starts_with(code, "2") { Answer(body: "", why: "Onshape: " + refused(code)) }
+            else { Answer(body: if save != "" { save } else { body }, why: "") };
+    }
+
+    /// A call's answer read as JSON.
+    record Got { value: json.Value; why: Text; }
+
+    fn got(a: Answer) -> Got =
+        if a.why != "" { Got(value: json.Value.null_value, why: a.why) }
+        else { match json.parse(a.body) { some(v) => Got(value: v, why: ""), none => Got(value: json.Value.null_value, why: "Onshape's answer was not JSON") } };
+
+    fn studio_path(r: Ref) -> Text = "/partstudios/d/" + r.did + "/" + r.wvm + "/" + r.wvmid + "/e/" + r.eid;
+
+    /// The Part Studio's GET .../features answer.
+    export fn features(r: Ref, work: Text) -> Got = got(call(r, "GET", studio_path(r) + "/features", "", "", work));
+
+    /// Onshape's STEP of the Part Studio, saved at `target`: the translation asked for, polled until it is done
+    /// (each poll a request against the account's yearly API limit, so they slow down), then downloaded.
+    export fn step(r: Ref, target: Text, work: Text) -> Text {
+        const asked = got(call(r, "POST", studio_path(r) + "/translations", "{\"formatName\": \"STEP\", \"storeInDocument\": false, \"includeExportIds\": false}", "", work));
+        var t = asked;
+        var wait = 2.0;
+        var spent = 0.0;
+        for k in 0..60 {
+            if t.why == "" && !(text_field(t.value, "requestState") == "DONE" || text_field(t.value, "requestState") == "FAILED") && spent < 300.0 {
+                const slept = io.sleep(time: wait * 1 s);
+                spent = spent + wait;
+                wait = if wait * 1.5 > 10.0 { 10.0 } else { wait * 1.5 };
+                t = got(call(r, "GET", "/translations/" + text_field(t.value, "id"), "", "", work));
+            }
+        }
+        const ids = json.items_of(match json.field(t.value, "resultExternalDataIds") { some(x) => x, none => json.Value.null_value });
+        const why = if t.why != "" { t.why }
+            else if text_field(t.value, "requestState") != "DONE" && spent >= 300.0 { "Onshape's STEP export did not finish in 300 s" }
+            else if text_field(t.value, "requestState") != "DONE" || len(ids) == 0 { "Onshape could not export the Part Studio as STEP: " + text_field(t.value, "failureReason") }
+            else { "" };
+        const saved = if why != "" { Answer(body: "", why: why) }
+            else { call(r, "GET", "/documents/d/" + r.did + "/externaldata/" + json.text_of(ids[0]), "", target, work) };
+        return saved.why;
+    }
+
+    /// The Part Studio at `url` for `daponte import`: its feature tree, with its STEP saved at `target`. Two
+    /// requests, then the export's.
+    export fn tree(url: Text, target: Text, work: Text) -> sworks.Tree {
+        const r = parse_url(url);
+        const f = if r.ok { features(r, work) } else { Got(value: json.Value.null_value, why: url + " is not an Onshape Part Studio URL (it should look like https://cad.onshape.com/documents/DOC/w/WORKSPACE/e/ELEMENT)") };
+        const why = if f.why != "" { f.why } else { step(r, target, work) };
+        const t = tree_of(f.value, target);
+        return sworks.Tree(step: target, features: t.features, problem: why);
+    }
+
+    /// The renamed source and the renames: as sworks.named_from_tree, with Onshape's fillet and chamfer types.
+    export fn named_from_tree(text: Text, t: sworks.Tree) -> sworks.Renamed = sworks.named_by(text, t, fillet_types, chamfer_types);
+}

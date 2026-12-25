@@ -107,7 +107,10 @@ module sworks {
     /// the import wrote, renamed to the SolidWorks feature of the same kind whose first size is within 1e-6 mm.
     export record Renamed { text: Text; olds: Array<Text>; news: Array<Text>; }
 
-    export fn named_from_tree(text: Text, t: Tree) -> Renamed {
+    export fn named_from_tree(text: Text, t: Tree) -> Renamed = named_by(text, t, fillet_types, chamfer_types);
+
+    /// As named_from_tree, with the feature types another CAD program calls fillets and chamfers (Onshape's).
+    export fn named_by(text: Text, t: Tree, fillets: Array<Text>, chamfers: Array<Text>) -> Renamed {
         var olds: Array<Text> = [];
         var news: Array<Text> = [];
         for line in split(text, "\n") {
@@ -117,7 +120,7 @@ module sworks {
             const old = written_name(line);
             const size = size_in(line, key);
             if (fil || cha) && old != "" && size.found {
-                const pool = [f for f in t.features if (fil && any([k == f.kind for k in fillet_types])) || (cha && any([k == f.kind for k in chamfer_types]))];
+                const pool = [f for f in t.features if (fil && any([k == f.kind for k in fillets])) || (cha && any([k == f.kind for k in chamfers]))];
                 const free = [f for f in pool if !any([n == f.name for n in news]) && len(f.sizes) > 0 && abs(f.sizes[0] - size.x) < 1.0e-6];
                 if len(free) > 0 { olds = olds + [old]; news = news + [free[0].name]; }
             }

@@ -1726,6 +1726,33 @@ for track widths against each net's current), or designed in KiCad and read with
 mechanics. A board can take its parts and nets from the schematic (`brd.board(schematic: s, places: [...])`), with KiCad's
 real footprints and tracks routed pad to pad; KiCad's parity check confirms the board is the schematic.
 
+A board has two copper layers unless it says otherwise. `layers: 4` (or 6 or 8) adds inner layers named `in1`,
+`in2` and so on, which KiCad calls In1.Cu, In2.Cu. A track names its layer (`layer: "in1"`). Through-hole pads and
+vias reach every layer. A via can stop part-way: `brd.via("SCL", at: [x, y], from: "in2", to: "bottom")` is a blind
+via, and one between two inner layers is buried. A copper pour fills an area with one net:
+
+```
+export const tracker = brd.board(name: "tracker", layers: 4, outline: [...], nets: [...],
+    parts: [brd.place("U1", brd.soic(pins: 8), at: [22 mm, 15 mm], side: "bottom", nets: [...]), ...],
+    tracks: [brd.track("SDA", layer: "in1", points: [...], width: 0.25 mm), ...],
+    vias: [brd.via("GND", at: [24.475 mm, 11.3 mm]), ...],
+    pours: [brd.pour(net: "GND", layer: "in1")]);
+```
+
+A pour covers the board's outline unless you give it its own (`outline: [[x, y], ...]`). It keeps the board's
+clearance unless you set `clearance:`, and it joins pads through thermal reliefs unless you write `thermal: false`.
+Da Ponte does not compute the fill. It writes the pour as a KiCad zone, and KiCad fills it: `brd.drc` runs
+`kicad-cli pcb drc --refill-zones`, and the Gerbers are plotted with the zones refilled. KiCad clips the fill to the
+board edge, so an outline may run up to the edge or past it. Da Ponte's own check counts a pad or via of the pour's
+net as joined to the pour when it is on the pour's layer and its centre is inside the outline. Items of other nets
+are not measured against the pour, since the fill keeps its clearance from them. A piece of the fill cut off from
+the rest, or a pad its thermal spokes cannot reach, is something only KiCad's check finds.
+
+`side: "bottom"` puts a part on the bottom (it works in `brd.at(...)` too, for a board drawn from a schematic). The
+part is turned by its `rotation` as on the top and then flipped over, so its x is mirrored. That is how KiCad flips a
+footprint: its file has the part on B.Cu with its pads on B.Cu, B.Paste and B.Mask. Surface-mount pads of a bottom
+part are on the bottom layer for the rule check, and courtyards only collide with parts on the same side.
+
 **Changing a part in SolidWorks.** `daponte build FILE --format solidworks` also writes the file's dimensions into the
 SolidWorks part or assembly as global variables: every constant written as a number with a unit of length or angle
 (`const width = 30 mm;`, or the nominal of a toleranced one), named as the constant (`module.name` when two modules
@@ -1784,6 +1811,9 @@ its feature list, such as which way a part of a turn goes, or which of two overl
 The import tries each way and keeps the one that matches the STEP. When the list has a feature this version cannot
 write, such as a thicken, the part is read
 from its shape as above, and the output says which feature stopped it.
+
+The downloadable Da Ponte imports Onshape parts too, with their fillet and chamfer names. For now it always reads
+the part from its shape. Writing the part from Onshape's feature list isn't in the download yet.
 
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without
 losing yours: constants you renamed, comments and lines you added stay, a moved hole takes its new place and a hole

@@ -25,6 +25,7 @@ module cadimport {
     import self.schematic as sch;
     import self.kicad as kc;
     import self.json as json;
+    import self.onshape as onshape;
     import self.sworks as sworks;
     import self.sha256 as sha;
     import self.syntax as ast;
@@ -2737,6 +2738,39 @@ module cadimport {
         return if t.problem != "" { said_error("error: " + t.problem) }
             else { sw_then(t, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget,
                            io.print(base_name(doc) + ": " + text(len(t.features)) + " features in SolidWorks' tree" + (if len(rounds) > 0 { "; fillets and chamfers: " + join(rounds, ", ") } else { "" }))) };
+    }
+
+    /// `daponte import https://cad.onshape.com/documents/...` (cli.cmd_import, roadmap item 191g): Onshape exports
+    /// the Part Studio's STEP (to .daponte/import beside the .dp file, named after it) and lists its feature tree;
+    /// the STEP is imported, and each fillet and chamfer written takes the name it has in Onshape.
+    export fn os_imported(url: Text, out0: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
+                          work: Text, budget: Scalar) -> Int {
+        const out = if out0 != "" { out0 } else { checker.whole_path("part.dp") };
+        const folder = folder_or_here(out) + "/.daponte/import";
+        const made = io.make_dir(folder);
+        const t = onshape.tree(url, checker.whole_path(folder + "/" + stem_of(out) + ".step"), work);
+        const rounds = [f.name + " (" + f.kind + ")" for f in t.features if any([k == f.kind for k in onshape.fillet_types + onshape.chamfer_types])];
+        return if t.problem != "" { said_error("error: " + t.problem) }
+            else { os_then(t, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget,
+                           io.print(stem_of(out) + ": " + text(len(t.features)) + " features in Onshape's tree" + (if len(rounds) > 0 { "; fillets and chamfers: " + join(rounds, ", ") } else { "" }))) };
+    }
+
+    fn os_then(t: sworks.Tree, out: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
+               work: Text, budget: Scalar, shown: Int) -> Int {
+        const c = imported(t.step, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget);
+        return if c != 0 { c } else { os_renamed(out, t) };
+    }
+
+    fn os_renamed(out: Text, t: sworks.Tree) -> Int {
+        const now = match io.read_text(out) { ok(x) => x, err(_) => "" };
+        const r = onshape.named_from_tree(now, t);
+        for i in 0..len(r.olds) { const s = io.print("  " + r.olds[i] + " is " + r.news[i] + " in Onshape"); }
+        if len(r.olds) > 0 {
+            const k = cs.kept(snapshot_path(out));
+            const wrote = io.write_text(out, r.text);
+            const saved = save_snapshot(out, onshape.named_from_tree(k.source, t).text, k.modname, k.part, t.step);
+        }
+        return 0;
     }
 
     fn sw_then(t: sworks.Tree, out: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,

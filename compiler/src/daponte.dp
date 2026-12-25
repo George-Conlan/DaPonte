@@ -53,6 +53,7 @@ module daponte {
     import self.pack as pack;
     import self.asm as asm;
     import self.cadimport as cadimport;
+    import self.onshape as onshape;
     import self.cadsync as cadsync;
     import self.dap as dap;
     import self.front as front;
@@ -377,6 +378,10 @@ module daponte {
         else if len(args) >= 4 && args[0] == "--prepare" { prepared(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--fmt" { formatted(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--pull-dims" { pull_dims(args[1], args[2], args[3]) }
+        else if len(args) >= 3 && args[0] == "--import" && onshape.is_url(args[1]) {
+            cadimport.os_imported(args[1], worker_arg(args, "--out"), worker_arg(args, "--module"), worker_arg(args, "--part"), any([a == "--force" for a in args]), any([a == "--cnc" for a in args]),
+                                  worker_arg(args, "--cad"), worker_arg(args, "--mesh"), args[2], backends_here(), worker_arg(args, "--work"),
+                                  match parse_number(worker_arg(args, "--time")) { some(x) => x, none => 300.0 }) }
         else if len(args) >= 3 && args[0] == "--import" && cadimport.is_sldprt(args[1]) {
             cadimport.sw_imported(args[1], worker_arg(args, "--out"), worker_arg(args, "--module"), worker_arg(args, "--part"), any([a == "--force" for a in args]), any([a == "--cnc" for a in args]),
                                   worker_arg(args, "--cad"), worker_arg(args, "--mesh"), args[2], backends_here(), worker_arg(args, "--work"),
