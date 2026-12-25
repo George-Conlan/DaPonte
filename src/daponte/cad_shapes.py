@@ -40,14 +40,21 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "line": (("to", "length2", True),),
     "arc": (("to", "length2", True), ("through", "length2", True)),
     "tangent": (("to", "length2", True),),
-    "spline": (("to", "length2", True), ("through", "points2", False)),
+    # start and end: the directions the spline leaves its start and arrives at its end (plain numbers: only the
+    # direction counts), or its exact derivatives along a centripetal parameter from 0 to 1 (lengths)
+    "spline": (("to", "length2", True), ("through", "points2", False), ("start", "tangent2", False),
+               ("end", "tangent2", False)),
     # sketches
     "outline": (("start", "length2", True), ("segments", "segments", True)),
+    # an open chain of the same segments, not closed back to its start: the path a sweep follows (cad.sweep along:)
+    "path": (("start", "length2", True), ("segments", "segments", True)),
     "rounded_rect": (("width", "length", True), ("height", "length", True), ("radius", "length", True),
                      ("x", "length", False), ("y", "length", False)),
     "offset": (("sketch", "sketch", True), ("distance", "length", True)),
     "round_corners": (("sketch", "sketch", True), ("radius", "length", True)),
-    "on": (("sketch", "sketch", True), ("plane", "plane_name", True), ("at", "length", False)),
+    # on a main plane (plane:, at:), or on any plane by its origin, the direction of the sketch's x and its normal
+    "on": (("sketch", "sketch", True), ("plane", "plane_name", False), ("at", "length", False),
+           ("origin", "length3", False), ("x", "vec3", False), ("normal", "vec3", False)),
     "on_face": (("sketch", "sketch", True), ("part", "part", True), ("face", "face_name", True)),
     # wing and blade sections: a NACA 4-digit airfoil (its leading edge at (x, y), chord along +x, turned
     # anticlockwise by angle about the leading edge), and a turbomachine blade section from its inlet and outlet
@@ -61,7 +68,9 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # solids
     "extrude_to": (("sketch", "sketch", True), ("part", "part", True)),
     "loft": (("sketches", "sketches", True), ("ruled", "bool", False)),
-    "sweep": (("sketch", "sketch", True), ("path", "points3", True)),
+    # along a smooth spline through points (path:), or along a cad.path placed with cad.on (along:), the profile
+    # swept from where it is drawn
+    "sweep": (("sketch", "sketch", True), ("path", "points3", False), ("along", "sketch", False)),
     # a round section along straight runs joined by bends of one radius: a wire, a hose, a bent rod
     "tube": (("path", "points3", True), ("diameter", "length", True), ("bend", "length", False), ("bends", "any", False)),
     "shell": (("part", "part", True), ("thickness", "length", True), ("open", "face_name", False)),
@@ -80,7 +89,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                      ("eccentricity", "length", True), ("width", "length", True), ("bore", "length", False)),
 }
 SEGMENTS = ("line", "arc", "tangent", "spline")
-SKETCH_OPS = ("outline", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section")
+SKETCH_OPS = ("outline", "path", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section")
 PLANES = ("xy", "xz", "yz")
 FACES = ("+x", "-x", "+y", "-y", "+z", "-z", "none")
 EDGE_SETS = ("top", "bottom", "vertical", "all", "|x", "|y", "|z", "+x", "-x", "+y", "-y", "+z", "-z", "circular",
@@ -92,12 +101,14 @@ class Segment:
     kind: str
     to: tuple  # mm
     through: tuple = ()  # mm points
+    tangents: tuple = ()  # a spline's start and end directions, or none
+    exact: bool = False  # the tangents are derivatives (mm) along a centripetal parameter from 0 to 1
 
     def daponte_fmt(self) -> str:
         return f"Segment({self.kind} to ({self.to[0]:g} mm, {self.to[1]:g} mm))"
 
     def daponte_key(self):
-        return ("segment", self.kind, self.to, self.through)
+        return ("segment", self.kind, self.to, self.through, self.tangents, self.exact)
 
 
 def ret_type(fn: str) -> T.Type:
@@ -110,10 +121,11 @@ def ret_type(fn: str) -> T.Type:
 
 def plane(name: str, at_mm: float = 0.0, *face):
     """The CadQuery plane for a sketch plane: the sketch's (x, y) mapped as the module says. A face's plane is
-    ("face", origin, x direction, normal), each a 3-tuple in mm."""
+    ("face", origin, x direction, normal), each a 3-tuple in mm; a plane given by its frame (cad.on origin:, x:,
+    normal:) is ("frame", origin, x, normal), the directions unit vectors."""
     import cadquery as cq
 
-    if name == "face":
+    if name in ("face", "frame"):
         origin, x_dir, normal = at_mm, *face
         return cq.Plane(origin=origin, xDir=x_dir, normal=normal)
     if name == "xy":
@@ -125,6 +137,27 @@ def plane(name: str, at_mm: float = 0.0, *face):
 
 def _mm(q) -> float:
     return q.n * 1000.0
+
+
+def _dir2(v) -> tuple:
+    return (float(getattr(v[0], "n", v[0])), float(getattr(v[1], "n", v[1])))
+
+
+def _is_length(v) -> bool:
+    from . import units
+    return getattr(v, "dim", None) == units.dim(L=1)
+
+
+def _centripetal(pts: list) -> list:
+    """Each point's parameter from 0 to 1, spaced by the square root of the distance between points (Onshape's
+    interpolated splines)."""
+    steps = [math.sqrt(math.dist(p, q)) for p, q in zip(pts, pts[1:])]
+    out, run = [0.0], 0.0
+    for d in steps:
+        run = run + d
+        out.append(run / sum(steps))
+    out[-1] = 1.0
+    return out
 
 
 def _int(v) -> int:
@@ -328,19 +361,40 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
             thr = (_pt(a["through"]),)
         elif op == "spline" and a.get("through"):
             thr = tuple(_pt(p) for p in a["through"])
-        return Segment(op, _pt(a["to"]), thr)
-    if op == "outline":
+        tans, exact = (), False
+        if op == "spline" and (a.get("start") is not None or a.get("end") is not None):
+            if a.get("start") is None or a.get("end") is None:
+                raise cad_error("CAD_INVALID", "a spline takes both end directions or neither",
+                                help="give start: and end:, e.g. cad.spline([40 mm, 0 mm], start: [0, 1], end: [1, 0])")
+            lengths = [_is_length(a[k][0]) for k in ("start", "end")]
+            if lengths[0] != lengths[1]:
+                raise cad_error("CAD_INVALID", "a spline's start and end are both directions (plain numbers) or both "
+                                "derivatives (lengths)", help="e.g. start: [1, 0], end: [0, 1], or start: [40 mm, 0 mm], "
+                                "end: [0 mm, 40 mm]")
+            exact = lengths[0]
+            tans = tuple((_pt if exact else _dir2)(a[k]) for k in ("start", "end"))
+            if any(math.hypot(*t) == 0.0 for t in tans):
+                raise cad_error("CAD_INVALID", "a spline's start and end directions must not be [0, 0]")
+        return Segment(op, _pt(a["to"]), thr, tans, exact)
+    if op in ("outline", "path"):
         start = _pt(a["start"])
         segs: list = list(a["segments"])
+        what = "an outline" if op == "outline" else "a path"
         if not segs:
-            raise cad_error("CAD_INVALID", "an outline needs at least one segment after its start")
+            raise cad_error("CAD_INVALID", f"{what} needs at least one segment after its start")
         pts = [start] + [p for s in segs for p in (*s.through, s.to)]
         if segs[0].kind == "tangent":
-            raise cad_error("CAD_INVALID", "an outline cannot start with a tangent arc: there is nothing to be "
+            raise cad_error("CAD_INVALID", f"{what} cannot start with a tangent arc: there is nothing to be "
                             "tangent to", help="start with cad.line(...) or cad.arc(...)")
+        cur = start
+        for s in segs:
+            if s.exact and any(math.dist(p, q) == 0.0 for p, q in zip([cur, *s.through], [*s.through, s.to])):
+                raise cad_error("CAD_INVALID", "a spline with derivatives at its ends cannot pass a point twice in a row")
+            cur = s.to
 
-        def draw(wp, segs=segs, start=start):
+        def chain(wp, segs=segs, start=start):
             w = wp.moveTo(*start)
+            cur = start
             for s in segs:
                 if s.kind == "line":
                     w = w.lineTo(*s.to)
@@ -349,7 +403,17 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
                 elif s.kind == "tangent":
                     w = w.tangentArcPoint(s.to, relative=False)
                 else:
-                    w = w.spline(list(s.through) + [s.to], includeCurrent=True)
+                    w = w.spline(list(s.through) + [s.to], tangents=list(s.tangents) or None, includeCurrent=True,
+                                 parameters=_centripetal([cur, *s.through, s.to]) if s.exact else None,
+                                 scale=not s.exact)
+                cur = s.to
+            return w
+
+        if op == "path":
+            return _sketch_of("path", lambda wp: chain(wp).wire(), pts, sketch_val)
+
+        def draw(wp, segs=segs, start=start):
+            w = chain(wp)
             if math.dist(segs[-1].to, start) > 1e-9:
                 w = w.lineTo(*start)
             return w.close()
@@ -386,7 +450,7 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
     if op == "on":
         s = a["sketch"]
         out = sketch_val(s.kind, s.draw, s.x, s.y, s.width, s.height, s.xmin_mm)
-        out.plane = (a["plane"], _mm(a["at"]) if a.get("at") is not None else 0.0)
+        out.plane = _on_plane(a, cad_error)
         return out
     if op == "on_face":
         s = a["sketch"]
@@ -420,6 +484,12 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
                             help="each sketch must be one closed outline, on its own plane, in order along the loft")
         return part_val(cq.Workplane("XY").newObject([solid]))
     if op == "sweep":
+        if (a.get("path") is None) == (a.get("along") is None):
+            raise cad_error("CAD_INVALID", "a sweep follows either path: (points a spline runs through) or along: "
+                            "(a cad.path), and needs one of them",
+                            help="cad.sweep(profile, along: cad.on(cad.path(...), plane: \"xy\"))")
+        if a.get("along") is not None:
+            return _swept_along(a["sketch"], a["along"], part_val, cad_error, cq)
         pts = [tuple(_mm(c) for c in p) for p in a["path"]]
         if len(pts) < 2:
             raise cad_error("CAD_INVALID", "a sweep's path needs at least two points")
@@ -709,8 +779,69 @@ def _round_corners(s, r: float, sketch_val, cad_error, cq):
     return out
 
 
+def _on_plane(a: dict, cad_error) -> tuple:
+    """cad.on's plane: (name, at mm) for a main plane, or ("frame", origin, x, normal) for one given by its frame."""
+    frame = [k for k in ("origin", "x", "normal") if a.get(k) is not None]
+    named = a.get("plane") is not None
+    if named and frame:
+        raise cad_error("CAD_INVALID", "cad.on takes either plane: or origin:, x: and normal:, not both",
+                        help='plane: "xy" with at: for a main plane; origin:, x: and normal: for any other plane')
+    if named:
+        return (a["plane"], _mm(a["at"]) if a.get("at") is not None else 0.0)
+    if len(frame) != 3:
+        missing = ", ".join(k + ":" for k in ("origin", "x", "normal") if k not in frame)
+        raise cad_error("CAD_INVALID", "cad.on needs plane:, or all of origin:, x: and normal: (missing " + missing + ")",
+                        help='e.g. cad.on(s, plane: "xy", at: 5 mm), or cad.on(s, origin: [0 mm, 0 mm, 5 mm], '
+                             "x: [1, 0, 0], normal: [0, 0, 1])")
+    if a.get("at") is not None:
+        raise cad_error("CAD_INVALID", "at: goes with plane:; a plane given by origin: is already in place",
+                        help="move the origin along the normal instead")
+    origin = tuple(_mm(c) for c in a["origin"])
+    x_dir, normal = (frame_direction(a[k], k, cad_error) for k in ("x", "normal"))
+    dot = sum(p * q for p, q in zip(x_dir, normal))
+    if abs(dot) > 1e-9:
+        raise cad_error("CAD_INVALID", "cad.on's x: must lie in the plane, square to its normal:",
+                        help="e.g. normal: [0, 0, 1] with x: [1, 0, 0]; for a plane tilted about x, normal: [0, -sin a, "
+                             "cos a] with x: [1, 0, 0]")
+    return ("frame", origin, x_dir, normal)
+
+
+def frame_direction(v, name: str, cad_error) -> tuple:
+    """A direction of cad.on's frame as a unit vector; a zero vector has none."""
+    d = [float(getattr(c, "n", c)) for c in v]
+    size = math.sqrt(sum(c * c for c in d))
+    if size == 0.0:
+        raise cad_error("CAD_INVALID", f"cad.on's {name}: is [0, 0, 0], which has no direction",
+                        help="give a direction, e.g. [0, 0, 1]")
+    return tuple(c / size for c in d)
+
+
 def _wire(s, cq):
     return s.draw(cq.Workplane(plane(*getattr(s, "plane", ("xy", 0.0))))).val()
+
+
+def _swept_along(prof_s, path_s, part_val, cad_error, cq):
+    """cad.sweep(profile, along: path): the profile, where cad.on put it, swept along the path's wire as Onshape and
+    SolidWorks sweep a sketch along a sketched path: the profile kept where it is (not moved to the path's start), its
+    turn following the path (corrected Frenet), each sharp corner of the path mitred (or, where a mitre fails, rounded,
+    as Onshape does, or else the profile carried round as it is), and the ends capped: one solid."""
+    if path_s.kind != "path":
+        raise cad_error("CAD_INVALID", "a sweep's along: is a cad.path (an open chain of lines, arcs and splines)",
+                        help="cad.sweep(profile, along: cad.on(cad.path(start: [0 mm, 0 mm], segments: [...]), "
+                             "plane: \"xy\"))")
+    ring, path = _wire(prof_s, cq), _wire(path_s, cq)
+    last = None
+    for corner in ("right", "round", "transformed"):
+        try:
+            solid = cq.Solid.sweep(ring, [], path, True, False, None, corner)
+            if solid.isValid() and solid.Volume() > 0:
+                return part_val(cq.Workplane("XY").newObject([solid]))
+            last = "the result is not a valid solid"
+        except Exception as err:  # the kernel signals a sweep it cannot make with an exception
+            last = str(err) or type(err).__name__
+    raise cad_error("CAD_OPERATION_FAILED", f"the sweep along the path failed ({last})",
+                    help="the path must bend more gently than the profile is wide, and the profile should cross the "
+                         "path's start")
 
 
 # the sketch's x direction on a face facing each way, so that seen from outside the face x runs to the right and y

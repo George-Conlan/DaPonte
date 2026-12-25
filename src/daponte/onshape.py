@@ -199,7 +199,7 @@ def needs_configuration(features_json: dict) -> bool:
 def studio(url: str, step_path: Path, client: Client | None = None):
     """The Part Studio at `url` for `daponte import`: its feature tree, and what the feature translator reads (its
     features, solved sketches and, when the features use one, its configuration), with its STEP saved at
-    `step_path`. Three or four requests, then the STEP export's."""
+    `step_path`. Three or four requests, then the STEP export's, and for each derived part one or two more."""
     from .onshape_features import Studio
 
     did, wvm, wvmid, eid = parse_url(url)
@@ -209,8 +209,50 @@ def studio(url: str, step_path: Path, client: Client | None = None):
     sketches = client.sketches(did, wvm, wvmid, eid)
     config = client.configuration(did, wvm, wvmid, eid) if needs_configuration(feats) else None
     client.step(did, wvm, wvmid, eid, Path(step_path))
-    return tree, Studio(feats, sketches, config)
+    derived, derived_sketches = {}, {}
+    for fid, name, ref in derived_refs(feats, (did, wvm, wvmid)):  # each derived part's studio, exported next to it
+        target = Path(step_path).with_name(f"{Path(step_path).stem}_{_slug(name)}.step")
+        try:
+            if not client.json("GET", "/parts/d/{}/{}/{}/e/{}".format(*ref)):
+                derived[fid] = None  # a studio of sketches only (a master sketch): it adds no solid, but a
+                derived_sketches[fid] = client.sketches(*ref)  # feature may be bounded by one of its points
+                continue
+            client.step(*ref, target)
+        except OnshapeError:
+            continue  # the translator stops there and says so; the part is still read from the STEP
+        try:  # the code sits two folders above the STEPs (.daponte/import): it names them from there
+            shown = target.relative_to(Path(step_path).parent.parent.parent).as_posix()
+        except ValueError:
+            shown = target.as_posix()
+        derived[fid] = (shown, target)
+    return tree, Studio(feats, sketches, config, derived, derived_sketches)
 
 
-__all__ = ["CHAMFER_TYPES", "Client", "FILLET_TYPES", "OnshapeError", "feature_tree", "is_url", "mm",
+def derived_refs(features_json: dict, here: tuple | None = None) -> list:
+    """(feature id, name, (document, w/v/m, its id, element)) of each derived part the features take from another
+    Part Studio. Onshape writes the reference as d<document>::v<version>::e<element>::m<microversion>, or as
+    e<element>::m<microversion> for a Part Studio of the same document (`here`: its document, w/v/m and id)."""
+    out = []
+    for f in features_json.get("features", []):
+        if f.get("featureType") != "importDerived" or f.get("suppressed"):
+            continue
+        for p in f.get("parameters", []):
+            if p.get("parameterId") != "partStudio":
+                continue
+            ns = p.get("namespace") or ""
+            m = re.fullmatch(r"d([0-9a-f]{24})::v([0-9a-f]{24})::e([0-9a-f]{24})(?:::m[0-9a-f]{24})?", ns)
+            if m:
+                out.append((f.get("featureId"), f.get("name", "derived"), (m.group(1), "v", m.group(2), m.group(3))))
+                continue
+            m = re.fullmatch(r"e([0-9a-f]{24})(?:::m[0-9a-f]{24})?", ns)
+            if m and here:
+                out.append((f.get("featureId"), f.get("name", "derived"), (*here, m.group(1))))
+    return out
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "derived"
+
+
+__all__ = ["CHAMFER_TYPES", "Client", "FILLET_TYPES", "OnshapeError", "derived_refs", "feature_tree", "is_url", "mm",
            "named_from_tree", "needs_configuration", "parse_url", "studio", "tree_of"]

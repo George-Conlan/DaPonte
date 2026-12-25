@@ -299,7 +299,22 @@ def _mm(q) -> float:
 LINEAGE_OPS = ("cut", "union", "pocket", "slot", "hole", "holes", "fillet", "chamfer", "fillet_edges")
 
 
+# where an open path (cad.path) may go: placed on a plane or a face, and swept along
+PATH_TAKERS = {"on": ("sketch",), "on_face": ("sketch",), "sweep": ("along",)}
+
+
+def _no_open_path(op: str, a: dict) -> None:
+    """A cad.path is open: it bounds no face, so only cad.on, cad.on_face and cad.sweep's along: take it."""
+    for k, v in a.items():
+        for x in (v if isinstance(v, (list, tuple)) else (v,)):
+            if isinstance(x, SketchVal) and x.kind == "path" and k not in PATH_TAKERS.get(op, ()):
+                raise CadError("CAD_INVALID", f"cad.{op} needs a closed sketch, and a cad.path is open",
+                               help="a path is what a sweep follows: cad.sweep(profile, along: path); for a closed "
+                                    "shape use cad.outline(...)")
+
+
 def run(op: str, a: dict, q_add, zero_length) -> object:
+    _no_open_path(op, a)
     out = _run(op, a, q_add, zero_length)
     if isinstance(out, PartVal) and out.material is None:  # the material stays with the part through edits
         src = a.get("part") or a.get("a")
@@ -403,8 +418,10 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                 raise CadError("CAD_INVALID", f"the profile crosses the axis (it reaches x = {s.xmin_mm:g} mm)",
                                help="cad.revolve spins the sketch around the Z axis: x is the radius, y the height; "
                                     "keep every point at x >= 0")
-            # XZ workplane: sketch x is the radius (global X), sketch y the height (global Z); axis = global Z.
-            return PartVal(s.draw(cq.Workplane("XZ")).revolve(min(ang, 360.0), (0, 0, 0), (0, 1, 0)))
+            # XZ workplane: sketch x is the radius (global X), sketch y the height (global Z); axis = global Z. On a
+            # plane given by its frame (cad.on origin:, x:, normal:) the axis is the sketch's own y through its origin.
+            wp = cq.Workplane(_shapes.plane(*s.plane)) if s.plane[0] == "frame" else cq.Workplane("XZ")
+            return PartVal(s.draw(wp).revolve(min(ang, 360.0), (0, 0, 0), (0, 1, 0)))
         if op in ("pocket", "slot"):
             return _cut_feature(op, a, cq)
         if op == "collision":

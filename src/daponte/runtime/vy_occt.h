@@ -71,6 +71,12 @@
 //       CadQuery's makeLoft makes it (BRepOffsetAPI_ThruSections, a solid, ruled or not, with its own check of the
 //       wires' compatibility, which splits edges so outlines of different numbers of edges match: Gmsh turns that
 //       off), handed to Gmsh's current model; its value is the solid's tag, or -1 when it cannot be made
+//   vy_occt_sweep()   cad.sweep(profile, along: path) as cad_shapes._swept_along makes it: the outer wire of the first
+//       face of section 0 (the profile, kept with vy_occt_keep) swept along the wire of the edges of section 1 (the
+//       open path, its edges joined in the order Gmsh wrote them), as CadQuery's Solid.sweep does it (vy_occt_pipe: the
+//       profile kept where it is, corrected Frenet), each sharp corner mitred, else carried round as it is, else
+//       rounded, the first valid solid kept and handed to Gmsh's current model; its value is the solid's tag, or -1
+//       when it cannot be made
 //   vy_occt_hollow(volume, cx, cy, cz, th, axis, sign, &tags)   CadQuery's shell when Open CASCADE's thick solid gives up
 //       (cad_shapes._hollow): the solid of Gmsh's current model with that volume and centre, less its inward offset
 //       by th (BRepOffsetAPI_MakeOffsetShape's simple offset, made a solid), the offset first carried out through
@@ -1943,6 +1949,49 @@ static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wi
     }
     solid.Closed(Standard_True);
     return solid;
+}
+// vy_occt_sweep(): see the top of this header
+static inline int64_t vy_occt_sweep() {
+    TopoDS_Shape read[2];
+    for (int k = 0; k < 2; ++k) {
+        std::string path = vy_occt_scratch(("section" + std::to_string((long long)k)).c_str());
+        BRep_Builder builder;
+        bool ok = BRepTools::Read(read[k], path.c_str(), builder);
+        std::remove(path.c_str());
+        if (!ok) return -1;
+    }
+    TopExp_Explorer fx(read[0], TopAbs_FACE);
+    if (!fx.More()) return -1;
+    TopoDS_Wire ring = BRepTools::OuterWire(TopoDS::Face(fx.Current()));
+    TopoDS_Wire path;
+    try {
+        BRepBuilderAPI_MakeWire* mk = new BRepBuilderAPI_MakeWire();
+        for (TopExp_Explorer ex(read[1], TopAbs_EDGE); ex.More(); ex.Next()) mk->Add(TopoDS::Edge(ex.Current()));
+        if (!mk->IsDone()) return -1;
+        path = mk->Wire();
+    } catch (...) {
+        return -1;
+    }
+    TopoDS_Shape made;
+    for (BRepFill_TransitionStyle mode : {BRepFill_Right, BRepFill_Round, BRepFill_Modified}) {
+        try {
+            made = vy_occt_pipe(ring, path, mode);
+        } catch (...) {
+            made = TopoDS_Shape();
+        }
+        if (!made.IsNull() && vy_occt_valid(made) && vy_occt_volume(made, nullptr) > 0) break;
+        made = TopoDS_Shape();
+    }
+    if (made.IsNull()) return -1;
+    int ierr = 0;
+    int* dim_tags = nullptr;
+    size_t n = 0;
+    vy_occt_import(made, &dim_tags, &n, &ierr);
+    int64_t tag = -1;
+    for (size_t k = 0; k + 1 < n; k += 2)
+        if (dim_tags[k] == 3 && tag < 0) tag = dim_tags[k + 1];
+    if (dim_tags != nullptr) gmshFree(dim_tags);
+    return ierr == 0 ? tag : -1;
 }
 static inline TopoDS_Shape vy_occt_fuse_two(const TopoDS_Shape& a, const TopoDS_Shape& b) {
     TopTools_ListOfShape args, tools;

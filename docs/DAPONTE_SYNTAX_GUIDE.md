@@ -526,6 +526,57 @@ Solids to start from: `cad.box(size: [x, y, z])`, `cad.cylinder(radius:, height:
 `cad.sphere_cap(radius:, height:)` (a dome on a flat base at z = 0), besides sketches that are extruded, revolved,
 lofted or swept.
 
+`cad.outline(start:, segments:)` draws a sketch from its start point through a list of segments. The outline closes
+itself back to the start. `cad.line(to)` is a straight line. `cad.arc(to, through:)` is an arc through a middle
+point. `cad.tangent(to)` is an arc that carries on from the curve before it. `cad.spline(to, through: [...])` is a
+smooth curve through the points. Give it `start:` and `end:` to set the way it leaves its start and arrives at its
+end. Each is two plain numbers, and only the direction counts:
+
+```daponte
+const cam = cad.outline(start: [0 mm, 0 mm], segments: [
+    cad.line([40 mm, 0 mm]),
+    cad.spline([10 mm, 30 mm], through: [[30 mm, 20 mm]], start: [1, 1], end: [-1, 0]),
+    cad.tangent([0 mm, 20 mm])]);
+```
+
+Give both directions or neither. Splines from other CAD programs often fix their end directions, and this is how
+they come across. Lengths instead of plain numbers, such as `start: [40 mm, 0 mm]`, are exact derivatives. The
+curve is then a cubic that runs from 0 to 1 along the points, spaced by the square root of the distance between
+them. This is Onshape's interpolated spline. Don't mix lengths and plain numbers in one spline.
+
+A sweep can follow a sketched path, as in Onshape or SolidWorks. `cad.path(start:, segments:)` takes the same
+segments as `cad.outline`, but it is not closed back to its start. Put it on a plane with `cad.on`. Then
+`cad.sweep(profile, along: path)` sweeps the profile along it. The profile stays where you drew it. Draw it across
+the path's start. The profile turns with the path, a sharp corner is mitred, and the ends are capped. This bends a
+paperclip from a 4 mm wire:
+
+```daponte
+const clip = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
+    cad.line(to: [40 mm, 0 mm]),
+    cad.arc(to: [40 mm, 20 mm], through: [50 mm, 10 mm]),
+    cad.line(to: [5 mm, 20 mm]),
+    cad.arc(to: [5 mm, 6 mm], through: [-2 mm, 13 mm]),
+    cad.line(to: [35 mm, 6 mm])]), plane: "xy");
+const wire = cad.sweep(cad.on(cad.circle(2 mm), plane: "yz"), along: clip);
+```
+
+A path is open, so it has no inside. Only `cad.on`, `cad.on_face` and `along:` take one. With `path:` instead,
+`cad.sweep(sketch, path: [[x, y, z], ...])` runs along a smooth spline through the points, the sketch moved to its
+start.
+
+A sketch is drawn on the xy plane. `cad.on(sketch, plane: "xz", at: 5 mm)` moves it to another main plane, 5 mm
+along that plane's axis. For any other plane, give its origin, the direction of the sketch's x, and the normal:
+
+```daponte
+const tilted = cad.on(cad.rect(20 mm, 10 mm), origin: [0 mm, 0 mm, 5 mm],
+                      x: [1, 0, 0], normal: [0, -0.5, 0.866]);  // 30 deg about x
+```
+
+The sketch's y runs along the normal times x, so `x: [1, 0, 0], normal: [0, 0, 1]` is the xy plane. The two directions
+are plain numbers and need not be unit length, but x must be square to the normal. Extrude goes along the normal.
+On such a plane, revolve turns the sketch about its own y through the origin. Use either `plane:` or `origin:`,
+`x:` and `normal:`.
+
 Wings, blades and vanes are lofted through sections. `cad.airfoil(naca: "2412", chord: 40 mm)` is a NACA 4-digit
 airfoil, its leading edge at `x:`, `y:` and its chord along +x, turned anticlockwise by `angle:` about the leading
 edge. `cad.blade_section(chord:, inlet:, outlet:, thickness:)` is a compressor or turbine blade section that turns the
@@ -1721,12 +1772,17 @@ a named const. It writes sketches, extrudes and revolves (whole turns or part of
 distance, two distances, or a distance and an angle), shells, hole features, and linear and circular patterns and
 mirrors of features or parts. A sketch's curves may cross. The import splits them into regions, and an extrude may
 take the whole sketch or only the regions you clicked in Onshape. An extrude may also start from a flat face of the
-part. Extrudes can add, cut or intersect. A Part Studio with several parts gives each part its own const
-(`bracket_1`, `bracket_2`), and `bracket` is all of them together.
+part, start some distance off its sketch, run between two sketch points, or go up to a face. Extrudes can add, cut
+or intersect, and may have draft. A sketch may lie on a tilted plane, and its lines may overlap. It also writes lofts between outlines on parallel planes, sweeps along a sketched path, Boolean
+features that join, cut or intersect whole parts, and splines drawn through points. A derived part
+comes in as its own STEP file, which the import saves next to the code and reads with `cad.import_step`. A Part
+Studio with several parts gives each part its own const (`bracket_1`, `bracket_2`), and `bracket` is all of them
+together.
 
 The code is built and checked against Onshape's STEP before it is written. A few of Onshape's choices do not show in
-its feature list, such as which way a part of a turn goes. The import tries each way and keeps the one that matches
-the STEP. When the list has a feature this version cannot write, such as a loft or a derived part, the part is read
+its feature list, such as which way a part of a turn goes, or which of two overlapping circles' regions you clicked.
+The import tries each way and keeps the one that matches the STEP. When the list has a feature this version cannot
+write, such as a thicken, the part is read
 from its shape as above, and the output says which feature stopped it.
 
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without

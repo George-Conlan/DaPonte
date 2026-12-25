@@ -4541,7 +4541,7 @@ module checker {
 
     fn with_material(t: types.Type, material: Text) -> types.Type = part_t(dom_names(t), dom_tags(t), material);
 
-    const cad_shape_ops = ["line", "arc", "tangent", "spline", "outline", "rounded_rect", "offset", "round_corners", "on", "on_face", "airfoil", "blade_section", "extrude_to",
+    const cad_shape_ops = ["line", "arc", "tangent", "spline", "outline", "path", "rounded_rect", "offset", "round_corners", "on", "on_face", "airfoil", "blade_section", "extrude_to",
                            "loft", "sweep", "tube", "shell", "rotate", "mirror", "circular", "linear", "named", "spur_gear", "ring_gear", "cycloid_disc"];
 
     /// std.cad's result types; a part keeps the material of the part (or parts) it was made from.
@@ -4570,7 +4570,7 @@ module checker {
             else if any([x == fn_name for x in cad_shape_ops]) {
                 if shape_keeps(fn_name, bound, args) && types.is_dom(part, "Part") { ok(ck, part_t(dom_names(part), dom_tags(part), "")) }
                 else if any([x == fn_name for x in ["line", "arc", "tangent", "spline"]]) { ok(ck, types.opaque("Segment", "")) }
-                else if any([x == fn_name for x in ["outline", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section"]]) { ok(ck, types.opaque("Sketch", "")) }
+                else if any([x == fn_name for x in ["outline", "path", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section"]]) { ok(ck, types.opaque("Sketch", "")) }
                 else { ok(ck, blank_part) } }
             else if fn_name == "collision" { ok(ck, types.Type.dom(cls: "View", kind: "collision", detail: "", frame: "", elems: [part], names: [], tags: [], count: -1, flag: false)) }
             else if fn_name == "as_built" { as_built_ret(ck, bound, args, ts) }

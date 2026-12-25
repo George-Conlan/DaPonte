@@ -44,6 +44,74 @@ class Shapes(unittest.TestCase):
         self.assertEqual(z, 5.0)
         self.assertTrue(v["p"].shape.val().isValid())
 
+    def test_a_spline_leaves_and_arrives_along_its_end_directions(self):
+        v, codes, _ = build('''
+ const s = cad.outline(start: [0 mm, 0 mm], segments: [cad.line([40 mm, 0 mm]),
+     cad.spline([10 mm, 30 mm], through: [[30 mm, 20 mm]], start: [1, 1], end: [-3, 0]), cad.line([0 mm, 30 mm])]);
+ const plain = cad.outline(start: [0 mm, 0 mm], segments: [cad.line([40 mm, 0 mm]),
+     cad.spline([10 mm, 30 mm], through: [[30 mm, 20 mm]]), cad.line([0 mm, 30 mm])]);
+ export const p = cad.extrude(s, 5 mm);
+ export const q = cad.extrude(plain, 5 mm);''')
+        self.assertEqual(codes, [])
+        self.assertTrue(v["p"].shape.val().isValid())
+        self.assertGreater(abs(vol(v["p"]) - vol(v["q"])), 10.0)  # the directions change the curve
+        edge = [e for e in v["p"].shape.edges("<Z").vals() if e.geomType() == "BSPLINE"][0]
+        a, b = edge.startPoint(), edge.endPoint()
+        t0, t1 = edge.tangentAt(0), edge.tangentAt(1)
+        if (a - b).x < 0:  # drawn the other way round
+            a, b, t0, t1 = b, a, -t1, -t0
+        self.assertAlmostEqual((a.x, a.y), (40.0, 0.0))
+        self.assertAlmostEqual(t0.x, math.sqrt(0.5), places=6)
+        self.assertAlmostEqual(t0.y, math.sqrt(0.5), places=6)
+        self.assertAlmostEqual(t1.x, -1.0, places=6)  # only the direction counts, not its length
+        self.assertAlmostEqual(t1.y, 0.0, places=6)
+
+    def test_a_spline_with_end_derivatives_is_onshapes_interpolated_spline(self):
+        """Lengths for start: and end: are the curve's exact derivatives along a centripetal parameter from 0 to 1:
+        a cubic B-spline clamped at its ends, its inner knots the inner points' parameters."""
+        v, codes, _ = build('''
+ const s = cad.outline(start: [0 mm, 0 mm], segments: [cad.line([40 mm, 0 mm]),
+     cad.spline([10 mm, 30 mm], through: [[30 mm, 20 mm], [22 mm, 26 mm]], start: [10 mm, 40 mm], end: [-40 mm, 10 mm]),
+     cad.line([0 mm, 30 mm])]);
+ export const p = cad.extrude(s, 5 mm);''')
+        self.assertEqual(codes, [])
+        self.assertTrue(v["p"].shape.val().isValid())
+        from OCP.gp import gp_Pnt, gp_Vec
+
+        edge = [e for e in v["p"].shape.edges("<Z").vals() if e.geomType() == "BSPLINE"][0]
+        bs = edge._geomAdaptor().BSpline()
+        pts = [(40.0, 0.0), (30.0, 20.0), (22.0, 26.0), (10.0, 30.0)]
+        steps = [math.sqrt(math.dist(a, b)) for a, b in zip(pts, pts[1:])]
+        u = [0.0, steps[0] / sum(steps), (steps[0] + steps[1]) / sum(steps), 1.0]
+        self.assertEqual(bs.Degree(), 3)
+        self.assertEqual(bs.NbPoles(), 6)
+        self.assertEqual([bs.Multiplicity(i) for i in range(1, bs.NbKnots() + 1)], [4, 1, 1, 4])
+        for i, k in enumerate(u):
+            self.assertAlmostEqual(bs.Knot(i + 1), k, places=12)
+            at = bs.Value(k)
+            self.assertAlmostEqual(at.X(), pts[i][0], places=9)
+            self.assertAlmostEqual(at.Y(), pts[i][1], places=9)
+        for k, want in ((0.0, (10.0, 40.0)), (1.0, (-40.0, 10.0))):
+            at, d = gp_Pnt(), gp_Vec()
+            bs.D1(k, at, d)
+            self.assertAlmostEqual(d.X(), want[0], places=9)  # the derivative itself, not scaled
+            self.assertAlmostEqual(d.Y(), want[1], places=9)
+
+    def test_a_spline_takes_both_end_directions_or_neither(self):
+        seg = "cad.spline([10 mm, 30 mm], through: [[30 mm, 20 mm]], {})"
+        out = ('export const p = cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [cad.line([40 mm, 0 mm]), '
+               '{}, cad.line([0 mm, 30 mm])]), 5 mm);')
+        _, codes, _ = build(out.format(seg.format("start: [1, 1]")))
+        self.assertIn("CAD_INVALID", codes)
+        _, codes, _ = build(out.format(seg.format("start: [0, 0], end: [1, 0]")))
+        self.assertIn("CAD_INVALID", codes)
+        _, codes, _ = build(out.format(seg.format("start: [1, 1, 0], end: [1, 0]")))
+        self.assertEqual(codes, ["TYPE_MISMATCH"])
+        _, codes, _ = build(out.format(seg.format("start: [1 mm, 1 mm], end: [1, 0]")))
+        self.assertIn("CAD_INVALID", codes)  # a derivative and a direction
+        _, codes, _ = build(out.format(seg.format("start: [1 s, 1 s], end: [1, 0]")))
+        self.assertEqual(codes, ["TYPE_MISMATCH"])
+
     def test_a_tangent_arc_cannot_start_an_outline(self):
         _, codes, _ = build('export const s = cad.extrude(cad.outline(start: [0 mm, 0 mm], '
                             'segments: [cad.tangent([10 mm, 10 mm]), cad.line([0 mm, 10 mm])]), 2 mm);')

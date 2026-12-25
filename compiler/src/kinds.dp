@@ -235,6 +235,14 @@ module kinds {
                 if !(is_array(at) && plain(elem(at))) { bad(s, r + "must be three numbers, e.g. [0, 1, 0]") }
                 else if count_items(v) >= 0 && count_items(v) != 3 { bad(s, r + "needs exactly 3 numbers (x, y, z), found " + text(count_items(v))) }
                 else { fine } }
+        else if kind == "tangent2" {
+                if !(is_array(at) && (plain(elem(at)) || is_len(elem(at)))) { bad(s, r + "must be two numbers (a direction) or two lengths (a derivative), e.g. [0, 1] or [0 mm, 40 mm]") }
+                else if count_items(v) >= 0 && count_items(v) != 2 { bad(s, r + "needs exactly 2 values (x, y), found " + text(count_items(v))) }
+                else { fine } }
+        else if kind == "vec2" {
+                if !(is_array(at) && plain(elem(at))) { bad(s, r + "must be two numbers, e.g. [0, 1]") }
+                else if count_items(v) >= 0 && count_items(v) != 2 { bad(s, r + "needs exactly 2 numbers (x, y), found " + text(count_items(v))) }
+                else { fine } }
         else if kind == "assemblies" { if types.is_dom(elem(at), "Assembly") { fine } else { bad(s, r + "must be a list of assemblies") } }
         else if kind == "asm_joints" { if types.is_opaque(elem(at), "AsmJoint") { fine } else { bad(s, r + "must be a list of asm.joint(...)") } }
         else if kind == "parts" { if is_array(at) && types.is_dom(elem(at), "Part") { fine } else { bad(s, r + "must be a list of parts") } }

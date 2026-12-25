@@ -32,18 +32,61 @@ class Piece:
     sweep: float = 0.0  # its signed sweep
     va: int = -1
     vb: int = -1
+    poly: list = field(default_factory=list)  # a spline: points along it, from a to b
+    spline: tuple = ()  # a spline: (the points it passes through, its start direction, its end direction)
+    also: tuple = ()  # the ids of other curves lying along this same piece (lines drawn over each other)
 
     def at(self, s: float) -> tuple:
         """The point a fraction s of the way along (0 at a, 1 at b)."""
+        if self.kind == "spline":
+            return _along(self.poly, s)
         if self.kind == "line":
             return (self.a[0] + (self.b[0] - self.a[0]) * s, self.a[1] + (self.b[1] - self.a[1]) * s)
         t = self.t0 + self.sweep * s
         return (self.centre[0] + self.r * math.cos(t), self.centre[1] + self.r * math.sin(t))
 
     def length(self) -> float:
+        if self.kind == "spline":
+            return sum(math.dist(p, q) for p, q in zip(self.poly, self.poly[1:]))
         if self.kind == "line":
             return math.hypot(self.b[0] - self.a[0], self.b[1] - self.a[1])
         return abs(self.sweep) * self.r
+
+
+def centripetal(pts) -> list:
+    """The centripetal parameters of a spline's points, from 0 to 1: each step the square root of its length."""
+    u = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        u.append(u[-1] + math.dist(a, b) ** 0.5)
+    return [x / u[-1] for x in u]
+
+
+def spline_points(pts, dirs=(), n: int = 96) -> list:
+    """Points along the spline through `pts`, as Da Ponte's cad.spline draws it: with `dirs` (its end derivatives,
+    in mm, as Onshape gives them) the cubic with centripetal knots that leaves and arrives with them."""
+    import cadquery as cq
+
+    vs = [cq.Vector(x, y, 0) for x, y in pts]
+    if dirs:
+        e = cq.Edge.makeSpline(vs, tangents=[cq.Vector(d[0], d[1], 0) for d in dirs], parameters=centripetal(pts),
+                               scale=False)
+    else:
+        e = cq.Edge.makeSpline(vs)
+    out = [(q.x, q.y) for q in (e.positionAt(k / n, mode="parameter") for k in range(n + 1))]
+    out[0], out[-1] = tuple(pts[0]), tuple(pts[-1])
+    return out
+
+
+def _along(poly: list, s: float) -> tuple:
+    """The point a fraction s of the way along a polyline (by its points, which the spline spreads evenly)."""
+    if s <= 0:
+        return poly[0]
+    if s >= 1:
+        return poly[-1]
+    x = s * (len(poly) - 1)
+    k = int(x)
+    f = x - k
+    return (poly[k][0] + (poly[k + 1][0] - poly[k][0]) * f, poly[k][1] + (poly[k + 1][1] - poly[k][1]) * f)
 
 
 @dataclass
@@ -76,7 +119,8 @@ class Ring:
     def points(self, n_arc: int = 16) -> list:
         pts = []
         for e in self.edges:
-            k = 1 if e.piece.kind == "line" else max(2, int(n_arc * abs(e.piece.sweep) / math.pi) + 1)
+            k = 1 if e.piece.kind == "line" else 24 if e.piece.kind == "spline" else \
+            max(2, int(n_arc * abs(e.piece.sweep) / math.pi) + 1)
             pts += [e.at(j / k) for j in range(k)]
         return pts
 
@@ -85,7 +129,7 @@ class Ring:
         return sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(p, p[1:] + p[:1])) / 2
 
     def ids(self) -> set:
-        return {e.src for e in self.edges}
+        return {e.src for e in self.edges} | {x for e in self.edges for x in e.piece.also}
 
     def inside(self, pt) -> bool:
         return _inside(pt, self.points(48))
@@ -142,8 +186,12 @@ class _C:
     r: float = 0.0
     t0: float = 0.0
     sweep: float = 2 * math.pi
+    poly: list = field(default_factory=list)  # a spline: points along it
+    spline: tuple = ()
 
     def point(self, s: float) -> tuple:
+        if self.kind == "spline":
+            return _along(self.poly, s)
         if self.kind == "line":
             return (self.a[0] + (self.b[0] - self.a[0]) * s, self.a[1] + (self.b[1] - self.a[1]) * s)
         t = self.t0 + self.sweep * s
@@ -151,6 +199,8 @@ class _C:
 
     def param(self, p) -> float | None:
         """Where p lies along the curve (0 to 1), or None when it is not on it."""
+        if self.kind == "spline":  # only its ends: a spline is not split (see _meet)
+            return 0.0 if math.dist(p, self.a) < 10 * EPS else 1.0 if math.dist(p, self.b) < 10 * EPS else None
         if self.kind == "line":
             dx, dy = self.b[0] - self.a[0], self.b[1] - self.a[1]
             L2 = dx * dx + dy * dy
@@ -171,8 +221,28 @@ class _C:
         return min(1.0, _frac(t, self.t0, self.sweep))
 
 
+def _segments(c: _C) -> list:
+    """A spline as the short lines of its polyline (any other curve as itself)."""
+    if c.kind != "spline":
+        return [c]
+    return [_C("line", c.id, p, q) for p, q in zip(c.poly, c.poly[1:]) if math.dist(p, q) > EPS]
+
+
 def _meet(c: _C, d: _C) -> list:
     """The points where two curves meet (crossing or touching)."""
+    if c.kind == "spline" or d.kind == "spline":
+        # a spline meets others only at its own ends (one ending on a line's middle splits the line there)
+        hits = _unique([p for a in _segments(c) for b in _segments(d) for p in _meet(a, b)])
+        ends = [q for x in (c, d) if x.kind == "spline" for q in (x.a, x.b)]
+        out = []
+        for p in hits:
+            near = [q for q in ends if math.dist(p, q) < 1e-3]
+            if not near:
+                raise RegionError("a spline that crosses another curve of the sketch isn't translated yet")
+            q = near[0]
+            if c.param(q) is not None and d.param(q) is not None:
+                out.append(q)
+        return _unique(out)
     if c.kind == "line" and d.kind == "line":
         (x1, y1), (x2, y2) = c.a, c.b
         (x3, y3), (x4, y4) = d.a, d.b
@@ -181,10 +251,9 @@ def _meet(c: _C, d: _C) -> list:
         if abs(den) <= 1e-12 * L:  # parallel
             on = [p for p in (d.a, d.b) if c.param(p) is not None] + [p for p in (c.a, c.b) if d.param(p) is not None]
             far = [p for p in on if c.param(p) is not None and d.param(p) is not None]
-            pts = _unique(far)
-            if len(pts) > 1:
-                raise RegionError("two lines of the sketch lie along each other")
-            return pts
+            # lines along each other meet at the ends of their overlap: both are split there, and the pieces they
+            # share are kept once (see arrange)
+            return _unique(far)
         t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den
         p = (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
         return [p] if c.param(p) is not None and d.param(p) is not None else []
@@ -259,6 +328,8 @@ def curves_of(curves) -> list:
         elif c.kind == "arc":
             t0, sweep = c.angles()
             out.append(_C("arc", c.id, c.a, c.b, c.centre, c.r, t0, sweep))
+        elif c.kind == "spline":
+            out.append(_C("spline", c.id, c.a, c.b, poly=spline_points(c.pts, c.dirs), spline=(c.pts, c.dirs)))
     return out
 
 
@@ -312,7 +383,9 @@ def arrange(curves) -> Arrangement:
             if s1 - s0 < 1e-12:
                 continue
             a, b = c.point(s0), c.point(s1)
-            if c.kind == "line":
+            if c.kind == "spline":
+                pc = Piece("spline", a, b, c.id, poly=list(c.poly), spline=c.spline)
+            elif c.kind == "line":
                 pc = Piece("line", a, b, c.id)
             else:
                 pc = Piece("arc", a, b, c.id, c.centre, c.r, c.t0 + c.sweep * s0, c.sweep * (s1 - s0))
@@ -321,6 +394,20 @@ def arrange(curves) -> Arrangement:
             pc.va, pc.vb = vid(a), vid(b)
             pc.a, pc.b = verts[pc.va], verts[pc.vb]
             pieces.append(pc)
+    # a line piece drawn twice (lines along each other) is one piece, which keeps both ids
+    seen: dict = {}
+    kept = []
+    for pc in pieces:
+        key = (pc.kind, frozenset((pc.va, pc.vb))) if pc.kind == "line" else None
+        if key is not None and key in seen:
+            first = seen[key]
+            if pc.src != first.src and pc.src not in first.also:
+                first.also = first.also + (pc.src,)
+            continue
+        if key is not None:
+            seen[key] = pc
+        kept.append(pc)
+    pieces = kept
     # pieces with an end that meets nothing bound no region
     while True:
         deg: dict = {}
@@ -480,6 +567,13 @@ def simplified(ring: Ring) -> list:
     out = []
     for run in runs:
         pc = run[0].piece
+        if pc.kind == "spline":
+            for e in run:  # each piece a whole spline, run its way: its points and directions that way too
+                pts, dirs = e.piece.spline
+                pts, dirs = (list(pts), list(dirs)) if e.forward else \
+                    (list(pts)[::-1], [(-d[0], -d[1]) for d in list(dirs)[::-1]])
+                out.append(("spline", e.start, e.end, (tuple(pts[1:-1]), tuple(dirs)), pc.src, False))
+            continue
         if pc.kind == "line":
             out.append(("line", run[0].start, run[-1].end, None, pc.src, False))
             continue

@@ -2230,7 +2230,11 @@ module cadimport {
         for k in 0..len(s) { if b == len(s) - k && len(s) - 1 - k >= a && s[len(s) - 1 - k] == "_" { b = len(s) - 1 - k; } }
         const t = lowered(slice(s, a, max(a, b)));
         const u = if t == "" { "part" } else { t };
-        return if code(u[0]) >= 48 && code(u[0]) <= 57 { "part_" + u } else { u };
+        const v = if code(u[0]) >= 48 && code(u[0]) <= 57 { "part_" + u } else { u };
+        // a word of Da Ponte's own (module.step) gets _part
+        const words = ["module", "import", "export", "const", "fn", "record", "enum", "as", "return", "true", "false",
+                       "choose", "var", "if", "else", "for", "match", "none"];
+        return if any([w == v for w in words]) { v + "_part" } else { v };
     }
 
     /// The STEP file as the written source names it: from the .dp file's folder (_relative).

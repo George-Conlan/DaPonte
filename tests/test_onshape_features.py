@@ -17,6 +17,7 @@ from unittest import mock
 from helpers import needs_cad
 
 from daponte import onshape_features as of
+from daponte.cad_import import NotConverted
 from daponte.onshape_features import Stop, Studio, Translator, cap_edge, decoded, evaluate, ident
 
 try:
@@ -233,6 +234,15 @@ def swept_query(sk_fid, point, ext_fid):
                 "Sa$entityTypeBa$EntityTypeS6$VERTEXSb$historyTypeS8$CREATIONSb$operationIdB2$IdA1"
                 + _s(sk_fid + ".wireOp") + "S9$queryTypeSd$SKETCH_ENTITYSe$sketchEntityId" + _s(point)
                 + "R4R5R6R7R8CbA1" + _s(ext_fid + ".opExtrude") + "RbSa$SWEPT_EDGE")
+
+
+def side_face_query(sk_fid, curve, ext_fid):
+    """The face an extrude swept from one sketch curve, in the form of a recorded public part's up-to-face query
+    (SWEPT_FACE)."""
+    return wrap("%B5$QueryM5S12$disambiguationDataA1M2S12$disambiguationTypeS13$ORIGINAL_DEPENDENCYS9$originalsA1C0M5"
+                "Sa$entityTypeBa$EntityTypeS4$EDGESb$historyTypeS8$CREATIONSb$operationIdB2$IdA1"
+                + _s(sk_fid + ".wireOp") + "S9$queryTypeSd$SKETCH_ENTITYSe$sketchEntityId" + _s(curve)
+                + "S4$FACER6R7R8CbA1" + _s(ext_fid + ".opExtrude") + "RbSa$SWEPT_FACE")
 
 
 def body_query(fid, op="opExtrude"):
@@ -463,11 +473,144 @@ class RealParts(unittest.TestCase):
         self.assertIn("const extrude_1_depth = 0.75 inch;", src)
         self.assertIn("cad.rect(width: sketch_1_width, height: sketch_1_width)", src)
 
-    def test_the_wheel_module_stops_at_its_derived_part(self):
+    def test_a_loft_from_a_circle_to_a_square_rebuilds(self):
+        """A public Onshape part: a circle on Top lofted to a square 85 mm up. Onshape meets each corner of the
+        square with the point of the circle straight out towards it, so the circle is written as four arcs."""
+        src, c, done = of.translate(real("loft6"), FIX / "loft6.step", "funnel", "funnel")
+        self.assertIsNotNone(src, done)
+        self.assertIn("const sketch_1_split = cad.outline(start: [-31.657127 mm, -8.236001 mm]", src)
+        self.assertIn('cad.loft([cad.on(sketch_2, plane: "xy", at: 85 mm), cad.on(sketch_1_split, plane: "xy")])',
+                      src)
+        self.assertAlmostEqual(c["volume"], 297373.72, places=1)
+
+    def test_a_loft_then_a_shell_finds_the_open_end(self):
+        """A circle lofted to an octagon, then shelled open at the octagon's end: the loft and the shell are
+        written; Open CASCADE cannot shell that lofted shape, so the rebuild is not used."""
+        t = Translator(real("loft3"), "cup", build=built)
+        try:
+            t.run()
+        except NotConverted:
+            pass
+        src = "\n".join(t.lines)
+        self.assertIn('const loft_1 = cad.loft([cad.on(sketch_1_split, plane: "xy"), cad.on(sketch_2, plane: "xy", at: 100 mm)])', src)
+        self.assertIn('cad.shell(loft_1, thickness: shell_1_thickness, open: "+z")', src)
+
+    def test_a_query_repeating_parts_of_earlier_strings_decodes(self):
+        """Onshape numbers a dotted string's new parts as they come and does not number a repeated part again: the
+        octagon's sides are klofmLy2s92B.pattern.0.N.0."""
+        lo = next(x for x in real("loft3").features["features"] if x["featureType"] == "loft")
+        arr = next(p for p in lo["parameters"] if p["parameterId"] == "sheetProfilesArray")
+        q = arr["items"][1]["parameters"][0]["queries"][0]["queryString"]
+        self.assertIn("klofmLy2s92B.pattern.0.7.0", of.query_strings(q))
+
+    def test_a_drafted_extrude_rebuilds(self):
+        """A public Onshape part: an extrude with 30 deg of draft, then shelled."""
+        src, c, done = of.translate(real("draft1"), FIX / "draft1.step", "tray", "tray")
+        self.assertIsNotNone(src, done)
+        self.assertIn("const extrude_1_draft = 30 deg;  // the draft of Extrude 1", src)
+        self.assertIn("cad.extrude(sketch_1, height: extrude_1_depth, draft: extrude_1_draft)", src)
+        self.assertAlmostEqual(c["volume"], 19179.2, delta=0.1)
+
+    def test_a_drafted_cut_rebuilds(self):
+        """A public Onshape part with three plain cuts and one cut drafted at 45 deg."""
+        src, c, done = of.translate(real("draft3"), FIX / "draft3.step", "block", "block")
+        self.assertIsNotNone(src, done)
+        self.assertIn("translated from Onshape's feature list (8 features)", done)
+        self.assertIn("height: extrude_4_depth, draft: extrude_4_draft)", src)
+
+    def test_a_boolean_subtract_rebuilds(self):
+        """A public Onshape part: a cylinder and a block made as two parts, then the cylinder cut from the block
+        by a Boolean feature that names each part by an edge of it."""
+        src, c, done = of.translate(real("bool3"), FIX / "bool3.step", "block", "block")
+        self.assertIsNotNone(src, done)
+        self.assertIn("const boolean_1 = cad.cut(extrude_2, extrude_1);  // Boolean 1: the tools cut from it", src)
+        self.assertIn("export const block = boolean_1;", src)
+
+    def test_a_sweep_along_a_sketched_path_rebuilds(self):
+        """A public Onshape part: a paperclip, a circle swept along lines and arcs of another sketch. The profile
+        stays where it is drawn, as Onshape keeps it, and the path is chained end to end."""
+        src, c, done = of.translate(real("sweep2"), FIX / "sweep2.step", "clip", "clip")
+        self.assertIsNotNone(src, done)
+        self.assertIn("cad.on(cad.path(start: [-9.215131 mm, 24.997133 mm], segments: [", src)
+        self.assertIn('const paperclip = cad.sweep(cad.on(profile_sketch, plane: "yz"), along: paperclip_path);', src)
+
+    def test_a_thin_sweep_stops(self):
+        src, c, done = of.translate(real("sweep3"), FIX / "sweep3.step", "s", "s")
+        self.assertIsNone(src)
+        self.assertIn("a thin sweep isn't translated yet", done)
+
+    def test_an_extrude_between_two_points_of_a_master_sketch(self):
+        """The wheel module's first extrude starts at one corner of a rectangle in the master sketch it derives
+        and goes up to another: each point is read from that studio's sketches, and the distances are written."""
+        if not (FIX / "wheel_pod_master_sketches.json").exists():
+            self.skipTest("the recorded Onshape answers are private")
+        st = Studio(json.loads((FIX / "wheel_pod_features.json").read_text(encoding="utf-8")),
+                    json.loads((FIX / "wheel_pod_sketches.json").read_text(encoding="utf-8")), None,
+                    {"FxJTVUlU6Zd5IPN_0": None},
+                    {"FxJTVUlU6Zd5IPN_0": json.loads((FIX / "wheel_pod_master_sketches.json").read_text(
+                        encoding="utf-8"))})
+        t = of.Translator(st, "pod", build=None, flips=frozenset())
+        r = t.run()
+        lines = "\n".join(t.lines)
+        self.assertIn("const extrude_1_start_offset = 68 mm;", lines)
+        self.assertIn("const extrude_1_depth = 6 mm;", lines)
+        self.assertIn('cad.on(sketch_1_outline, plane: "xy", at: extrude_1_start_offset), height: extrude_1_depth)',
+                      lines)
+        self.assertTrue(r.stopped.startswith("Extrude 8"), r.stopped)
+
+    def test_regions_of_overlapping_circles_are_settled_by_the_rebuild(self):
+        """A public Onshape part: two overlapping circles, each extrude picking the regions that make one whole
+        circle. Every region touches both circles, so the picks are read each way until the rebuild matches."""
+        src, c, done = of.translate(real("bool2"), FIX / "bool2.step", "p", "p")
+        self.assertIsNotNone(src, done)
+        self.assertIn("const sketch_1 = cad.circle(radius: 39.374537 mm, x: -24.824383 mm);", src)
+        self.assertIn("const sketch_1_region = cad.circle(radius: 39.701612 mm, x: 27.241737 mm);", src)
+
+    def test_a_public_bracket_with_overlapping_lines_and_fillets_named_by_faces(self):
+        """A public Onshape bracket: its sketch has lines drawn over each other, and its fillet names edges by the
+        faces that meet there (swept from a corner, or where two extrudes cross), found on the part as built."""
+        src, c, done = of.translate(real("br120"), FIX / "br120.step", "bracket", "bracket")
+        self.assertIsNotNone(src, done)
+        self.assertIn("cad.fillet(", src)
+
+    def test_a_derived_part_is_read_from_its_own_studio_s_step(self):
+        """A derived part at the origin, every part of another studio: that studio's STEP is read with
+        cad.import_step, and the rebuild is checked against the studio that derives it (here the same bar)."""
+        derived = {"btType": "BTMFeature-134", "featureType": "importDerived", "name": "Derived 1", "featureId": "D1",
+                   "parameters": [
+                       {"parameterId": "placement", "value": "AT_ORIGIN"},
+                       {"parameterId": "partStudio", "configuration": [], "namespace": "e" + "ab" * 12,
+                        "partQuery": {"queries": [{"queryString": "query = qUnion([ qEverything(EntityType.BODY)]);"}]}}]}
+        st = Studio({"features": [derived]}, {"sketches": []}, None,
+                    {"D1": (".daponte/import/bar_derived_1.step", FIX / "cnc_table_a.step")})
+        src, c, done = of.translate(st, FIX / "cnc_table_a.step", "bar", "bar")
+        self.assertIsNotNone(src, done)
+        self.assertIn('const derived_1 = cad.import_step(".daponte/import/bar_derived_1.step");', src)
+
+    def test_a_derived_studio_of_sketches_only_adds_nothing(self):
+        derived = {"featureType": "importDerived", "name": "Derived 1", "featureId": "D1", "parameters": []}
+        t = Translator(Studio({"features": [derived]}, {"sketches": []}, None, {"D1": None}), "bar")
+        t.feature(derived)
+        self.assertEqual(t.lines, ["// Derived 1: sketches from a Part Studio of sketches only (no solid)"])
+        self.assertEqual(t.bodies, [])
+
+    def test_derived_links_name_the_other_studio(self):
+        from daponte.onshape import derived_refs
+
+        a, b, c, d = "1" * 24, "2" * 24, "3" * 24, "4" * 24
+        feats = {"features": [
+            {"featureType": "importDerived", "featureId": "D1", "name": "Derived 1",
+             "parameters": [{"parameterId": "partStudio", "namespace": f"d{a}::v{b}::e{c}::m{d}"}]},
+            {"featureType": "importDerived", "featureId": "D2", "name": "Derived 2",
+             "parameters": [{"parameterId": "partStudio", "namespace": f"e{c}::m{d}"}]}]}
+        self.assertEqual(derived_refs(feats, (d, "w", b)),
+                         [("D1", "Derived 1", (a, "v", b, c)), ("D2", "Derived 2", (d, "w", b, c))])
+
+    def test_without_its_studio_s_step_the_wheel_module_stops_at_its_derived_part(self):
         r = Translator(real("wheel_module"), "wheel").run()
         self.assertIsNone(r.source)
         self.assertEqual((r.translated, r.total), (0, 10))
-        self.assertEqual(r.stopped, "Derived 1 (a derived part isn't translated yet)")
+        self.assertEqual(r.stopped, "Derived 1 (the Part Studio it derives from was not exported)")
 
     def test_without_the_derived_part_every_feature_translates(self):
         st = real("wheel_module")
@@ -542,6 +685,47 @@ class Features(unittest.TestCase):
                       src)
         self.assertIn("const boss_sketch_diameter = 16 mm;", src)
 
+    def test_a_blind_start_offset_moves_the_extrude_off_its_sketch(self):
+        a = Sk("SA", "Square", TOP).rect("s", -10, -10, 10, 10)
+        e = extrude("EA", "Block", "SA", "10 mm")
+        e["parameters"] += [boolean("startOffset", True), enum("startOffsetBound", "BLIND"),
+                            qty("startOffsetDistance", "3 mm"), boolean("startOffsetOppositeDirection", False)]
+        st = studio([a], [a.feature(), e])
+        part = cq.Workplane("XY").workplane(offset=3).rect(20, 20).extrude(10)
+        src, c, done = of.translate(st, step_of(part, self.dir, "offs"), "offs", "offs")
+        self.assertIsNotNone(src, done)
+        self.assertIn("block_start_offset", src)
+
+    def test_an_extrude_from_a_tilted_plane(self):
+        """A sketch on a plane turned 30 deg about x, extruded both ways (opposite, and with a second direction):
+        written with cad.on's origin, x and normal, and rebuilt against the part."""
+        c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+        tilt = [1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0.002, 0, 0, 0, 1]  # x, y, normal as columns; origin z 2 mm
+        a = Sk("SA", "Tilted", tilt).rect("s", -10, -5, 10, 5)
+        for opposite in (False, True):
+            st = studio([a], [a.feature(), extrude("EA", "Slab", "SA", "4 mm", opposite=opposite)])
+            wp = cq.Workplane(cq.Plane(origin=(0, 0, 2), xDir=(1, 0, 0), normal=(0, -s, c)))
+            part = wp.rect(20, 10).extrude(-4 if opposite else 4)
+            src, _c, done = of.translate(st, step_of(part, self.dir, f"tilt{int(opposite)}"), "t", "t")
+            self.assertIsNotNone(src, done)
+            self.assertIn("x: [1, 0, 0], normal: [0, -0.5, 0.866025", src)
+
+    def test_a_loft_to_a_tilted_sketch(self):
+        """A square on the top plane lofted to a circle on a plane tilted 20 deg about x, 30 mm up."""
+        c, s = math.cos(math.radians(20)), math.sin(math.radians(20))
+        a = Sk("SA", "Base", TOP).rect("s", -10, -10, 10, 10)
+        b = Sk("SB", "Top", [1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0.03, 0, 0, 0, 1]).circle("c", (0, 0), 6)
+        item = lambda fid: {"btType": "BTMArrayParameterItem-1843", "parameters": [region(fid)]}  # noqa: E731
+        lo = {"btType": "BTMFeature-134", "featureType": "loft", "name": "Loft 1", "featureId": "L1", "parameters": [
+            enum("bodyType", "SOLID"), enum("operationType", "NEW"),
+            {"btType": "BTMParameterArray-2025", "parameterId": "sheetProfilesArray", "items": [item("SA"), item("SB")]}]}
+        st = studio([a, b], [a.feature(), b.feature(), lo])
+        top = cq.Workplane(cq.Plane(origin=(0, 0, 30), xDir=(1, 0, 0), normal=(0, -s, c))).circle(6)
+        part = cq.Solid.makeLoft([cq.Workplane("XY").rect(20, 20).wires().val(), top.wires().val()], True)
+        src, _c, done = of.translate(st, step_of(cq.Workplane().newObject([part]), self.dir, "tl"), "t", "t")
+        self.assertIsNotNone(src, done)
+        self.assertIn("origin: [0 mm, 0 mm, 30 mm], x: [1, 0, 0], normal: [0, -0.34202", src)
+
     def test_intersect(self):
         a = Sk("SA", "Square", TOP).rect("s", -10, -10, 10, 10)
         b = Sk("SB", "Disc", TOP).circle("d", (0, 0), 12)
@@ -583,17 +767,17 @@ class Features(unittest.TestCase):
 
     def test_an_unsupported_feature_stops_the_translation(self):
         st, _ = bracket()
-        st.features["features"].insert(5, {"btType": "BTMFeature-134", "featureType": "loft", "name": "Loft 1",
+        st.features["features"].insert(5, {"btType": "BTMFeature-134", "featureType": "wrap", "name": "Wrap 1",
                                            "featureId": "L1", "parameters": []})
         r = Translator(st, "bracket", build=built).run()
-        self.assertEqual(r.stopped, "Loft 1 (a loft isn't translated yet)")
+        self.assertEqual(r.stopped, "Wrap 1 (a wrap isn't translated yet)")
         self.assertEqual(r.translated, 5)
 
     def test_unsupported_settings_stop(self):
         a = Sk("SA", "Square", TOP).rect("s", -10, -10, 10, 10)
         for change, why in ((lambda e: e["parameters"].append(boolean("hasDraft", True)), "draft"),
-                            (lambda e: e["parameters"].__setitem__(3, enum("endBound", "UP_TO_SURFACE")),
-                             "up to surface"),
+                            (lambda e: e["parameters"].__setitem__(3, enum("endBound", "UP_TO_BODY")),
+                             "up to body"),
                             (lambda e: e["parameters"].__setitem__(0, enum("bodyType", "THIN")), "thin")):
             e = extrude("EA", "Block", "SA", "10 mm")
             change(e)
@@ -655,19 +839,27 @@ class RoundTwo(unittest.TestCase):
         src = self.check(st, part)
         self.assertIn("cad.arc(", src)
 
-    def test_a_pick_that_names_two_regions_stops(self):
+    def test_a_pick_that_names_two_regions_is_settled_by_the_rebuild(self):
+        """The right side and the circle bound two regions (the circle's half inside the square, and the half
+        outside): each is tried, and the one that rebuilds Onshape's part is kept."""
         a = Sk("SA", "Keyhole", TOP).rect("s", -10, -10, 10, 10).circle("c", (10, 0), 6)
         st = studio([a], [a.feature(), picked("EA", "Plate", pick_query("SA", "s.right", "c"))])
-        r = Translator(st, "p", build=built).run()
-        self.assertEqual(r.stopped, "Plate (a region it picks in Keyhole cannot be told from the others)")
+        outside = cq.Workplane("XY").center(10, 0).circle(6).extrude(5).cut(cq.Workplane("XY").rect(20, 20).extrude(5))
+        self.check(st, outside)
+        inside = cq.Workplane("XY").center(10, 0).circle(6).extrude(5).intersect(
+            cq.Workplane("XY").rect(20, 20).extrude(5))
+        self.check(st, inside)
 
     def test_a_line_across_a_circle_makes_two_half_discs(self):
         a = Sk("SA", "Split", TOP).circle("c", (0, 0), 10).line("l", (-12, 0), (12, 0))
         sk = of.sketches_of({"sketches": [a.info()]}, {"features": []})["SA"]
         self.assertEqual(len(of._arrangement(sk).faces), 2)
         st = studio([a], [a.feature(), picked("EA", "Half", pick_query("SA", "c", "l"), depth="4 mm")])
-        r = Translator(st, "p", build=built).run()
-        self.assertIn("cannot be told", r.stopped)  # both halves are next to the circle and the line
+        # both halves are next to the circle and the line: the one Onshape made is found by the rebuild
+        self.check(st, cq.Workplane("XY").circle(10).extrude(4).intersect(
+            cq.Workplane("XY").center(0, 10).rect(30, 20).extrude(4)))
+        self.check(st, cq.Workplane("XY").circle(10).extrude(4).intersect(
+            cq.Workplane("XY").center(0, -10).rect(30, 20).extrude(4)))
 
     # --- a face
     def test_an_extrude_from_a_cap_face(self):
@@ -678,6 +870,44 @@ class RoundTwo(unittest.TestCase):
         src = self.check(st, cq.Workplane("XY").box(20, 20, 15, centered=(True, True, False)))
         self.assertIn("// Raise face: Raise extrudes a face of the part, on a plane at z = 10 mm", src)
         self.assertIn("const raise = cad.union(block, raise_body);", src)
+
+    def test_an_extrude_up_to_a_cap_face(self):
+        a, ea = self.block()
+        b = Sk("SB", "Post sketch", at_z(25)).circle("p", (0, 0), 3)
+        post = extrude("EB", "Post", "SB", "1 mm", op="ADD", opposite=True, bound="UP_TO_FACE")
+        post["parameters"].append(queries("endBoundEntityFace",
+                                          cap_face_query("SA", ["b1", "b2", "b3.MirrorCS", "b4.MirrorCS"], "EA")))
+        st = studio([a, b], [a.feature(), ea, b.feature(), post])
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).union(
+            cq.Workplane("XY").workplane(offset=10).circle(3).extrude(15))
+        src = self.check(st, part)
+        self.assertIn("const post_depth = 15 mm;  // Post goes up to a face in Onshape", src)
+
+    def test_an_extrude_up_to_a_side_face(self):
+        a, ea = self.block()
+        m = list(RIGHT)
+        m[3] = 0.025
+        b = Sk("SB", "Arm sketch", m).circle("p", (0, 5), 3)
+        arm = extrude("EB", "Arm", "SB", "1 mm", op="ADD", opposite=True, bound="UP_TO_FACE")
+        arm["parameters"].append(queries("endBoundEntityFace", side_face_query("SA", "b2", "EA")))
+        st = studio([a, b], [a.feature(), ea, b.feature(), arm])
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).union(
+            cq.Workplane("YZ").workplane(offset=10).center(0, 5).circle(3).extrude(15))
+        src = self.check(st, part)
+        self.assertIn("const arm_depth = 15 mm;  // Arm goes up to a face in Onshape", src)
+
+    def test_an_extrude_up_to_a_face_with_an_offset(self):
+        a, ea = self.block()
+        b = Sk("SB", "Post sketch", at_z(25)).circle("p", (0, 0), 3)
+        post = extrude("EB", "Post", "SB", "1 mm", op="NEW", opposite=True, bound="UP_TO_FACE")
+        post["parameters"] += [queries("endBoundEntityFace",
+                                       cap_face_query("SA", ["b1", "b2", "b3.MirrorCS", "b4.MirrorCS"], "EA")),
+                               boolean("hasOffset", True), qty("offsetDistance", "2 mm"),
+                               boolean("offsetOppositeDirection", False)]
+        st = studio([a, b], [a.feature(), ea, b.feature(), post])
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).union(
+            cq.Workplane("XY").workplane(offset=12).circle(3).extrude(13))
+        self.check(st, part)
 
     # --- chamfers
     def uneven(self, ct, **sizes):
@@ -969,7 +1199,7 @@ class ThroughTheCli(unittest.TestCase):
 
     def test_a_feature_it_cannot_write_falls_back_to_the_shape(self):
         feats = load("cnc_table_a_features.json")
-        feats["features"].append({"btType": "BTMFeature-134", "featureType": "loft", "name": "Loft 1",
+        feats["features"].append({"btType": "BTMFeature-134", "featureType": "wrap", "name": "Wrap 1",
                                   "featureId": "L1", "parameters": []})
         answer, _ = self.serve(feats, FIX / "cnc_table_a.step", load("cnc_table_a_configuration.json"))
         with tempfile.TemporaryDirectory() as d:
@@ -977,7 +1207,7 @@ class ThroughTheCli(unittest.TestCase):
             rc, said = self.run_import(answer, out)
             self.assertEqual(rc, 0, said)
             text = out.read_text(encoding="utf-8")
-        self.assertIn("stopped at Loft 1 (a loft isn't translated yet); converted from the shape instead: converted",
+        self.assertIn("stopped at Wrap 1 (a wrap isn't translated yet); converted from the shape instead: converted",
                       said)
         self.assertIn("cad.extrude(cad.outline(", text)  # the geometric converter's code
 

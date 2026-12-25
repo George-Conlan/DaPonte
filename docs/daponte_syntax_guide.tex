@@ -476,6 +476,31 @@ export @cad module parts {
 
 Solids to start from: \texttt{cad.box(size: [x, y, z])}, \texttt{cad.cylinder(radius:, height:)}, \texttt{cad.sphere(radius:)} and \texttt{cad.sphere\_cap(radius:, height:)} (a dome on a flat base at z = 0), besides sketches that are extruded, revolved, lofted or swept.
 
+\texttt{cad.outline(start:, segments:)} draws a sketch from its start point through a list of segments. The outline closes itself back to the start. \texttt{cad.line(to)} is a straight line. \texttt{cad.arc(to, through:)} is an arc through a middle point. \texttt{cad.tangent(to)} is an arc that carries on from the curve before it. \texttt{cad.spline(to, through: [...])} is a smooth curve through the points. Give it \texttt{start:} and \texttt{end:} to set the way it leaves its start and arrives at its end. Each is two plain numbers, and only the direction counts:
+
+\begin{lstlisting}[style=daponte]
+const cam = cad.outline(start: [0 mm, 0 mm], segments: [
+    cad.line([40 mm, 0 mm]),
+    cad.spline([10 mm, 30 mm], through: [[30 mm, 20 mm]], start: [1, 1], end: [-1, 0]),
+    cad.tangent([0 mm, 20 mm])]);
+\end{lstlisting}
+
+Give both directions or neither. Splines from other CAD programs often fix their end directions, and this is how they come across. Lengths instead of plain numbers, such as \texttt{start: [40 mm, 0 mm]}, are exact derivatives. The curve is then a cubic that runs from 0 to 1 along the points, spaced by the square root of the distance between them. This is Onshape's interpolated spline. Don't mix lengths and plain numbers in one spline.
+
+A sweep can follow a sketched path, as in Onshape or SolidWorks. \texttt{cad.path(start:, segments:)} takes the same segments as \texttt{cad.outline}, but it is not closed back to its start. Put it on a plane with \texttt{cad.on}. Then \texttt{cad.sweep(profile, along: path)} sweeps the profile along it. The profile stays where you drew it. Draw it across the path's start. The profile turns with the path, a sharp corner is mitred, and the ends are capped. This bends a paperclip from a 4 mm wire:
+
+\begin{lstlisting}[style=daponte]
+const clip = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
+    cad.line(to: [40 mm, 0 mm]),
+    cad.arc(to: [40 mm, 20 mm], through: [50 mm, 10 mm]),
+    cad.line(to: [5 mm, 20 mm]),
+    cad.arc(to: [5 mm, 6 mm], through: [-2 mm, 13 mm]),
+    cad.line(to: [35 mm, 6 mm])]), plane: "xy");
+const wire = cad.sweep(cad.on(cad.circle(2 mm), plane: "yz"), along: clip);
+\end{lstlisting}
+
+A path is open, so it has no inside. Only \texttt{cad.on}, \texttt{cad.on\_face} and \texttt{along:} take one. With \texttt{path:} instead, \texttt{cad.sweep(sketch, path: [[x, y, z], ...])} runs along a smooth spline through the points, the sketch moved to its start.
+
 Wings, blades and vanes are lofted through sections. \texttt{cad.airfoil(naca: "2412", chord: 40 mm)} is a NACA 4-digit airfoil, its leading edge at \texttt{x:}, \texttt{y:} and its chord along +x, turned anticlockwise by \texttt{angle:} about the leading edge. \texttt{cad.blade\_section(chord:, inlet:, outlet:, thickness:)} is a compressor or turbine blade section that turns the flow from its inlet to its outlet angle (both measured from +x, the flow's direction), \texttt{thickness} its greatest thickness per chord and \texttt{edge:} an optional trailing-edge thickness. Its centroid sits at \texttt{x:}, \texttt{y:}, so sections stacked at one point make a blade that spinning does not bend:
 
 \begin{lstlisting}[style=daponte]

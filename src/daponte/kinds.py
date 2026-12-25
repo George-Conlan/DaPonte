@@ -352,6 +352,25 @@ def check_kind(ck, ref, pname: str, kind: str, arg, at) -> bool:
             ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' needs exactly 3 numbers (x, y, z), "
                              f"found {len(arg.value.items)}", arg.span)
             return False
+    if kind == "tangent2":
+        el = at.elem if isinstance(at, T.ArrayType) else None
+        if not (isinstance(el, T.QType) and (el.is_plain_scalar or el.dim == units.dim(L=1))):
+            ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' must be two numbers (a direction) or two lengths (a "
+                             "derivative), e.g. [0, 1] or [0 mm, 40 mm]", arg.span)
+            return False
+        if isinstance(arg.value, ArrayLit) and len(arg.value.items) != 2:
+            ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' needs exactly 2 values (x, y), "
+                             f"found {len(arg.value.items)}", arg.span)
+            return False
+    if kind == "vec2":
+        el = at.elem if isinstance(at, T.ArrayType) else None
+        if not (isinstance(el, T.QType) and el.is_plain_scalar):
+            ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' must be two numbers, e.g. [0, 1]", arg.span)
+            return False
+        if isinstance(arg.value, ArrayLit) and len(arg.value.items) != 2:
+            ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' needs exactly 2 numbers (x, y), "
+                             f"found {len(arg.value.items)}", arg.span)
+            return False
     if kind == "assemblies":
         el = at.elem if isinstance(at, T.ArrayType) else None
         if not isinstance(el, T.AssemblyType):

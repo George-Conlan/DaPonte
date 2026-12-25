@@ -59,6 +59,7 @@ def _mm(x: float) -> str:
     return _num(x) + " mm"
 
 
+
 def _pt(p) -> str:
     return f"[{_mm(p[0])}, {_mm(p[1])}]"
 
@@ -74,7 +75,7 @@ class Loop:
         r = lambda v: round(v / TOL)  # noqa: E731
         if self.circle:
             return ("c", r(self.circle[0]), r(self.circle[1]), r(self.circle[2]))
-        pts = [self.start] + [p for s in self.segments for p in s[1:]]
+        pts = [self.start] + [p for s in self.segments for p in ([s[1], *s[2]] if s[0] == "spline" else s[1:])]
         return ("o",) + tuple(sorted((r(x), r(y)) for x, y in pts))
 
     def sketch(self) -> str:
@@ -88,6 +89,10 @@ class Loop:
         for s in segments:
             if s[0] == "line":
                 segs.append(f"cad.line(to: {_pt(s[1])})")
+            elif s[0] == "spline":
+                thr = ", through: [" + ", ".join(_pt(q) for q in s[2]) + "]" if s[2] else ""
+                ends = (f", start: {_pt(s[3][0])}, end: {_pt(s[3][1])}" if s[3] else "")  # exact derivatives
+                segs.append(f"cad.spline(to: {_pt(s[1])}{thr}{ends})")
             else:
                 segs.append(f"cad.arc(to: {_pt(s[1])}, through: {_pt(s[2])})")
         body = (",\n" + " " * 4).join(segs)
@@ -100,12 +105,13 @@ class Loop:
         verts = [self.start] + [s[1] for s in self.segments]  # verts[i] -> verts[i + 1] is segment i
         pts = []
         for i, s in enumerate(self.segments):
-            pts += [verts[i]] + ([s[2]] if s[0] == "arc" else [])
+            pts += [verts[i]] + ([s[2]] if s[0] == "arc" else list(s[2]) if s[0] == "spline" else [])
         area = sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]))
         segs = list(self.segments)
         if area < 0:  # clockwise: each segment run the other way, in the reverse order
-            segs = [("line", verts[i]) if s[0] == "line" else ("arc", verts[i], s[2])
-                    for i, s in reversed(list(enumerate(self.segments)))]
+            back = lambda i, s: ("line", verts[i]) if s[0] == "line" else ("arc", verts[i], s[2]) if s[0] == "arc" \
+                else ("spline", verts[i], tuple(s[2])[::-1], tuple((-d[0], -d[1]) for d in s[3][::-1]))  # noqa: E731
+            segs = [back(i, s) for i, s in reversed(list(enumerate(self.segments)))]
             verts = [verts[-1]] + [s[1] for s in segs]
         n = len(segs)
         k = min(range(n), key=lambda i: (round(verts[i][1] / TOL), round(verts[i][0] / TOL)))
@@ -124,7 +130,7 @@ class Loop:
             return math.hypot(x - self.circle[0], y - self.circle[1]) < self.circle[2]
         pts = [self.start]
         for s in self.segments:
-            pts += [s[2], s[1]] if s[0] == "arc" else [s[1]]
+            pts += [s[2], s[1]] if s[0] == "arc" else [*s[2], s[1]] if s[0] == "spline" else [s[1]]
         inside = False
         for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
             if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
@@ -244,8 +250,12 @@ def _layers(solid, zs) -> list[Layer]:
 
 
 def _ident(stem: str) -> str:
+    """A name for the module and part from a file's name: a word of Da Ponte's own (module.step) gets _part."""
+    from .lexer import KEYWORDS
+
     s = re.sub(r"[^A-Za-z0-9_]", "_", stem).strip("_").lower() or "part"
-    return "part_" + s if s[0].isdigit() else s
+    s = "part_" + s if s[0].isdigit() else s
+    return s + "_part" if s in KEYWORDS else s
 
 
 def _features(layers: list[Layer], name: str) -> list[str]:
