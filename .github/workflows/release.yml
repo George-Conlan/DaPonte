@@ -48,7 +48,7 @@ jobs:
           for lib in gmsh lapack mujoco occt; do daponte setup $lib --python; done
       - name: Build Da Ponte on its own
         shell: bash
-        run: python tools/make_dist.py dist/daponte --zip
+        run: python tools/make_dist.py dist/daponte --zip --complete
       - name: Check it runs with no Python
         env:
           PYTHONIOENCODING: utf-8

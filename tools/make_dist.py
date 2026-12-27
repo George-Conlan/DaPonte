@@ -1,7 +1,9 @@
 """Lay out Da Ponte on its own, for a release (roadmap item 180): the native compiler, its standard library and runtime,
 and the workers with the libraries they load, in one folder that runs with no Python.
 
-    python tools/make_dist.py OUT_FOLDER [--zip]
+    python tools/make_dist.py OUT_FOLDER [--zip] [--complete]
+
+--complete fails when a worker is left out, so a release never ships without its CAD (Linux's did from 0.7.0 to 0.8.1).
 
 This is stage 0: Python builds the compiler written in Da Ponte (which then builds itself and the workers), on the
 machine making the release. Set up Gmsh, LAPACK, MuJoCo and Open CASCADE's headers first (daponte setup gmsh|lapack|
@@ -70,15 +72,18 @@ def main(argv: list[str]) -> int:
     shutil.copytree(native.RUNTIME, out / "runtime", ignore=shutil.ignore_patterns("__pycache__", "*.py"))
     workers = out / "workers"
     workers.mkdir()
+    left_out = []
     for name, make in WORKERS:
         try:
             exe = make(log)
         except Exception as e:  # noqa: BLE001  (a worker that does not build here is left out, and said)
+            left_out.append(name)
             said = [l for l in str(e).splitlines() if "error" in l.lower()][:12] or str(e).splitlines()[-1:]
             print(f"note: {name} does not build here, so it is left out:", *("  " + l[:400] for l in said), sep="\n", file=sys.stderr)
             continue
         if exe is None:
             print(f"note: {name} is not built here (its library is not set up), so it is left out", file=sys.stderr)
+            left_out.append(name)
             continue
         shutil.copy2(exe, workers / exe.name)
         for f in linked_occt(exe):
@@ -108,6 +113,9 @@ def main(argv: list[str]) -> int:
                     info.compress_type = zipfile.ZIP_DEFLATED
                     z.writestr(info, f.read_bytes())  # from_file keeps the mode, so the programs stay executable
         print(archive)
+    if left_out and "--complete" in argv:
+        print(f"error: a release needs every worker, and this one lacks {', '.join(left_out)}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -306,7 +306,7 @@ def setup_occt() -> list:
 OCCT_SYSTEM_HEADERS = "/usr/include/opencascade"
 OCCT_LIBRARIES = ["TKernel", "TKMath", "TKG2d", "TKG3d", "TKGeomBase", "TKBRep", "TKGeomAlgo", "TKTopAlgo", "TKPrim",
                   "TKBO", "TKBool", "TKHLR", "TKFillet", "TKOffset", "TKFeat", "TKShHealing", "TKMesh", "TKXSBase",
-                  "TKDE", "TKDESTEP"]
+                  "TKDE", "TKDESTEP", "TKCDF", "TKLCAF", "TKCAF", "TKXCAF"]  # the last four: a STEP file's assembly tree
 OCCT_LINKER_SCRIPT = "INPUT(" + " ".join("-l" + n for n in OCCT_LIBRARIES) + ")\n"
 
 

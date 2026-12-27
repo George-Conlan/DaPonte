@@ -6,6 +6,7 @@ packages with manifests (every mistake a daponte.toml can have, dependencies, da
 inside functions. What only Python can do (an extension's Python plugin) the native compiler hands back with exit
 code 3, and `daponte check` then checks with Python."""
 
+import re
 import contextlib
 import gzip
 import io
@@ -165,6 +166,12 @@ def python_check(path: Path) -> tuple:
     return rc, out.getvalue(), err.getvalue()
 
 
+def same_hint(got: tuple) -> tuple:
+    """How to install a missing back end is said differently by each compiler, rightly: pip for Python's, daponte
+    setup for Da Ponte's own (CI's core run has neither back end)."""
+    return tuple(re.sub(r"(once its backend is installed: ).*", r"\1...", x) if isinstance(x, str) else x for x in got)
+
+
 def native_check(path: Path) -> tuple:
     got = native.check(path, str(path))
     return got.code, got.out, got.errors
@@ -249,7 +256,7 @@ class NativeCheck(unittest.TestCase):
                 continue
             f = folder / f"s{k}.dp"
             f.write_bytes(src.encode("utf-8"))
-            if python_check(f) != native_check(f):
+            if same_hint(python_check(f)) != same_hint(native_check(f)):
                 wrong.append(f"s{k}")
         self.assertEqual(wrong, [], f"{len(wrong)} of {len(picked)} differ")
 

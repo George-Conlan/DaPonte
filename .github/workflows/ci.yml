@@ -4,6 +4,10 @@
 # is split into shards of about equal time (tests/run_all.py --shard, by tests/reference_times.json).
 name: ci
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [master]
@@ -19,14 +23,22 @@ jobs:
         backends: [core]
         shard: ["1/1"]
         include:
-          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "1/4"}
-          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "2/4"}
-          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "3/4"}
-          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "4/4"}
-          - {os: windows-latest, python: "3.13", backends: full, shard: "1/4"}
-          - {os: windows-latest, python: "3.13", backends: full, shard: "2/4"}
-          - {os: windows-latest, python: "3.13", backends: full, shard: "3/4"}
-          - {os: windows-latest, python: "3.13", backends: full, shard: "4/4"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "1/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "2/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "3/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "4/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "5/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "6/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "7/8"}
+          - {os: ubuntu-latest, python: "3.13", backends: full, shard: "8/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "1/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "2/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "3/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "4/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "5/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "6/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "7/8"}
+          - {os: windows-latest, python: "3.13", backends: full, shard: "8/8"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -51,6 +63,10 @@ jobs:
         run: |
           daponte --version
           g++ --version || echo "g++ not found: C++ checks are skipped"
+      - name: Build the compiler written in Da Ponte
+        # on its own, before the tests: it takes most of the runner's memory
+        shell: bash
+        run: python -c "from daponte import native; print(native.compiler(print))"
       - name: Commit gate
         env:
           PYTHONIOENCODING: utf-8

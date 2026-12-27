@@ -126,6 +126,28 @@ class Standalone(unittest.TestCase):
             self.assertEqual((code, out), (0, f"formatted {f}\n1 of 1 file(s) reformatted\n"))
             self.assertEqual(f.read_text(encoding="utf-8"), "module m {\n    export const a = 1 mm;\n}\n")
 
+    def test_cad_after_setting_up_gmsh(self):
+        """What someone who downloaded Da Ponte does first for CAD: fetch Gmsh, then work out a part. The Linux downloads
+        from 0.7.0 to 0.8.1 came without the CAD worker, and only a note in the build said so."""
+        if not (self.dist / "workers" / ("cadwork" + Path(EXE).suffix)).is_file():
+            self.skipTest("the CAD worker is not built here (a release's build fails without it: make_dist.py --complete)")
+        code, out, err = self.standalone("setup", "gmsh")
+        if code != 0 and "download" in err + out:
+            self.skipTest("Gmsh could not be downloaded: " + (err + out).strip().splitlines()[-1])
+        self.assertEqual(code, 0, err + out)
+        part = self.tmp / "plate.dp"
+        part.write_text("""module plate {
+    export @cad module parts {
+        import std.cad as cad;
+        const drawn = cad.hole(cad.box(size: [40 mm, 20 mm, 5 mm]), x: 0 mm, y: 0 mm, diameter: 6 mm, name: "bolt");
+        export const volume = cad.volume(drawn);
+    }
+}
+""", encoding="utf-8")
+        code, out, err = self.standalone("eval", str(part))
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r"parts\.volume = 3\.8586\d* cm\^3")
+
     def test_a_program_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / "greet.dp"

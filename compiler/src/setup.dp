@@ -228,7 +228,7 @@ module setup {
     /// `-lvyocct` reads (Gmsh's Linux builds hide the Open CASCADE inside them).
     const occt_libraries = ["TKernel", "TKMath", "TKG2d", "TKG3d", "TKGeomBase", "TKBRep", "TKGeomAlgo", "TKTopAlgo", "TKPrim",
                             "TKBO", "TKBool", "TKHLR", "TKFillet", "TKOffset", "TKFeat", "TKShHealing", "TKMesh", "TKXSBase",
-                            "TKDE", "TKDESTEP"];
+                            "TKDE", "TKDESTEP", "TKCDF", "TKLCAF", "TKCAF", "TKXCAF"];  // the last four: a STEP file's assembly tree
 
     /// The system's Open CASCADE headers linked in as include/occt.
     fn system_occt() -> Done {
