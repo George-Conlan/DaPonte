@@ -106,6 +106,7 @@ class Refusals(unittest.TestCase):
 class MotorDriver(unittest.TestCase):
     """examples/motor_driver.dp: a chip with an exposed pad, on four layers, beside pads no net uses."""
 
+    @unittest.skipUnless(HAVE_KICAD, "needs KiCad and its libraries")
     def test_openings_in_the_paste_are_not_copper(self):
         from daponte.std_board import real_footprint
         fp = real_footprint("Package_DFN_QFN:QFN-56-1EP_7x7mm_P0.4mm_EP3.2x3.2mm")
@@ -122,6 +123,7 @@ class MotorDriver(unittest.TestCase):
                        hole_clearance=0.25e-3, min_width=0.15e-3, rise=10.0)
         self.assertNotIn("mm apart, at least", str(B.check(b)))
 
+    @unittest.skipUnless(HAVE_KICAD, "needs KiCad and its libraries")
     def test_the_example_passes_its_checks(self):
         text = (EXAMPLE.parent / "motor_driver.dp").read_text(encoding="utf-8")
         v = values(text.replace("export const kicad_wiring = sch.erc(wiring);", "")

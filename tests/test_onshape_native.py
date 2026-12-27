@@ -134,6 +134,8 @@ class NativeOnshapeTranslator(unittest.TestCase):
     def test_every_feature_list_in_onshape_s_form_translates_the_same(self):
         import test_onshape_features as tof
 
+        if not FIX.is_dir():
+            self.skipTest("no recorded Onshape answers here")
         seen, differ = [], []
         reference = of.translate
 
