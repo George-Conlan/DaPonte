@@ -81,8 +81,15 @@ class Records(unittest.TestCase):
     def test_recursive_record(self):
         self.assertIn("RECORD_RECURSIVE", codes(wrap("record R { inner: R; }")))
 
-    def test_records_not_comparable(self):
-        src = wrap(LINK + "const a = Link(length: 1 m, mass: 1 kg);\nconst b = a == a;")
+    def test_records_compare_field_by_field(self):
+        src = wrap(LINK + "const a = Link(length: 1 m, mass: 1 kg);\nconst same = a == Link(length: 100 cm, mass: 1 kg);\n"
+                   "const other = a == Link(length: 2 m, mass: 1 kg);")
+        self.assertEqual(codes(src), [])
+        self.assertIs(values(src)["same"], True)
+        self.assertIs(values(src)["other"], False)
+
+    def test_records_have_no_order(self):
+        src = wrap(LINK + "const a = Link(length: 1 m, mass: 1 kg);\nconst b = a < a;")
         self.assertEqual(codes(src), ["TYPE_MISMATCH"])
 
     def test_nested_records(self):

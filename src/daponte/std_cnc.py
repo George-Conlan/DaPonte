@@ -8,14 +8,16 @@ sheet and the G-code and see the same plan in all three.
 
 Conventions, stated in every output:
 - Units: millimetres (G21), absolute positioning (G90), XY plane (G17), work offset G54.
-- Work origin: X0 Y0 at the part's centre (Da Ponte parts are centred), Z0 on the top of the stock.
+- Work origin: X0 Y0 at the middle of the part's bounding box, wherever the design put its own origin, Z0 on the
+  top of the stock.
 - Parts are machined from the top; cnc.flip() starts another setup with the part turned
   over (one axis mirrored, Z0 re-set on the new top). Through-features cut 0.5 mm below the stock.
 - Tool length has one owner: the machine's tool table (G43) or a hand re-zero (M0 pause).
 
 Supported operations (first profile, spec 10.4): drilling with explicit pecks,
-helical boring of round features, facing, and an outside profile cut with tabs
-and an optional finishing lap. Toolpath geometry uses nominal dimensions;
+helical boring of round features and their counterbores, pockets of any outline,
+facing, and an outside profile cut with tabs and an optional finishing lap. What
+the plan leaves uncut is listed on the setup sheet. Toolpath geometry uses nominal dimensions;
 tolerances are carried to the setup sheet.
 """
 
@@ -37,6 +39,9 @@ DEFAULT_PASS = 0.50  # profile: half a tool diameter per pass
 DEFAULT_STEPOVER = 0.40  # facing: 40% of the tool diameter between rows
 DEFAULT_TAB_WIDTH_MM = 5.0  # profile tabs: width along the edge
 DEFAULT_TAB_HEIGHT_MM = 1.0  # profile tabs: material left standing above the bottom of the stock
+MIN_TAB_MM = 0.5  # tabs thinner than this (after the other side is faced) no longer hold the part
+RING_STEP = 0.40  # clearing the middle of a wide hole: 40% of the tool diameter from ring to ring
+RING_PITCH = 0.50  # and half a diameter per turn, on the rings that only widen it
 TAB_EDGE_CLEAR_MM = 0.5  # tabs keep this far from the ends of the straight edge they sit on
 
 SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
@@ -49,16 +54,19 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
                  ("spindle", "angvel", False), ("feed", "speed", False)),
     "drill_bit": (("number", "count", True), ("diameter", "length", True),
                   ("spindle", "angvel", False), ("feed", "speed", False)),
-    "holes": (("tool", "tool", True), ("spindle", "angvel", False), ("feed", "speed", False)),
+    "holes": (("tool", "tool", True), ("spindle", "angvel", False), ("feed", "speed", False), ("named", "text", False)),
     "drill": (("hole", "feature", True), ("tool", "tool", True), ("spindle", "angvel", False),
               ("feed", "speed", False), ("peck", "length", False)),
     "helical_bore": (("hole", "feature", True), ("tool", "tool", True), ("spindle", "angvel", False),
                      ("feed", "speed", False), ("pitch", "length", False)),
+    # only the wide, shallow part of a counterbored hole (a drill cannot cut it; helical_bore cuts both)
+    "counterbore": (("hole", "feature", True), ("tool", "tool", True), ("spindle", "angvel", False),
+                    ("feed", "speed", False), ("pitch", "length", False)),
     "profile": (("tool", "tool", True), ("spindle", "angvel", False), ("feed", "speed", False),
                 ("depth_per_pass", "length", False), ("finish", "length", False), ("tabs", "count", False),
                 ("tab_width", "length", False), ("tab_height", "length", False)),
     "flip": (("about", "axis", False),),
-    # clear a CAD pocket or slot feature (rectangular, circular or slot outline), with an optional finishing pass
+    # clear a CAD pocket or slot feature of any outline, with an optional finishing pass
     "pocket": (("feature", "feature", True), ("tool", "tool", True), ("spindle", "angvel", False),
                ("feed", "speed", False), ("depth_per_pass", "length", False), ("stepover", "length", False),
                ("finish", "length", False)),
@@ -116,7 +124,7 @@ class Tool:
 
 @dataclass
 class Step:
-    op: str  # "drill" | "helical_bore" | "profile" | "face" | "holes" | "flip"
+    op: str  # "drill" | "helical_bore" | "counterbore" | "pocket" | "profile" | "face" | "holes" | "flip"
     tool: Tool | None  # None only for "flip"
     rpm: float
     feed: float  # mm/min
@@ -129,7 +137,7 @@ class Step:
     tabs: int = 0
     tab_width: float = 0.0  # mm
     tab_height: float = 0.0  # mm
-    about: str = ""  # flip: the axis the part is turned over about
+    about: str = ""  # flip: the axis the part is turned over about; holes: the name of the holes to make ("" for all)
     defaults: list = field(default_factory=list)  # human-readable notes about defaults used
 
 
@@ -168,6 +176,27 @@ class Job:
     mirror: tuple = (1, 1)  # (x, y) signs: a flip about Y mirrors X
     setup: int = 1
     z_tool: int | None = None  # tool number Z0 was last set with (hand re-zero policy)
+    centre: tuple = (0.0, 0.0)  # mm: the middle of the part's bounding box, which the program calls X0 Y0
+    low: float = 0.0  # mm: the part's lowest and highest z in the design
+    high: float = 0.0
+    cuts: dict = field(default_factory=dict)  # feature name -> Cut, for every hole, pocket and slot
+    held: tuple | None = None  # tabs: (from, to mm above the bottom as it lies now, height asked for, step)
+
+
+@dataclass
+class Cut:
+    """What a feature's cut volume says of how to machine it (mm, in the design's z)."""
+
+    side: int  # 1: cut from the top, -1: from the bottom, 0: from a side
+    low: float  # the cut volume's extent in z
+    high: float
+    outline: str = ""  # pockets: "rect", "circle" or "slot" when it is exactly that, else "any"
+    through: bool = True
+    known: bool = True  # False: a hole with no depth recorded that does not go through the part
+    bottom: float = 0.0  # blind holes: where the full diameter ends (a drill's point goes on to `low`)
+    head: str = ""  # "counterbore" or "countersink"
+    head_d: float = 0.0  # a counterbore's diameter
+    head_z: float = 0.0  # and its floor
 
 
 @dataclass
@@ -192,7 +221,8 @@ class Program:
 
 
 def _f(x: float) -> str:
-    s = f"{x:.3f}".rstrip("0").rstrip(".")
+    # a tie (10.0835) goes away from zero, so that the last bit of the arithmetic does not choose: compiler/src/cnc.dp f3
+    s = f"{x + math.copysign(1e-9, x):.3f}".rstrip("0").rstrip(".")
     return "0" if s in ("-0", "") else s
 
 
@@ -277,8 +307,8 @@ def make(op: str, a: dict, owner_name: str):
     tool: Tool = common["tool"]
     defaults: list[str] = []
     if op == "holes":
-        return Step("holes", **common)
-    if op in ("drill", "helical_bore"):
+        return Step("holes", about=a.get("named", ""), **common)
+    if op in ("drill", "helical_bore", "counterbore"):
         ax = getattr(a["hole"], "axis", (0.0, 0.0, 1.0))
         if abs(abs(ax[2]) - 1) > 1e-6:
             raise CncError("MACHINING_SETUP_INVALID", f"hole '{a['hole'].name}' is drilled into a side of the part, "
@@ -290,12 +320,12 @@ def make(op: str, a: dict, owner_name: str):
                            help="use cnc.helical_bore with an end mill, or give a cnc.drill_bit")
         peck = _length_or_default(a, "peck", tool, DEFAULT_PECK, "peck", defaults)
         return Step("drill", feature=a["hole"], peck=peck, defaults=defaults, **common)
-    if op == "helical_bore":
+    if op in ("helical_bore", "counterbore"):
         if tool.kind != "end mill":
-            raise CncError("MACHINING_TOOL_INVALID", "cnc.helical_bore needs an end mill",
+            raise CncError("MACHINING_TOOL_INVALID", f"cnc.{op} needs an end mill",
                            help="a drill bit cannot cut sideways; use cnc.drill with a bit of the hole's size")
         pitch = _length_or_default(a, "pitch", tool, DEFAULT_PITCH, "pitch", defaults)
-        return Step("helical_bore", feature=a["hole"], pitch=pitch, defaults=defaults, **common)
+        return Step(op, feature=a["hole"], pitch=pitch, defaults=defaults, **common)
     if op == "pocket":
         f = a["feature"]
         if tool.kind != "end mill":
@@ -400,6 +430,79 @@ def _tool_change(job: Job, block: Block, tool: Tool, rpm: float, pos: list[float
     _move(block, pos, z=SAFE_Z_MM, comment="safe height")
 
 
+def _cut_of(part, f, low: float, high: float) -> Cut:
+    """How a hole, pocket or slot is cut, read from its cut volume."""
+    from .std_cad import DRILL_POINT, exact_bbox
+
+    up = f.axis[2]
+    side = 1 if up > 1 - 1e-6 else -1 if up < -1 + 1e-6 else 0
+    _, _, z0, _, _, z1 = exact_bbox(f.tool)
+    out = Cut(side, z0, z1)
+    if side == 0:
+        return out
+    if f.kind != "bore":
+        out.through = z0 <= low + 1e-4 if side == 1 else z1 >= high - 1e-4
+        kinds = [e.geomType() for e in _lowest(f.tool).outerWire().Edges()]
+        plain = (f.outline == "slot" and f.kind == "slot" or f.outline == "rect" and kinds == ["LINE"] * 4
+                 or f.outline == "circle" and set(kinds) == {"CIRCLE"})
+        out.outline = f.outline if plain else "any"
+        return out
+    r = _mm(f.diameter) / 2
+    out.through = f.depth is None
+    if not out.through:
+        tip = r / math.tan(math.radians(DRILL_POINT / 2))
+        out.bottom = z0 + tip if side == 1 else z1 - tip
+    for face in f.tool.Faces():
+        if face.geomType() != "PLANE" or abs(abs(face.normalAt().z) - 1) > 1e-6:
+            continue
+        area, z = face.Area(), face.Center().z
+        if len(face.innerWires()) == 1:
+            out.head, out.head_d, out.head_z = "counterbore", 2 * math.sqrt(area / math.pi + r * r), z
+        elif not out.head and math.sqrt(area / math.pi) > r + 0.01:
+            out.head = "countersink"
+    if out.through:
+        import cadquery as cq
+
+        x, y = _mm(f.x), _mm(f.y)
+        solids = part.shape.val().Solids()
+        n = 40
+        out.known = not any(s.isInside(cq.Vector(x, y, low + (high - low) * (k + 0.5) / n))
+                            for k in range(n) for s in solids)
+    return out
+
+
+def _lowest(solid):
+    return min(solid.Faces(), key=lambda f: f.Center().z)
+
+
+def _side(job: Job) -> int:
+    """Which side of the design faces up in this setup: 1 the top, -1 the bottom."""
+    return job.mirror[0] * job.mirror[1]
+
+
+def _reach(job: Job, f, z: float) -> float:
+    """A depth in the design as the program's Z in this setup (Z0 is the top of the stock)."""
+    return -job.top_extra - (job.high - z if _side(job) == 1 else z - job.low)
+
+
+def _check_side(job: Job, f) -> None:
+    """A feature that does not go through is cut from the side it opens on."""
+    c = job.cuts[f.name]
+    what = "hole" if f.kind == "bore" else f.kind
+    if c.side == 0:
+        raise CncError("MACHINING_SETUP_INVALID", f"{what} '{f.name}' is cut into a side of the part, and a "
+                       "three-axis program cuts down from the top",
+                       help="make it by hand or on a fourth axis, or make it from the top face")
+    if not c.known:
+        raise CncError("MACHINING_SETUP_INVALID", f"hole '{f.name}' does not go all the way through the part and has "
+                       "no depth recorded, so the program cannot tell where to stop",
+                       help="give the hole a depth: in cad.hole")
+    if not c.through and c.side != _side(job):
+        opens = "top" if c.side == 1 else "bottom"
+        raise CncError("MACHINING_SETUP_INVALID", f"{what} '{f.name}' is cut into the {opens} face of the design; "
+                       f"machine it {'before' if c.side == 1 else 'after'} cnc.flip()")
+
+
 def _depth(job: Job) -> float:
     """How far below Z0 a through-cut goes: to the bottom of the stock in this setup, plus breakthrough."""
     return job.setup_thickness + BREAKTHROUGH_MM
@@ -407,7 +510,7 @@ def _depth(job: Job) -> float:
 
 def _xy(job: Job, f) -> tuple[float, float]:
     """A feature's design position as machine coordinates in the current setup (mirrored after a flip)."""
-    return job.mirror[0] * _mm(f.x), job.mirror[1] * _mm(f.y)
+    return job.mirror[0] * (_mm(f.x) - job.centre[0]), job.mirror[1] * (_mm(f.y) - job.centre[1])
 
 
 def _plan_drill(job: Job, n: int, s: Step, pos: list[float]) -> Block:
@@ -420,10 +523,12 @@ def _plan_drill(job: Job, n: int, s: Step, pos: list[float]) -> Block:
                        help="use a drill bit of the hole's diameter, or cnc.helical_bore with a smaller end mill")
     if s.peck <= 0:
         raise CncError("MACHINING_SETUP_INVALID", "peck depth must be positive")
+    _check_side(job, f)
     x, y = _xy(job, f)
     _tool_change(job, b, s.tool, s.rpm, pos)
     _move(b, pos, x=x, y=y, comment=f"over hole '{f.name}'")
-    depth = _depth(job)
+    c = job.cuts[f.name]
+    depth = _depth(job) if c.through else -_reach(job, f, c.low if c.side == 1 else c.high)
     z = 0.0
     k = 0
     while z > -depth + 1e-9:
@@ -437,34 +542,78 @@ def _plan_drill(job: Job, n: int, s: Step, pos: list[float]) -> Block:
     return b
 
 
+def _rings(path_r: float, tool_r: float, open_r: float) -> list[float]:
+    """The circles that clear a hole, from the inside out: the wall's, and inside it as many as it takes to leave no
+    core standing (or none wider than the hole `open_r` already there). A core cut free by a through hole would be a
+    loose slug beside a running cutter."""
+    inner = max(0.9 * tool_r, open_r + 0.9 * tool_r)
+    if path_r - tool_r <= open_r + 1e-9 or path_r <= inner:
+        return [path_r]
+    n = math.ceil((path_r - inner) / (RING_STEP * 2 * tool_r) - 1e-9)
+    return [inner + (path_r - inner) * k / n for k in range(n + 1)]
+
+
+def _helices(b: Block, s: Step, pos: list[float], x: float, y: float, rings: list[float], depth: float,
+             what: str) -> None:
+    """Spiral down each ring to `depth`, the innermost first."""
+    for i, path_r in enumerate(rings):
+        # rings between the first and the wall only widen the hole, so they can go down faster
+        pitch = max(s.pitch, RING_PITCH * s.tool.diameter) if 0 < i < len(rings) - 1 else s.pitch
+        _move(b, pos, x=x + path_r, y=y, comment=f"start of circle around {what}, radius {_f(path_r)} mm")
+        _move(b, pos, z=0.5, comment="just above the stock")
+        turns = math.ceil((depth + 0.5) / pitch - 1e-9)  # the helix starts 0.5 mm above the stock
+        z = 0.5
+        for k in range(turns):
+            z = max(z - pitch, -depth)
+            b.lines.append(f"G2 X{_f(x + path_r)} Y{_f(y)} Z{_f(z)} I{_f(-path_r)} J0 F{_f(s.feed)}  "
+                           f"(helix turn {k + 1}/{turns}, down to {_f(-z)} mm)")
+            b.cut_mm += math.hypot(2 * math.pi * path_r, pitch)
+        b.lines.append(f"G2 X{_f(x + path_r)} Y{_f(y)} I{_f(-path_r)} J0 F{_f(s.feed)}  "
+                       "(one flat circle at full depth)")
+        b.cut_mm += 2 * math.pi * path_r
+        pos[:] = [x + path_r, y, z]
+        _move(b, pos, x=x, y=y, feed=s.feed, comment="move to the hole centre before lifting")
+        _move(b, pos, z=SAFE_Z_MM, comment="safe height")
+
+
+def _check_ring(job: Job, s: Step, path_r: float, hole_d: float, what: str) -> None:
+    if path_r <= 0.05:
+        raise CncError("MACHINING_TOOL_INVALID",
+                       f"the ⌀{_f(s.tool.diameter)} mm end mill is too big to helically bore ⌀{_f(hole_d)} mm "
+                       f"{what}", help="use a smaller end mill (roughly 50-70% of the hole diameter)")
+    if s.pitch <= 0:
+        raise CncError("MACHINING_SETUP_INVALID", "helix pitch must be positive")
+
+
+def _bore_head(job: Job, s: Step, f, b: Block, pos: list[float], open_r: float) -> None:
+    """The counterbore: rings down to its floor, clearing it out to the hole already there."""
+    c = job.cuts[f.name]
+    x, y = _xy(job, f)
+    path_r = c.head_d / 2 - s.tool.diameter / 2
+    depth = -_reach(job, f, c.head_z)
+    b.lines.append(f"(counterbore ⌀{_f(c.head_d)} mm, floor at Z{_f(-depth)})")
+    _helices(b, s, pos, x, y, _rings(path_r, s.tool.diameter / 2, open_r), depth, f"the counterbore of '{f.name}'")
+
+
 def _plan_helix(job: Job, n: int, s: Step, pos: list[float]) -> Block:
     f = s.feature
     hole_r, tool_r = _mm(f.diameter) / 2, s.tool.diameter / 2
     b = Block(f"STEP {n}: helical bore hole '{f.name}' ⌀{_tol_text(f.diameter)} with {s.tool.label()}")
     path_r = hole_r - tool_r
-    if path_r <= 0.05:
-        raise CncError("MACHINING_TOOL_INVALID",
-                       f"the ⌀{_f(s.tool.diameter)} mm end mill is too big to helically bore ⌀{_f(2 * hole_r)} mm "
-                       f"hole '{f.name}'", help="use a smaller end mill (roughly 50-70% of the hole diameter)")
-    if s.pitch <= 0:
-        raise CncError("MACHINING_SETUP_INVALID", "helix pitch must be positive")
+    _check_ring(job, s, path_r, 2 * hole_r, f"hole '{f.name}'")
+    _check_side(job, f)
+    c = job.cuts[f.name]
     x, y = _xy(job, f)
     _tool_change(job, b, s.tool, s.rpm, pos)
-    _move(b, pos, x=x + path_r, y=y, comment=f"start of circle around '{f.name}', radius {_f(path_r)} mm")
-    _move(b, pos, z=0.5, comment="just above the stock")
-    depth = _depth(job)
-    turns = math.ceil((depth + 0.5) / s.pitch)  # the helix starts 0.5 mm above the stock
-    z = 0.5
-    for k in range(turns):
-        z = max(z - s.pitch, -depth)
-        b.lines.append(f"G2 X{_f(x + path_r)} Y{_f(y)} Z{_f(z)} I{_f(-path_r)} J0 F{_f(s.feed)}  "
-                       f"(helix turn {k + 1}/{turns}, down to {_f(-z)} mm)")
-        b.cut_mm += math.hypot(2 * math.pi * path_r, s.pitch)
-    b.lines.append(f"G2 X{_f(x + path_r)} Y{_f(y)} I{_f(-path_r)} J0 F{_f(s.feed)}  (one flat circle at full depth)")
-    b.cut_mm += 2 * math.pi * path_r
-    pos[:] = [x + path_r, y, z]
-    _move(b, pos, x=x, y=y, feed=s.feed, comment="move to the hole centre before lifting")
-    _move(b, pos, z=SAFE_Z_MM, comment="safe height")
+    rings = _rings(path_r, tool_r, 0.0)
+    if len(rings) > 1:
+        b.lines.append(f"(the hole is wider than twice the tool: its middle is cleared first, so no "
+                       f"⌀{_f(2 * (path_r - tool_r))} mm core is left)")
+    _helices(b, s, pos, x, y, rings, _depth(job) if c.through else -_reach(job, f, c.bottom), f"'{f.name}'")
+    # a through hole can be bored from either side, its counterbore only from the side it opens on
+    own = any(t.op == "counterbore" and t.feature.name == f.name for t in job.steps)
+    if c.head == "counterbore" and not own and c.side == _side(job):
+        _bore_head(job, s, f, b, pos, hole_r)
     if f.diameter.c:
         from . import tolerance as tol
 
@@ -476,15 +625,69 @@ def _plan_helix(job: Job, n: int, s: Step, pos: list[float]) -> Block:
     return b
 
 
-def _outline(part, offset_mm: float):
-    """Outer outline of the part's bottom face, offset outward by the tool radius.
+def _plan_counterbore(job: Job, n: int, s: Step, pos: list[float]) -> Block:
+    f = s.feature
+    c = job.cuts[f.name]
+    b = Block(f"STEP {n}: counterbore hole '{f.name}' with {s.tool.label()}")
+    if c.head != "counterbore":
+        raise CncError("MACHINING_SETUP_INVALID", f"hole '{f.name}' has no counterbore",
+                       help="give it one in cad.hole: counterbore: 6.5 mm, counterbore_depth: 3.4 mm")
+    _check_ring(job, s, c.head_d / 2 - s.tool.diameter / 2, c.head_d, f"counterbore of hole '{f.name}'")
+    if c.side != _side(job):
+        raise CncError("MACHINING_SETUP_INVALID", f"the counterbore of hole '{f.name}' opens on the "
+                       f"{'top' if c.side == 1 else 'bottom'} face of the design; machine it "
+                       f"{'before' if c.side == 1 else 'after'} cnc.flip()")
+    _tool_change(job, b, s.tool, s.rpm, pos)
+    _bore_head(job, s, f, b, pos, 0.0)
+    return b
+
+
+def _widest(part):
+    """The solid whose lowest face gives the outside of the part: the part itself, or when its bottom face is smaller
+    than the part (a chamfered edge, a step) the part above the first height where the section is as wide as it."""
+    import cadquery as cq
+
+    from .std_cad import exact_bbox
+
+    whole = part.shape.val()
+    x0, y0, z0, x1, y1, z1 = exact_bbox(whole)
+
+    def fits(solid) -> bool:
+        a = exact_bbox(_lowest(solid))
+        return max(abs(a[0] - x0), abs(a[1] - y0), abs(a[3] - x1), abs(a[4] - y1)) < 0.05
+
+    if fits(whole):
+        return whole
+    for share in (0.5, 0.25, 0.75, 0.1, 0.9):
+        z = z0 + (z1 - z0) * share
+        above = whole.intersect(cq.Solid.makeBox(x1 - x0 + 2, y1 - y0 + 2, z1 - z + 1, cq.Vector(x0 - 1, y0 - 1, z)))
+        if above.Faces() and fits(above):
+            return above
+    raise CncError("MACHINING_SETUP_INVALID", "no level of the part is as wide as the whole part, so cutting straight "
+                   "down round it would cut into it", help="mill it as a 3-D shape with std.mill3d")
+
+
+def _outline(solid, offset_mm: float, what: str = ""):
+    """Outer outline of a solid's lowest face, offset outward by the tool radius (inward when negative, for a pocket).
 
     Returns (start_xy, segments, counterclockwise). Each segment is ("line", end_xy) or
     ("arc", end_xy, centre_xy, clockwise). Circular edges stay true arcs, so the G-code
     is a few readable G2/G3 moves instead of hundreds of tiny chords.
     """
-    face = part.shape.faces("<Z").val()
-    wire = face.outerWire().offset2D(offset_mm, "arc")[0]
+    from .cad_shapes import fresh_circle
+
+    try:
+        wires = fresh_circle(_lowest(solid).outerWire()).offset2D(offset_mm, "arc")
+    except Exception:  # Open CASCADE raises when nothing is left inside
+        wires = []
+    if offset_mm < 0 and len(wires) != 1:
+        raise CncError("MACHINING_TOOL_INVALID", f"the tool is too wide for {what}: "
+                       + ("it cannot get through its narrowest part" if wires else "it does not fit inside"),
+                       help="use a smaller end mill")
+    if not wires:
+        raise CncError("CAD_OPERATION_FAILED", "Open CASCADE could not offset the part's outline")
+    # an outline whose notch the tool cannot enter gives the notch's own loop too: the outside is the widest
+    wire = max(wires, key=lambda w: w.BoundingBox().DiagonalLength)
 
     def xy(v):
         return (round(v.x, 4), round(v.y, 4))
@@ -530,19 +733,52 @@ def _outline(part, offset_mm: float):
 
 
 def _mirrored(job: Job, outline):
-    """The outline as seen in the current setup: after a flip one axis is mirrored, which also
-    reverses the direction of travel around the part and of every arc."""
+    """The outline as seen in the current setup: measured from the part's centre, and after a flip with one axis
+    mirrored, which also reverses the direction of travel around the part and of every arc."""
     sx, sy = job.mirror
-    if sx * sy == 1:
-        return outline
+    cx, cy = job.centre
     start, segments, ccw = outline
+    turned = sx * sy == -1
 
     def m(p):
-        return (sx * p[0], sy * p[1])
+        return (sx * (p[0] - cx), sy * (p[1] - cy))
 
-    segs = [("line", m(seg[1])) if seg[0] == "line" else ("arc", m(seg[1]), m(seg[2]), not seg[3])
+    segs = [("line", m(seg[1])) if seg[0] == "line" else ("arc", m(seg[1]), m(seg[2]), seg[3] != turned)
             for seg in segments]
-    return m(start), segs, not ccw
+    return m(start), segs, ccw != turned
+
+
+def _from_path(outline, p) -> float:
+    """How far a point is from the nearest point of the tool's path."""
+    start, segments, _ = outline
+    best, a = math.inf, start
+    for seg in segments:
+        e = seg[1]
+        near = min(math.dist(p, a), math.dist(p, e))
+        if seg[0] == "line":
+            ux, uy = e[0] - a[0], e[1] - a[1]
+            l2 = ux * ux + uy * uy
+            t = ((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / l2 if l2 > 0 else -1.0
+            if 0 <= t <= 1:
+                near = math.dist(p, (a[0] + t * ux, a[1] + t * uy))
+        else:
+            c = seg[2]
+            if math.dist(p, c) > 1e-9:
+                half = _arc_len(a, seg)
+                r = math.dist(a, c)
+                q = (c[0] + (p[0] - c[0]) * r / math.dist(p, c), c[1] + (p[1] - c[1]) * r / math.dist(p, c))
+                if _arc_len(a, ("arc", q, c, seg[3])) <= half:
+                    near = math.dist(p, q)
+        best = min(best, near)
+        a = e
+    return best
+
+
+def _missed(solid, path, reach: float) -> int:
+    """How many of the outline's edges the tool never touches (their middles are further from its path than its
+    radius): a gap or an inside corner narrower than the tool."""
+    mids = [e.positionAt(0.5) for e in _lowest(solid).outerWire().Edges()]
+    return sum(1 for m in mids if _from_path(path, (m.x, m.y)) > reach + 0.02)
 
 
 def _arc_len(p0, seg) -> float:
@@ -662,8 +898,10 @@ def _plan_profile(job: Job, n: int, s: Step, pos: list[float]) -> Block:
     if s.depth_per_pass <= 0:
         raise CncError("MACHINING_SETUP_INVALID", "depth per pass must be positive")
     r = s.tool.diameter / 2
-    final = _mirrored(job, _outline(job.part, r))
-    rough = _mirrored(job, _outline(job.part, r + s.finish)) if s.finish > 0 else final
+    solid = _widest(job.part)
+    path = _outline(solid, r)
+    final = _mirrored(job, path)
+    rough = _mirrored(job, _outline(solid, r + s.finish)) if s.finish > 0 else final
     depth = _depth(job)
     tab_top, centres, span = 0.0, [], 0.0
     if s.tabs:
@@ -683,7 +921,7 @@ def _plan_profile(job: Job, n: int, s: Step, pos: list[float]) -> Block:
         b.lines.append(f"({s.tabs} tabs, {_f(s.tab_width)} mm wide: below Z{_f(tab_top)} the tool lifts over them)")
     start = rough[0]
     _move(b, pos, x=start[0], y=start[1], comment="start of the outline")
-    passes = math.ceil(depth / s.depth_per_pass)
+    passes = math.ceil(depth / s.depth_per_pass - 1e-9)
     rough_spans = _tab_spans(rough, centres, span) if s.tabs else {}
     for k in range(passes):
         z = -min(depth, (k + 1) * s.depth_per_pass)
@@ -696,6 +934,20 @@ def _plan_profile(job: Job, n: int, s: Step, pos: list[float]) -> Block:
         _move(b, pos, z=-depth, feed=s.feed / 2, comment=f"plunge to {_f(depth)} mm, half feed")
         _lap(b, pos, final, s.feed, _tab_spans(final, centres, span) if s.tabs else None, tab_top)
     _move(b, pos, z=SAFE_Z_MM, comment="safe height")
+    missed = _missed(solid, path, r)
+    if missed:
+        job.notes.append(f"Step {n} cannot reach {missed} edge{'s' if missed != 1 else ''} of the outline: a gap or "
+                         f"inside corner there is narrower than the ⌀{_f(s.tool.diameter)} mm tool. Use a smaller "
+                         "end mill, or finish it by hand.")
+    if s.tabs:
+        low, high = 0.0, s.tab_height
+        if job.held is not None:
+            low, high = max(low, job.held[0]), min(high, job.held[1])
+        job.held = (low, high, s.tab_height, n)
+        _check_held(job, f"this second outside profile cuts away the tabs that hold the part (step {n})",
+                    "cut the outside profile once, in the last setup")
+    else:
+        job.held = None
     if s.tabs:
         job.notes.append(f"Step {n} leaves {s.tabs} tabs ({_f(s.tab_width)} mm wide, {_f(s.tab_height)} mm high) "
                          "holding the part in the stock: cut them after the program ends and file the edges flush.")
@@ -705,36 +957,180 @@ def _plan_profile(job: Job, n: int, s: Step, pos: list[float]) -> Block:
     return b
 
 
+def _check_held(job: Job, what: str, help: str) -> None:
+    low, high, asked, _ = job.held
+    if high - low < min(MIN_TAB_MM, asked) - 1e-9:
+        raise CncError("MACHINING_SETUP_INVALID", what + ": it would come loose while the tool is cutting", help=help)
+
+
+# ------------------------------------------------------------------ clearing a pocket of any outline
+
+
+def _monotone(outline) -> list[tuple]:
+    """The outline as pieces that only rise or only fall: (start, end, centre or None, which side of the centre)."""
+    out = []
+    a = outline[0]
+    for seg in outline[1]:
+        e = seg[1]
+        if seg[0] == "line":
+            out.append((a, e, None, 0))
+        else:
+            c, cw = seg[2], seg[3]
+            r = math.dist(a, c)
+            whole = _arc_len(a, seg) / r if r > 0 else 0.0
+            a0 = math.atan2(a[1] - c[1], a[0] - c[0])
+            cuts = []  # how far round the arc its highest and lowest points are
+            for top in (math.pi / 2, -math.pi / 2):
+                t = (a0 - top) % (2 * math.pi) if cw else (top - a0) % (2 * math.pi)
+                if 1e-9 < t < whole - 1e-9:
+                    cuts.append(t)
+            p, t0 = a, 0.0
+            for t in sorted(cuts) + [whole]:
+                ang = a0 - t if cw else a0 + t
+                q = e if t == whole else (c[0] + r * math.cos(ang), c[1] + r * math.sin(ang))
+                mid = a0 - (t0 + t) / 2 if cw else a0 + (t0 + t) / 2
+                out.append((p, q, c, 1 if math.cos(mid) > 0 else -1))
+                p, t0 = q, t
+        a = e
+    return out
+
+
+def _x_at(piece, y: float) -> float:
+    a, e, c, side = piece
+    if c is None:
+        return a[0] + (e[0] - a[0]) * (y - a[1]) / (e[1] - a[1])
+    r = math.dist(a, c)
+    return c[0] + side * math.sqrt(max(r * r - (y - c[1]) ** 2, 0.0))
+
+
+def _crossings(pieces, y: float) -> list[float]:
+    return sorted(_x_at(p, y) for p in pieces if (p[0][1] <= y) != (p[1][1] <= y))
+
+
+def _clear_between(pieces, p, q) -> bool:
+    """Whether the straight move from p to q stays inside the outline (both ends are on it or inside)."""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return True
+    eps = 1e-3 / length
+    for a, e, c, side in pieces:
+        hits = []
+        if c is None:
+            ex, ey = e[0] - a[0], e[1] - a[1]
+            det = dx * ey - dy * ex
+            if abs(det) > 1e-12:
+                t = ((a[0] - p[0]) * ey - (a[1] - p[1]) * ex) / det
+                u = ((a[0] - p[0]) * dy - (a[1] - p[1]) * dx) / det
+                if -1e-9 <= u <= 1 + 1e-9:
+                    hits.append(t)
+        else:
+            r = math.dist(a, c)
+            fx, fy = p[0] - c[0], p[1] - c[1]
+            half = (fx * dx + fy * dy) / (length * length)
+            rest = half * half - (fx * fx + fy * fy - r * r) / (length * length)
+            if rest > 0:
+                for t in (-half - math.sqrt(rest), -half + math.sqrt(rest)):
+                    x, y = p[0] + t * dx, p[1] + t * dy
+                    if min(a[1], e[1]) - 1e-9 <= y <= max(a[1], e[1]) + 1e-9 and (x - c[0]) * side >= -1e-9:
+                        hits.append(t)
+        if any(eps < t < 1 - eps for t in hits):
+            return False
+    my = (p[1] + q[1]) / 2
+    return sum(1 for x in _crossings(pieces, my) if x < (p[0] + q[0]) / 2 + 1e-6) % 2 == 1
+
+
+def _rows(pieces, stepover: float) -> list[tuple]:
+    """Straight cuts across the inside of the outline, `stepover` apart, each way in turn: ((from), (to))."""
+    ys = [y for p in pieces for y in (p[0][1], p[1][1])]
+    low, high = min(ys), max(ys)
+    n = math.ceil((high - low) / stepover - 1e-9)
+    out = []
+    for k in range(n):
+        y = low + (high - low) * (k + 0.5) / n
+        xs = _crossings(pieces, y)
+        row = [((a, y), (b, y)) for a, b in zip(xs[0::2], xs[1::2]) if b - a > 1e-6]
+        out += row if k % 2 == 0 else [(b, a) for a, b in reversed(row)]
+    return out
+
+
+def _clear_any(job: Job, s: Step, b: Block, pos: list[float], zs: list[float], top: float) -> None:
+    """Clear a pocket of any outline: rows across it at each depth, then once round its wall."""
+    f = s.feature
+    r = s.tool.diameter / 2
+    face = _lowest(f.tool) if _side(job) == 1 else None
+    if face is None:  # cut from the bottom: the outline is the same at the other end
+        face = max(f.tool.Faces(), key=lambda x: x.Center().z)
+    if face.innerWires():
+        raise CncError("MACHINING_SETUP_INVALID", f"{f.kind} '{f.name}' leaves an island standing inside it, which "
+                       "cnc.pocket cannot clear around", help="mill it as a 3-D shape with std.mill3d")
+    what = f"{f.kind} '{f.name}'"
+    path = _outline(f.tool, -r, what)
+    final = _mirrored(job, path)
+    rough = _mirrored(job, _outline(f.tool, -(r + s.finish), what)) if s.finish > 0 else final
+    pieces = _monotone(rough)
+    rows = _rows(pieces, s.stepover)
+
+    def to(x, y, z):
+        """Cut straight there when that stays inside the pocket, or lift over."""
+        if pos[2] == z and _clear_between(pieces, (pos[0], pos[1]), (x, y)):
+            _move(b, pos, x=x, y=y, feed=s.feed)
+            return
+        _move(b, pos, z=top + 1.0)
+        _move(b, pos, x=x, y=y)
+        _move(b, pos, z=z, feed=s.feed / 3, comment="plunge")
+
+    _move(b, pos, x=rows[0][0][0] if rows else rough[0][0], y=rows[0][0][1] if rows else rough[0][1])
+    for z in zs:
+        for p, q in rows:
+            to(p[0], p[1], z)
+            _move(b, pos, x=q[0], y=q[1], feed=s.feed)
+        to(rough[0][0], rough[0][1], z)
+        _lap(b, pos, rough, s.feed)
+    if s.finish > 0:
+        b.lines.append(f"(finishing lap: the last {_f(s.finish)} mm of the walls)")
+        _move(b, pos, x=final[0][0], y=final[0][1], feed=s.feed)
+        _lap(b, pos, final, s.feed)
+    missed = _missed(f.tool, path, r)
+    if missed:
+        job.notes.append(f"{f.kind.capitalize()} '{f.name}': the tool cannot reach {missed} "
+                         f"edge{'s' if missed != 1 else ''} of its outline, which "
+                         f"{'are' if missed != 1 else 'is'} in a corner or gap narrower than the "
+                         f"⌀{_f(s.tool.diameter)} mm tool. Use a smaller end mill, or finish it by hand.")
+
+
 def _plan_pocket(job: Job, n: int, s: Step, pos: list[float]) -> Block:
     """Clear a pocket or slot from the inside out at each depth, leaving `finish` on the walls, then one
     finishing lap at full size on the last depth. Plunges at the start point: use a centre-cutting end mill."""
     f = s.feature
     b = Block(f"STEP {n}: clear {f.kind} '{f.name}' with {s.tool.label()}")
-    if job.mirror != (1, 1):
-        raise CncError("MACHINING_SETUP_INVALID", f"{f.kind} '{f.name}' is cut into the top face of the design; "
-                       "machine it before cnc.flip()")
-    if f.outline == "polygon":
-        raise CncError("MACHINING_SETUP_INVALID", f"pocket '{f.name}' has a polygon outline, which cnc.pocket cannot "
-                       "clear in this version", help="use a rectangle or circle sketch for machined pockets")
+    _check_side(job, f)
+    c = job.cuts[f.name]
     r = s.tool.diameter / 2
     cx, cy = _xy(job, f)
-    w, ln, depth = _mm(f.width), _mm(f.length), _mm(f.depth)
+    w, ln = _mm(f.width), _mm(f.length)
     top = -job.top_extra
-    part_t = job.thickness - job.top_extra - job.bottom_extra
-    floor = -_depth(job) if depth >= part_t - 1e-6 else top - depth
-    smallest = min(w, ln) if f.outline != "slot" else w
+    floor = -_depth(job) if c.through else _reach(job, f, c.low if c.side == 1 else c.high)
+    smallest = min(w, ln) if c.outline != "slot" else w
     if s.tool.diameter > smallest + 1e-9:
         raise CncError("MACHINING_TOOL_INVALID", f"the ⌀{_f(s.tool.diameter)} mm end mill is wider than {f.kind} "
                        f"'{f.name}' ({_f(smallest)} mm)", help="use a smaller end mill")
     fa = s.finish
+    # square loops further apart than this leave points standing between their corners
+    stepover = min(s.stepover, 1.4 * r) if c.outline == "rect" else s.stepover
     _tool_change(job, b, s.tool, s.rpm, pos)
     zs, z = [], top
     while z - s.depth_per_pass > floor + 1e-9:
         z -= s.depth_per_pass
         zs.append(z)
     zs.append(floor)
-    b.lines.append(f"({len(zs)} depth passes to Z{_f(floor)}; stepover {_f(s.stepover)} mm"
+    b.lines.append(f"({len(zs)} depth passes to Z{_f(floor)}; stepover {_f(stepover)} mm"
                    + (f"; {_f(fa)} mm left for a finishing lap)" if fa else ")"))
+
+    if c.outline == "any":
+        _clear_any(job, s, b, pos, zs, top)
+        _move(b, pos, z=SAFE_Z_MM, comment="safe height")
+        return b
 
     def loops(extra: float):
         """Tool-centre paths from the inside out, the last one `extra` inside the final wall position."""
@@ -742,15 +1138,20 @@ def _plan_pocket(job: Job, n: int, s: Step, pos: list[float]) -> Block:
         if f.outline == "rect":
             hx, hy = w / 2 - r - extra, ln / 2 - r - extra
             k = 0
-            while hx - k * s.stepover > -1e-9 and hy - k * s.stepover > -1e-9:
-                out.append(("rect", max(hx - k * s.stepover, 0.0), max(hy - k * s.stepover, 0.0)))
+            while hx - k * stepover > -1e-9 and hy - k * stepover > -1e-9:
+                out.append(("rect", max(hx - k * stepover, 0.0), max(hy - k * stepover, 0.0)))
                 k += 1
+            inside = min(out[-1][1], out[-1][2]) if out else 0.0
+            if inside > r:  # a wide stepover would leave a strip standing in the middle
+                out.append(("rect", out[-1][1] - inside, out[-1][2] - inside))
         else:
             h = (w / 2 - r - extra)
             k = 0
-            while h - k * s.stepover > -1e-9:
-                out.append((f.outline, max(h - k * s.stepover, 0.0)))
+            while h - k * stepover > -1e-9:
+                out.append((f.outline, max(h - k * stepover, 0.0)))
                 k += 1
+            if out and out[-1][1] > r:
+                out.append((f.outline, 0.0))
         return list(reversed(out))
 
     ux, uy = math.cos(f.angle) * job.mirror[0], math.sin(f.angle) * job.mirror[1]
@@ -813,6 +1214,8 @@ def _plan_pocket(job: Job, n: int, s: Step, pos: list[float]) -> Block:
         _move(b, pos, x=sx, y=sy, feed=s.feed)
         cut(final)
     _move(b, pos, z=SAFE_Z_MM, comment="safe height")
+    if c.outline == "rect":
+        job.notes.append(f"The inside corners of {f.kind} '{f.name}' come out with the tool's radius, {_f(r)} mm.")
     return b
 
 
@@ -827,29 +1230,65 @@ def _plan_flip(job: Job, n: int, s: Step, pos: list[float]) -> Block:
                    "at the part centre and Z0 on the new top, then press cycle start)")
     if s.about == "y":
         job.mirror = (-job.mirror[0], job.mirror[1])
-        b.lines.append("(from here on X is mirrored: a feature at X10 in the design is cut at X-10)")
+        b.lines.append("(from here on X is mirrored: a feature 10 mm right of the part's centre is cut at X-10)")
     else:
         job.mirror = (job.mirror[0], -job.mirror[1])
-        b.lines.append("(from here on Y is mirrored: a feature at Y10 in the design is cut at Y-10)")
+        b.lines.append("(from here on Y is mirrored: a feature 10 mm behind the part's centre is cut at Y-10)")
     job.top_extra, job.bottom_extra = job.bottom_extra, job.top_extra
     job.setup_thickness = job.thickness
+    if job.held is not None:
+        low, high, asked, step = job.held
+        job.held = (job.thickness - high, job.thickness - low, asked, step)
     if job.loaded is not None:
         job.loaded = (job.loaded[0], None)  # same tool, spindle stopped; Z0 was just set with it
         job.z_tool = job.loaded[0]
     return b
 
 
+def _of_name(name: str, wanted: str) -> bool:
+    """Whether a hole is one of those called `wanted`: the hole itself, or one of a pattern (bolts_1, bolts_2, ...)."""
+    return name == wanted or (name.startswith(wanted + "_") and name[len(wanted) + 1:].isdigit())
+
+
 def _expand_holes(job: Job) -> list[Step]:
-    """Replace each cnc.holes(...) step with one step per round feature of the part."""
+    """Replace each cnc.holes(...) step with one step per hole its tool can make: a drill makes the holes of its own
+    size, an end mill the ones it fits inside. A step with a name makes only the holes of that name. Holes with a step of their own are left to it, and so are holes the
+    setup cannot reach; the setup sheet lists whatever is left."""
     out: list[Step] = []
+    bores = [f for f in job.part.features.values() if f.kind == "bore"]
+    own = {s.feature.name for s in job.steps if s.op in ("drill", "helical_bore")}
+    taken = set(own)
+    side = 1
     for s in job.steps:
+        if s.op == "flip":  # a through hole may be made again from the other side
+            side = -side
+            taken = set(own)
         if s.op != "holes":
             out.append(s)
             continue
-        bores = [f for f in job.part.features.values() if f.kind == "bore"]
         if not bores:
             raise CncError("MACHINING_SETUP_INVALID", "cnc.holes found no holes on the part")
-        for f in bores:
+
+        group = [f for f in bores if not s.about or _of_name(f.name, s.about)]
+        if not group:
+            raise CncError("FEATURE_REFERENCE_INVALID", f"cnc.holes: the part has no holes named '{s.about}'",
+                           help="its holes: " + ", ".join(f.name for f in bores)
+                           + ". A pattern is named without its numbers: bolts for bolts_1, bolts_2, ...")
+
+        def fits(f) -> bool:
+            d = _mm(f.diameter)
+            return abs(d - s.tool.diameter) <= 0.01 if s.tool.kind == "drill" else (d - s.tool.diameter) / 2 > 0.05
+
+        mine = [f for f in group if f.name not in taken and fits(f) and job.cuts[f.name].side != 0
+                and job.cuts[f.name].known and (job.cuts[f.name].through or job.cuts[f.name].side == side)]
+        if not mine:
+            left = ", ".join(f"'{f.name}' ⌀{_f(_mm(f.diameter))} mm" for f in group if f.name not in taken)
+            raise CncError("MACHINING_TOOL_INVALID", f"cnc.holes with {s.tool.label()} has no hole to make here: "
+                           + (f"none of the holes left suits it from this side ({left})" if left
+                              else "every hole already has a step"),
+                           help="a drill makes holes of its own diameter; an end mill makes holes wider than itself")
+        for f in mine:
+            taken.add(f.name)
             defaults: list[str] = []
             if s.tool.kind == "drill":
                 peck = DEFAULT_PECK * s.tool.diameter
@@ -860,6 +1299,45 @@ def _expand_holes(job: Job) -> list[Step]:
                 defaults.append(f"pitch {_f(pitch)} mm (default: {DEFAULT_PITCH * 100:g}% of tool ⌀)")
                 out.append(Step("helical_bore", s.tool, s.rpm, s.feed, feature=f, pitch=pitch, defaults=defaults))
     return out
+
+
+def _left_uncut(job: Job) -> list[str]:
+    """What the plan leaves: features no step cuts, counterbores and countersinks, threads to tap."""
+    cut: dict[str, set] = {}
+    side = 1
+    for s in job.steps:
+        if s.op == "flip":
+            side = -side
+        if s.feature is not None:
+            ops = cut.setdefault(s.feature.name, set())
+            ops.add(s.op)
+            if s.op == "helical_bore" and side == job.cuts[s.feature.name].side:
+                ops.add("counterbore")
+    features = [f for f in job.part.features.values() if f.name in job.cuts]
+    whole = [f for f in features if f.name not in cut]
+    notes = []
+    if whole:
+        def named(f):
+            size = f" ⌀{_f(_mm(f.diameter))} mm" if f.kind == "bore" else ""
+            where = " (in a side of the part)" if job.cuts[f.name].side == 0 else ""
+            return f"{'hole' if f.kind == 'bore' else f.kind} '{f.name}'{size}{where}"
+
+        notes.append("No step cuts " + ", ".join(named(f) for f in whole)
+                     + ". Add a step for each, or make them another way.")
+    for f in features:
+        if f.kind != "bore" or f.name not in cut:
+            continue
+        c = job.cuts[f.name]
+        if c.head == "counterbore" and "counterbore" not in cut[f.name]:
+            notes.append(f"No step cuts the ⌀{_f(c.head_d)} mm counterbore of hole '{f.name}'. Add cnc.counterbore for "
+                         "it, in the setup where it faces up.")
+        if c.head == "countersink":
+            notes.append(f"Hole '{f.name}' has a countersink, which this program does not cut: cut it with a "
+                         "countersink bit.")
+        if f.thread:
+            notes.append(f"Hole '{f.name}' is tapped {f.thread[0]}: this program only makes the hole. Tap it "
+                         "afterwards.")
+    return notes
 
 
 def _plan_face(job: Job, n: int, s: Step, pos: list[float]) -> Block:
@@ -873,15 +1351,23 @@ def _plan_face(job: Job, n: int, s: Step, pos: list[float]) -> Block:
         return b
     job.thickness -= remove
     job.top_extra = 0.0
+    if job.held is not None:
+        low, high, asked, step = job.held
+        job.held = (low, min(high, job.thickness), asked, step)
+        _check_held(job, f"facing this side cuts away the tabs that hold the part: step {step} left them in the "
+                    f"{_f(remove)} mm this step removes", "cut the outline last (put cnc.profile after cnc.flip() and "
+                    f"this cnc.face), or make the tabs taller: tab_height: {_f(remove + asked)} mm")
+        if job.held[1] < high - 1e-9:
+            job.notes.append(f"Step {n} faces the tabs from step {step} down to {_f(job.held[1] - low)} mm thick.")
     if s.stepover <= 0 or s.stepover > s.tool.diameter:
         raise CncError("MACHINING_SETUP_INVALID",
                        f"stepover must be between 0 and the tool diameter ({_f(s.tool.diameter)} mm)")
     r = s.tool.diameter / 2
     x0, x1 = -st.size[0] / 2 - r, st.size[0] / 2 + r
     y0, y1 = -st.size[1] / 2, st.size[1] / 2
-    rows = max(1, math.ceil((y1 - y0) / s.stepover)) + 1
+    rows = max(1, math.ceil((y1 - y0) / s.stepover - 1e-9)) + 1
     max_depth = DEFAULT_PASS * s.tool.diameter
-    layers = max(1, math.ceil(remove / max_depth))
+    layers = max(1, math.ceil(remove / max_depth - 1e-9))
     _tool_change(job, b, s.tool, s.rpm, pos)
     b.lines.append(f"(rows {_f(s.stepover)} mm apart, {layers} layer{'s' if layers != 1 else ''} of up to {_f(max_depth)} mm)")
     for layer in range(1, layers + 1):
@@ -900,6 +1386,12 @@ def _plan_face(job: Job, n: int, s: Step, pos: list[float]) -> Block:
 def plan(job: Job) -> Job:
     """Check the setup and resolve every step into G-code blocks. Raises CncError on any problem."""
     part, st, m = job.part, job.stock, job.machine
+    from .std_cad import exact_bbox
+
+    x0, y0, job.low, x1, y1, job.high = exact_bbox(part.shape.val())
+    job.centre = tuple(round(c + 1e-9, 4) + 0.0 for c in ((x0 + x1) / 2, (y0 + y1) / 2))
+    job.cuts = {f.name: _cut_of(part, f, job.low, job.high) for f in part.features.values()
+                if f.kind in ("bore", "pocket", "slot") and f.tool is not None}
     job.steps = _expand_holes(job)
     px, py, pz = part.bbox_mm()
     if px > st.size[0] + 1e-6 or py > st.size[1] + 1e-6 or pz > st.size[2] + 1e-6:
@@ -941,7 +1433,8 @@ def plan(job: Job) -> Job:
     job.mirror, job.setup = (1, 1), 1
     first = next((s.tool for s in job.steps if s.tool is not None), None)
     job.z_tool = first.number if first else None  # Z0 is set with the first tool during setup
-    planners = {"drill": _plan_drill, "helical_bore": _plan_helix, "profile": _plan_profile, "face": _plan_face,
+    job.held = None
+    planners = {"drill": _plan_drill, "helical_bore": _plan_helix, "counterbore": _plan_counterbore, "profile": _plan_profile, "face": _plan_face,
                 "flip": _plan_flip, "pocket": _plan_pocket}
     for k, s in enumerate(job.steps, 1):
         block = planners[s.op](job, k, s, pos)
@@ -954,6 +1447,7 @@ def plan(job: Job) -> Job:
                     "then a cnc.face step, or face that side before the last flip")
         job.notes.append(f"The stock is still {_f(left)} mm thicker than the part at the end of the plan: the part "
                          f"will come out thicker than designed ({fix}).")
+    job.notes += _left_uncut(job)
     rapid = sum(b.rapid_mm for b in job.blocks)
     cut_min = sum(b.cut_mm / b.step.feed for b in job.blocks if b.step.feed > 0)
     tools = [s.tool.number for s in job.steps if s.tool is not None]
@@ -975,6 +1469,7 @@ def emit(job: Job) -> str:
         f"(Part features: {', '.join(job.part.features) or 'none'})",
         f"(Machine: {job.machine.name})",
         "(Origin: X0 Y0 = centre of the part, Z0 = top of the stock)",
+        *([f"({_design_origin(job)})"] if job.centre != (0.0, 0.0) else []),
         _tool_length_text(job, gcode=True),
         "(Units: millimetres. Generated from Da Ponte source; edit the .dp file, not this file.)",
         "",
@@ -992,6 +1487,11 @@ def emit(job: Job) -> str:
         body += ["", f"({blk.title})"] + blk.lines
     tail = ["", "(END)", "M5  (spindle off)", f"G0 Z{_f(SAFE_Z_MM)}", "M30  (end of program)", "%"]
     return "\n".join(head + body + tail) + "\n"
+
+
+def _design_origin(job: Job) -> str:
+    return (f"The design's own X0 Y0 is at X{_f(-job.centre[0])} Y{_f(-job.centre[1])} from there: every position in "
+            "this program is measured from the part's centre")
 
 
 def _tool_length_text(job: Job, gcode: bool = False) -> str:
@@ -1020,6 +1520,7 @@ def setup_sheet(job: Job) -> str:
         "## Stock and origin",
         f"- Stock: {_f(st.size[0])} × {_f(st.size[1])} × {_f(st.size[2])} mm, {st.material}",
         "- Work origin (G54): X0 Y0 at the **centre of the part**, Z0 on the **top of the stock**",
+        *([f"- {_design_origin(job)}"] if job.centre != (0.0, 0.0) else []),
         f"- Through-cuts go {_f(BREAKTHROUGH_MM)} mm below the stock: use a spoilboard",
         f"- Machine: {m.name} (travel {_f(m.travel[0])} × {_f(m.travel[1])} × {_f(m.travel[2])} mm)",
         _tool_length_text(job),
@@ -1150,11 +1651,11 @@ def ret_type(ck, fn: str, bound: dict, e):
         return T.OpaqueType(fn.capitalize())
     if fn == "stock_for":
         return T.OpaqueType("Stock")
-    if fn in ("drill", "helical_bore"):
+    if fn in ("drill", "helical_bore", "counterbore"):
         hole_arg, hole_t = bound["hole"]
         if hole_t.kind not in ("", "bore"):  # type: ignore[attr-defined]
             ck.diags.error("TYPE_MISMATCH", f"cnc.{fn}: '{hole_t.feature}' is a {hole_t.kind}, not a bore",  # type: ignore[attr-defined]
-                           hole_arg.span, help="drill and helical_bore machine round holes made with cad.hole")
+                           hole_arg.span, help="drill, helical_bore and counterbore machine round holes made with cad.hole")
             return T.ERROR
         return T.OpaqueType("Step", hole_t.feature)  # type: ignore[attr-defined]
     if fn == "pocket":

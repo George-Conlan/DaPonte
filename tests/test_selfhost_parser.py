@@ -105,6 +105,19 @@ CASES = {
     "lex_error.dp": "module m { const a = 1 $ 2; }\n",
     "unit_exponent.dp": "module m { const a = 1 [m^2.5]; }\n",
     "member_not_self.dp": "module m { record R { fn f(me) -> Int = 1; } }\n",
+    "control_flow.dp": '''module m {
+    fn f(xs: Array<Int>, g: fn(Int, Int) -> Bool, h: fn() -> Int) -> Int {
+        var i = 0;
+        while i < len(xs) { if xs[i] < 0 { break; } else if xs[i] == 0 { i = i + 1; continue; } i = i + 1; }
+        for x in xs { if x > 9 { return x; } }
+        if i > 2 { return i; } else { return 0; }
+    }
+    const flat = [x * y for row in grid if len(row) > 0 for x in row for y in 0..x if y > 1];
+    const deep = [[x for x in row] for row in grid];
+}
+''',
+    "break_no_semicolon.dp": "module m { fn f() -> Int { while true { break } return 1; } }\n",
+    "fn_type_no_arrow.dp": "module m { fn f(g: fn(Int)) -> Int = 1; }\n",
 }
 
 
@@ -164,7 +177,7 @@ def expr(e) -> str:
     if isinstance(e, S.MapLit):
         return f"(map {sp(e.span)} {many(f'(entry {expr(k)} {expr(v)})' for k, v in e.entries)})"
     if isinstance(e, S.Comprehension):
-        return (f"(for {sp(e.span)} {e.var} {sp(e.var_span)} {expr(e.elem)} {opt(e.low, expr)} {opt(e.high, expr)} "
+        return (f"({'forflat' if e.flat else 'for'} {sp(e.span)} {e.var} {sp(e.var_span)} {expr(e.elem)} {opt(e.low, expr)} {opt(e.high, expr)} "
                 f"{opt(e.items, expr)} {opt(e.cond, expr)})")
     if isinstance(e, S.Unary):
         return f"(unary {sp(e.span)} {e.op} {expr(e.operand)})"
@@ -218,6 +231,14 @@ def stmt(s) -> str:
         return f"(callstmt {sp(s.span)} {expr(s.call)})"
     if isinstance(s, S.Fn):
         return f"(localfn {decl(s)})"
+    if isinstance(s, S.WhileStmt):
+        return f"(while {sp(s.span)} {expr(s.cond)} {stmts(s.body)})"
+    if isinstance(s, S.ReturnStmt):
+        return f"(return {sp(s.span)} {expr(s.value)})"
+    if isinstance(s, S.BreakStmt):
+        return f"(break {sp(s.span)})"
+    if isinstance(s, S.ContinueStmt):
+        return f"(continue {sp(s.span)})"
     raise AssertionError(kind)
 
 
@@ -225,7 +246,7 @@ def body(b) -> str:
     if b is None:
         return "-"
     if isinstance(b, S.Block):
-        return f"(block {sp(b.span)} {stmts(b.stmts)} {expr(b.result)})"
+        return f"(block {sp(b.span)} {stmts(b.stmts)} {opt(b.result, expr)})"
     return f"(exprbody {expr(b)})"
 
 

@@ -1,0 +1,4 @@
+module t {
+    import std.space as space;
+    export const inside = space.sunlight(1 km, absorptivity: 0.9, emissivity: 0.9);
+}

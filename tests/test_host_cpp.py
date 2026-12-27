@@ -226,6 +226,61 @@ PROGRAMS = {
         return 0;
     }
 }''', ()),
+    # early return, while with break and continue, functions as values, record ==, nested loops and comprehensions
+    "control_flow": ('''module p {
+    import std.io as io;
+    record Pt { x: Int; y: Int; }
+    record Op { name: Text; apply: fn(Int) -> Int; }
+    fn double(n: Int) -> Int = n * 2;
+    fn inc(n: Int) -> Int = n + 1;
+    fn twice(f: fn(Int) -> Int, n: Int) -> Int = f(f(n));
+    fn pick(big: Bool) -> fn(Int) -> Int {
+        if big { return double; }
+        return inc;
+    }
+    fn first_over(xs: Array<Int>, limit: Int) -> Int {
+        for x in xs {
+            if x > limit { return x; }
+        }
+        return -1;
+    }
+    fn collatz(n0: Int) -> Int {
+        var n = n0;
+        var steps = 0;
+        while n != 1 {
+            if n % 2 == 0 { n = floor(n / 2); } else { n = 3 * n + 1; }
+            steps = steps + 1;
+        }
+        return steps;
+    }
+    fn odd_sum(limit: Int) -> Int {
+        var i = 0;
+        var s = 0;
+        while true {
+            i = i + 1;
+            if i > limit { break; }
+            if i % 2 == 0 { continue; }
+            s = s + i;
+        }
+        return s;
+    }
+    export fn main(args: Array<Text>) -> Int {
+        io.print(text(first_over([1, 5, 9], 4)) + " " + text(first_over([1], 4)));
+        io.print(text(collatz(27)) + " " + text(odd_sum(9)));
+        io.print(text(twice(double, 3)) + " " + text(twice(inc, 3)) + " " + text(pick(true)(5)) + " " + text(pick(false)(5)));
+        const op = Op(name: "double", apply: double);
+        const g = inc;
+        io.print(op.name + " " + text(op.apply(4)) + " " + text(g(4)));
+        io.print(text(Pt(x: 1, y: 2) == Pt(x: 1, y: 2)) + " " + text(Pt(x: 1, y: 2) != Pt(x: 1, y: 3)));
+        const grid = [[1, 2], [3], [4, 5, 6]];
+        var total = 0;
+        for row in grid { for x in row { total = total + x; } }
+        const flat = [x * 10 for row in grid for x in row if x != 3];
+        const pairs = [[i * j for j in 1..3] for i in 1..3];
+        io.print(text(total) + " " + text(len(flat)) + " " + text(flat[0]) + " " + text(pairs[1][1]));
+        return 0;
+    }
+}''', ()),
 }
 
 

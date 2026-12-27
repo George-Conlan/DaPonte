@@ -280,6 +280,15 @@ module kinds {
                 else { bad_noted("FEATURE_NAME_INVALID", s, r + "must be a text literal that is a valid name, e.g. \"elbow\"", "",
                                 ["names are checked before anything runs, so they must be written directly in the source"]) } }
         else if kind == "axis" { if one_of(v, ["x", "y", "z"]) { fine } else { bad_code("AXIS_INVALID", s, r + "must be \"x\", \"y\" or \"z\"") } }
+        else if kind == "id" {
+                if is_literal(v) { if identifier(literal(v)) { fine } else { bad_code("FEATURE_NAME_INVALID", s, r + "must be a valid name (letters, digits and _, not starting with a digit), e.g. \"elbow\"") } }
+                else if match at { types.Type.text => true, types.Type.error => true, _ => false } { fine }
+                else { bad(s, r + "must be text, e.g. \"hub\" or \"hub_\" + text(i)") } }
+        else if kind == "axis_any" {
+                if one_of(v, ["x", "y", "z"]) { fine }
+                else if !(is_array(at) && plain(elem(at))) { bad_code("AXIS_INVALID", s, r + "must be \"x\", \"y\", \"z\" or a direction as three numbers, e.g. [1, 1, 0]") }
+                else if count_items(v) >= 0 && count_items(v) != 3 { bad_code("AXIS_INVALID", s, r + "needs exactly 3 numbers (x, y, z), found " + text(count_items(v))) }
+                else { fine } }
         else if kind == "angles" {
                 if types.is_dom(at, "JointVector") || (is_array(at) && is_q(elem(at)) && kind_of(elem(at)) == "angle") { fine }
                 else { bad(s, r + "must be a list of joint angles, e.g. [0 deg, 30 deg, 45 deg]") } }

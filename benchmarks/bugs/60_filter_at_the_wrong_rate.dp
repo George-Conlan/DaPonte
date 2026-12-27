@@ -1,0 +1,8 @@
+// bug: a filter designed for 100 samples a second fed 400 a second
+// expect: SIGNAL_RATE_MISMATCH
+module bug {
+    import std.signal as sig;
+    const glove = sig.source("glove", sample: 0 deg, rate: 400 Hz, latency: 4 ms, max_age: 30 ms);
+    fn smooth(s: Signal<Angle, 100 Hz>) -> Signal<Angle, 100 Hz> = s;
+    export const out = smooth(glove);
+}

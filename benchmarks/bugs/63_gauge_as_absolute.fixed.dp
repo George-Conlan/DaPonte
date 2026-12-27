@@ -1,0 +1,5 @@
+module bug {
+    const reading = 600 kPa;                // gauge
+    const density = (reading + 101.3 kPa) / (287 [J/kg/K] * 293 K);
+    export const ok = abs(density - 8.34 [kg/m^3]) < 0.05 [kg/m^3];
+}

@@ -1,0 +1,11 @@
+// bug: a position that arrived late was projected backwards along the velocity instead of forwards
+// source: https://github.com/ArduPilot/ardupilot/pull/23998
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const position = 100 m;
+    const velocity = 10 [m/s];
+    const delay = 0.2 s;
+    export const now = position - velocity * delay;
+    export const ok = abs(now - 102.0 m) < 1e-06 m;
+}

@@ -72,6 +72,8 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "cylinder": (("radius", "length", True), ("height", "length", True)),
     "sphere": (("radius", "length", True),),
     "sphere_cap": (("radius", "length", True), ("height", "length", True)),
+    # a ring about Z centred on the origin: major from the axis to the middle of the tube, minor the tube's radius
+    "torus": (("major", "length", True), ("minor", "length", True)),
     "translate": (("part", "part", True), ("x", "length", False), ("y", "length", False),
                   ("z", "length", False)),
     "union": (("a", "part", True), ("b", "part", True)),
@@ -83,11 +85,14 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "fillet_edges": (("part", "part", True), ("radius", "length", True)),
     # down from the top face: through, or `depth` deep to the full diameter with a 118 degree drill point; with a
     # counterbore (its diameter and depth) or a 90 degree countersink (its diameter at the face) for a screw's head;
-    # or tapped (`thread: "M3"`, in place of the diameter): the tap drill, `depth` the thread's
+    # or tapped (`thread: "M3"`, in place of the diameter): the tap drill, `depth` the thread's. On another face
+    # (face:) x and y are on that face; with z: and along: (a direction) the hole is drilled along it from the point
+    # (x, y, z), which lies on the part's outermost face square to it (a tilted face)
     "hole": (("part", "part", True), ("x", "length", True), ("y", "length", True),
              ("diameter", "length", False), ("name", "name", True), ("depth", "length", False),
              ("counterbore", "length", False), ("counterbore_depth", "length", False),
-             ("countersink", "length", False), ("thread", "text_literal", False), ("face", "face_name", False)),
+             ("countersink", "length", False), ("thread", "text_literal", False), ("face", "face_name", False),
+             ("z", "length", False), ("along", "vec3", False)),
     # the same hole at several places, each a feature: `name: "mount"` makes mount_1, mount_2, ... in order
     "holes": (("part", "part", True), ("at", "points2", True), ("name", "name", True), ("diameter", "length", False),
               ("depth", "length", False), ("counterbore", "length", False), ("counterbore_depth", "length", False),
@@ -119,14 +124,16 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # the edges through the given points (a fillet or chamfer on edges no named set picks, as daponte import writes
     # a part from another CAD program): each point must lie on exactly one edge of the part it is used on
     "edges_at": (("points", "points3", True),),
-    "mass": (("part", "part", True), ("density", "density", True)),
+    "mass": (("part", "part", True), ("density", "density", False)),
     # sketches: closed 2D outlines on the XY plane, centered on (x, y)
     "rect": (("width", "length", True), ("height", "length", True), ("x", "length", False), ("y", "length", False)),
     "circle": (("radius", "length", True), ("x", "length", False), ("y", "length", False)),
     "polygon": (("points", "points2", True),),
     # solids from sketches
+    # a cad.path with left: or right: makes a wall of even thickness along it (a thin extrude)
     "extrude": (("sketch", "sketch", True), ("height", "length", True), ("symmetric", "bool", False),
-                ("draft", "angle", False)),
+                ("draft", "angle", False), ("left", "length", False), ("right", "length", False),
+                ("closes", "bool", False)),
     "revolve": (("sketch", "sketch", True), ("angle", "angle", False)),
     # named cut features, from the top face (+Z) down
     "pocket": (("part", "part", True), ("sketch", "sketch", True), ("name", "name", True),
@@ -220,6 +227,10 @@ class PartVal:
     material: object = None  # MaterialVal from std.material, once assigned
     title: str = ""  # the part's own name (cad.named), for exports: SolidWorks names the part file by it
     _bbox: tuple[float, float, float] | None = field(default=None, repr=False)
+    # a part that is another part only moved or turned (cad.translate, cad.rotate): (that part, the 3x4 transform
+    # in mm, this part's shape). Exports define the other part once and place it by the transform. The shape is
+    # kept to tell when an edit has since given the part a new shape.
+    placed_from: tuple | None = field(default=None, repr=False, compare=False)
 
     def volume_m3(self) -> float:
         return volume_props(self.shape.val()).Mass() / M_TO_MM**3
@@ -272,6 +283,77 @@ def exact_bbox(solid):
     return box.Get()
 
 
+IDENTITY = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0))
+
+
+def compose(a, b) -> tuple:
+    """3x4 transforms (rows, mm): a after b."""
+    rows = []
+    for i in range(3):
+        r = [0.0 + a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] for j in range(3)]
+        t = 0.0 + a[i][0] * b[0][3] + a[i][1] * b[1][3] + a[i][2] * b[2][3] + a[i][3]
+        rows.append(tuple(r) + (t,))
+    return tuple(rows)
+
+
+def turned_feature(f: "FeatureVal", m, move) -> "FeatureVal":
+    """A feature turned with its part by m (a 3x4 transform, mm): its centre (with its tolerances), the volume it cut
+    (moved by `move`), the direction it was cut from and the way a slot runs. A pocket turned a quarter turn swaps
+    its width and length; one left askew, or not facing up, has a polygon's outline."""
+    from .evaluator import Q, qadd, qmul
+
+    L = units.dim(L=1)
+
+    def along(row):
+        q = qadd(qmul(f.x, Q(row[0], units.DIMLESS)), qmul(f.y, Q(row[1], units.DIMLESS)))
+        return qadd(q, Q(row[3] / M_TO_MM, L))
+
+    out = replace(f, x=along(m[0]), y=along(m[1]), tool=move(f.tool) if f.tool is not None else None,
+                  axis=tuple(sum(m[i][k] * f.axis[k] for k in range(3)) + 0.0 for i in range(3)))
+    if f.kind not in ("pocket", "slot"):
+        return out
+    if abs(m[2][2] - 1.0) > 1e-9:
+        return replace(out, outline="polygon")
+    if f.kind == "slot" or f.outline == "slot":
+        return replace(out, angle=f.angle + math.atan2(m[1][0], m[0][0]))
+    if f.outline == "rect" and abs(m[0][0]) < 1e-9:
+        return replace(out, width=f.length, length=f.width)
+    if f.outline == "rect" and abs(m[1][0]) > 1e-9:
+        return replace(out, outline="polygon")
+    return out
+
+
+def round12(x: float) -> float:
+    return math.floor(x * 1.0e12 + 0.5) / 1.0e12
+
+
+def turn_matrix(o, axis, rad: float) -> tuple:
+    """The 3x4 transform (mm) that turns by rad about the axis through o (Rodrigues; cos and sin to 12 places, so
+    quarter turns are exact)."""
+    n = math.sqrt(sum(c * c for c in axis))
+    k = [c / n for c in axis]
+    c, s = round12(math.cos(rad)), round12(math.sin(rad))
+    R = [[c + (1 - c) * k[0] * k[0], (1 - c) * k[0] * k[1] - s * k[2], (1 - c) * k[0] * k[2] + s * k[1]],
+         [(1 - c) * k[1] * k[0] + s * k[2], c + (1 - c) * k[1] * k[1], (1 - c) * k[1] * k[2] - s * k[0]],
+         [(1 - c) * k[2] * k[0] - s * k[1], (1 - c) * k[2] * k[1] + s * k[0], c + (1 - c) * k[2] * k[2]]]
+    return tuple(tuple(R[i]) + (o[i] - (R[i][0] * o[0] + R[i][1] * o[1] + R[i][2] * o[2]),) for i in range(3))
+
+
+def placed_base(part) -> tuple:
+    """The part a moved or turned part was made from, and the transform (3x4, mm) that puts it here; the part
+    itself and no transform when it was made some other way, or edited since."""
+    pl = getattr(part, "placed_from", None)
+    if pl is not None and pl[2] is part.shape:
+        return pl[0], pl[1]
+    return part, IDENTITY
+
+
+def moved_from(part, m, shape) -> tuple:
+    """What a part moved by m from `part` records: the part `part` was itself moved from, and the two moves as one."""
+    base, before = placed_base(part)
+    return (base, compose(m, before), shape)
+
+
 def revision(value) -> str:
     """A short content revision of a part or view (derived geometry hash; not its identity, spec 7.2)."""
     import hashlib
@@ -300,11 +382,12 @@ LINEAGE_OPS = ("cut", "union", "pocket", "slot", "hole", "holes", "fillet", "cha
 
 
 # where an open path (cad.path) may go: placed on a plane or a face, and swept along
-PATH_TAKERS = {"on": ("sketch",), "on_face": ("sketch",), "sweep": ("along",)}
+PATH_TAKERS = {"on": ("sketch",), "on_face": ("sketch",), "sweep": ("along",), "extrude": ("sketch",)}
 
 
 def _no_open_path(op: str, a: dict) -> None:
-    """A cad.path is open: it bounds no face, so only cad.on, cad.on_face and cad.sweep's along: take it."""
+    """A cad.path is open: it bounds no face, so only cad.on, cad.on_face, cad.sweep's along: and cad.extrude (a
+    wall, given left: or right:) take it."""
     for k, v in a.items():
         for x in (v if isinstance(v, (list, tuple)) else (v,)):
             if isinstance(x, SketchVal) and x.kind == "path" and k not in PATH_TAKERS.get(op, ()):
@@ -375,6 +458,15 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
             if r <= 0:
                 raise CadError("CAD_INVALID", "sphere radius must be positive")
             return PartVal(cq.Workplane("XY").sphere(r))
+        if op == "torus":
+            big, r = _mm(a["major"]), _mm(a["minor"])
+            if big <= 0 or r <= 0:
+                raise CadError("CAD_INVALID", "a torus's major and minor radii must be positive")
+            if r >= big:
+                raise CadError("CAD_INVALID", f"a torus's tube (minor {r:.6g} mm) must be thinner than its major radius "
+                               f"({big:.6g} mm), or the ring closes up on itself",
+                               help="make the minor radius less than the major")
+            return PartVal(cq.Workplane("XY").newObject([cq.Solid.makeTorus(big, r)]))
         if op == "sphere_cap":
             return PartVal(_sphere_cap(_mm(a["radius"]), _mm(a["height"])))
         if op == "translate":
@@ -385,7 +477,10 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
             feats = {n: replace(f, x=q_add(f.x, dx), y=q_add(f.y, dy),
                                 tool=f.tool.translate(cq.Vector(*move)) if f.tool is not None else None)
                      for n, f in p.features.items()}
-            return PartVal(shape, feats)
+            out = PartVal(shape, feats)
+            out.placed_from = moved_from(p, ((1.0, 0.0, 0.0, move[0]), (0.0, 1.0, 0.0, move[1]),
+                                             (0.0, 0.0, 1.0, move[2])), shape)
+            return out
         if op in SKETCHES:
             return _sketch(op, a, zero_length)
         if op in _shapes.SIGNATURES:
@@ -395,6 +490,18 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
             h = _mm(a["height"])
             if h <= 0:
                 raise CadError("CAD_INVALID", "extrude height must be positive")
+            walled = a.get("left") is not None or a.get("right") is not None
+            if (s.kind == "path") != walled:
+                raise CadError("CAD_INVALID", "cad.extrude makes a wall along a cad.path, given left: or right:, and a "
+                               "solid from a closed sketch, given neither" if walled else
+                               "cad.extrude needs a closed sketch, or a cad.path with left: or right: (a wall)",
+                               help="cad.extrude(cad.on(cad.path(...), plane: \"xy\"), height: 20 mm, left: 2 mm)")
+            if walled:
+                if a.get("symmetric") or a.get("draft") is not None:
+                    raise CadError("CAD_INVALID", "a wall along a path takes neither symmetric: nor draft:")
+                solid = _shapes.thin_wall(s, h, _mm(a["left"]) if a.get("left") is not None else 0.0,
+                                          _mm(a["right"]) if a.get("right") is not None else 0.0, CadError, cq)
+                return PartVal(cq.Workplane("XY").newObject([solid]))
             wp = cq.Workplane(_shapes.plane(*s.plane))
             draft = math.degrees(a["draft"].n) if a.get("draft") is not None else 0.0
             if a.get("symmetric"):
@@ -402,6 +509,19 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                     raise CadError("CAD_INVALID", "a symmetric extrude cannot also have draft",
                                    help="extrude each side on its own, or drop the draft")
                 return PartVal(s.draw(wp).extrude(h / 2, both=True))
+            if abs(draft) >= 90:
+                raise CadError("CAD_INVALID", f"a draft must be less than 90 deg either way, found {draft:g} deg",
+                               help="draft tilts each side away from square to the sketch: at 90 deg the sides would lie flat")
+            if draft > 0 and not a.get("closes"):
+                inset = h * math.tan(math.radians(draft))
+                if not _shapes.inset_fits(s, inset, cq):
+                    limit = _shapes.inset_limit(s, inset, cq)
+                    reach = limit / math.tan(math.radians(draft))
+                    most = math.degrees(math.atan(limit / h))
+                    raise CadError("CAD_INVALID", f"a {draft:g} deg draft closes this outline up {reach:.3g} mm from the "
+                                   f"sketch, before the {h:g} mm height",
+                                   help=f"make the extrude less than {reach:.3g} mm tall, use less than {most:.3g} deg of draft, "
+                                        "or add closes: true to let the sides meet")
             try:
                 out = s.draw(wp).extrude(h, taper=draft) if draft else s.draw(wp).extrude(h)
                 out.val()
@@ -504,13 +624,17 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
         if op in ("union", "cut"):
             pa: PartVal = a["a"]
             pb: PartVal = a["b"]
-            shape = pa.shape.union(pb.shape) if op == "union" else pa.shape.cut(pb.shape)
+            from .cad_shapes import boolean
+
+            shape = boolean(pa.shape, pb.shape, op)
             feats = dict(pa.features)
             if op == "union":
                 feats.update(pb.features)
             return PartVal(shape, feats)
         if op == "intersect":
-            shape = a["a"].shape.intersect(a["b"].shape)
+            from .cad_shapes import boolean
+
+            shape = boolean(a["a"].shape, a["b"].shape, "common")
             solids = shape.val().Solids() if shape.vals() else []
             if not solids or sum(s.Volume() for s in solids) <= 1e-9:
                 raise CadError("CAD_OPERATION_FAILED", "the two parts do not overlap, so they share nothing",
@@ -532,6 +656,8 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                 b = {k: v for k, v in a.items() if k != "at"}
                 p = _run("hole", dict(b, part=p, x=x, y=y, name=f"{a['name']}_{i}"), q_add, zero_length)
             return p
+        if op == "hole" and (a.get("along") is not None or a.get("z") is not None):
+            return _hole_along(a, lambda b: _run("hole", b, q_add, zero_length), zero_length)
         if op == "hole" and a.get("face") not in (None, "+z"):
             # on another face: the part turned so that face is on top, the hole made there, and turned back
             from .cad_shapes import _face_plane
@@ -558,9 +684,10 @@ def _run(op: str, a: dict, q_add, zero_length) -> object:
                 raise CadError("CAD_INVALID", "hole diameter must be positive")
             plain = all(a.get(k) is None for k in ("depth", "counterbore", "counterbore_depth", "countersink"))
             tool = None
+            meets = None if plain else _drill_meets(p, x, y)
             if not plain:
-                tool, head = _hole_tool(p, a, x, y, d, cq)
-            _check_hole_inside(p, a["name"], x, y, d if plain else max(d, head))
+                tool, head = _hole_tool(p, a, x, y, d, meets, cq)
+            _check_hole_inside(p, a["name"], x, y, d if plain else max(d, head), meets)
             before = p.shape.val().Volume()
             if plain:
                 shape = (p.shape.faces(">Z").workplane(centerOption="ProjectedOrigin", origin=(0, 0, 0))
@@ -884,6 +1011,9 @@ def _sketch(op: str, a: dict, zero) -> SketchVal:
         raise CadError("CAD_INVALID", f"a polygon needs at least 3 points, found {len(pts)}")
     if len(set(pts)) != len(pts):
         raise CadError("CAD_INVALID", "a polygon repeats a point; list each corner once (it closes itself)")
+    why = _shapes.edges_cross(pts, "the polygon")
+    if why:
+        raise CadError("CAD_INVALID", why, help=_shapes.CROSS_HELP)
     area2 = sum(pts[i][0] * pts[i - 1][1] - pts[i - 1][0] * pts[i][1] for i in range(len(pts)))
     if abs(area2) < 1e-9:
         raise CadError("CAD_INVALID", "the polygon's points are in a line, so it has no area")
@@ -1162,19 +1292,40 @@ DRILL_POINT = 118.0  # degrees, a twist drill's: the cone at the bottom of a bli
 COUNTERSINK = 90.0  # degrees, ISO metric flat heads (ISO 10642, ISO 7046)
 
 
-def _hole_tool(p: PartVal, a: dict, x: float, y: float, d: float, cq) -> tuple:
-    """The volume a blind, counterbored or countersunk hole cuts, down from the part's top, and the widest
-    diameter it has at the face."""
+def _drill_meets(p: PartVal, x: float, y: float) -> tuple | None:
+    """The heights (mm) where a drill coming down at (x, y) first meets the part and where it leaves it for good,
+    or None when nothing is under it. The part's own top or bottom when that is where it is."""
+    import cadquery as cq
+
+    bb = exact_box(p.shape.val())  # type: ignore[attr-defined]
+    needle = cq.Solid.makeCylinder(NEEDLE, bb.zlen + 2, cq.Vector(x, y, bb.zmin - 1))
+    met = p.shape.intersect(cq.Workplane("XY").newObject([needle]))
+    if not met.vals() or not met.solids().vals() or met.val().Volume() < 1e-9:  # type: ignore[attr-defined]
+        return None
+    box = exact_box(met.val())
+    return (box.zmax if bb.zmax - box.zmax > NEAR_FACE else bb.zmax,
+            box.zmin if box.zmin - bb.zmin > NEAR_FACE else bb.zmin)
+
+
+NEEDLE = 0.005  # mm: the radius of the line of material looked at along a drill's axis
+NEAR_FACE = 1e-5  # mm: closer than this, a drill meets the part at its very top
+
+
+def _hole_tool(p: PartVal, a: dict, x: float, y: float, d: float, meets: tuple | None, cq) -> tuple:
+    """The volume a blind, counterbored or countersunk hole cuts, down from where the drill meets the part (`meets`,
+    from _drill_meets), and the widest diameter it has at the face."""
     name = a["name"]
     bb = exact_box(p.shape.val())  # type: ignore[attr-defined]
-    top = bb.zmax
+    top, low = meets if meets is not None else (bb.zmax, bb.zmin)
+    thick = top - low
+    clear = bb.zmax - top  # how much of the part stands higher than the face the drill meets
     depth = None if a.get("depth") is None else _mm(a["depth"])
     if depth is not None:
         if depth <= 0:
             raise CadError("CAD_INVALID", f"hole '{name}': depth must be positive")
-        if depth >= bb.zlen - 1e-9:
+        if depth >= thick - 1e-9:
             raise CadError("FEATURE_INVALID", f"hole '{name}' is {depth:g} mm deep but the part is only "
-                           f"{bb.zlen:g} mm thick", help="leave out depth: for a hole all the way through")
+                           f"{thick:g} mm thick", help="leave out depth: for a hole all the way through")
     cb, cbd, cs = (None if a.get(k) is None else _mm(a[k]) for k in ("counterbore", "counterbore_depth",
                                                                     "countersink"))
     if (cb is None) != (cbd is None):
@@ -1189,7 +1340,7 @@ def _hole_tool(p: PartVal, a: dict, x: float, y: float, d: float, cq) -> tuple:
         if cb <= d or cbd <= 0:
             raise CadError("CAD_INVALID", f"hole '{name}': the counterbore (⌀{cb:g} mm) must be wider than the "
                            f"hole (⌀{d:g} mm) and its depth positive")
-        if cbd >= (depth if depth is not None else bb.zlen) - 1e-9:
+        if cbd >= (depth if depth is not None else thick) - 1e-9:
             raise CadError("FEATURE_INVALID", f"hole '{name}': the counterbore ({cbd:g} mm deep) leaves nothing of "
                            "the hole below it", help="make the counterbore shallower than the hole")
         head = cb
@@ -1198,51 +1349,120 @@ def _hole_tool(p: PartVal, a: dict, x: float, y: float, d: float, cq) -> tuple:
             raise CadError("CAD_INVALID", f"hole '{name}': the countersink (⌀{cs:g} mm at the face) must be wider "
                            f"than the hole (⌀{d:g} mm)")
         sink = (cs - d) / 2 / math.tan(math.radians(COUNTERSINK / 2))
-        if sink >= (depth if depth is not None else bb.zlen) - 1e-9:
+        if sink >= (depth if depth is not None else thick) - 1e-9:
             raise CadError("FEATURE_INVALID", f"hole '{name}': the countersink is deeper than the hole")
         head = cs
     if depth is None:
         tool = cq.Solid.makeCylinder(d / 2, bb.zlen + 2, cq.Vector(x, y, bb.zmin - 1))
     else:
         tip = d / 2 / math.tan(math.radians(DRILL_POINT / 2))
-        if depth + tip >= bb.zlen - 1e-6:
+        if depth + tip >= thick - 1e-6:
             what = (f"tapped {a['thread']} {_mm(a['depth']) - 3 * a['pitch']:g} mm deep, drilled {depth:g} mm"
                     if a.get("thread") else f"{depth:g} mm deep")
             raise CadError("FEATURE_INVALID", f"hole '{name}' ({what}) breaks through the bottom of the "
-                           f"{bb.zlen:g} mm part with its drill's point ({tip:.2f} mm more)",
+                           f"{thick:g} mm part with its drill's point ({tip:.2f} mm more)",
                            help="make it shallower, or leave out depth: for a hole all the way through")
-        tool = cq.Solid.makeCylinder(d / 2, depth + 1, cq.Vector(x, y, top - depth))
+        tool = cq.Solid.makeCylinder(d / 2, depth + clear + 1, cq.Vector(x, y, top - depth))
         tool = tool.fuse(cq.Solid.makeCone(0, d / 2, tip, cq.Vector(x, y, top - depth - tip)))
     if cb is not None:
-        tool = tool.fuse(cq.Solid.makeCylinder(cb / 2, cbd + 1, cq.Vector(x, y, top - cbd)))
+        tool = tool.fuse(cq.Solid.makeCylinder(cb / 2, cbd + clear + 1, cq.Vector(x, y, top - cbd)))
     if cs is not None:
         sink = (cs - d) / 2 / math.tan(math.radians(COUNTERSINK / 2))
         tool = tool.fuse(cq.Solid.makeCone(d / 2, cs / 2 + 1, sink + 1, cq.Vector(x, y, top - sink)))
+        if clear > 0:
+            tool = tool.fuse(cq.Solid.makeCylinder(cs / 2, clear + 1, cq.Vector(x, y, top)))
     return tool.clean(), head
 
 
-def _check_hole_inside(p: PartVal, name: str, x: float, y: float, d: float) -> None:
-    """A named bore must be surrounded by material: reject holes outside the part or breaking its edge."""
-    import math
+def hole_frame(along) -> tuple:
+    """The plane a hole drilled along `along` starts on: its x direction and its normal (against the drill), unit
+    vectors. Its x is the global x (or y, when the hole runs near x) made square to the normal."""
+    n = tuple(-c for c in along)
+    ref = (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0)
+    dot = sum(r * c for r, c in zip(ref, n))
+    x = tuple(r - dot * c for r, c in zip(ref, n))
+    size = math.sqrt(sum(c * c for c in x))
+    return tuple(c / size for c in x), n
 
+
+def _hole_along(a: dict, hole, zero_length) -> PartVal:
+    """cad.hole with z: and along:: the part turned so the hole's start is the origin and the drill points down Z,
+    the hole made there, and turned back. The feature keeps its x and y and takes the plane's normal as its axis."""
+    import cadquery as cq
+
+    name = a["name"]
+    if a.get("along") is None or a.get("z") is None:
+        raise CadError("CAD_INVALID", f"hole '{name}': z: and along: go together, the point the hole starts at and "
+                       "the way it is drilled", help="e.g. x: 10 mm, y: 0 mm, z: 20 mm, along: [0, 0.5, -0.866]")
+    if a.get("face") is not None:
+        raise CadError("CAD_INVALID", f"hole '{name}' takes face: or along:, not both",
+                       help="face: drills square into a face facing +x ... -z; along: drills from a point any way")
+    d = [float(getattr(c, "n", c)) for c in a["along"]]
+    size = math.sqrt(sum(c * c for c in d))
+    if size == 0.0:
+        raise CadError("CAD_INVALID", f"hole '{name}': along: is [0, 0, 0], which has no direction",
+                       help="give the way the drill goes, e.g. [0, 0, -1] straight down")
+    x_dir, normal = hole_frame(tuple(c / size for c in d))
+    origin = tuple(_mm(a[k]) for k in ("x", "y", "z"))
+    p = a["part"]
+    loc = cq.Location(cq.Plane(origin=origin, xDir=x_dir, normal=normal))
+    local = PartVal(cq.Workplane("XY").newObject([p.shape.val().moved(loc.inverse)]))
+    meets = _drill_meets(local, 0.0, 0.0)
+    top = exact_box(local.shape.val()).zmax if meets is None else meets[0]  # type: ignore[attr-defined]
+    at = ", ".join(f"{c:g}" for c in origin)
+    if top > 1e-6:
+        raise CadError("FEATURE_INVALID", f"hole '{name}' starts at ({at}) mm, but the part reaches {top:g} mm past "
+                       "that point against along:", help="start the hole on the part's outermost face square to "
+                                                         "along:, the face the drill meets first")
+    if top < -1e-6:
+        raise CadError("FEATURE_INVALID", f"hole '{name}' starts at ({at}) mm, {-top:g} mm off the part",
+                       help="start the hole on the part's outermost face square to along:, the face the drill meets "
+                            "first")
+    got = hole(dict(a, part=local, x=zero_length, y=zero_length, z=None, along=None, face=None))
+    f = got.features[name]
+    feats = dict(p.features)
+    feats[name] = replace(f, x=a["x"], y=a["y"], tool=f.tool.moved(loc), axis=tuple(float(c) for c in normal))
+    return PartVal(cq.Workplane("XY").newObject([got.shape.val().moved(loc)]), feats)
+
+
+def _check_hole_inside(p: PartVal, name: str, x: float, y: float, d: float, meets: tuple | None = None) -> None:
+    """A named bore must be surrounded by material: reject holes outside the part or breaking its edge. Looked at
+    half way up the part; where there is only air there (the foot of an angle bracket), where the drill meets it."""
     import cadquery as cq
 
     solid = p.shape.val()
     bb = exact_box(solid)  # type: ignore[attr-defined]
-    zmid = (bb.zmin + bb.zmax) / 2
-    if not solid.isInside(cq.Vector(x, y, zmid)):  # type: ignore[attr-defined]
+    r = d / 2 + 0.05  # just outside the hole wall
+    around = [(x, y)] + [(x + r * math.cos(2 * math.pi * k / 24), y + r * math.sin(2 * math.pi * k / 24))
+                         for k in range(24)]
+
+    def marks(z: float) -> list:
+        return [bool(solid.isInside(cq.Vector(u, v, z))) for u, v in around]  # type: ignore[attr-defined]
+
+    broken = CadError("FEATURE_INVALID", f"hole '{name}' (⌀{d:g} mm at {x:g}, {y:g} mm) breaks out through the edge "
+                      "of the part or into another hole", help=_extent_hint(p))
+    half_way = marks((bb.zmin + bb.zmax) / 2)
+    if all(half_way):
+        return
+    if half_way[0]:
+        raise broken
+    meets = meets or _drill_meets(p, x, y)
+    if meets is None:
         raise CadError("FEATURE_INVALID", f"hole '{name}' at ({x:g} mm, {y:g} mm) is not inside the part",
                        help=_extent_hint(p))
-    r = d / 2 + 0.05  # just outside the hole wall
-    for k in range(24):
-        ang = 2 * math.pi * k / 24
-        if not solid.isInside(cq.Vector(x + r * math.cos(ang), y + r * math.sin(ang), zmid)):  # type: ignore[attr-defined]
-            raise CadError(
-                "FEATURE_INVALID",
-                f"hole '{name}' (⌀{d:g} mm at {x:g}, {y:g} mm) breaks out through the edge of the part "
-                "or into another hole",
-                help=_extent_hint(p),
-            )
+    top, low = meets
+    skin = min(0.05, (top - low) / 4)
+    if any(half_way) or (bb.zmax - top > skin and any(marks(top + skin))):
+        raise CadError("FEATURE_INVALID", f"hole '{name}' (⌀{d:g} mm at {x:g}, {y:g} mm) would cut into the part "
+                       f"beside it, above the face it is drilled in (z = {_near(top)} mm)",
+                       help="move it further from the wall beside it, or make it smaller")
+    if not any(all(marks(z)) for z in (top - skin, low + skin, (top + low) / 2)):
+        raise broken
+
+
+def _near(v: float) -> str:
+    """A height as a message gives it, to the micrometre."""
+    return f"{round(v, 3) + 0.0:g}"
 
 
 FORMATS = ("stl", "step", "3mf", "solidworks")
@@ -1264,10 +1484,55 @@ def export(part: PartVal, stem, formats=("stl", "step"), title: str = "") -> lis
             cq.exporters.export(part.shape, str(tmp), exportType="3MF", tolerance=0.01, angularTolerance=0.1)
             _finish_3mf(tmp, part, title or stem.name)
         else:
-            cq.exporters.export(part.shape, str(tmp), exportType="STEP")
+            write_step(part.shape, tmp, stem.name)
         os.replace(tmp, final)
         written.append(final)
     return written
+
+
+def step_product_name(was: str, name: str) -> str:
+    """What a product Open CASCADE named "Open CASCADE STEP translator 7.8 1.2" is called in a part's STEP: the part's
+    own name for the part ("... 1"), and the part's name and the body's number for each of its bodies ("... 1.2" is
+    NAME_body2; a body inside a body, "1.2.3", NAME_body2_3). The native compiler's mesh worker names them the same
+    (runtime/vy_occt.h, vy_occt_product_name)."""
+    tail = was.rsplit(" ", 1)[-1]
+    if "." not in tail:
+        return name
+    return name + "_body" + tail.split(".", 1)[1].replace(".", "_")
+
+
+def write_step(shape, path, name: str = "") -> None:
+    """The shape written as STEP as CadQuery's exporter writes it (pcurves on, precision mode 0, millimetres), with
+    every product named after the part (step_product_name) before it is written, so two parts' files opened together
+    in SolidWorks do not both hold parts called "Open CASCADE STEP translator 7.8 1.1". The native compiler's mesh
+    worker writes it the same way (runtime/vy_occt.h, vy_occt_write_step)."""
+    import cadquery as cq
+    from OCP.IFSelect import IFSelect_ReturnStatus
+    from OCP.Interface import Interface_Static
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.StepBasic import StepBasic_Product
+    from OCP.TCollection import TCollection_HAsciiString
+
+    one = shape if isinstance(shape, cq.Shape) else cq.occ_impl.shapes.compound(*shape)
+    writer = STEPControl_Writer()
+    Interface_Static.SetIVal_s("write.surfacecurve.mode", 1)
+    Interface_Static.SetIVal_s("write.precision.mode", 0)
+    Interface_Static.SetCVal_s("xstep.cascade.unit", "MM")
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    writer.Transfer(one.wrapped, STEPControl_AsIs)
+    if name:
+        model = writer.Model()
+        for i in range(1, model.NbEntities() + 1):
+            e = model.Value(i)
+            if not isinstance(e, StepBasic_Product) or e.Name() is None:
+                continue
+            was = e.Name().ToCString()
+            if was.startswith("Open CASCADE STEP translator"):
+                n = TCollection_HAsciiString(step_product_name(was, name))
+                e.SetName(n)
+                e.SetId(n)
+    if writer.Write(str(path)) != IFSelect_ReturnStatus.IFSelect_RetDone:
+        raise OSError(f"could not write {path}")
 
 
 def _uv_angle(p, q, r):
@@ -1281,27 +1546,18 @@ def _uv_angle(p, q, r):
     return min(at(p, q, r), at(q, r, p), at(r, p, q))
 
 
-def _ties_settled(xyz, uv, tris):
-    """A face's triangles with every tied diagonal settled the same way, whichever the mesher took. On a face whose
-    points form a regular grid in its parameters (a revolved or swept face) each cell is a rectangle there, both of
-    its diagonals are as good, and Open CASCADE's mesher takes one by its own last bits: the native compiler's (the
-    Open CASCADE inside Gmsh) and CadQuery's take different ones on a third of a torus's cells. Here each pair of
-    triangles whose diagonal ties in (u, v) (their smallest angles within 1e-9 rad) gets the diagonal whose lower end
-    (its corners compared by x, y, z rounded to 1e-6 mm) comes first; the native compiler's STL writer does the
-    same (runtime/vy_occt.h, vy_occt_ties_settled). The winding is kept; each triangle is turned at most once."""
-    def key(i):
-        return (round(xyz[i][0] * 1e6), round(xyz[i][1] * 1e6), round(xyz[i][2] * 1e6))
-    tris = [list(t) for t in tris]
+def _tie_candidates(uv, tris) -> list:
+    """The shared edges of a face's triangles whose two diagonals tie in (u, v): (a, b, k1, k2, c, d) for each, the
+    edge's ends, its two triangles and their other corners, in the order the edges are first met. They depend on
+    the parameters alone, not on where the face stands, so a part placed many times works them out once."""
     edges = {}
     for k, t in enumerate(tris):
         for e in range(3):
             a, b = t[e], t[(e + 1) % 3]
             edges.setdefault((min(a, b), max(a, b)), []).append(k)
-    order = sorted(edges, key=lambda ab: (min(key(ab[0]), key(ab[1])), max(key(ab[0]), key(ab[1]))))
-    turned = set()
-    for a, b in order:
-        ks = edges[(a, b)]
-        if len(ks) != 2 or ks[0] in turned or ks[1] in turned:
+    out = []
+    for (a, b), ks in edges.items():
+        if len(ks) != 2:
             continue
         k1, k2 = ks
         c = [x for x in tris[k1] if x != a and x != b][0]
@@ -1310,7 +1566,30 @@ def _ties_settled(xyz, uv, tris):
             continue
         now = min(_uv_angle(uv[a], uv[b], uv[c]), _uv_angle(uv[a], uv[b], uv[d]))
         other = min(_uv_angle(uv[c], uv[d], uv[a]), _uv_angle(uv[c], uv[d], uv[b]))
-        if abs(other - now) > 1e-9 or min(key(c), key(d)) >= min(key(a), key(b)):
+        if abs(other - now) <= 1e-9:
+            out.append((a, b, k1, k2, c, d))
+    return out
+
+
+def _ties_settled(xyz, uv, tris, candidates=None):
+    """A face's triangles with every tied diagonal settled the same way, whichever the mesher took. On a face whose
+    points form a regular grid in its parameters (a revolved or swept face) each cell is a rectangle there, both of
+    its diagonals are as good, and Open CASCADE's mesher takes one by its own last bits: the native compiler's (the
+    Open CASCADE inside Gmsh) and CadQuery's take different ones on a third of a torus's cells. Here each pair of
+    triangles whose diagonal ties in (u, v) (their smallest angles within 1e-9 rad) gets the diagonal whose lower end
+    (its corners compared by x, y, z rounded to 1e-6 mm) comes first; the native compiler's STL writer does the
+    same (runtime/vy_occt.h, vy_occt_ties_settled). The winding is kept; each triangle is turned at most once.
+    `candidates` are the face's tied edges (_tie_candidates), when already known."""
+    def key(i):
+        return (round(xyz[i][0] * 1e6), round(xyz[i][1] * 1e6), round(xyz[i][2] * 1e6))
+    tris = [list(t) for t in tris]
+    if candidates is None:
+        candidates = _tie_candidates(uv, tris)
+    # only a tied edge can be turned, and which are turned depends only on the tied edges before it in this order
+    order = sorted(candidates, key=lambda e: (min(key(e[0]), key(e[1])), max(key(e[0]), key(e[1]))))
+    turned = set()
+    for a, b, k1, k2, c, d in order:
+        if k1 in turned or k2 in turned or min(key(c), key(d)) >= min(key(a), key(b)):
             continue
         t1 = tris[k1]
         i = t1.index(c)
@@ -1355,6 +1634,7 @@ def write_stl(shape, path, tolerance: float, angular: float) -> int:
     occ = whole.wrapped
     BRepMesh_IncrementalMesh(occ, tolerance, True, angular, True)
     corners = []
+    ties: dict = {}
     ex = TopExp_Explorer(occ, TopAbs_FACE)
     while ex.More():
         face = TopoDS.Face_s(ex.Current())
@@ -1372,7 +1652,13 @@ def write_stl(shape, path, tolerance: float, angular: float) -> int:
                 n1, n2, n3 = poly.Triangle(i).Get()
                 tris.append([n1, n3, n2] if reverse else [n1, n2, n3])
             if poly.HasUVNodes():
-                tris = _ties_settled(xyz, uv, tris)
+                # a part placed many times shares its faces' meshes: their tied edges are found once
+                bare = face.Located(TopLoc_Location())
+                tied = next((t for f, r, t in ties.get(hash(bare), ()) if r == reverse and f.IsSame(bare)), None)
+                if tied is None:
+                    tied = _tie_candidates(uv, tris)
+                    ties.setdefault(hash(bare), []).append((bare, reverse, tied))
+                tris = _ties_settled(xyz, uv, tris, tied)
             corners += [[xyz[k] for k in t] for t in tris]
         ex.Next()
     # each coordinate to 1e-9 mm (half to even), so a point the two math libraries put a few 1e-13 mm off zero, or
@@ -1453,6 +1739,40 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
     return t
 
 
+def written_count(x) -> int | None:
+    """How many items the list expression x holds, worked out from the source alone: a list written out, a
+    comprehension with no `if` over ranges with whole-number ends (nested ones too), or such lists joined with +;
+    None for any other."""
+    from .syntax import ArrayLit, Binary, Comprehension, NumberLit, Unary
+
+    def whole(v) -> int | None:
+        if isinstance(v, NumberLit) and isinstance(v.value, int) and getattr(v, "unit", None) is None:
+            return v.value
+        if isinstance(v, Unary) and v.op == "-":
+            k = whole(v.operand)
+            return None if k is None else -k
+        return None
+
+    if isinstance(x, ArrayLit):
+        return len(x.items)
+    if isinstance(x, Binary) and x.op == "+":
+        a, b = written_count(x.left), written_count(x.right)
+        return None if a is None or b is None else a + b
+    if isinstance(x, Comprehension) and x.cond is None:
+        if x.items is not None:
+            outer = written_count(x.items)
+        else:
+            lo, hi = whole(x.low), whole(x.high)
+            outer = None if lo is None or hi is None else max(0, hi - lo)
+        if outer is None:
+            return None
+        if x.flat:
+            inner = written_count(x.elem)
+            return None if inner is None else outer * inner
+        return outer
+    return None
+
+
 def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
     if fn == "import_step":
         from .std_replay import resolve
@@ -1480,17 +1800,21 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
     if fn in QUERIES:
         return T.ArrayType(T.SCALAR)
     if fn == "mass":
+        if "density" not in bound and not getattr(bound["part"][1], "material", None):
+            ck.diags.error("MATERIAL_MISSING", "this part has no material, so cad.mass needs a density", e.span,
+                           help="give one: cad.mass(part, density: 2700 [kg/m^3]), or assign a material first with mat.assign")
+            return T.ERROR
         return T.QType(_units.dim(M=1))
-    if fn in ("box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"):
+    if fn in ("box", "cylinder", "sphere", "sphere_cap", "torus", "extrude", "revolve"):
         return T.PartType(frozenset())
     if fn in SKETCHES:
         return T.OpaqueType("Sketch")
     if fn in _shapes.SIGNATURES:
         t = _shapes.ret_type(fn)
-        keeps = fn in ("shell", "circular", "linear") or (fn == "mirror" and (
+        keeps = fn in ("shell", "circular", "linear", "rotate") or (fn == "mirror" and (
             "keep" not in bound or getattr(bound["keep"][0].value, "value", True) is not False))
         if keeps and isinstance(bound["part"][1], T.PartType):
-            return T.PartType(bound["part"][1].features)
+            return T.PartType(bound["part"][1].features, bound["part"][1].kinds)
         return t
     if fn == "collision":
         return T.ViewType("collision", bound["part"][1])
@@ -1553,16 +1877,16 @@ def _ret_type(ck, fn: str, bound: dict, e) -> T.Type:
         return T.PartType(fa | fb, bound[ka][1].kinds | bound[kb][1].kinds)  # type: ignore[attr-defined]
     part_t: T.PartType = bound["part"][1]  # type: ignore[assignment]
     if fn == "holes":
-        from .syntax import ArrayLit
-
         at = bound["at"][0]
-        if not isinstance(at.value, ArrayLit):
-            ck.diags.error("TYPE_MISMATCH", "holes: 'at' must be written as a list in the source, so the holes' "
-                           "names are known before anything runs", at.span,
-                           help="cad.holes(part, at: [[-20 mm, 0 mm], [20 mm, 0 mm]], diameter: 3.4 mm, name: \"m3\")")
+        count = written_count(at.value)
+        if count is None:
+            ck.diags.error("TYPE_MISMATCH", "holes: how many points 'at' holds must be known before anything runs, "
+                           "so the holes can be named", at.span,
+                           help="write the list out, or build it with a comprehension over fixed ranges: "
+                                "at: [[i * 20 mm, j * 15 mm] for i in 0..5 for j in 0..4]")
             return T.ERROR
         base = bound["name"][0].value.value
-        names = {f"{base}_{i}" for i in range(1, len(at.value.items) + 1)}
+        names = {f"{base}_{i}" for i in range(1, count + 1)}
         clash = sorted(names & part_t.features)
         if clash:
             ck.diags.error("FEATURE_DUPLICATE", f"the part already has a feature named {', '.join(clash)}",
@@ -1603,6 +1927,29 @@ def _query(fn: str, a: dict, Q, units):
     return [Q(x, units.dim()) for x in out]
 
 
+class _NotKept(Exception):
+    """An argument a part made from it cannot be told apart by (a toleranced number)."""
+
+
+def _made_key(v):
+    """What a cad operation is made from, as a key: the same operation of the same parts and numbers gives the same
+    part, so a part a function makes for every copy of it (fn coil() -> Part) is built once and every copy shares
+    it. Numbers by value and unit; parts, sketches and other values by identity (they never change once made)."""
+    from .evaluator import Q
+
+    if v is None or isinstance(v, (str, bool, int, float)):
+        return (type(v).__name__, v)
+    if isinstance(v, Q):
+        if v.c:
+            raise _NotKept()
+        return ("Q", v.n, v.dim, v.kind)
+    if isinstance(v, (list, tuple)):
+        return ("list", tuple(_made_key(x) for x in v))
+    if isinstance(v, dict):
+        return ("dict", tuple((k, _made_key(x)) for k, x in v.items()))
+    return ("id", id(v))
+
+
 def call(ev, fn: str, e, env, owner):
     from .evaluator import (MECH_OPS, Q, Vec3, _fail, qadd, qmul)  # noqa: F401
     from dataclasses import replace  # noqa: F401
@@ -1625,8 +1972,18 @@ def call(ev, fn: str, e, env, owner):
     zero = Q(0.0, units.dim(L=1))
     if fn == "import_step":
         args["path"] = str((Path(e.span.source.name).resolve().parent / args["path"]).resolve())  # type: ignore[operator]
+    memo = ev.__dict__.setdefault("_cad_made", {})
     try:
-        out = run(fn, args, qadd, zero)
+        known = (fn, _made_key(args)) if fn != "import_step" else None
+    except _NotKept:
+        known = None
+    try:
+        if known is not None and known in memo:
+            out = memo[known][0]
+        else:
+            out = run(fn, args, qadd, zero)
+            if known is not None:
+                memo[known] = (out, args)  # the arguments kept too, so the parts named by id stay alive
     except CadError as err:
         raise _fail(err.code, str(err), e.span, help=err.help) from None
     if fn == "volume":
@@ -1639,5 +1996,6 @@ def call(ev, fn: str, e, env, owner):
     if fn in ("drop", "triangles"):
         return [[[Q(c / 1000.0, units.dim(L=1)) for c in pt] for pt in line] for line in out]  # type: ignore[union-attr]
     if fn == "mass":
-        return qmul(Q(out, units.dim(L=3)), args["density"])  # type: ignore[arg-type]
+        rho = args["density"] if args.get("density") is not None else args["part"].material.density
+        return qmul(Q(out, units.dim(L=3)), rho)  # type: ignore[arg-type]
     return out  # type: ignore[return-value]

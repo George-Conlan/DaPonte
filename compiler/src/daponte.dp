@@ -132,7 +132,7 @@ module daponte {
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         const pieces = split(join(split(path, "\\"), "/"), "/");
         const base = pieces[len(pieces) - 1];
-        const stem = if ends_with(base, ".dp") { slice(base, 0, len(base) - 3) } else { base };
+        const stem = manifest.stem(base);
         return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
             none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
             some(p) => device_written(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), ""), shown, out, runtime, stem),
@@ -171,7 +171,7 @@ module daponte {
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         const pieces = split(join(split(path, "\\"), "/"), "/");
         const base = pieces[len(pieces) - 1];
-        const stem = if ends_with(base, ".dp") { slice(base, 0, len(base) - 3) } else { base };
+        const stem = manifest.stem(base);
         return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
             none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
             some(p) => java_written(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), ""), shown, out, stem, package),
@@ -204,7 +204,7 @@ module daponte {
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
         const pieces = split(join(split(path, "\\"), "/"), "/");
         const base = pieces[len(pieces) - 1];
-        const stem = if ends_with(base, ".dp") { slice(base, 0, len(base) - 3) } else { base };
+        const stem = manifest.stem(base);
         return if any([!checker.is_warning(x) for x in problems]) { report(problems) } else { match parsed {
             none => report(["SYNTAX_ERROR 0 0 the source cannot be read"]),
             some(p) => js_written(hosted(check_cx(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true), args), ""), shown, out, stem),
@@ -280,7 +280,7 @@ module daponte {
     fn stem_of(path: Text) -> Text {
         const pieces = split(join(split(path, "\\"), "/"), "/");
         const base = pieces[len(pieces) - 1];
-        return if ends_with(base, ".dp") { slice(base, 0, len(base) - 3) } else { base };
+        return manifest.stem(base);
     }
 
     /// The evaluator's context for a checked source, with the workers the arguments name.
@@ -378,6 +378,7 @@ module daponte {
         else if len(args) >= 4 && args[0] == "--prepare" { prepared(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--fmt" { formatted(args[1], args[2], args[3]) }
         else if len(args) >= 4 && args[0] == "--pull-dims" { pull_dims(args[1], args[2], args[3]) }
+        else if len(args) >= 7 && args[0] == "--os-translate" { cadimport.os_dev(args[1], args[2], args[3], args[4], args[5], worker_arg(args, "--module"), worker_arg(args, "--part"), worker_arg(args, "--cad"), args[6], backends_here(), worker_arg(args, "--work"), worker_arg(args, "--derived")) }
         else if len(args) >= 3 && args[0] == "--import" && onshape.is_url(args[1]) {
             cadimport.os_imported(args[1], worker_arg(args, "--out"), worker_arg(args, "--module"), worker_arg(args, "--part"), any([a == "--force" for a in args]), any([a == "--cnc" for a in args]),
                                   worker_arg(args, "--cad"), worker_arg(args, "--mesh"), args[2], backends_here(), worker_arg(args, "--work"),
@@ -528,7 +529,7 @@ module daponte {
     }
 
     fn json_parsed(ts: Array<lexer.Token>, p: parser.Parsed, source: Text, folder: Text, stdlib: Text, file: Text, name: Text, w: Workers) -> Array<json.Value> = match p.error {
-        some(e) => [json_diag(name, checker.located_plain(source, checker.Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])), [])],
+        some(e) => [json_diag(name, checker.located_plain(source, checker.parse_diag(ts, e)), [])],
         none => json_checked(source, checker.detached_of(ts, p.root), device.with_device_faults(checker.checked(p.root, source, backends_here(), folder, stdlib, file, true)), name, w),
     };
 
@@ -665,7 +666,7 @@ module daponte {
         const r = if root == "" { manifest.Resolved(packages: [], edges: [:]) } else { manifest.resolve_all(root) };
         var problems: Array<Text> = [];
         for p in r.packages { problems = problems + checker.manifest_lines(p); }
-        const path = manifest.walk(root, "daponte.lock");
+        const path = manifest.walk(root, manifest.file_in(root, "daponte.lock"));
         return if root == "" { report(["error: no daponte.toml here; a lockfile belongs to a package"]) }
             else if len(problems) > 0 { report(problems) }
             else if check { lock_compared(r, path) }
@@ -698,7 +699,7 @@ module daponte {
         var found = "";
         for n in 0..len(parts) {
             const dir = manifest.path_text([parts[i] for i in 0..(len(parts) - n)], sep);
-            if found == "" && manifest.is_file(manifest.walk(dir, "daponte.toml")) { found = dir; }
+            if found == "" && manifest.is_file(manifest.walk(dir, manifest.file_in(dir, "daponte.toml"))) { found = dir; }
         }
         return found;
     }
@@ -722,6 +723,9 @@ module daponte {
 
     /// Every file under a folder (and its folders), each by its full path; only those ending in `suffix` unless it
     /// is "".
+    /// Every source under a folder: .dp, and .vey from when the language was called Veyra.
+    fn sources_under(folder: Text) -> Array<Text> = files_under(folder, ".dp", 0) + files_under(folder, ".vey", 0);
+
     fn files_under(folder: Text, suffix: Text, depth: Int) -> Array<Text> {
         var out: Array<Text> = [];
         if depth < 40 {
@@ -865,7 +869,7 @@ module daponte {
     fn package_checked(root: Text, stdlib: Text, w: Workers) -> Found {
         const info = manifest.read(root);
         const reported = Found(problems: checker.manifest_rendered(info), lines: [], stop: "");
-        const sources = if manifest.is_dir(info.source_root) { path_sorted(files_under(info.source_root, ".dp", 0)) } else { [] };
+        const sources = if manifest.is_dir(info.source_root) { path_sorted(sources_under(info.source_root)) } else { [] };
         var found = reported;
         var entry_read = Read(source: "", found: [], ck: none, root: none);
         if info.entry == "" {
@@ -919,7 +923,7 @@ module daponte {
         const tested = tests_run(root, info, stdlib, w);
         var after: Array<checker.Rendered> = [];
         var lock_lines: Array<Text> = [];
-        if manifest.is_file(manifest.walk(root, "daponte.lock")) {
+        if manifest.is_file(manifest.walk(root, manifest.file_in(root, "daponte.lock"))) {
             const resolved = manifest.resolve_all(root).packages;
             for x in manifest.verify(root, [resolved[k] for k in 1..len(resolved)]) {
                 if !x.note { after = after + [problem("LOCK_MISMATCH", x.problem, "run `daponte lock` if the change is intended")]; }
@@ -934,7 +938,7 @@ module daponte {
         const tests_folder = manifest.walk(root, "tests");
         var seen: Map<Text, Bool> = [:];
         var test_files: Array<Text> = [];
-        for f in (if manifest.is_dir(info.source_root) { files_under(info.source_root, ".dp", 0) } else { [] }) + (if manifest.is_dir(tests_folder) { files_under(tests_folder, ".dp", 0) } else { [] }) {
+        for f in (if manifest.is_dir(info.source_root) { sources_under(info.source_root) } else { [] }) + (if manifest.is_dir(tests_folder) { sources_under(tests_folder) } else { [] }) {
             if !has(seen, lowered(f)) { seen = put(seen, lowered(f), true); test_files = test_files + [f]; }
         }
         var ran = 0;
@@ -982,10 +986,10 @@ module daponte {
     fn pack_files(root: Text) -> Array<Text> {
         const info = manifest.read(root);
         var found: Map<Text, Bool> = [:];
-        for n in ["daponte.toml", "daponte.lock", "daponte.choices", "README.md", "README.txt", "README", "LICENSE", "LICENSE.txt", "LICENSE.md"] {
+        for n in ["daponte.toml", "daponte.lock", "daponte.choices", "veyra.toml", "veyra.lock", "veyra.choices", "README.md", "README.txt", "README", "LICENSE", "LICENSE.txt", "LICENSE.md"] {
             if manifest.is_file(manifest.walk(root, n)) { found = put(found, n, true); }
         }
-        var under = if manifest.is_dir(info.source_root) { files_under(info.source_root, ".dp", 0) } else { [] };
+        var under = if manifest.is_dir(info.source_root) { sources_under(info.source_root) } else { [] };
         for a in info.assets { under = under + files_under(a, "", 0); }
         for f in under { found = put(found, join(split(slice(f, len(root) + 1, len(f)), "\\"), "/"), true); }
         return checker.sorted_texts(keys(found));
@@ -1019,7 +1023,7 @@ module daponte {
         const problems = if folder_given && root != "" { checker.manifest_rendered(info) } else { [] };
         for d in problems { for l in d.lines { io.print_error(l); } }
         const entry = if !folder_given { path } else { info.entry };
-        const files = if !folder_given { [path] } else { path_sorted(unique_paths([info.entry] + (if manifest.is_dir(info.source_root) { files_under(info.source_root, ".dp", 0) } else { [] }))) };
+        const files = if !folder_given { [path] } else { path_sorted(unique_paths([info.entry] + (if manifest.is_dir(info.source_root) { sources_under(info.source_root) } else { [] }))) };
         return if any([!d.warning for d in problems]) { 1 }
             else if folder_given && entry == "" { report(["error: this package's daponte.toml declares no entry; give a file"]) }
             else { docs_written(files, stdlib, if out_given != "" { out_given } else { manifest.walk(manifest.walk(own_root, "build"), "docs") }, format, info,
@@ -1095,7 +1099,7 @@ module daponte {
 
     fn file_stem(p: Text) -> Text = strip_dp(file_name(p));
 
-    fn strip_dp(t: Text) -> Text = if ends_with(t, ".dp") { slice(t, 0, len(t) - 3) } else { t };
+    fn strip_dp(t: Text) -> Text = manifest.stem(t);
 
     /// A path inside the folder `root`, by its path from there with / between its parts ("" when it is not inside).
     fn relative_to(p: Text, root: Text) -> Text {
@@ -1350,6 +1354,7 @@ module daponte {
         var data = match loaded { some(v) => if match json.field(v, "format") { some(f) => json.canonical(f) == "1", none => false } { v } else { fresh_cache() }, none => fresh_cache() };
         var rebuilt = 0;
         var left = "";
+        var left_why = "";  // what stopped it
         var failed: Array<Text> = [];
         var backends: Map<Text, Text> = [:];
         const p = pkg_of(mk.path);
@@ -1377,7 +1382,7 @@ module daponte {
                         for r in checker.rendered_about(mk.ck, mk.source, mk.shown, b.failure, false) { for l in r.lines { io.print_error(l); } }
                         failed = failed + [q];
                     }
-                    else if b.code != 0 { left = q; }
+                    else if b.code != 0 { left = q; left_why = because(b.failure) + (if len(b.errors) > 0 { ": " + b.errors[0] } else { "" }); }
                     else {
                         const files = said_files(b.lines, into);
                         io.print("  rebuilt because: " + why);
@@ -1385,7 +1390,7 @@ module daponte {
                         const policy = if into.policy == "" { json.Value.null_value } else { json.object_of(["name", "waivers_used"], [json.Value.string(t: into.policy), json.Value.array(items: into.used)]) };
                         const about = metadata(mk, p, job, k, inputs, files, settings, policy, backend, warnings);
                         const meta_ok = match io.write_text(meta_path, json.indented_sorted(about, 0) + "\n") { ok(_) => true, err(_) => false };
-                        if !meta_ok { left = q; }
+                        if !meta_ok { left = q; left_why = because(b.failure) + (if len(b.errors) > 0 { ": " + b.errors[0] } else { "" }); }
                         data = json.with_field(data, "artifacts", json.with_field(match json.field(data, "artifacts") { some(a) => a, none => json.empty_object() }, q,
                             json.object_of(["key", "inputs", "rebuilt_because", "source", "outputs"],
                                            [json.Value.string(t: k), texts_object(inputs), json.Value.string(t: why), json.Value.string(t: mk.path),
@@ -1399,7 +1404,7 @@ module daponte {
             ok(_) => match io.rename(cache_path + ".tmp", to: cache_path) { ok(_) => true, err(_) => false },
             err(_) => false,
         };
-        return if left != "" { deferred_exit("error[NATIVE_DEFERRED]: " + left + " is left to Python (an error, or what the evaluator in Da Ponte does not build yet)") }
+        return if left != "" { deferred_exit("error[NATIVE_DEFERRED]: " + left + " was not built" + (if left_why != "" { left_why } else { " (the evaluator in Da Ponte does not build it yet)" })) }
             else if !saved { report(["error: cannot write to " + cache_path]) }
             else if len(failed) > 0 { report([text(len(failed)) + " of " + text(len(wanted)) + " artifact" + (if len(wanted) != 1 { "s" } else { "" }) + " failed: "
                                               + join(failed, ", ") + "; the others were built"]) }
@@ -1714,7 +1719,7 @@ module daponte {
         const d = if failed { r.ev.error[0] } else { checker.Diag(code: "", start: -1, end: -1, message: "", help: "", notes: [], related: []) };
         return if deferred != "" { deferred_exit("error[NATIVE_DEFERRED]: " + deferred + " is not shown by the evaluator in Da Ponte yet") }
             else if s.kind != "const" { lines_out(out, 0) }
-            else if d.code == "NOT_EVALUATED" || contains(shown_v, electrical_unshown) { deferred_exit("error[NATIVE_DEFERRED]: " + q + " is not shown by the evaluator in Da Ponte yet") }
+            else if d.code == "NOT_EVALUATED" || contains(shown_v, electrical_unshown) { deferred_exit("error[NATIVE_DEFERRED]: " + q + " is not shown by the evaluator in Da Ponte yet" + because(r.ev.error)) }
             else if failed { lines_out(out + ["  fails: " + d.code + ": " + d.message] + ["    note: " + n for n in d.notes] + (if d.help != "" { ["    help: " + d.help] } else { [] })
                                         + (if len(leaves) > 0 { ["  the parameters above are the inputs to change to fix it; `daponte impact` shows what a new value would do"] } else { [] }), 1) }
             else { lines_out(out + ["  value: " + shown_v], 0) };
@@ -1905,7 +1910,7 @@ module daponte {
     /// daponte --annotations [BACKENDS]: the annotation catalog (spec Section 4), each annotation's status in this
     /// build (`cad` and `sim` supported when their back ends, given comma separated, are installed).
     fn annotation_catalog(backends: Array<Text>) -> Int {
-        io.print("Revision 0.5 annotation catalog (spec Section 4)\n");
+        io.print("Annotation catalog (spec Section 4, revision 1.0)\n");
         for cat in ["domain", "role"] {
             io.print(cat + " annotations");
             for name in keys(catalog.annotations) {
@@ -1975,6 +1980,9 @@ module daponte {
     }
 
     /// What the Python loader must do for this source (exit code 3: `daponte check` checks it with Python).
+    /// Why something wasn't worked out, in brackets after what is said of it.
+    fn because(why: Array<checker.Diag>) -> Text = if len(why) > 0 && why[0].message != "" { " (" + why[0].message + ")" } else { "" };
+
     fn deferred_exit(line: Text) -> Int {
         io.print_error(line);
         return 3;
@@ -2124,7 +2132,7 @@ module daponte {
         const r = eval.constant(cx, eval.start(), q);
         const failed_eval = len(r.ev.error) > 0;
         const page = if failed_eval { Paged(data: "", code: "NOT_EVALUATED", message: "", studied: [], context: []) } else { study_paged(r.v, w) };
-        return if failed_eval && r.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: " + q + " is not worked out by the evaluator in Da Ponte yet") }
+        return if failed_eval && r.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: " + q + " is not worked out by the evaluator in Da Ponte yet" + because(r.ev.error)) }
             else if failed_eval { model_failed(found, said, checker.rendered_about(ck, source, shown, [r.ev.error[0]], false)) }
             else if page.code != "" { deferred_exit("error[NATIVE_DEFERRED]: the field of a study the evaluator in Da Ponte cannot mesh again is viewed by Python (" + page.code + ": " + page.message + ")") }
             else if sw.bands > 0 { study_banded(found, q, said, r.v, page, out, open, sw, w) }
@@ -2198,7 +2206,7 @@ module daponte {
         const r = eval.constant(cx, eval.start(), q);
         const cls = match r.v { val.Value.thing(cls: c) => c, _ => "" };
         const ms = if len(r.ev.error) == 0 && (cls == "Part" || cls == "Assembly") { view.meshes(r.v, w.cad, w.mesh, w.kicad.work) } else { view.Meshes(parts: [], code: "NOT_EVALUATED", message: "") };
-        return if len(r.ev.error) > 0 && r.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: " + q + " is not worked out by the evaluator in Da Ponte yet") }
+        return if len(r.ev.error) > 0 && r.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: " + q + " is not worked out by the evaluator in Da Ponte yet" + because(r.ev.error)) }
             else if len(r.ev.error) > 0 { model_failed(found, said, checker.rendered_about(ck, source, shown, [r.ev.error[0]], false)) }
             else if ms.code != "" { deferred_exit("error[NATIVE_DEFERRED]: a model the mesh worker in Da Ponte cannot mesh is viewed by Python (" + ms.code + ": " + ms.message + ")") }
             else { view_written(found, q, said, r.v, ms.parts, out, open) };
@@ -2469,6 +2477,21 @@ module daponte {
         return AllValues(ev: ev, failed: bad, code: code_name, errors: errors);
     }
 
+    /// The constants wanted worked out in turn (with what they need), stopping at the first that fails.
+    fn some_values(cx: eval.Cx, ck: checker.Ck, wanted: Array<Text>) -> AllValues {
+        var ev = eval.start();
+        var bad = "";
+        var code_name = "";
+        var errors: Array<checker.Diag> = [];
+        for q in wanted {
+            if bad == "" && kind_of(ck, q) == "const" && !has(ev.values, q) {
+                const r = eval.constant(cx, ev, q);
+                if len(r.ev.error) > 0 { bad = q; code_name = r.ev.error[0].code; errors = [r.ev.error[0]]; } else { ev = r.ev; }
+            }
+        }
+        return AllValues(ev: ev, failed: bad, code: code_name, errors: errors);
+    }
+
     /// Every constant worked out, a failure recorded rather than stopping (Evaluator.all_consts_tolerant): each
     /// constant that was being worked out when one failed fails with it, the one it failed in first; one that
     /// needs a constant that failed before is not worked out.
@@ -2571,11 +2594,15 @@ module daponte {
 
     fn impact_said(c: Change, target: Text, name: Text) -> Said {
         const ck = c.ck;
-        const before = all_values(cx_for(c, ck), ck);
+        // With no new value nothing needs the whole program: only the constant (and for the JSON report, what
+        // depends on it, each with its value), so a design with slow checks elsewhere still answers at once.
+        const before = if target == "" { some_values(cx_for(c, ck), ck, []) }
+            else if c.to == "" { some_values(cx_for(c, ck), ck, if c.as_json { [target] + dependents_of(ck, reverse_deps(ck), target) } else { [target] }) }
+            else { all_values(cx_for(c, ck), ck) };
         const consts = [q for q in ck.order if kind_of(ck, q) == "const"];
         const unshown = [q for q in consts if before.failed == "" && contains(shown_value(before.ev, q), electrical_unshown)];
         return if target == "" { said_err("error[NAME_UNDEFINED]: no constant or function named '" + name + "' (use a qualified name like parts.length)") }
-            else if before.code == "NOT_EVALUATED" || len(unshown) > 0 { said_deferred("a value the evaluator in Da Ponte does not show yet") }
+            else if before.code == "NOT_EVALUATED" || len(unshown) > 0 { said_deferred("a value the evaluator in Da Ponte does not show yet" + because(before.errors)) }
             else if before.failed != "" { said_err("error: the unchanged program does not evaluate; run `daponte eval` first") }
             else if c.to != "" && kind_of(ck, target) != "const" { said_err("error: --to can only replace a constant's value") }
             else { impact_shown(c, target, before.ev) };
@@ -2606,7 +2633,7 @@ module daponte {
     fn to_mistake(to: Text) -> checker.Diag = match lexer.tokenize(to) {
         err(e) => checker.Diag(code: "SYNTAX_ERROR", start: e.start, end: e.end, message: e.message, help: "", notes: [], related: []),
         ok(ts) => match parser.expression_only(ts) {
-            some(e) => checker.Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: []),
+            some(e) => checker.parse_diag(ts, e),
             none => checker.Diag(code: "", start: -1, end: -1, message: "", help: "", notes: [], related: []),
         },
     };
@@ -2741,9 +2768,51 @@ module daponte {
         if len(a.blocked) > 0 {
             out = out + ["not evaluated, because something they depend on now fails (" + text(len(a.blocked)) + ")", "  " + join(checker.sorted_texts(a.blocked), ", "), ""];
         }
-        out = out + ["changed (" + text(len(changed)) + ")"] + ["  " + padded(q, 28) + " " + shown_value(before, q) + " → " + shown_value(a.ev, q) for q in changed];
+        out = out + ["changed (" + text(len(changed)) + ")"];
+        for q in changed { out = out + changed_lines(before, a.ev, q); }
         if len(same) > 0 {
             out = out + ["depends on it, value unchanged (" + text(len(same)) + ")"] + ["  " + padded(q, 28) + " " + shown_value(before, q) for q in same];
+        }
+        return out;
+    }
+
+    /// A changed constant: its value before and after, or for a record, each field that changed.
+    fn changed_lines(before: eval.Ev, after: eval.Ev, q: Text) -> Array<Text> {
+        const fields = changed_fields(before, after, q);
+        const shown = shown_value(before, q);
+        const kind = match find(shown, "(") { some(k) => slice(shown, 0, k), none => shown };
+        return if len(fields) == 0 { ["  " + padded(q, 28) + " " + shown + " → " + shown_value(after, q)] }
+            else { ["  " + padded(q, 28) + " " + kind + ": " + text(len(fields)) + " field" + (if len(fields) == 1 { "" } else { "s" }) + " changed"]
+                   + ["    " + padded(q + "." + f.name, 26) + " " + f.before + " → " + f.after for f in fields] };
+    }
+
+    /// A field of a changed record: its path (`report.area` inside a nested record), its value before and after.
+    record FieldChange { name: Text; before: Text; after: Text; }
+
+    fn changed_fields(before: eval.Ev, after: eval.Ev, q: Text) -> Array<FieldChange> = match get(before.values, q) {
+        some(x) => match get(after.values, q) { some(y) => field_changes(x, y, ""), none => [] },
+        none => [],
+    };
+
+    /// The fields that differ between two values of one record type, nested records followed; none when the two
+    /// are not records of the same type.
+    fn field_changes(a: val.Value, b: val.Value, path: Text) -> Array<FieldChange> = match a {
+        val.Value.rec(q, names, fields) => match b {
+            val.Value.rec(q: r, names: ns, fields: gs) => if q == r && len(names) == len(ns) && all([names[j] == ns[j] for j in 0..len(names)]) {
+                    fields_differing(names, fields, gs, path)
+                } else { [] },
+            _ => [],
+        },
+        _ => [],
+    };
+
+    fn fields_differing(names: Array<Text>, fields: Array<val.Value>, gs: Array<val.Value>, path: Text) -> Array<FieldChange> {
+        var out: Array<FieldChange> = [];
+        for j in 0..len(names) {
+            if !val.same_value(fields[j], gs[j]) {
+                const inner = field_changes(fields[j], gs[j], path + names[j] + ".");
+                out = out + (if len(inner) > 0 { inner } else { [FieldChange(name: path + names[j], before: val.fmt_value(fields[j]), after: val.fmt_value(gs[j]))] });
+            }
         }
         return out;
     }
@@ -2793,7 +2862,10 @@ module daponte {
                             json.Value.string(t: if value_changed(before, a.ev, q) { "changed" } else { "unchanged" })] },
             },
         };
-        return json.object_of(head + chain_head + tail_head, items + chain + tail);
+        const fields = match after { some(a) => if kind_of(ck, q) == "const" && !has(a.diags, q) && !any([b == q for b in a.blocked]) { changed_fields(before, a.ev, q) } else { [] }, none => [] };
+        const fields_head = if len(fields) > 0 { ["fields"] } else { [] };
+        const fields_items = if len(fields) > 0 { [json.Value.array(items: [json.object_of(["name", "before", "after"], [json.Value.string(t: f.name), json.Value.string(t: f.before), json.Value.string(t: f.after)]) for f in fields])] } else { [] };
+        return json.object_of(head + chain_head + tail_head + fields_head, items + chain + tail + fields_items);
     }
 
     fn number_value(t: Text) -> json.Value = match json.parse(t) { some(v) => v, none => json.Value.null_value };
@@ -3038,7 +3110,7 @@ module daponte {
     }
 
     fn analysed_parsed(s: Lsp, d: LDoc, ts: Array<lexer.Token>, p: parser.Parsed, source: Text, folder: Text, file: Text) -> Analysed = match p.error {
-        some(e) => Analysed(doc: d, diags: [lsp_diag(source, checker.located_plain(source, checker.Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])))]),
+        some(e) => Analysed(doc: d, diags: [lsp_diag(source, checker.located_plain(source, checker.parse_diag(ts, e)))]),
         none => analysed_checked(s, d, source, checker.detached_of(ts, p.root), device.with_device_faults(checker.checked(p.root, source, s.backends, folder, s.stdlib, file, true))),
     };
 
@@ -3558,7 +3630,7 @@ module daponte {
     fn ir_shown(wrote: Int, ck: checker.Ck, l: device.Low, source: Text, shown: Text) -> Int {
         const skipped = ["; host only (not lowered): @" + q + ": " + (match get(l.skip_reasons, q) { some(t) => t, none => "" }) + "  ["
                          + join(checker.where_at(ck, source, shown, match get(l.skip_spans, q) { some(s) => s.start, none => 0 }), ":") + "]" for q in l.skipped];
-        return if len(l.refused) > 0 { deferred_exit("error[NATIVE_DEFERRED]: what this back end does not lower yet is shown by Python") }
+        return if len(l.refused) > 0 { deferred_exit("error[NATIVE_DEFERRED]: this back end does not lower " + l.refused[0] + " yet") }
             else { said_text(ir_dump(l, skipped)) };
     }
 
@@ -3633,6 +3705,10 @@ module daponte {
         device.St.each_loop(var_name: n, items: xs, body: body) => [indent + "for " + n + " in " + shown_ir(xs) + ":"] + ir_lines(body, indent + "    "),
         device.St.branch(cond: c, then: a, otherwise: b, has_else: e) =>
             [indent + "if " + shown_ir(c) + ":"] + ir_lines(a, indent + "    ") + (if e { [indent + "else:"] + ir_lines(b, indent + "    ") } else { [] }),
+        device.St.while_loop(cond: c, body: body) => [indent + "while " + shown_ir(c) + ":"] + ir_lines(body, indent + "    "),
+        device.St.returned(value: v) => [indent + "return " + shown_ir(v)],
+        device.St.break_loop => [indent + "break"],
+        device.St.continue_loop => [indent + "continue"],
     };
 
     fn variant_names(ck: checker.Ck, q: Text) -> Array<Text> = match sym_or_none(ck, q).decl { ast.Decl.enumeration(variants) => [v.name for v in variants], _ => [] };
@@ -3667,7 +3743,7 @@ module daponte {
             const tps = match sym_or_none(l.ck, name).decl { ast.Decl.function(tparams) => [x.name for x in tparams], _ => [] };
             out = out + doc_lines(l.ck, name) + ["fn @" + name + (if len(tps) > 0 { "<" + join(tps, ", ") + ">" } else { "" }) + "(" + params + ") -> " + ir_described(match get(l.fn_rets, name) { some(t) => t, none => types.Type.error }) + ":"]
                 + ir_lines(match get(l.fn_bodies, name) { some(b) => b, none => [] }, "    ")
-                + ["    return " + shown_ir(match get(l.fn_results, name) { some(x) => x, none => device.Ir.nothing }), ""];
+                + (match get(l.fn_results, name) { some(x) => ["    return " + shown_ir(x)], none => [] }) + [""];
         }
         return rstripped(join(out + skipped, "\n")) + "\n";
     }
@@ -3685,13 +3761,13 @@ module daponte {
         const found = [d for d in r.found if !choice_diag(d)];
         const waiting = [d.lines[0] for d in found if starts_with(d.lines[0], "error[NATIVE_DEFERRED]")];
         const root = package_root(path);
-        const manifest_text = if root == "" { "" } else { match io.read_text(manifest.walk(root, "daponte.toml")) { ok(t) => t, err(_) => "" } };
+        const manifest_text = if root == "" { "" } else { match io.read_text(manifest.walk(root, manifest.file_in(root, "daponte.toml"))) { ok(t) => t, err(_) => "" } };
         const folder = if root != "" { root } else { checker.folder_of(checker.whole_path(path)) };
         return if len(waiting) > 0 { deferred_exit(waiting[0]) }
             else if any([!d.warning for d in found]) { written(found, 1) }
             else { match r.ck {
                 none => written(found, 1),
-                some(ck) => choices_resolved(written(found, 0), ck, r.source, shown, all, keep_stale, w, manifest.walk(folder, "daponte.choices")),
+                some(ck) => choices_resolved(written(found, 0), ck, r.source, shown, all, keep_stale, w, manifest.walk(folder, manifest.file_in(folder, "daponte.choices"))),
             } };
     }
 
@@ -3779,7 +3855,7 @@ module daponte {
         const problems = if len(resolved) > 0 || t.kind == "firmware" || value_fits(t.kind, value) { resolved }
             else { [problem("TARGET_KIND_MISMATCH", "target '" + t.name + "': a " + t.kind + " target builds " + target_what(t.kind) + ", but '" + t.export_path + "' is " + py_class(value), "")] };
         const shown = shown_value(all.ev, q);
-        return if all.code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: " + all.failed + " is not worked out by the evaluator in Da Ponte yet") }
+        return if all.code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: " + all.failed + " is not worked out by the evaluator in Da Ponte yet" + because(all.errors)) }
             else if all.failed != "" { written(r.found + checker.rendered_about(ck, r.source, t.entry, all.errors, false), 1) }
             else if len(resolved) == 0 && t.kind != "firmware" && !value_fits(t.kind, value) && py_class(value) == "" { deferred_exit("error[NATIVE_DEFERRED]: a value of this kind is named by Python") }
             else if len(problems) > 0 { target_refused(r.found, problems) }
@@ -3885,7 +3961,7 @@ module daponte {
         const cx = eval.Cx(ck: ck, tols: eval.tolerance_counts(ck), cad: w.cad, num: w.num, sim: w.sim, mesh: w.mesh, kicad: w.kicad, choices: checker.recorded_choices(ck));
         const got = if len(found) == 0 { eval.R(ev: eval.start(), v: val.Value.empty) } else { eval.constant(cx, eval.start(), found[0]) };
         return if len(found) == 0 { said_error("error: no constant '" + asked.robot_name + "' in " + name) }
-            else if len(got.ev.error) > 0 && got.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: a robot the evaluator in Da Ponte does not work out yet") }
+            else if len(got.ev.error) > 0 && got.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: a robot the evaluator in Da Ponte does not work out yet" + because(got.ev.error)) }
             else if len(got.ev.error) > 0 { failure_said(ck, source, name, got.ev.error[0]) }
             else { match got.v {
                 val.Value.robot(r) => teach_robot_value(r, teach.Asked(asked, revision: slice(sha.hex(deploy.robot_key(r)), 0, 12))),
@@ -4005,7 +4081,7 @@ module daponte {
         const t = if bundle_ok && target_ok && len(b.ev.error) == 0 { eval.constant(cx, b.ev, d.target) } else { eval.R(ev: b.ev, v: val.Value.empty) };
         return if !bundle_ok { not_a(ck, d.bundle, "DeployBundle") }
             else if !target_ok { not_a(ck, d.target, "DeployTarget") }
-            else if len(t.ev.error) > 0 && t.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: a bundle or target the evaluator in Da Ponte does not work out yet") }
+            else if len(t.ev.error) > 0 && t.ev.error[0].code == "NOT_EVALUATED" { deferred_exit("error[NATIVE_DEFERRED]: a bundle or target the evaluator in Da Ponte does not work out yet" + because(t.ev.error)) }
             else if len(t.ev.error) > 0 { failure_said(ck, source, shown, t.ev.error[0]) }
             else { deploy_checked(ck, path, d, b.v, t.v, source, shown) };
     }
@@ -4294,7 +4370,7 @@ module daponte {
         const root = package_root(path);
         const info = if root == "" { checker.no_package } else { manifest.read(root) };
         const deps = [match get(info.deps, a) { some(p) => p, none => "" } for a in info.dep_order];
-        const infos = [if manifest.is_file(manifest.walk(d, "daponte.toml")) { manifest.read(whole(d)) } else { checker.no_package } for d in deps if d != ""];
+        const infos = [if manifest.is_file(manifest.walk(d, manifest.file_in(d, "daponte.toml"))) { manifest.read(whole(d)) } else { checker.no_package } for d in deps if d != ""];
         for i in [info] + infos { for r in checker.manifest_rendered(i) { for l in r.lines { io.print_error(l); } } }
         var by_name: Map<Text, Ext> = [:];
         for x in ext_of(info) { by_name = put(by_name, x.name, x); }

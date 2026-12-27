@@ -18,8 +18,8 @@ from . import typesys as T
 from . import units
 from .checker import BUILTINS, GEOM_BUILTINS, Symbol
 from .ir import (BOOL, INT, NUMBER, BinOp, Builtin, IRExpr, IRType, Let, Lit, Local, Lowerer, MakeArray, Set,
-                 Unsupported, ForEach, ForRange, IfThen, _partial)
-from .syntax import Assign, Binary, Call, ForStmt, IfStmt, LocalConst, Match, Name, TextLit
+                 Unsupported, ForEach, ForRange, IfThen, While, Return, Break, Continue, _partial)
+from .syntax import Assign, Binary, Call, ForStmt, IfStmt, LocalConst, Match, Member, Name, TextLit
 
 TEXT = IRType("text")
 RUN_RECORD = "std.io.ProgramRun"  # io.run's result; the runtime defines it (vy::ProgramRun)
@@ -59,6 +59,22 @@ class ListFrom(IRExpr):
     high: "IRExpr | None"
     cond: "IRExpr | None"
     elem: IRExpr
+    flat: bool = False  # elem is a list (an inner comprehension), joined to the others
+
+
+@dataclass
+class FnValue(IRExpr):
+    """A named function used as a value (its type is kind 'fn': targs are the parameters, then the result)."""
+
+    qualified: str
+
+
+@dataclass
+class CallValue(IRExpr):
+    """A call of a function held as a value: a parameter, a constant or a field of type fn(A, B) -> R."""
+
+    callee: IRExpr
+    args: list
 
 
 @dataclass
@@ -92,6 +108,8 @@ class HostLowerer(Lowerer):
     def irtype(self, t: T.Type, span) -> IRType:
         if isinstance(t, T.TextType):
             return TEXT
+        if isinstance(t, T.FnType):
+            return IRType("fn", targs=tuple(self.irtype(p, span) for p in t.params) + (self.irtype(t.ret, span),))
         if isinstance(t, T.DictType):
             if t.key is None or t.value is None:
                 raise Unsupported("the type of this empty map is not known here; declare it, e.g. "
@@ -146,8 +164,12 @@ class HostLowerer(Lowerer):
             from .syntax import Block
 
             if isinstance(node.body, Block):
-                fn.body = self.stmts(node.body.stmts, local_names)
-                fn.result = self.expr(node.body.result, local_names, ret)
+                saved_ret, self.ret_ir = getattr(self, "ret_ir", None), ret
+                try:
+                    fn.body = self.stmts(node.body.stmts, local_names)
+                finally:
+                    self.ret_ir = saved_ret
+                fn.result = self.expr(node.body.result, local_names, ret) if node.body.result is not None else None
             else:
                 fn.result = self.expr(node.body, local_names, ret)
         except Unsupported:
@@ -190,6 +212,14 @@ class HostLowerer(Lowerer):
             elif isinstance(st, IfStmt):
                 out.append(IfThen(self.expr(st.cond, local_names), self.stmts(st.then, set(local_names)),
                                   self.stmts(st.otherwise, set(local_names)) if st.otherwise is not None else None))
+            elif kind == "WhileStmt":
+                out.append(While(self.expr(st.cond, local_names), self.stmts(st.body, set(local_names))))
+            elif kind == "ReturnStmt":
+                out.append(Return(self.expr(st.value, local_names, self.ret_ir)))
+            elif kind == "BreakStmt":
+                out.append(Break())
+            elif kind == "ContinueStmt":
+                out.append(Continue())
             else:
                 raise Unsupported(f"{kind} statements are not compiled for the host yet", st.span)
         return out
@@ -199,6 +229,12 @@ class HostLowerer(Lowerer):
     def expr(self, e, local_names: set[str], want: IRType | None = None) -> IRExpr:
         if isinstance(e, TextLit):
             return Lit(TEXT, e.value)  # type: ignore[arg-type]
+        if isinstance(e, (Name, Member)) and not (isinstance(e, Name) and e.ident in local_names):
+            sym = self.ck.resolved.get(id(e))
+            if sym is not None and sym.kind == "fn":  # a named function passed as a value
+                ft = IRType("fn", targs=tuple(self.irtype(pt, e.span) for _, pt, _ in sym.params)
+                            + (self.irtype(sym.ret, e.span),))
+                return FnValue(ft, sym.qualified)
         t = self.type_of(e, want)
         if isinstance(e, Binary) and e.op == "+" and t.kind in ("text", "array"):
             return BinOp(t, "+", self.expr(e.left, local_names, t), self.expr(e.right, local_names, t))
@@ -219,6 +255,8 @@ class HostLowerer(Lowerer):
                 items, vt = None, INT
                 low, high = self.expr(e.low, local_names), self.expr(e.high, local_names)
             cond = self.expr(e.cond, inner) if e.cond is not None else None
+            if e.flat:
+                return ListFrom(t, e.var, vt, items, low, high, cond, self.expr(e.elem, inner, t), True)
             return ListFrom(t, e.var, vt, items, low, high, cond, self.expr(e.elem, inner, t.elem))
         return super().expr(e, local_names, want)
 
@@ -249,6 +287,10 @@ class HostLowerer(Lowerer):
         return HostMatch(t, subject, arms)
 
     def call(self, e: Call, t: IRType, local_names: set[str]) -> IRExpr:
+        if isinstance(self.ck.node_types.get(id(e.callee)), T.FnType):
+            callee = self.expr(e.callee, local_names)
+            return CallValue(t, callee, [self.expr(a.value, local_names, pt)
+                                         for a, pt in zip(e.args, callee.type.targs)])
         variant = self.ck.variant_ctors.get(id(e))
         if variant is not None:
             sym, name = variant

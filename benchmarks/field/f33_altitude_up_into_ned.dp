@@ -1,0 +1,10 @@
+// bug: a target altitude, up-positive, was put into the third component of a north-east-down position
+// source: https://github.com/ArduPilot/ardupilot/pull/32892
+// expect: TYPE_KIND_MISMATCH
+// how: the altitude is up-positive and the NED component down-positive, as the names in the code say
+module bug {
+    fn input_pos_ned(z: Length<down>) -> Length<down> = z;
+    const target_alt: Length<up> = 30 m;
+    export const commanded = input_pos_ned(target_alt);
+    export const ok = abs(commanded + 30.0 m) < 1e-06 m;
+}

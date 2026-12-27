@@ -1,0 +1,9 @@
+// bug: a point in the base's frame moved into the camera's with the camera-to-base transform, not its inverse
+// expect: FRAME_MISMATCH
+module bug {
+    frame base;
+    frame camera;
+    const base_from_camera = transform(from: camera, to: base, rotation: rot_z(90 deg), translation: vector(300 mm, 0 mm, 0 mm, frame: base));
+    const cup = point(300 mm, 100 mm, 0 mm, frame: base);
+    export const seen = base_from_camera.apply(cup);
+}

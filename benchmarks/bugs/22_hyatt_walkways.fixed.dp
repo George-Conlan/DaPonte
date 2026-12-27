@@ -1,0 +1,5 @@
+module bug {
+    const floor_load = 20300 lbf;
+    const on_upper_connection = floor_load + floor_load;   // its own floor and the one hung below it
+    export const ok = on_upper_connection > 40000 lbf;
+}

@@ -1,0 +1,9 @@
+// bug: a time already in milliseconds was multiplied by 1000 before it was given to a function that takes milliseconds
+// source: https://github.com/mavlink/mavros/pull/2406
+// expect: correct
+module bug {
+    fn synchronized_header(boot: Time) -> Scalar = boot / 1 s;
+    const last_baseline = 60000 ms;
+    export const stamp = synchronized_header(last_baseline);
+    export const ok = abs(stamp - 60.0) < 1e-06;
+}

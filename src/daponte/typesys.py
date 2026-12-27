@@ -67,6 +67,17 @@ class ArrayType(Type):
 
 
 @dataclass(frozen=True)
+class FnType(Type):
+    """fn(A, B) -> R: a function passed as a value (a parameter or a local constant)."""
+
+    params: tuple
+    ret: Type
+
+    def name(self) -> str:
+        return f"fn({', '.join(str(p) for p in self.params)}) -> {self.ret}"
+
+
+@dataclass(frozen=True)
 class DictType(Type):
     """Map<K, V> (roadmap item 171): keys are Text, Int or an enum's variants."""
 

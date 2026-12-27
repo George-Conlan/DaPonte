@@ -1,0 +1,9 @@
+// bug: a velocity's variance (m^2/s^2) was compared with the accuracy required of it (m/s)
+// source: https://github.com/PX4/PX4-Autopilot/pull/27044
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    const vel_var = 0.36 [m^2/s^2];
+    const required = 0.5 [m/s];
+    export const accepted = vel_var < required;
+    export const ok = !accepted;
+}

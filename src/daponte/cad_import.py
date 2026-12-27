@@ -64,6 +64,35 @@ def _pt(p) -> str:
     return f"[{_mm(p[0])}, {_mm(p[1])}]"
 
 
+def _plain(x: float) -> str:
+    """A plain number as written in the source (a knot or a weight): up to twelve decimals, no trailing zeros."""
+    v = round(x, 12)
+    s = f"{v:.12f}".rstrip("0").rstrip(".")
+    return s if s not in ("-0", "") else "0"
+
+
+def bspline_text(to, poles, bs) -> str:
+    """cad.bspline to `to` through the inner poles, with bs = (degree, knots from 0 to 1, weights or none); the
+    degree left out when it is 3 and the knots when they are evenly spaced, as std.cad takes them then."""
+    p, ks, ws = bs
+    n = len(poles) + 2
+    even = [0.0] * (p + 1) + [i / (n - p) for i in range(1, n - p)] + [1.0] * (p + 1)
+    out = f"cad.bspline(to: {_pt(to)}" + (", poles: [" + ", ".join(_pt(q) for q in poles) + "]" if poles else "")
+    if p != 3:
+        out += f", degree: {p}"
+    if len(ks) != len(even) or any(abs(a - b) > 1e-12 for a, b in zip(ks, even)):
+        out += ", knots: [" + ", ".join(_plain(k) for k in ks) + "]"
+    if ws:
+        out += ", weights: [" + ", ".join(_plain(w) for w in ws) + "]"
+    return out + ")"
+
+
+def _back_bs(bs) -> tuple:
+    """A B-spline's degree, knots and weights when it is run the other way."""
+    p, ks, ws = bs
+    return (p, tuple(ks[0] + ks[-1] - k for k in reversed(ks)), tuple(reversed(ws)))
+
+
 @dataclass
 class Loop:
     """A closed outline in a section: a circle (centre, radius) or segments from a start point."""
@@ -89,6 +118,8 @@ class Loop:
         for s in segments:
             if s[0] == "line":
                 segs.append(f"cad.line(to: {_pt(s[1])})")
+            elif s[0] == "spline" and len(s) > 4 and s[4]:
+                segs.append(bspline_text(s[1], s[2], s[4]))
             elif s[0] == "spline":
                 thr = ", through: [" + ", ".join(_pt(q) for q in s[2]) + "]" if s[2] else ""
                 ends = (f", start: {_pt(s[3][0])}, end: {_pt(s[3][1])}" if s[3] else "")  # exact derivatives
@@ -110,7 +141,8 @@ class Loop:
         segs = list(self.segments)
         if area < 0:  # clockwise: each segment run the other way, in the reverse order
             back = lambda i, s: ("line", verts[i]) if s[0] == "line" else ("arc", verts[i], s[2]) if s[0] == "arc" \
-                else ("spline", verts[i], tuple(s[2])[::-1], tuple((-d[0], -d[1]) for d in s[3][::-1]))  # noqa: E731
+                else ("spline", verts[i], tuple(s[2])[::-1], tuple((-d[0], -d[1]) for d in s[3][::-1]),
+                      _back_bs(s[4]) if len(s) > 4 and s[4] else ())  # noqa: E731
             segs = [back(i, s) for i, s in reversed(list(enumerate(self.segments)))]
             verts = [verts[-1]] + [s[1] for s in segs]
         n = len(segs)

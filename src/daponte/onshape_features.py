@@ -40,7 +40,7 @@ _LEN = {"mm": ("mm", 1.0), "millimeter": ("mm", 1.0), "cm": ("cm", 10.0), "centi
 _ANG = {"deg": ("deg", math.pi / 180), "degree": ("deg", math.pi / 180), "rad": ("rad", 1.0),
         "radian": ("rad", 1.0)}
 _KEYWORDS = {"module", "import", "export", "const", "fn", "record", "enum", "as", "return", "true", "false",
-             "choose", "var", "if", "else", "for", "match", "none", "in", "to", "tol", "with", "subject",
+             "choose", "var", "if", "else", "for", "while", "break", "continue", "match", "none", "in", "to", "tol", "with", "subject",
              "minimizing", "maximizing", "cad"}
 # Features that make no geometry of the part: passed over
 _PASSIVE = {"cPlane", "mateConnector", "assignVariable", "cAxis", "cPoint", "mateConnectorRelation"}
@@ -298,6 +298,20 @@ def cap_face(text: str) -> dict:
             "strings": strings}
 
 
+def derived_cap(text: str) -> dict:
+    """The extrude's start or end cap a face query names first when the face has since been changed by a boolean
+    (merged with another part's face, or cut): {extrude, start}. Its plane is the cap's. Stop for any other query."""
+    ss = query_strings(text)
+    if not ss or ss[0] != "derivedFrom" or "CAP_FACE" not in ss:
+        raise Stop("it takes a face of a form not translated yet")
+    head = ss[:ss.index("CAP_FACE")]
+    exts = [s for s in head if s.endswith(".opExtrude")]
+    start = _flag(text, "isStart")
+    if len(exts) != 1 or start is None or "SWEPT_FACE" in head or any(s.endswith(".opBoolean") for s in head):
+        raise Stop("it takes a face of a form not translated yet")
+    return {"extrude": exts[0][:-len(".opExtrude")], "start": start}
+
+
 def sketch_point(text: str) -> tuple:
     """(sketch feature id, point id) of a query for one sketch point (a hole's location); Stop otherwise."""
     strings = query_strings(text)
@@ -519,15 +533,16 @@ class Curve:
     r: float = 0.0
     centre: tuple = (0.0, 0.0)
     construction: bool = False
-    pts: tuple = ()  # a spline: the points it passes through, its ends included (mm)
+    pts: tuple = ()  # a spline: the points it passes through, its ends included (mm); a B-spline: its poles
     dirs: tuple = ()  # a spline: its start and end directions, or none
+    bs: tuple = ()  # a B-spline: (degree, whole knot vector from 0 to 1, weights or none)
 
     def samples(self, n: int = 7) -> list:
         """Points spread along the inside of the curve (not its ends)."""
         if self.kind == "spline":
             from .sketch_regions import _along, spline_points
 
-            poly = spline_points(self.pts, self.dirs)
+            poly = spline_points(self.pts, self.dirs, bs=self.bs)
             return [_along(poly, (k + 1) / (n + 1)) for k in range(n)]
         if self.kind == "line":
             return [(self.a[0] + (self.b[0] - self.a[0]) * t, self.a[1] + (self.b[1] - self.a[1]) * t)
@@ -570,13 +585,44 @@ class Sketch:
         return tuple(o[i] + p[0] * x[i] + p[1] * y[i] + offset[i] for i in range(3))
 
 
+SPLINE_ENDS = 1e-4  # mm: how far a B-spline's ends in the feature list may lie from the solved sketch's points
+
+
+def _bspline_curve(e: dict, g: dict, pts: dict, cid: str, con: bool) -> Curve:
+    """A sketch curve Onshape's sketch answer gives no shape for (an offset of a spline) from the B-spline the
+    feature list keeps for it: trimmed to the part the sketch uses, its ends put on the solved sketch's points.
+    The feature list keeps the shape the sketch last had when it was edited, so a sketch solved again since (its
+    dimensions driven by variables) no longer lies there, and is not translated."""
+    from .sketch_regions import bspline_piece
+
+    p, n = int(g.get("degree", 0)), int(g.get("controlPointCount", 0))
+    cp, ks = g.get("controlPoints") or [], [float(k) for k in g.get("knots") or []]
+    if g.get("isRational"):
+        return Curve("rational spline", cid, construction=con)
+    if g.get("isPeriodic") or int(g.get("dimension", 2)) != 2 or p < 1 or len(cp) != 2 * n or len(ks) != n + p + 1 \
+            or any(ks[i] != ks[0] for i in range(p + 1)) or any(ks[-1 - i] != ks[-1] for i in range(p + 1)):
+        return Curve("closed or unclamped spline", cid, construction=con)
+    a, b = pts.get(e.get("startPointId", "")), pts.get(e.get("endPointId", ""))
+    if a is None or b is None:
+        return Curve("spline without end points", cid, construction=con)
+    poles = [(cp[2 * i] * 1000.0, cp[2 * i + 1] * 1000.0) for i in range(n)]
+    t0, t1 = float(e.get("startParam", ks[0])), float(e.get("endParam", ks[-1]))
+    poles, bs = bspline_piece(poles, (p, tuple(ks), ()), max(t0, ks[0]), min(t1, ks[-1]))
+    if math.dist(poles[0], a) > SPLINE_ENDS or math.dist(poles[-1], b) > SPLINE_ENDS:
+        return Curve("moved spline", cid, construction=con)
+    poles[0], poles[-1] = a, b
+    return Curve("spline", cid, a, b, construction=con, pts=tuple(poles), bs=bs)
+
+
 def sketches_of(info: dict, features: dict) -> dict:
     """Each sketch feature's id -> Sketch, from GET .../sketches (solved geometry) and its constraints from the
-    feature list."""
-    cons = {}
+    feature list; a spline the sketch answer gives no shape for, from the B-spline the feature list keeps."""
+    cons, kept = {}, {}
     for f in features.get("features", []):
         if f.get("btType", "").startswith("BTMSketch"):
             cons[f.get("featureId")] = f.get("constraints", [])
+            kept[f.get("featureId")] = {e.get("entityId"): e for e in f.get("entities", [])
+                                        if (e.get("geometry") or {}).get("btType", "").startswith("BTCurveGeometrySpline")}
     out = {}
     for s in info.get("sketches", []):
         pts = {e["sketchEntityId"]: _p(e["position2d"]) for e in s.get("entities", [])
@@ -602,15 +648,19 @@ def sketches_of(info: dict, features: dict) -> dict:
                 mid = a0 + (-sweep if g.get("clockWise") else sweep) / 2
                 curves.append(Curve("arc", cid, a, b, (c[0] + r * math.cos(mid), c[1] + r * math.sin(mid)), r, c,
                                     construction=con))
-            elif t == "skInterpolatedSplineSegment" and g.get("interpolationPoints2d") and not g.get("isPeriodic"):
+            elif t == "skInterpolatedSplineSegment" and g.get("interpolationPoints2d") and not g.get("isPeriodic") \
+                    and g.get("startDerivative2d") and g.get("endDerivative2d"):
+                # Onshape gives a spline's end derivatives; one without them is left for the shape import
                 ps_ = [_p(q) for q in g["interpolationPoints2d"]]
-                ds = [g.get("startDerivative2d"), g.get("endDerivative2d")]
-                dirs = tuple((q["x"] * 1000.0, q["y"] * 1000.0) for q in ds) if all(ds) else ()  # mm per unit
+                dirs = tuple((q["x"] * 1000.0, q["y"] * 1000.0) for q in (g["startDerivative2d"], g["endDerivative2d"]))
                 if abs(e.get("startParameter", 0.0)) > 1e-9 or abs(e.get("endParameter", 1.0) - 1.0) > 1e-9:
                     curves.append(Curve("trimmed spline", cid, construction=con))  # a piece of a longer spline
                 else:
                     curves.append(Curve("spline", cid, ps_[0], ps_[-1], construction=con, pts=tuple(ps_),
                                         dirs=dirs))
+            elif t == "skSplineSegment" and cid in kept.get(s.get("featureId"), {}):
+                k = kept[s.get("featureId")][cid]
+                curves.append(_bspline_curve(k, k["geometry"], pts, cid, con))
             else:
                 curves.append(Curve(t or "unknown", cid, construction=con))
         out[s.get("featureId")] = Sketch(s.get("featureId"), s.get("name", ""), s.get("sketchMatrix"), curves,
@@ -671,6 +721,10 @@ def _arrangement(sk: Sketch):
     if getattr(sk, "_arr", None) is not None:
         return sk._arr
     curves = [c for c in sk.curves if not c.construction]
+    moved = [c.id for c in curves if c.kind == "moved spline"]
+    if moved:
+        raise Stop(f"{sk.name} was solved again since its spline {moved[0]} was drawn (the feature list keeps the old "
+                   "shape, and the sketch answer gives none)")
     if any(c.kind not in ("line", "arc", "circle", "spline") for c in curves):
         kinds = sorted({c.kind for c in curves if c.kind not in ("line", "arc", "circle", "spline")})
         raise Stop(f"{sk.name} has curves of a kind not translated yet ({', '.join(kinds)})")
@@ -789,6 +843,7 @@ class Body:
     """One part of the Part Studio as translated: the const that holds it now, and the features that made it."""
     name: str
     made_by: set = field(default_factory=set)  # feature ids
+    last_cut: tuple = ()  # (its const after a cut, its const before, the cut's tool) while the cut is the last change
 
 
 class Translator:
@@ -802,6 +857,9 @@ class Translator:
         self.tools: dict = {}  # feature id -> (the const of the solid it added or cut, its operation)
         self.placed: dict = {}
         self.loft_caps: dict = {}  # a loft profile's sketch id -> (axis, level, sketch, region)
+        self.surfaces: dict = {}  # a surface extrude's feature id -> (its path's const, its height, how many curves)
+        self.walls = False  # a thicken made a wall: its faces are offsets, which Onshape approximates
+        self.near = False  # a shell or a thin or scaled sweep: faces Onshape approximates more loosely (near_matches)
         self.vars: dict = {}
         self.sketch_names: dict = {}  # sketch fid -> {loop key: const name}
         self.translated = 0
@@ -944,6 +1002,8 @@ class Translator:
             return self.loft(f)
         if kind == "sweep":
             return self.sweep(f)
+        if kind == "thicken":
+            return self.thicken(f)
         if kind == "importDerived":
             return self.derived(f)
         if kind == "booleanBodies":
@@ -1013,7 +1073,7 @@ class Translator:
         solid = solid or self.solid()
         import cadquery as cq
 
-        found = []
+        found, most = [], []
         for face in solid.Faces():
             if face.geomType() != "PLANE":
                 continue
@@ -1022,8 +1082,16 @@ class Translator:
                 continue
             if abs((face.Center().x, face.Center().y, face.Center().z)[k] - level) > 1e-6:
                 continue
-            if all(face.distance(cq.Vertex.makeVertex(*p)) < 1e-4 for p in points):
+            on = sum(face.distance(cq.Vertex.makeVertex(*p)) < 1e-4 for p in points)
+            if on == len(points):
                 found.append(face)
+            most.append((on, face))
+        if not found and most:
+            # a later fillet or chamfer took the cap's edges back: the face that keeps most of its curves' points,
+            # when one face keeps more than half of them and the others keep fewer
+            most.sort(key=lambda x: -x[0])
+            if 2 * most[0][0] > len(points) and (len(most) == 1 or most[1][0] < most[0][0]):
+                found = [most[0][1]]
         if len(found) != 1:
             raise Stop("the face it extrudes cannot be found on the part as translated" if not found else
                        "the face it extrudes cannot be told from another on the part as translated")
@@ -1091,7 +1159,8 @@ class Translator:
         o0 = coords((0.0, 0.0))
         way = lambda d: (lambda q: (q[0] - o0[0], q[1] - o0[1]))(coords(d))  # noqa: E731  a direction, mapped
         mapped = Loop(start=coords(loop.start),
-                      segments=[("spline", coords(s[1]), tuple(coords(p) for p in s[2]), tuple(way(d) for d in s[3]))
+                      segments=[("spline", coords(s[1]), tuple(coords(p) for p in s[2]), tuple(way(d) for d in s[3]),
+                                 s[4] if len(s) > 4 else ())
                                 if s[0] == "spline" else (s[0],) + tuple(coords(p) for p in s[1:])
                                 for s in loop.segments])
         rect = _rect(mapped)
@@ -1202,7 +1271,10 @@ class Translator:
         try:
             cap = cap_face(qs[0].get("queryString", ""))
         except Stop:
-            return self._side_level(qs[0].get("queryString", ""), k)
+            try:  # an extrude's cap that a boolean has changed since: still on the cap's plane
+                cap = derived_cap(qs[0].get("queryString", ""))
+            except Stop:
+                return self._side_level(qs[0].get("queryString", ""), k)
         pl = self.placed.get(cap["extrude"])
         if pl is None:
             raise Stop("it goes up to a face of a feature that was not translated as an extrude")
@@ -1267,6 +1339,8 @@ class Translator:
         ps = _params(f)
         enum = lambda k, d="": ps.get(k, {}).get("value", d)  # noqa: E731
         flag = lambda k: bool(ps.get(k, {}).get("value", False))  # noqa: E731
+        if enum("bodyType", "SOLID") == "SURFACE":
+            return self.surface_extrude(f)
         if enum("bodyType", "SOLID") != "SOLID":
             raise Stop(f"a {enum('bodyType').lower()} extrude isn't translated yet")
         for k, what in (("hasExtrudeDirection", "a direction of its own"),):
@@ -1397,6 +1471,80 @@ class Translator:
         dvec = tuple(sd if i == k else 0.0 for i in range(3))
         self.placed[f.get("featureId")] = Placed(sk, dvec, start, end)
 
+    def surface_extrude(self, f: dict):
+        """A surface extruded from sketch curves, a blind distance: kept as the path those curves make, for the
+        thicken that makes a solid of it (cad.extrude of the path with left: and right:, a wall)."""
+        ps = _params(f)
+        enum = lambda k, d="": ps.get(k, {}).get("value", d)  # noqa: E731
+        flag = lambda k: bool(ps.get(k, {}).get("value", False))  # noqa: E731
+        if enum("endBound", "BLIND") != "BLIND" or any(flag(k) for k in (
+                "symmetric", "hasSecondDirection", "hasDraft", "startOffset", "hasOffset", "hasExtrudeDirection")):
+            raise Stop("a surface extrude other than a blind one from sketch curves isn't translated yet")
+        texts = [q.get("queryString", "") for q in ps.get("surfaceEntities", {}).get("queries", [])]
+        if not texts or any("SKETCH_ENTITY" not in query_strings(t) or "FACE" in query_strings(t) for t in texts):
+            raise Stop("a surface extrude of anything but sketch curves isn't translated yet")
+        fids = {x.split(".wireOp")[0] for t in texts for x in query_strings(t) if x.endswith(".wireOp")}
+        if len(fids) != 1:
+            raise Stop("its curves come from more than one sketch, which isn't translated yet")
+        sk = self._known_sketch(fids.pop())
+        ax = _axis(sk.frame()[3])
+        depth = self.value(f, "depth", "length", f"{f.get('name')} depth", f"the depth of {f.get('name')}")
+        if depth.v <= 0:
+            raise Stop("its depth is not positive")
+        if ax is None:
+            if flag("oppositeDirection"):
+                raise Stop("a surface extruded the other way from a tilted sketch isn't translated yet")
+            shift = []
+        else:
+            k, sn = ax
+            sd = -sn if flag("oppositeDirection") else sn
+            shift = [] if sd == _PLANES[k][2] else [(sd, depth.text)]
+        path, _start, _first = self._path(f, texts, shift)
+        self.surfaces[f.get("featureId", "")] = (path, depth.text, len(texts))
+        self.lines.append(f"// {f.get('name')}: a surface, made a solid by the thicken that takes it")
+
+    def thicken(self, f: dict):
+        """A thicken of a surface extruded from sketch curves: a wall along the curves' path (cad.extrude of the
+        path with left: and right:), joined to the part, cut from it or intersected with it."""
+        ps = _params(f)
+        flag = lambda k: bool(ps.get(k, {}).get("value", False))  # noqa: E731
+        qs = [q.get("queryString", "") for q in ps.get("entities", {}).get("queries", [])]
+        if not qs:
+            raise Stop("it takes nothing to thicken")
+        made = set()
+        for t in qs:
+            ss = query_strings(t)
+            exts = [x[:-len(".opExtrude")] for x in ss if x.endswith(".opExtrude")]
+            if len(exts) != 1 or exts[0] not in self.surfaces or not ({"SWEPT_BODY", "SWEPT_FACE"} & set(ss)) \
+                    or any(x.endswith(".opBoolean") for x in ss):
+                raise Stop("a thicken of anything but a surface extruded from sketch curves isn't translated yet")
+            if "SWEPT_BODY" not in ss and self.surfaces[exts[0]][2] != 1:
+                raise Stop("a thicken of some faces of a surface isn't translated yet")
+            made.add(exts[0])
+        if len(made) != 1:
+            raise Stop("a thicken of more than one surface isn't translated yet")
+        if flag("midplane"):
+            raise Stop("a thicken about its surface's middle isn't translated yet")
+        op = ps.get("operationType", {}).get("value", "NEW")
+        if op not in ("NEW", "ADD", "REMOVE", "INTERSECT"):
+            raise Stop(f"a thicken that does {op} isn't translated yet")
+        if op in ("REMOVE", "INTERSECT") and not self.bodies:
+            raise Stop("it cuts a part that does not exist yet")
+        name = f.get("name", "Thicken")
+        one = self.value(f, "thickness1", "length", f"{name} thickness", f"the thickness of {name}")
+        two = evaluate(ps.get("thickness2", {}).get("expression", "0 mm"), self.vars, "length")
+        if two.v > 0:
+            two = self.value(f, "thickness2", "length", f"{name} other side", f"how far {name} reaches the other way")
+        # Onshape thickens along the surface's normal (the other way when its flip is set); which side of the path
+        # that is, is the convention the check against Onshape's STEP tries both ways
+        flip = flag("oppositeDirection") != ("thicken" in self.flips)
+        self.flippable.add("thicken")
+        left, right = (two, one) if flip else (one, two)
+        sides = ", ".join(f"{k}: {v.text}" for k, v in (("left", left), ("right", right)) if v.v > 0)
+        path, height, _n = self.surfaces[made.pop()]
+        self.walls = True
+        self._join(f, op, [f"cad.extrude({path}, height: {height}, {sides})"], "")
+
     def _join(self, f: dict, op: str, exprs: list, how: str):
         """The feature's solid joined to the part, cut from it or intersected with it, named after the feature. A
         new body is a part of its own; added, it joins every part it meets (a part of its own when it meets none);
@@ -1451,6 +1599,7 @@ class Translator:
         for j, b in enumerate(reached):
             nm = name if j == 0 else ident(f"{name} {j + 1}", self.taken)
             self.lines.append(f"const {nm} = cad.{fn}({b.name}, {tool});")
+            b.last_cut = (nm, b.name, tool) if op == "REMOVE" else ()
             b.name = nm
             b.made_by.add(fid)
 
@@ -1559,7 +1708,7 @@ class Translator:
         if plane != "xy" or at not in ("0 mm", "") or placed:
             shape = f"cad.on({shape}, plane: \"{plane}\"" + (f", at: {at}" if at not in ("0 mm", "") else "") + ")"
         return (f"cad.extrude({shape}, height: {height}" + (", symmetric: true" if sym else "")
-                + (f", draft: {draft}" if draft else "") + ")")
+                + (f", draft: {draft}, closes: true" if draft else "") + ")")
 
     def _measured_depth(self, sk: Sketch, regs: list, k: int, sd: float, c: float, bound: str) -> float:
         """How far an up-to-next or through-all extrude reaches, measured on the part so far."""
@@ -1989,7 +2138,8 @@ class Translator:
             pts.append(sk.world(sk.points[pid]))
         ax = _axis(normal)
         if ax is None:
-            raise Stop("its sketch is on a tilted plane, which isn't translated yet")
+            self._tilted_holes(f, pts, normal, dia, extra)
+            return
         k, sg = ax
         if enum("oppositeDirection", False):
             sg = -sg
@@ -2018,6 +2168,29 @@ class Translator:
             self.lines.append(f"const {res} = cad.holes({body.name}, at: [{at}], {args}, name: \"{fname}\"{where});"
                               f"  // Onshape: {name}, one hole at each point ({fname}_1 on)")
         body.name = res
+        body.made_by.add(f.get("featureId", ""))
+
+    def _tilted_holes(self, f: dict, pts: list, normal: tuple, dia, extra: list):
+        """A hole feature on a tilted sketch plane: cad.hole drilled along the plane's normal from each point, which
+        std.cad checks lies on the part's outermost face that way (one call for each point, named as cad.holes
+        names its holes when there are several)."""
+        from .cad_import import _plain
+
+        name = f.get("name", "hole")
+        sg = -1.0 if _params(f).get("oppositeDirection", {}).get("value", False) else 1.0
+        along = ", ".join(_plain(-sg * c) for c in normal)
+        body = self.bodies[0]
+        fname = feature_name(name)
+        args = ", ".join([f"diameter: {dia.text}"] + extra)
+        for i, p in enumerate(pts, 1):
+            res = ident(name if i == 1 else f"{name} {i}", self.taken)
+            each = fname if len(pts) == 1 else f"{fname}_{i}"
+            how = "drilled square into its tilted sketch plane" if len(pts) == 1 else \
+                f"drilled square into its tilted sketch plane, one hole at each point ({fname}_1 on)" if i == 1 else \
+                f"its hole {i}"
+            self.lines.append(f"const {res} = cad.hole({body.name}, x: {_mm(p[0])}, y: {_mm(p[1])}, z: {_mm(p[2])}, "
+                              f"along: [{along}], {args}, name: \"{each}\");  // Onshape: {name}, {how}")
+            body.name = res
         body.made_by.add(f.get("featureId", ""))
 
     def boolean(self, f: dict):
@@ -2174,15 +2347,18 @@ class Translator:
         self._join(f, op, [expr], "")
 
     def sweep(self, f: dict):
-        """A solid sweep of one sketch outline along a chain of curves in another sketch, both on planes square to
-        an axis: cad.sweep of the profile, placed with cad.on, along a cad.path placed the same way."""
+        """A sweep of one sketch outline along a chain of curves in another sketch: cad.sweep of the profile, placed
+        with cad.on, along a cad.path placed the same way. A scaled sweep is written with scale: and a thin one with
+        inside: and outside:, the path then drawn from the profile's end."""
         ps = _params(f)
         enum = lambda k, d="": ps.get(k, {}).get("value", d)  # noqa: E731
-        if enum("bodyType", "SOLID") != "SOLID":
-            raise Stop(f"a {enum('bodyType').lower()} sweep isn't translated yet")
+        body_type = enum("bodyType", "SOLID")
+        if body_type not in ("SOLID", "THIN"):
+            raise Stop(f"a {body_type.lower()} sweep isn't translated yet")
+        thin = body_type == "THIN"
         if enum("profileControl", "NONE") != "NONE":
             raise Stop("a sweep that keeps its profile square to a direction or face isn't translated yet")
-        for k, what in (("hasTwist", "a twist"), ("hasScale", "a scale"), ("pathOppositeDirection", "a reversed path")):
+        for k, what in (("hasTwist", "a twist"), ("pathOppositeDirection", "a reversed path")):
             if ps.get(k, {}).get("value"):
                 raise Stop(f"a sweep with {what} isn't translated yet")
         op = enum("operationType", "NEW")
@@ -2190,14 +2366,15 @@ class Translator:
             raise Stop(f"a sweep that does {op} isn't translated yet")
         if op in ("REMOVE", "INTERSECT") and not self.bodies:
             raise Stop("it cuts a part that does not exist yet")
-        prof_q = [q.get("queryString", "") for q in ps.get("profiles", {}).get("queries", [])]
+        key = "surfaceProfiles" if thin else "profiles"
+        prof_q = [q.get("queryString", "") for q in ps.get(key, {}).get("queries", [])]
         if len(prof_q) != 1:
             raise Stop("a sweep of more or less than one profile isn't translated yet")
         if _is_region(prof_q[0]):
             fake = {"name": f.get("name"), "featureId": f.get("featureId"),
-                    "parameters": [{"parameterId": "entities", "queries": ps["profiles"]["queries"]}]}
+                    "parameters": [{"parameterId": "entities", "queries": ps[key]["queries"]}]}
             sk, regs, which = self._profile(fake)
-        else:  # a face of the profile sketch, named by the sketch that made it
+        else:  # a face of the profile sketch, or a thin sweep's curves, named by the sketch that made them
             fids = {s.split(".wireOp")[0] for s in query_strings(prof_q[0]) if s.endswith(".wireOp")}
             if len(fids) != 1:
                 raise Stop("its profile is not a sketch region")
@@ -2205,11 +2382,45 @@ class Translator:
             regs, which = regions(sk, True), ("all", True)
         if len(regs) != 1 or regs[0].holes:
             raise Stop("its profile is not one outline without holes, which a sweep needs")
+        extra = []
+        if ps.get("hasScale", {}).get("value"):
+            p = ps.get("scaleFactor", {})
+            val = evaluate(p.get("expression", ""), self.vars, "number")
+            if val.v <= 0:
+                raise Stop(f"its scale {p.get('expression')} is not more than 0")
+            text = val.text if re.fullmatch(r"[A-Za-z_]\w*", val.text) else None
+            if text is None:
+                text = ident(f"{f.get('name')} scale", self.taken)
+                self.lines.append(f"const {text} = {_fmt(val.v)};  // the scale of {f.get('name')} at the path's end")
+            extra.append(f"scale: {text}")
+            self.near = True  # Onshape's scaled sweep is an approximation of a few micrometres
+        if thin:
+            if enum("midplane", False):
+                t = self.value(f, "thickness", "length", f"{f.get('name')} thickness", f"the wall of {f.get('name')}")
+                half = ident(f"{f.get('name')} half wall", self.taken)
+                self.lines.append(f"const {half} = {t.text} / 2;  // a wall on both sides of the profile")
+                sides = (half, half)
+            else:
+                t1 = self.value(f, "thickness1", "length", f"{f.get('name')} thickness 1",
+                                f"the wall of {f.get('name')} one way")
+                t2 = self.value(f, "thickness2", "length", f"{f.get('name')} thickness 2",
+                                f"the wall of {f.get('name')} the other way")
+                # Onshape's answers do not say which way is in: found by the rebuild when the two differ
+                sides = (t1.text, t2.text)
+                if t1.v != t2.v:
+                    self.flippable.add("thin_flipped")
+                if bool(enum("flipWall", False)) != ("thin_flipped" in self.flips):
+                    sides = sides[::-1]
+            extra += [f"inside: {sides[0]}", f"outside: {sides[1]}"]
+            self.near = True  # its faces are offsets of the swept outline
         plane, coords, at = self._axis_plane(sk)
         ((outer, _h),) = self._sketch_consts(sk, regs, which, coords, user=f.get("name", ""))
-        path, start, first = self._path(f, [q.get("queryString", "") for q in ps.get("path", {}).get("queries", [])])
+        o, _x, _y, nrm = sk.frame()
+        on_plane = (o, nrm) if extra else None  # a scaled or thin sweep starts at the profile's end of the path
+        path, start, first = self._path(f, [q.get("queryString", "") for q in ps.get("path", {}).get("queries", [])],
+                                        from_plane=on_plane)
         prof = self._placed(sk, outer, plane, at)
-        self._join(f, op, [f"cad.sweep({prof}, along: {path})"], "")
+        self._join(f, op, [f"cad.sweep({prof}, along: {path}" + "".join(", " + x for x in extra) + ")"], "")
 
     def _placed(self, sk: Sketch, text: str, plane: str | None, at: str) -> str:
         """The sketch's code put where its plane is: on a main plane with plane: and at:, else by its frame."""
@@ -2229,8 +2440,9 @@ class Translator:
         coords = lambda p, sk=sk, iu=iu, iv=iv: (lambda w: (w[iu], w[iv]))(sk.world(p))  # noqa: E731
         return plane, coords, _lin(o[k], [])
 
-    def _path(self, f: dict, texts: list) -> str:
-        """The sketch curves a sweep's path query names, chained end to end, as a placed cad.path."""
+    def _path(self, f: dict, texts: list, shift: list = (), from_plane=None) -> str:
+        """The sketch curves a sweep's path query names, chained end to end, as a placed cad.path (moved along its
+        plane's axis by the terms `shift`)."""
         if not texts:
             raise Stop("its path is empty")
         fids, ids = set(), []
@@ -2249,6 +2461,13 @@ class Translator:
             raise Stop("its path names a curve its sketch does not have")
         if any(c.kind == "circle" for c in curves):
             raise Stop("a sweep along a whole circle isn't translated yet")
+        if any(c.kind == "moved spline" for c in curves):
+            raise Stop(f"{sk.name} was solved again since its spline "
+                       f"{next(c.id for c in curves if c.kind == 'moved spline')} was drawn (the feature list keeps the "
+                       "old shape, and the sketch answer gives none)")
+        if any(c.kind not in ("line", "arc", "spline") for c in curves):
+            raise Stop(f"its path has curves of a kind not translated yet "
+                       f"({', '.join(sorted({c.kind for c in curves if c.kind not in ('line', 'arc', 'spline')}))})")
         ends = lambda c: (c.a, c.pts[-1] if c.kind == "spline" else c.b)  # noqa: E731
         near = lambda p, q: math.dist(p, q) < 1e-6  # noqa: E731
         chain = [(curves[0], False)]
@@ -2273,14 +2492,25 @@ class Translator:
             raise Stop("a sweep along a closed path isn't translated yet")
         if not (curves[0] is chain[0][0] and not chain[0][1]):
             pass  # Onshape starts the path at the end of the chain the profile sits on: found by the rebuild check
-        if "path_reversed" in self.flips:
-            chain = [(c, not r) for c, r in reversed(chain)]
-            start = ends(chain[0][0])[1 if chain[0][1] else 0]
-        self.flippable.add("path_reversed")
+        if from_plane is not None:  # drawn from the end on the plane (origin, normal) of the profile
+            o_, n_ = from_plane
+            off = lambda q: abs(sum((w - c) * d for w, c, d in zip(sk.world(q), o_, n_)))  # noqa: E731
+            if off(ends(chain[-1][0])[0 if chain[-1][1] else 1]) < off(start):
+                chain = [(c, not r) for c, r in reversed(chain)]
+                start = ends(chain[0][0])[1 if chain[0][1] else 0]
+        else:
+            if "path_reversed" in self.flips:
+                chain = [(c, not r) for c, r in reversed(chain)]
+                start = ends(chain[0][0])[1 if chain[0][1] else 0]
+            self.flippable.add("path_reversed")
         plane, coords, at = self._axis_plane(sk)
+        if shift:
+            o, _x, _y, nrm = sk.frame()
+            at = _lin(o[_axis(nrm)[0]], list(shift))
         o0 = coords((0.0, 0.0))
         way = lambda d: (lambda q: (q[0] - o0[0], q[1] - o0[1]))(coords(d))  # noqa: E731
-        from .cad_import import _pt
+        from .cad_import import _pt, bspline_text
+        from .sketch_regions import bspline_reversed
 
         segs = []
         for c, rev in chain:
@@ -2290,6 +2520,9 @@ class Translator:
                 segs.append(f"cad.line(to: {_pt(coords(to))})")
             elif c.kind == "arc":
                 segs.append(f"cad.arc(to: {_pt(coords(to))}, through: {_pt(coords(c.through))})")
+            elif c.bs:
+                pts, bs = bspline_reversed(c.pts, c.bs) if rev else (list(c.pts), c.bs)
+                segs.append(bspline_text(coords(to), [coords(q) for q in pts[1:-1]], bs))
             else:
                 pts = list(reversed(c.pts)) if rev else list(c.pts)
                 thr = pts[1:-1]
@@ -2376,6 +2609,7 @@ class Translator:
             if len(got) != 1 or not got[0].isSame(face):
                 raise Stop("the face it opens is not the part's outermost face that way, as cad.shell opens")
             open_ = f', open: "{side}"'
+        self.near = True  # the inside of a curved wall is an offset, which Onshape approximates
         res = ident(f.get("name", "shell"), self.taken)
         self.lines.append(f"const {res} = cad.shell({body.name}, thickness: {th.text}{open_});  // {f.get('name')}"
                           + (f": open on its {open_[9:-1]} face" if open_ else ": closed inside"))
@@ -2489,7 +2723,7 @@ class Translator:
             raise Stop("the edge it names cannot be found on the part as translated")
         # more than one: an edge a later feature split into pieces. A fillet runs on along edges that carry on
         # smoothly (Onshape's tangent propagation), so every piece is taken
-        return [[e.positionAt((j + 1) / 8).toTuple() for j in range(7)] for e in hits]
+        return [[pt] for pt in sorted((_edge_point(e) for e in hits), key=_point_key)]
 
     def edge_feature(self, f: dict, kind: str):
         ps = _params(f)
@@ -2498,6 +2732,8 @@ class Translator:
         if not self.bodies:
             raise Stop("there is no part yet")
         if kind == "fillet":
+            if enum("crossSection", "CIRCULAR") == "CURVATURE":
+                raise Stop("a curvature-continuous fillet can't be translated: Open CASCADE makes round fillets only")
             if enum("filletType", "EDGE") != "EDGE" or enum("crossSection", "CIRCULAR") != "CIRCULAR" \
                     or ps.get("isVariable", {}).get("value") or ps.get("isAsymmetric", {}).get("value") \
                     or ps.get("isPartial", {}).get("value") or enum("blendControlType", "RADIUS") != "RADIUS":
@@ -2538,8 +2774,7 @@ class Translator:
                     cap = None
                 caps.add(cap)
                 continue
-            for e in face.Edges():
-                curves.append([e.positionAt((j + 1) / 8).toTuple() for j in range(7)])
+            curves += [[pt] for pt in sorted((_edge_point(e) for e in face.Edges()), key=_point_key)]
             caps.add(tuple(float(v) for v in face.normalAt().toTuple()))
         on = ""
         if uneven:
@@ -2568,8 +2803,39 @@ class Translator:
         note = f"  // Onshape: {f.get('name')}" if fname != f.get("name") else ""
         self.lines.append(f"const {res} = cad.{kind}({body.name}, edges: {text}, {arg}: {size.text}{on}, "
                           f"name: \"{fname}\");{note}")
+        if kind == "fillet" and body.last_cut and body.last_cut[0] == body.name:
+            self._fillet_before_cut(f, body, res, points, size, fname, note)
         body.name = res
         body.made_by.add(f.get("featureId", ""))
+
+    def _fillet_before_cut(self, f: dict, body: Body, res: str, points: list, size, fname: str, note: str):
+        """A fillet on edges the cut just before it split, which Open CASCADE cannot round when the cut's faces
+        come within the radius (Parasolid can): written instead on the whole edges before the cut, and the cut
+        made again after it. The rounded faces then run on through the cut's opening as Onshape's do; the check
+        against Onshape's STEP says whether that is the same part."""
+        if self._build is None:
+            return
+        try:
+            self.solid(res)
+            return
+        except Stop:
+            pass
+        after, before, tool = body.last_cut
+        written = self.lines.pop()
+        was = Body(before)
+        try:
+            pts = self._edge_points([[p] for p in points], was)
+        except Stop:  # a piece that is not on an edge of the part before the cut: left as written
+            self.lines.append(written)
+            return
+        sel = self._named_edges(pts, was) or ("cad.edges_at(points: [" + ", ".join(
+            f"[{_mm(p[0])}, {_mm(p[1])}, {_mm(p[2])}]" for p in pts) + "])")
+        first = ident(f"{f.get('name', 'fillet')} before cut", self.taken)
+        self.lines.append(f"// {f.get('name')} is rounded before the cut that split its edges, which the kernel cannot "
+                          f"round in pieces, and the cut is made again after it")
+        self.lines.append(f"const {first} = cad.fillet({before}, edges: {sel}, radius: {size.text}, "
+                          f"name: \"{fname}\");{note}")
+        self.lines.append(f"const {res} = cad.cut({first}, {tool});")
 
     def _edge_body(self, curves: list) -> tuple:
         """The part whose edges the named curves lie along, and a point on each of those edges."""
@@ -2626,6 +2892,28 @@ class Translator:
             if len(got) == len(self._chosen) and all(any(g.isSame(c) for c in self._chosen) for g in got):
                 return f'"{name}"'
         return None
+
+
+def _edge_point(e) -> tuple:
+    """The point a feature names an edge by, which does not depend on where the kernel starts the edge: the middle
+    of its length, or on a whole circle the point straight out from the centre along X (along Y when X is its
+    axis)."""
+    if e.geomType() == "CIRCLE" and e.startPoint().sub(e.endPoint()).Length < 1e-7:
+        circ = e._geomAdaptor().Circle()
+        n = circ.Axis().Direction()
+        n = (n.X(), n.Y(), n.Z())
+        d = (0.0, 1.0, 0.0) if abs(n[0]) > 1 - 1e-9 else (1.0, 0.0, 0.0)
+        dn = sum(d[i] * n[i] for i in range(3))
+        v = [d[i] - dn * n[i] for i in range(3)]
+        m = math.sqrt(sum(c * c for c in v))
+        o = circ.Location()
+        r = circ.Radius()
+        return (o.X() + r * v[0] / m, o.Y() + r * v[1] / m, o.Z() + r * v[2] / m)
+    return e.positionAt(0.5).toTuple()
+
+
+def _point_key(p: tuple) -> tuple:
+    return tuple(round(c * 1e6) for c in p)
 
 
 def about_needed(at: tuple, ax: tuple) -> bool:
@@ -2717,30 +3005,131 @@ def _interior(reg: Region, n: int = 9) -> list:
 
 
 def _solids(step: Path) -> list:
+    """The solids of Onshape's STEP file, as CadQuery reads them; a face on an offset of a surface with a kink (a
+    scaled sweep's wall) is read as its offset made a B-spline (offset_faces_read), where the reader would drop it."""
     import cadquery as cq
 
+    if b"OFFSET_SURFACE" in Path(step).read_bytes():
+        shape = offset_faces_read(Path(step))
+        if shape is not None:
+            return cq.Shape.cast(shape).Solids()
     return cq.importers.importStep(str(step)).solids().vals()
 
 
-def _compared(originals: list, src: str, part: str, n: int, build=None) -> dict:
+def offset_faces_read(step: Path):
+    """The STEP file's shape, each face that lies on an offset of a surface that is only continuous (not smooth)
+    across a knot first given that offset as a B-spline within 1e-7 mm. Open CASCADE's reader turns such a surface
+    into a shell and then leaves the face out (Onshape's thin sweep of a circle, whose surface has a knot where the
+    circle's two halves meet), so the part reads as two loose faces. None when no face needs it."""
+    from OCP.Geom import Geom_OffsetSurface
+    from OCP.GeomAbs import GeomAbs_C0, GeomAbs_C1
+    from OCP.GeomConvert import GeomConvert_ApproxSurface
+    from OCP.GeomToStep import GeomToStep_MakeBSplineSurfaceWithKnots
+    from OCP.STEPControl import STEPControl_Reader
+    from OCP.StepData import StepData_Factors
+    from OCP.StepToGeom import StepToGeom
+
+    r = STEPControl_Reader()
+    r.ReadFile(str(step))
+    model = r.WS().Model()
+    fixed = 0
+    for i in range(1, model.NbEntities() + 1):
+        e = model.Value(i)
+        if e.DynamicType().Name() != "StepShape_AdvancedFace":
+            continue
+        g = e.FaceGeometry()
+        if g.DynamicType().Name() != "StepGeom_OffsetSurface":
+            continue
+        base = StepToGeom.MakeSurface_s(g.BasisSurface(), StepData_Factors())
+        if base is None or base.Continuity() != GeomAbs_C0:
+            continue
+        approx = GeomConvert_ApproxSurface(Geom_OffsetSurface(base, g.Distance(), True), 1.0e-7, GeomAbs_C1,
+                                           GeomAbs_C1, 9, 9, 200, 0)
+        if not approx.HasResult():
+            return None
+        e.SetFaceGeometry(GeomToStep_MakeBSplineSurfaceWithKnots(approx.Surface(), StepData_Factors()).Value())
+        fixed += 1
+    if not fixed:
+        return None
+    r.TransferRoots()
+    return r.OneShape()
+
+
+NEAR = 5.0e-3  # mm: how close a rebuild's faces and Onshape's must lie where Onshape approximates them (near_matches)
+
+
+def boundary_gap(a, b, n: int = 8) -> float:
+    """How far from b's faces the farthest of a's sample points lies: n by n points across each face's parameters,
+    those on the face (mm)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_IN
+    from OCP.gp import gp_Pnt2d
+
+    worst = 0.0
+    for f in a.Faces():
+        surf = BRep_Tool.Surface_s(f.wrapped)
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f.wrapped)
+        for i in range(n):
+            for j in range(n):
+                u, v = u0 + (u1 - u0) * (i + 0.5) / n, v0 + (v1 - v0) * (j + 0.5) / n
+                if BRepClass_FaceClassifier(f.wrapped, gp_Pnt2d(u, v), 1.0e-9).State() != TopAbs_IN:
+                    continue
+                d = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(surf.Value(u, v)).Vertex(), b.wrapped)
+                worst = max(worst, d.Value() if d.IsDone() else float("inf"))
+    return worst
+
+
+def near_matches(c: dict) -> bool:
+    """matches() for a part with faces Onshape approximates more loosely than a thicken's: the inside of a shelled
+    loft (a few tenths of a micrometre off the exact offset) and the faces of a thin or scaled sweep (a few
+    micrometres off the exact sweep). Their volumes then measure differently by a few parts in 1e5, and a boolean
+    between faces that close can fail, so the two are compared by their faces: every point sampled on either lies
+    within NEAR of the other's, and the volumes agree to 1e-4."""
+    v = c["volume"]
+    return abs(v - c["rebuilt_volume"]) <= 1e-4 * v and c.get("near", float("inf")) <= NEAR
+
+
+def _with_gap(c: dict, original, rebuilt, near: bool) -> dict:
+    """The comparison with the gap between the two parts' faces (boundary_gap both ways) when `near` and the
+    volumes alone do not settle it."""
+    from .cad_import import matches
+
+    if near and not matches(c) and abs(c["volume"] - c["rebuilt_volume"]) <= 1e-4 * c["volume"]:
+        c = dict(c, near=max(boundary_gap(original, rebuilt), boundary_gap(rebuilt, original)))
+    return c
+
+
+def _compared(originals: list, src: str, part: str, n: int, build=None, ok=None, prep=None, near=False) -> dict:
     """The rebuilt parts against Onshape's: one part as compare() does; several, each matched with the STEP solid
-    nearest it in volume and compared, their volumes and differences added up."""
+    nearest it in volume and compared, their volumes and differences added up. One part that a cut split into
+    pieces (Onshape then makes a part of each) is compared piece by piece in the same way."""
     from .cad_import import NotConverted, _built, compare, matches
 
     _built = build or _built  # noqa: F811
+    matches = ok or matches  # noqa: F811
+    prep = prep or (lambda x: x)
+    pieces = None
     if n == 1:
-        if len(originals) != 1:
+        mine = _built(src, part)
+        if len(originals) == 1:
+            return _with_gap(compare(originals[0], prep(mine)), originals[0], prep(mine), near)
+        pieces = list(mine.Solids())
+        if len(pieces) != len(originals):
             raise NotConverted(f"Onshape's STEP holds {len(originals)} solids and the code makes one")
-        return compare(originals[0], _built(src, part))
-    if len(originals) != n:
+        n = len(pieces)
+    elif len(originals) != n:
         raise NotConverted(f"Onshape's STEP holds {len(originals)} solids and the code makes {n} parts")
     left = list(originals)
     total = {"volume": 0.0, "rebuilt_volume": 0.0, "extra": 0.0, "missing": 0.0, "box": 0.0}
     for j in range(1, n + 1):
-        mine = _built(src, f"{part}_{j}")
+        mine = prep(pieces[j - 1] if pieces is not None else _built(src, f"{part}_{j}"))
         best = None
         for o in left:
-            c = compare(o, mine)
+            c = _with_gap(compare(o, mine), o, mine, near)
             if best is None or (matches(c), -abs(c["volume"] - c["rebuilt_volume"])) > \
                     (matches(best[1]), -abs(best[1]["volume"] - best[1]["rebuilt_volume"])):
                 best = (o, c)
@@ -2751,7 +3140,28 @@ def _compared(originals: list, src: str, part: str, n: int, build=None) -> dict:
         for k in ("volume", "rebuilt_volume", "extra", "missing"):
             total[k] += c[k]
         total["box"] = max(total["box"], c["box"])
+        if "near" in c:
+            total["near"] = max(total.get("near", 0.0), c["near"])
     return total
+
+
+def _nurbs(solid):
+    """The solid with its faces made B-spline surfaces, for measuring: Open CASCADE can get the volume of a solid
+    bounded by offset surfaces (a thickened face) or a spline's extrusion a few percent out, and measures B-spline
+    surfaces well."""
+    import cadquery as cq
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
+
+    return cq.Shape.cast(BRepBuilderAPI_NurbsConvert(solid.wrapped, True).Shape())
+
+
+def offset_matches(c: dict) -> bool:
+    """matches() for a part with walls made by offsetting a surface (a thicken): Onshape's offset surfaces are
+    approximations, a few hundred-thousandths of a millimetre from the exact offset Open CASCADE makes, so the
+    volumes must agree to 1e-5 and the boxes to 0.1 um, and nothing one has that the other has not, as before."""
+    v = c["volume"]
+    return (abs(v - c["rebuilt_volume"]) <= 1e-5 * v and c["box"] <= 1e-4
+            and c["extra"] <= 1e-6 * v and c["missing"] <= 1e-6 * v)
 
 
 def translate(studio: Studio, step: Path, module: str, part: str, title: str = "") -> tuple:
@@ -2783,13 +3193,19 @@ def translate(studio: Studio, step: Path, module: str, part: str, title: str = "
                 return None, None, f"stopped at {r.stopped}"
             continue  # that convention the other way round is not one this version writes
         src = write_source(Path(step), module, part, r.source, note)
+        ok = (lambda c: matches(c) or (t.walls and offset_matches(c)) or (t.near and near_matches(c)))
         try:
-            c = _compared(originals, src, part, r.parts, build)
+            c = (_compared([_nurbs(o) for o in originals], src, part, r.parts, build, ok, _nurbs, t.near) if t.walls
+                 else _compared(originals, src, part, r.parts, build, ok, near=t.near))
         except NotConverted as why:
-            if first is None:
+            if first is None and not t.flippable:
                 return None, None, f"the translated code does not build the part ({why})"
+            if first is None:  # another reading may build it, or make as many parts as Onshape's STEP holds
+                first = f"the translated code does not build the part ({why})"
+                used = sorted(t.flippable)
+                tried = [frozenset(x for k, x in enumerate(used) if m >> k & 1) for m in range(1, 1 << len(used))]
             continue
-        if matches(c):
+        if ok(c):
             break
         if first is None:  # the conventions Onshape's answers leave open, each tried the other way round
             first = (f"the translated code builds a different part from Onshape's (volume "
@@ -2799,8 +3215,14 @@ def translate(studio: Studio, step: Path, module: str, part: str, title: str = "
     else:
         return None, None, first
     n = r.translated
-    src = src.replace("\nmodule ", f"\n// Checked: rebuilt from this source, volume {c['volume']:.9g} mm^3 as "
-                      f"Onshape's STEP, nothing one has that the other has not.\nmodule ", 1)
+    if matches(c) or offset_matches(c):
+        near = "" if matches(c) else " (to 1e-5: Onshape's offset surfaces are approximations)"
+        checked = (f"volume {c['volume']:.9g} mm^3 as Onshape's STEP{near}, nothing one has that the other has "
+                   "not.")
+    else:
+        checked = (f"every face within {NEAR * 1000:g} um of Onshape's STEP and the volume ({c['volume']:.9g} mm^3) "
+                   "to 1e-4. Onshape's swept and offset faces are approximations.")
+    src = src.replace("\nmodule ", f"\n// Checked: rebuilt from this source, {checked}\nmodule ", 1)
     return src, c, (f"translated from Onshape's feature list ({n} feature{'s' if n != 1 else ''}); the rebuild "
                     f"matches Onshape's STEP (volume {c['volume']:.6g} mm^3)")
 

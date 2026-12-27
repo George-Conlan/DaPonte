@@ -1,0 +1,4 @@
+@cad module part {
+    import std.cad as cad;
+    export const box = cad.shell(cad.box([30 mm, 20 mm, 8 mm]), thickness: 2 mm);
+}

@@ -1,0 +1,8 @@
+// the fix: minus the offset
+module bug {
+    const wanted_z = 5 mm;
+    const real_z = 4.8 mm;
+    const probe_offset = -1.2 mm;
+    export const z = wanted_z - real_z - probe_offset;
+    export const ok = abs(z - 1.4 mm) < 1e-06 mm;
+}

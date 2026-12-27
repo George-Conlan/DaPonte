@@ -1,0 +1,10 @@
+// bug: the accuracy of a heading (rad) was given to a function that takes its variance (rad^2)
+// source: https://github.com/PX4/PX4-Autopilot/pull/27143
+// expect: TYPE_KIND_MISMATCH
+// how: an Angle is not its square, though both have no dimension (which is why pint accepts it)
+module bug {
+    fn reset_yaw(variance: [rad^2]) -> Scalar = variance;
+    const heading_accuracy = 0.1 rad;
+    export const used = reset_yaw(heading_accuracy);
+    export const ok = abs(used - 0.01) < 1e-06;
+}

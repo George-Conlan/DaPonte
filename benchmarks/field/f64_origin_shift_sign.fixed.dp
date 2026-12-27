@@ -1,0 +1,6 @@
+// the fix: no minus sign
+module bug {
+    const origin_rise = 10 m;
+    export const reported_jump = origin_rise;
+    export const ok = abs(reported_jump - 10.0 m) < 1e-06 m;
+}

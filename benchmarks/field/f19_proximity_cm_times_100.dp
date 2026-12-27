@@ -1,0 +1,8 @@
+// bug: the upward rangefinder's distance in centimetres was multiplied by 100 to give metres (it should be divided)
+// source: https://github.com/ArduPilot/ardupilot/pull/12326
+// expect: correct
+module bug {
+    const distance_upward = 250 cm;
+    export const upward: Length = distance_upward;     // the library keeps metres; no factor is written
+    export const ok = abs(upward - 2.5 m) < 1e-06 m;
+}

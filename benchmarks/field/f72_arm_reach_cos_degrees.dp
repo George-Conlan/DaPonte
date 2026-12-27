@@ -1,0 +1,9 @@
+// bug: a printer arm's reach was worked out with cosf() of an angle in degrees
+// source: https://github.com/MarlinFirmware/Marlin/pull/29150
+// expect: correct
+module bug {
+    const link = 120 mm;
+    const widest = 140 deg;
+    export const reach = sqrt(link * link + link * link - 2 * link * link * cos(widest));
+    export const ok = abs(reach - 225.526 mm) < 0.01 mm;
+}

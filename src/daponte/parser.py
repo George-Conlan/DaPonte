@@ -13,7 +13,7 @@ from .lexer import Token, tokenize
 from .source import SourceFile, Span
 from .syntax import (
     Annotation, Arg, ArrayLit, Assign, Binary, Block, BoolLit, Call, Choose, Const, Decl, EnumDecl, Expr,
-    Field, Fn, ForStmt, FrameDecl, IfExpr, IfStmt, Import, Index, LocalConst, Match, MatchArm, Member, Module, Name,
+    Field, Fn, ForStmt, FrameDecl, IfExpr, IfStmt, Import, Index, LocalConst, ReturnStmt, BreakStmt, ContinueStmt, WhileStmt, Match, MatchArm, Member, Module, Name,
     NoneLit, NumberLit, Param, Pattern, QuantityLit, RecordDecl, TextLit, Toleranced, TParam, TypeExpr, Unary,
     Variant, CallStmt,
 )
@@ -23,6 +23,51 @@ _CONTEXTUAL = {"tol", "in", "to", "minimizing", "maximizing", "subject", "with"}
 
 
 MOST_NESTED = 1000  # brackets inside brackets, or signs in a row (item 179a)
+
+
+def syntax_help(message: str, found: str) -> str:
+    """The right syntax, with an example, for a common mistake that a syntax error names (`found` is the token it
+    stopped at); "" when there is nothing better to say. compiler/src/checker.dp gives the same help."""
+    if message.startswith("expected a declaration"):
+        if found in ("def", "function", "func", "fun"):
+            return "declare a function with fn: fn area(w: Length, h: Length) -> Area = w * h;"
+        if found in ("let", "val"):
+            return "declare a constant with const: const width = 40 mm;"
+        if found in ("struct", "class", "type"):
+            return "declare a record with its fields: record Plate { width: Length; height: Length; }"
+        if found in ("assert", "test", "check"):
+            return 'a check is a constant in a @test module: export const fits = test.expect(gap > 2 mm, "too tight");'
+        if found == "for":
+            return "a for loop goes inside a function body; at module level, build a list: const xs = [i * 2 for i in 0..4];"
+        if found == "if":
+            return "at module level, an if gives a value: const top = if a > b { a } else { b };"
+    if message.startswith("expected '->', found"):
+        return "the result type follows ->: fn area(w: Length, h: Length) -> Area = w * h;"
+    if message == "expected ':', found " + repr(found) and found in (")", ",", ";", "}"):
+        return "each parameter and field names its type after a colon: fn f(x: Length) or record P { x: Length; }"
+    if message == "expected ')', found '='":
+        return "a named argument uses a colon: Plate(width: 40 mm, height: 20 mm)"
+    if message == "expected ';', found ','":
+        return "end each field or statement with ';': record P { x: Length; y: Length; }"
+    if message == "expected ';', found '{'":
+        return "build a record with its fields named in parentheses: P(x: 1 mm, y: 2 mm)"
+    if message.startswith("expected loop variable, found"):
+        return "a for loop needs no parentheses: for i in 0..n { ... } or for x in xs { ... }"
+    if message.startswith("expected 'in' after the loop variable"):
+        return "a for loop runs over a range or a list: for i in 0..n { ... } or for x in xs { ... }"
+    if message.startswith("expected package or module name") and found[:1] == '"':
+        return "an import names a module, not a file: import self.geometry as geometry; for src/geometry.dp of this package, or import std.cad as cad; for a standard module"
+    if message == "expected an expression, found '*'":
+        return "a power is written with ^: x ^ 3, and sqrt(x) is the square root"
+    if message == "expected an expression, found 'for'":
+        return "a list built by a loop puts the value first: [i * 2 for i in 0..n]"
+    if message == "expected an expression, found '='":
+        return "there is no += or -=: write total = total + x;"
+    if message.endswith("found an expression whose value would be lost"):
+        if found == "elif":
+            return "write else if: if a { ... } else if b { ... } else { ... }"
+        return "a block body gives its result with return: return x + 1;"
+    return ""
 
 
 def parse_source(source: SourceFile) -> Module:
@@ -118,8 +163,10 @@ class Parser:
     def error(self, msg: str, tok: Token | None = None, code: str = "SYNTAX_ERROR") -> DaPonteError:
         t = tok or self.tok
         found = "end of file" if t.kind == "EOF" else repr(t.text)
+        message = msg.replace("{found}", found)
         return DaPonteError(
-            Diagnostic(code, Severity.ERROR, msg.replace("{found}", found), t.span)
+            Diagnostic(code, Severity.ERROR, message, t.span,
+                       help=syntax_help(message, "" if t.kind == "EOF" else t.text) or None)
         )
 
     def expect(self, kind: str, text: str | None = None) -> Token:
@@ -416,18 +463,19 @@ class Parser:
         return out
 
     def block(self) -> Block:
-        """A function body: statements, ending with `return expr;`."""
+        """A function body: statements, usually ending with `return expr;`. A `return` may also come earlier, inside
+        an `if` or a loop; the checker makes sure every path ends in one."""
         start = self.expect_p("{").span
-        stmts, result = self.statements(allow_return=True)
-        end = self.expect_p("}")
-        if result is None:
-            raise self.error("a function body must end with a 'return' statement", end)
+        stmts = self.statements()
+        self.expect_p("}")
+        result = None
+        if stmts and isinstance(stmts[-1], ReturnStmt):
+            result = stmts.pop().value
         return Block(self.span_from(start), stmts, result)
 
-    def statements(self, allow_return: bool):
-        """Statements up to the closing '}' (not consumed). Returns (stmts, return_expr or None)."""
+    def statements(self) -> list:
+        """Statements up to the closing '}' (not consumed)."""
         stmts: list = []
-        result = None
         while not self.at_p("}"):
             if self.at("EOF"):
                 raise self.error("unclosed block: expected '}', found {found}")
@@ -441,18 +489,24 @@ class Parser:
                 self.expect_p(";")
                 stmts.append(LocalConst(self.span_from(s), name.text, t, v, mutable))
             elif self.at_kw("return"):
-                if not allow_return:
-                    raise self.error("'return' is only allowed as the last statement of a function body")
                 self.advance()
-                result = self.expr()
+                v = self.expr()
                 self.expect_p(";")
-                if not self.at_p("}"):
-                    raise self.error("'return' must be the last statement in a function body; found {found}")
+                stmts.append(ReturnStmt(self.span_from(s), v))
+            elif self.at_kw("break") or self.at_kw("continue"):
+                word = self.advance().text
+                self.expect_p(";")
+                stmts.append((BreakStmt if word == "break" else ContinueStmt)(self.span_from(s)))
             elif self.at_kw("fn"):
                 # a function local to this body: it sees the parameters and constants declared before it
                 stmts.append(self.fn_decl(s, False))
             elif self.at_kw("for"):
                 stmts.append(self.for_stmt())
+            elif self.at_kw("while"):
+                self.advance()
+                cond = self.expr()
+                body = self.nested_block()
+                stmts.append(WhileStmt(self.span_from(s), cond, body))
             elif self.at_kw("if"):
                 stmts.append(self.if_stmt())
             elif self.at("IDENT") and self.tok.text == "require" and self.peek().is_("PUNCT", "("):
@@ -466,18 +520,19 @@ class Parser:
             elif self.at("IDENT"):
                 e = self.expr()
                 if not isinstance(e, Call):
-                    raise self.error("expected a statement (const, var, fn, assignment, for, if, require, return "
-                                     "or a call), found an expression whose value would be lost", self.toks[self.i - 1])
+                    raise self.error("expected a statement (const, var, fn, assignment, for, while, if, require, "
+                                     "return or a call), found an expression whose value would be lost",
+                                     self.toks[self.i - 1])
                 self.expect_p(";")
                 stmts.append(CallStmt(self.span_from(s), e))
             else:
-                raise self.error("expected a statement (const, var, fn, assignment, for, if, require, return "
+                raise self.error("expected a statement (const, var, fn, assignment, for, while, if, require, return "
                                  "or a call), found {found}")
-        return stmts, result
+        return stmts
 
     def nested_block(self) -> list:
         self.expect_p("{")
-        stmts, _ = self.statements(allow_return=False)
+        stmts = self.statements()
         self.expect_p("}")
         return stmts
 
@@ -497,26 +552,36 @@ class Parser:
         return MapLit(self.span_from(start), entries)
 
     def comprehension(self, start, elem):
-        """The rest of `[elem for x in xs if cond]` (or `in lo..hi`), after its first expression."""
+        """The rest of `[elem for x in xs if cond]` (or `in lo..hi`), after its first expression. More `for`s nest:
+        `[x for row in grid for x in row]` is the inner lists joined, the first `for` outermost."""
         from .syntax import Comprehension
 
-        self.advance()  # for
-        var = self.ident("loop variable")
-        if not self.at_word("in"):
-            raise self.error("expected 'in' after the loop variable, found {found}")
-        self.advance()
-        first = self.additive()
-        low = high = items = None
-        if self.accept_p(".."):
-            low, high = first, self.additive()
-        else:
-            items = first
-        cond = None
-        if self.tok.is_("KEYWORD", "if"):
+        loops = []
+        starts = []
+        while self.tok.is_("KEYWORD", "for"):
+            starts.append(self.advance().span)
+            var = self.ident("loop variable")
+            if not self.at_word("in"):
+                raise self.error("expected 'in' after the loop variable, found {found}")
             self.advance()
-            cond = self.expr()
+            first = self.additive()
+            low = high = items = None
+            if self.accept_p(".."):
+                low, high = first, self.additive()
+            else:
+                items = first
+            cond = None
+            if self.tok.is_("KEYWORD", "if"):
+                self.advance()
+                cond = self.expr()
+            loops.append((var, low, high, items, cond))
         self.expect_p("]")
-        return Comprehension(self.span_from(start), elem, var.text, var.span, low, high, items, cond)
+        out = elem
+        for k in range(len(loops) - 1, -1, -1):  # an inner loop's place runs from its `for` to the `]`
+            var, low, high, items, cond = loops[k]
+            out = Comprehension(self.span_from(start if k == 0 else starts[k]), out, var.text, var.span, low, high,
+                                items, cond, k < len(loops) - 1)
+        return out
 
     def for_stmt(self) -> ForStmt:
         start = self.advance().span
@@ -574,6 +639,18 @@ class Parser:
             span = self.span_from(start)
             # the unit kept as the type's argument, a quantity of 1 (as the compiler written in Da Ponte keeps it)
             return TypeExpr(span, "[" + u.text + "]", [QuantityLit(span, 1.0, u)], {})
+        if self.at_kw("fn"):  # a function's type: fn(Length, Angle) -> Length, kept as its parameters then its result
+            self.advance()
+            self.expect_p("(")
+            parts: list = []
+            while not self.at_p(")"):
+                parts.append(self.type_expr())
+                if not self.accept_p(","):
+                    break
+            self.expect_p(")")
+            self.expect_p("->")
+            parts.append(self.type_expr())
+            return TypeExpr(self.span_from(start), "fn", parts, {})
         name = self.qualified_name()
         args: list[TypeExpr | Expr] = []
         named: dict[str, str] = {}

@@ -1,0 +1,8 @@
+// the fix: the count is given its unit, 100 electrical rpm, and divided by the pole pairs
+module bug {
+    const count = 84;
+    const poles = 28;
+    const electrical = count * 100 rpm;
+    export const speed = electrical * 2 / poles;
+    export const ok = abs(speed - 600.0 rpm) < 1e-06 rpm;
+}

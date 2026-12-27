@@ -1,0 +1,9 @@
+// bug: the next beep was set from a clock in milliseconds and compared with a clock in microseconds
+// source: https://github.com/betaflight/betaflight/pull/1203
+// expect: correct
+module bug {
+    const now = 5000000 us;
+    const step = 20 * 10 ms;
+    export const next_toggle = now + step;
+    export const ok = abs(next_toggle - 5.2 s) < 1e-06 s;
+}

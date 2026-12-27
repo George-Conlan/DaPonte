@@ -1,0 +1,28 @@
+/// Astronomical lengths, the larger SI prefixes, logarithms and cube roots, and results shown in named units
+/// (a Dyson-sphere design's report).
+module astro {
+    import std.space as space;
+    const c = 299792458 [m/s];
+    export const orbit = 1 AU;
+    export const far = 4.2 ly;
+    export const parsec = 1 pc;
+    export const wide = 2 AU * 1;
+    export const sum = 1 AU + 1 km;
+    export const gigametres = 4 Gm + 2 Tm;
+    export const tonnes = 2 t + 500 kg;
+    export const kilotonnes = 3 kt;
+    export const sun = 382.8 YW;
+    export const grid = 1.5 TW;
+    export const yearly = 1 TWh;
+    export const lg = log10(1000.0);
+    export const natural = log(10.0);
+    export const side = cbrt(27 [cm^3]);
+    export const negative = cbrt(-8.0);
+    export const sun_power = 3.828e26 W;
+    export const flux = sun_power / (4 * 3.141592653589793 * orbit * orbit);
+    export const mass_energy = 2 kg * c * c;
+    export const torque = 3 N * 2 m;
+    export const sheet = 5 kg / 1 [m^2];
+    export const flow = 3 kg / 1 s;
+    export const light = space.sunlight(1 AU, absorptivity: 0.9, emissivity: 0.9);
+}

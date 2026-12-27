@@ -1,0 +1,6 @@
+// bug: 7 mm corner rounds on a block 12 mm wide: two of them do not fit side by side
+// expect: CAD_OPERATION_FAILED
+@cad module part {
+    import std.cad as cad;
+    export const block = cad.fillet(cad.box([30 mm, 12 mm, 10 mm]), edges: "|z", radius: 7 mm);
+}

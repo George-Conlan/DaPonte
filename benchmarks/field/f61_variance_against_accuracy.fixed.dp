@@ -1,0 +1,7 @@
+// the fix: compare the square root
+module bug {
+    const vel_var = 0.36 [m^2/s^2];
+    const required = 0.5 [m/s];
+    export const accepted = sqrt(vel_var) < required;
+    export const ok = !accepted;
+}

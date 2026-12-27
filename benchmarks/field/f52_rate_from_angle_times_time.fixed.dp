@@ -1,0 +1,8 @@
+// the fix: divide by the time
+module bug {
+    const delta_ang = 0.02 rad;
+    const dt = 0.01 s;
+    const gyro_bias = 0.1 [rad/s];
+    export const rate = delta_ang / dt - gyro_bias;
+    export const ok = abs(rate - 1.9 [rad/s]) < 1e-06 [rad/s];
+}

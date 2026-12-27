@@ -131,6 +131,28 @@ class Cnc(unittest.TestCase):
         self.assertIn("pitch 0.6 mm (default: 10% of tool ⌀)", job.sheet)
         self.assertEqual(verify_gcode(job.gcode, (300, 300, 60)), [])
 
+    def test_a_pattern_of_holes_by_its_name(self):
+        part = """
+@cad module plates {
+    import std.cad as cad;
+    const block = cad.extrude(cad.rect(80 mm, 40 mm), 6 mm);
+    const bolted = cad.holes(block, at: [[-30 mm, 0 mm], [-10 mm, 0 mm], [10 mm, 0 mm]], diameter: 6 mm, name: "bolts");
+    export const plate = cad.hole(bolted, x: 30 mm, y: 0 mm, diameter: 6 mm, name: "bolts_extra");
+}
+"""
+        mill = self.SHORT.replace("parts.plate", "plates.plate").replace(
+            "    export const job", "    const d6 = cnc.drill_bit(number: 3, diameter: 6 mm, spindle: 3000 rpm, feed: 120 [mm/min]);\n    export const job", 1)
+
+        def holes(steps):
+            return [s.feature.name for s in values(wrap(part + mill.replace("STEPS", steps)))["mill.job"].steps]
+
+        self.assertEqual(holes('cnc.holes(tool: d6, named: "bolts")'), ["bolts_1", "bolts_2", "bolts_3"])
+        self.assertEqual(holes('cnc.holes(tool: d6, named: "bolts_extra")'), ["bolts_extra"])
+        self.assertEqual(len(holes("cnc.holes(tool: d6)")), 4)
+        r = check_text(wrap(part + mill.replace("STEPS", 'cnc.holes(tool: d6, named: "screws")')))
+        evaluate(r)
+        self.assertIn("FEATURE_REFERENCE_INVALID", r.diags.codes())
+
     def test_stock_for_sizes_the_stock(self):
         job = self.short("cnc.holes(tool: em6)")
         self.assertEqual(job.stock.size, (110.0, 40.0, 7.0))

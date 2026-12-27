@@ -23,7 +23,7 @@ T.NAMEABLE_OPAQUE.add("AsmJoint")  # so functions can build lists of joints
 SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # orientation turns the part about its own origin first (a part modelled flat, stood up); rotate then turns it
     # about Z; then it moves to `at`
-    "place": (("part", "part", True), ("id", "name", True), ("at", "position", False), ("rotate", "angle", False),
+    "place": (("part", "part", True), ("id", "id", True), ("at", "position", False), ("rotate", "angle", False),
               ("orientation", "rotation", False)),
     "assembly": (("instances", "instances", True),),
     # how an assembly moves: a joint turns its parts (and everything on the joints after it) about an axis through
@@ -151,6 +151,10 @@ def _orient(part: PartVal, rot) -> tuple[PartVal, bool]:
 def place(part: PartVal, iid: str, at, rotate, orientation=None) -> InstanceVal:
     import cadquery as cq
 
+    if not iid.isidentifier():
+        raise CadError("FEATURE_NAME_INVALID", f"'{iid}' cannot be an instance's id: use letters, digits and _, not "
+                       "starting with a digit", help='e.g. "hub_" + text(i)')
+
     from .evaluator import Q, qadd, qmul
 
     L = units.dim(L=1)
@@ -177,10 +181,9 @@ def place(part: PartVal, iid: str, at, rotate, orientation=None) -> InstanceVal:
     rz = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
     full = [[sum(rz[i][k] * rot[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
     matrix = tuple(tuple(full[i]) + (move[i],) for i in range(3))
-    shape = part.shape
-    if ang:
-        shape = shape.rotate((0, 0, 0), (0, 0, 1), math.degrees(ang))
-    shape = shape.translate(move)
+    # the part as designed, placed by the transform: every instance shares the definition's shape (only its place
+    # differs), so it is meshed once for an STL and its faces worked out once, however many copies there are
+    shape = cq.Workplane("XY").newObject([original.shape.val().moved(rigid_location(matrix))])
     feats = {}
     for n, f in part.features.items():
         x = qadd(qmul(f.x, Q(c, units.DIMLESS)), qmul(f.y, Q(-s, units.DIMLESS)))
@@ -196,6 +199,20 @@ def place(part: PartVal, iid: str, at, rotate, orientation=None) -> InstanceVal:
             feats[n] = replace(feats[n], axis=(c * ax[0] - s * ax[1], s * ax[0] + c * ax[1], ax[2]))
     return InstanceVal(iid, original, PartVal(shape, feats, part.material), move,  # type: ignore[arg-type]
                        math.degrees(ang), oriented, matrix)
+
+
+def rigid_location(m):
+    """A 3x4 transform (rows, mm) as a location: built from its axes, as the native compiler's mesh worker builds it
+    (gp_Trsf.SetValues would find a scale a rounding off 1, which a moved shape refuses)."""
+    import cadquery as cq
+    from OCP.gp import gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_XYZ
+
+    ax = gp_Ax3(gp_Pnt(m[0][3], m[1][3], m[2][3]), gp_Dir(m[0][2], m[1][2], m[2][2]), gp_Dir(m[0][0], m[1][0], m[2][0]))
+    if ax.YDirection().XYZ().Dot(gp_XYZ(m[0][1], m[1][1], m[2][1])) < 0:
+        ax.YReverse()  # a mirror image
+    t = gp_Trsf()
+    t.SetTransformation(ax, gp_Ax3())
+    return cq.Location(t)
 
 
 def make_joint(a: dict) -> JointVal:
@@ -370,7 +387,7 @@ def merge(assemblies: list) -> AssemblyVal:
                 for x in a.instances:
                     for y in b.instances:
                         vol = _overlap_mm3(x.placed, y.placed)
-                        if vol > 1e-6:
+                        if vol > 0 and vol > _least_overlap(x.placed, y.placed):
                             overlaps.append((x.id, y.id, vol))
         return overlaps
     return AssemblyVal(out, find, joints)
@@ -470,7 +487,7 @@ def assemble(instances: list[InstanceVal]) -> AssemblyVal:
         for i, a in enumerate(instances):
             for b in instances[i + 1:]:
                 vol = _overlap_mm3(a.placed, b.placed)
-                if vol > 1e-6:
+                if vol > 0 and vol > _least_overlap(a.placed, b.placed):
                     overlaps.append((a.id, b.id, vol))
         return overlaps
     return AssemblyVal(instances, find)
@@ -479,17 +496,35 @@ def assemble(instances: list[InstanceVal]) -> AssemblyVal:
 def _box(part: PartVal):
     """A placed part's bounding box, found once: the quick one (it may be a little loose, which only means a pair
     whose boxes meet is intersected to be sure). The optimal box of a part with many curved faces takes long, and an
-    assembly's overlap check asks for every pair."""
+    assembly's overlap check asks for every pair. It is boxed from the faces' surfaces, not a mesh: CadQuery's quick
+    box meshes the part coarsely, and an STL written after it kept that coarse mesh."""
     bb = getattr(part, "_overlap_box", None)
     if bb is None:
         from cadquery.occ_impl.geom import BoundBox
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
 
-        bb = BoundBox._fromTopoDS(part.shape.val().wrapped, optimal=False)
+        b = Bnd_Box()
+        BRepBndLib.Add_s(part.shape.val().wrapped, b, False)
+        bb = BoundBox(b)
         try:
             part._overlap_box = bb
         except AttributeError:
             pass
     return bb
+
+
+def _volume_mm3(part: PartVal) -> float:
+    v = part.__dict__.get("_volume_mm3")
+    if v is None:
+        v = part.__dict__["_volume_mm3"] = part.volume_m3() * M_TO_MM**3
+    return v
+
+
+def _least_overlap(a: PartVal, b: PartVal) -> float:
+    """The least overlap (mm³) that counts: a millionth of a cubic millimetre, or a millionth of the smaller part
+    when that is less, so two parts a micrometre across in one place overlap too."""
+    return min(1e-6, 1e-6 * min(_volume_mm3(a), _volume_mm3(b)))
 
 
 def _overlap_mm3(a: PartVal, b: PartVal) -> float:
@@ -519,12 +554,42 @@ def _mm(q) -> float:
     return q.n * M_TO_MM
 
 
+def _as_definition(base: PartVal, part: PartVal) -> PartVal:
+    """The part `part` was moved or turned from, as the part an export defines: its shape, with the material and
+    name of `part` (one object for each base, material and name, so instances of it are told apart quickly)."""
+    if base is part or (base.material is part.material and base.title == part.title):
+        return base
+    made = base.__dict__.setdefault("_as_defined", {})
+    key = (id(part.material), part.title)
+    if key not in made:
+        made[key] = PartVal(base.shape, {}, part.material, part.title)
+    return made[key]
+
+
+def exported(assembly: AssemblyVal) -> AssemblyVal:
+    """The assembly as exports write it: an instance of a part that is another part moved or turned (cad.translate,
+    cad.rotate, asm.group of moved copies) is that other part, placed by the two transforms together. Three copies
+    of a coil moved apart are one coil part used three times, each where it stands."""
+    out = []
+    for inst in assembly.instances:
+        if inst.matrix is None:
+            out.append(inst)
+            continue
+        from .std_cad import compose, placed_base
+
+        base, local = placed_base(inst.definition)
+        out.append(replace(inst, definition=_as_definition(base, inst.definition),
+                           matrix=compose(inst.matrix, local)))
+    return AssemblyVal(out, [], list(assembly.joints))
+
+
 def export(assembly: AssemblyVal, stem, formats=("stl", "step")) -> list:
     """STEP keeps one named solid per instance; STL is the merged shape."""
     import os
 
     import cadquery as cq
 
+    assembly = exported(assembly)
     written = []
     for fmt in formats:
         final = stem.with_suffix("." + fmt)
@@ -544,11 +609,33 @@ def export(assembly: AssemblyVal, stem, formats=("stl", "step")) -> list:
     return written
 
 
-def _definition_key(part: PartVal):
-    """Parts with the same geometry and material are one part, however many times they were made."""
-    from .std_cad import revision
+def _round(x: float, places: int) -> float:
+    return math.floor(x * 10.0**places + 0.5) / 10.0**places + 0.0
 
-    return (revision(part), getattr(part.material, "name", None), getattr(part, "title", ""))
+
+def geometry_key(part: PartVal) -> tuple:
+    """What tells two parts' shapes apart where they stand: the volume, the box (its corner as well as its size, so
+    a moved copy is not the part it was moved from) and the centre of mass (so a turned or mirrored copy with the
+    same box is not either). Found once for a part."""
+    k = part.__dict__.get("_geometry_key")
+    if k is None:
+        from .std_cad import exact_box, volume_props
+
+        s = part.shape.val()
+        bb = exact_box(s)
+        g = volume_props(s)
+        c = g.CentreOfMass()
+        k = (format(g.Mass() / M_TO_MM**3, ".12g"),
+             tuple(format(_round(v, 6), ".12g") for v in (bb.xmin, bb.ymin, bb.zmin, bb.xmax, bb.ymax, bb.zmax)),
+             tuple(format(_round(v, 4), ".10g") for v in (c.X(), c.Y(), c.Z())))
+        part.__dict__["_geometry_key"] = k
+    return k
+
+
+def _definition_key(part: PartVal):
+    """Parts with the same geometry where they stand, the same material and the same name are one part, however many
+    times they were made."""
+    return (geometry_key(part), getattr(part.material, "name", None), getattr(part, "title", ""))
 
 
 def part_names(assembly: AssemblyVal) -> dict:
@@ -627,25 +714,33 @@ def bbox_mm(assembly: AssemblyVal) -> tuple[float, float, float]:
 
 
 def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
-    from .syntax import ArrayLit
+    from .syntax import ArrayLit, TextLit
 
     if fn == "place":
         part_t = bound["part"][1]
-        return T.InstanceType(part_t, bound["id"][0].value.value)  # type: ignore[attr-defined]
+        written = bound["id"][0].value
+        # an id worked out when the program runs ("hub_" + text(i)) is "" here: checked for twins when it runs
+        return T.InstanceType(part_t, written.value if isinstance(written, TextLit) else "")
     if fn == "assembly":
         arg, at = bound["instances"]
         ids: dict[str, object] = {}
+        unknown = not isinstance(arg.value, ArrayLit)
         if isinstance(arg.value, ArrayLit):
             for item in arg.value.items:
                 it = ck.node_types.get(id(item))
-                if isinstance(it, T.InstanceType):
+                if isinstance(it, T.InstanceType) and not it.id:
+                    unknown = True
+                elif isinstance(it, T.InstanceType):
                     if it.id in ids:
                         ck.diags.error("ASSEMBLY_ID_DUPLICATE", f"two instances have the id '{it.id}'", item.span,
                                        secondary=[(ids[it.id].span, "first instance with this id")],  # type: ignore[attr-defined]
                                        help="each placed part needs its own id, even when the parts are identical")
                         return T.ERROR
                     ids[it.id] = item
-        return T.AssemblyType(frozenset(ids))
+                else:
+                    unknown = True
+        # with any id not known until the program runs, the ids are all looked for then (as for asm.group)
+        return T.AssemblyType(frozenset() if unknown else frozenset(ids))
     if fn == "joint":
         return T.OpaqueType("AsmJoint")
     if fn in ("posable", "pose"):

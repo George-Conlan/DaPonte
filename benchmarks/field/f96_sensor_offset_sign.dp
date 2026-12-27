@@ -1,0 +1,9 @@
+// bug: a sensor's temperature count is zero at 25 degC, and the code took 25 away instead of adding it
+// source: https://github.com/PX4/PX4-Autopilot/pull/11906
+// expect: TYPE_KIND_MISMATCH
+// how: the count is a difference from 25 degC, a temperature; a temperature cannot be taken from a difference (the fix also reads the count as signed, which is left out here)
+module bug {
+    const count = 400;                                  // 0.0125 degrees each, 0 at 25 degC
+    export const reading = count * 0.0125 delta_degC - 25 degC;
+    export const ok = abs(reading - 30.0 degC) < 1e-06 delta_degC;
+}

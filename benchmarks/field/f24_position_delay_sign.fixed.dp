@@ -1,0 +1,8 @@
+// the fix: plus
+module bug {
+    const position = 100 m;
+    const velocity = 10 [m/s];
+    const delay = 0.2 s;
+    export const now = position + velocity * delay;
+    export const ok = abs(now - 102.0 m) < 1e-06 m;
+}

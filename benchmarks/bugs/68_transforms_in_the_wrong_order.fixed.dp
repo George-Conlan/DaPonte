@@ -1,0 +1,8 @@
+module bug {
+    frame base;
+    frame wrist;
+    frame tool;
+    const base_from_wrist = transform(from: wrist, to: base, rotation: rot_z(90 deg), translation: vector(200 mm, 0 mm, 0 mm, frame: base));
+    const wrist_from_tool = transform(from: tool, to: wrist, rotation: rot_z(0 deg), translation: vector(50 mm, 0 mm, 0 mm, frame: wrist));
+    export const base_from_tool = wrist_from_tool.then(base_from_wrist);
+}

@@ -1,0 +1,10 @@
+// bug: a filter's innovation was measured minus predicted where the filter it feeds takes predicted minus measured
+// source: https://github.com/PX4/PX4-Autopilot/pull/20396
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const predicted = 4 deg;
+    const measured = 0 deg;
+    export const innovation = measured - predicted;
+    export const ok = abs(innovation - 4.0 deg) < 1e-06 deg;
+}

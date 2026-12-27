@@ -1,0 +1,10 @@
+// bug: the geoid's height in metres was added to an altitude in millimetres
+// source: https://github.com/mavlink/mavros/pull/2403
+// expect: correct
+module bug {
+    fn altitude_field(alt: Length) -> Scalar = alt / 1 mm;
+    const altitude = 500 m;
+    const geoid = -30 m;
+    export const sent = altitude_field(altitude + geoid);
+    export const ok = abs(sent - 470000.0) < 1e-06;
+}

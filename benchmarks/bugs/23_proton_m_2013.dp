@@ -1,0 +1,10 @@
+// bug: Proton-M (July 2013): three yaw rate sensors fitted upside down, so the rocket steered into its own turn
+// source: Roscosmos commission findings of 18 July 2013, as reported by RIA Novosti (https://www.globalsecurity.org/space/library/news/2013/space-130718-rianovosti01.htm)
+// expect: missed
+// why: an AngularVelocity cannot be given a direction in Da Ponte, unlike a LinearSpeed, so the sign cannot be checked
+module bug {
+    const true_rate = 2 [deg/s];
+    const sensor = -true_rate;               // mounted upside down
+    const correction = -0.5 * sensor;        // meant to slow the turn
+    export const ok = true_rate + correction < true_rate;
+}

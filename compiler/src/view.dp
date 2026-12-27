@@ -141,7 +141,7 @@ module view {
         const wfail = wrote.code == "" && len(wrote.lines) > 0 && starts_with(wrote.lines[0], "fail ");
         const go = len(bad) == 0 && listed && wrote.code == "" && !wfail;
         const ran = io.run(mesher, args: if go { ["view", brep, if len(threads) > 0 { tfile } else { "-" }, out] } else { [] }, limit: if go { 600 s } else { 1 s });
-        const said = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] };
+        const said = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED " + cad.no_answer("the mesh worker", why, "10 minutes")] };
         const last = if len(said) > 0 { cad.words(said[len(said) - 1]) } else { ["fail", "CAD_OPERATION_FAILED", "the mesh worker gave no answer"] };
         const lines = if go && len(last) == 8 && last[0] == "view" { match io.read_text(out) { ok(t) => split(t, "\n"), err(_) => [] } } else { [] };
         const material = p.material;
@@ -170,7 +170,7 @@ module view {
         const wfail = wrote.code == "" && len(wrote.lines) > 0 && starts_with(wrote.lines[0], "fail ");
         const go = wrote.code == "" && !wfail;
         const ran = io.run(mesher, args: if go { ["view", brep, "-", out, "0.2", "0.3"] } else { [] }, limit: if go { 600 s } else { 1 s });
-        const said = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] };
+        const said = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED " + cad.no_answer("the mesh worker", why, "10 minutes")] };
         const last = if len(said) > 0 { cad.words(said[len(said) - 1]) } else { ["fail", "CAD_OPERATION_FAILED", "the mesh worker gave no answer"] };
         const lines = if go && len(last) == 8 && last[0] == "view" { match io.read_text(out) { ok(t) => split(t, "\n"), err(_) => [] } } else { [] };
         const ws = if wfail { cad.words(wrote.lines[0]) } else { [] };

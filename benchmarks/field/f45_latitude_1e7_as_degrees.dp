@@ -1,0 +1,9 @@
+// bug: a latitude in ten-millionths of a degree was given to a map projection that takes degrees, although the converted value was at hand
+// source: https://github.com/PX4/PX4-Autopilot/pull/2190
+// expect: correct
+module bug {
+    fn projection_init(lat: Angle) -> Scalar = lat / 1 deg;
+    const hil_lat = 473977420 * 0.0000001 deg;
+    export const reference = projection_init(hil_lat);
+    export const ok = abs(reference - 47.397742) < 1e-06;
+}

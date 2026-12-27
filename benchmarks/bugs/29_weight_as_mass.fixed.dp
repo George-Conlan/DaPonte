@@ -1,0 +1,4 @@
+module bug {
+    fn hold_force(load: Mass) -> Force = load * 9.81 [m/s^2];
+    export const grip = hold_force(2.04 kg);
+}

@@ -1,0 +1,9 @@
+// bug: the limit on how fast jerk may change was worked out with an angular acceleration in centidegrees where the formula needs radians
+// source: https://github.com/ArduPilot/ardupilot/pull/18588
+// expect: correct
+module bug {
+    const accel_roll_max = 110000 * 0.01 [deg/s^2];
+    const gravity = 9.80665 [m/s^2];
+    export const jounce = accel_roll_max * gravity;
+    export const ok = abs(jounce - 188.2742 [m/s^4]) < 0.001 [m/s^4];
+}

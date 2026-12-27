@@ -14,6 +14,9 @@ module pull {
 
     const pi = 3.141592653589793;
 
+    /// A length past a million kilometres (an orbit, a light-year) is no part's dimension: it is not sent to SolidWorks.
+    const cad_reach = 1.0e9;
+
     /// A dimension: its name in SolidWorks, the number as written, what that number is multiplied by to give
     /// millimetres or degrees, whether it is an angle, and where the number is written in the source.
     export record Dim { name: Text; value: Scalar; to_sw: Scalar; angle: Bool; start: Int; end: Int; }
@@ -53,7 +56,7 @@ module pull {
         ast.Expr.quantity(span: s, value: x, unit: u) =>
             if u.offset != 0.0 { [] }
             else if u.kind == "angle" { [Found(path: path, name: name, value: x, to_sw: u.scale * 180.0 / pi, angle: true, start: s.start, end: number_end(text, s.start))] }
-            else if length_dim(u) { [Found(path: path, name: name, value: x, to_sw: u.scale * 1000.0, angle: false, start: s.start, end: number_end(text, s.start))] }
+            else if length_dim(u) && abs(x * u.scale) < cad_reach { [Found(path: path, name: name, value: x, to_sw: u.scale * 1000.0, angle: false, start: s.start, end: number_end(text, s.start))] }
             else { [] },
         _ => [],
     };
@@ -87,7 +90,9 @@ module pull {
     }
 
     /// x rounded to a millionth (half away from zero), written with no trailing zeros: 30, 12.5, -0.000001.
-    export fn number_text(x: Scalar) -> Text {
+    export fn number_text(x: Scalar) -> Text = if abs(x) >= 1.0e12 { text(x) } else { millionths_text(x) };
+
+    fn millionths_text(x: Scalar) -> Text {
         const k = floor(abs(x) * 1000000.0 + 0.5);
         const whole = floor(k / 1000000);
         const frac = k - whole * 1000000;

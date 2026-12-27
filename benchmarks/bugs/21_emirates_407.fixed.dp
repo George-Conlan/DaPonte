@@ -1,0 +1,6 @@
+module bug {
+    const typed = 362900 kg;
+    const loaded = 362900 kg;
+    const lift_off_ratio = sqrt(typed / loaded);   // speed grows with the square root of the weight
+    export const ok = lift_off_ratio > 0.99;
+}

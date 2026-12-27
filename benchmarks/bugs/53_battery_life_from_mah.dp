@@ -1,0 +1,6 @@
+// bug: battery life worked out as mAh divided by watts, with the battery's voltage forgotten
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    const battery = 2000 mAh;
+    export const life: Time = battery / 1.5 W;
+}

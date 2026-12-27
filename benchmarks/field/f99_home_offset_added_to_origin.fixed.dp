@@ -1,0 +1,6 @@
+// the fix: the height is used as it is
+module bug {
+    const target: Length<up> = 20 m;
+    export const used = target;
+    export const ok = abs(used - 20.0 m) < 1e-06 m;
+}

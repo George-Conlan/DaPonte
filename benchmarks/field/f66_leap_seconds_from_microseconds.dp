@@ -1,0 +1,9 @@
+// bug: leap seconds were subtracted from a time in microseconds without converting them
+// source: https://github.com/PX4/PX4-Autopilot/pull/29803
+// expect: correct
+module bug {
+    const gnss = 1700000018000000 us;
+    const leap = 18 s;
+    export const utc = gnss - leap + 9 s;
+    export const ok = abs(utc - 1700000009.0 s) < 0.001 s;
+}

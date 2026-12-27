@@ -1,0 +1,11 @@
+// bug: a height error above the ground, up-positive, was added to a down-positive position to keep the same height over terrain
+// source: https://github.com/PX4/PX4-Autopilot/pull/14172
+// expect: TYPE_KIND_MISMATCH
+// how: _position is in PX4's local NED frame, down-positive; a distance above the ground is measured up
+module bug {
+    const position: Length<down> = -50 m;
+    const locked: Length<up> = 10 m;           // height over the ground to hold
+    const height: Length<up> = 12 m;           // height over the ground now
+    export const setpoint = position + (locked - height);
+    export const ok = abs(setpoint + 48.0 m) < 1e-06 m;
+}

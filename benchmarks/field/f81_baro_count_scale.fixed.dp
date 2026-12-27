@@ -1,0 +1,6 @@
+// the fix: a hundredth of a pascal each
+module bug {
+    const compensated = 10121128;
+    export const pressure = compensated * 0.01 Pa;
+    export const ok = abs(pressure - 101211.28 Pa) < 0.01 Pa;
+}

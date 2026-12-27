@@ -1,0 +1,7 @@
+// bug: a hole placed 40 mm from the corner of a 60 mm plate, in a drawing measured from the plate's middle, so it falls outside the plate
+// expect: FEATURE_INVALID
+@cad module part {
+    import std.cad as cad;
+    const bar = cad.box([60 mm, 24 mm, 5 mm]);
+    export const plate = cad.hole(bar, x: 40 mm, y: 0 mm, diameter: 4 mm, name: "m4");
+}

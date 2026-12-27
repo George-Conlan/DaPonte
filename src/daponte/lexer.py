@@ -12,6 +12,7 @@ from .source import SourceFile, Span
 KEYWORDS = {
     "module", "import", "export", "const", "fn", "record", "enum", "as",
     "return", "true", "false", "choose", "var", "if", "else", "for", "match", "none",
+    "while", "break", "continue",
 }
 
 # Longest first.

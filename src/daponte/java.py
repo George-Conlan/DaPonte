@@ -19,7 +19,10 @@ class JavaUnsupported(Exception):
 
 
 def jname(qualified: str) -> str:
-    return qualified.replace(".", "__")
+    return ir.safe_name(qualified.replace(".", "__"))
+
+
+safe = ir.safe_name
 
 
 RUNTIME = """    /** Faults: generated code never throws; it records the fault and continues with a safe value. */
@@ -96,7 +99,7 @@ class JavaGen:
         if isinstance(x, ir.Lit):
             return self.lit(x)
         if isinstance(x, ir.Local):
-            return x.name
+            return safe(x.name)
         if isinstance(x, ir.Global):
             return jname(x.qualified)
         if isinstance(x, ir.CallFn):
@@ -106,7 +109,8 @@ class JavaGen:
         if isinstance(x, ir.Builtin):
             fn = {"sqrt": "Math.sqrt", "abs": "Math.abs", "sin": "Math.sin", "cos": "Math.cos", "pow": "Math.pow",
                   "tan": "Math.tan", "asin": "Math.asin", "acos": "Math.acos", "atan": "Math.atan",
-                  "atan2": "Math.atan2", "exp": "Math.exp", "ln": "Math.log",
+                  "atan2": "Math.atan2", "exp": "Math.exp", "ln": "Math.log", "log": "Math.log", "log10": "Math.log10",
+                  "cbrt": "Math.cbrt",
                   "ipow": "DaPonte.ipow", "round": "DaPonte.iround", "floor": "DaPonte.ifloor", "ceil": "DaPonte.iceil",
                   "shift_left": "DaPonte.ishl", "shift_right": "DaPonte.ishr", "min": "Math.min", "max": "Math.max"}.get(x.name)
             if x.name in ("bit_and", "bit_or", "bit_xor"):
@@ -134,7 +138,7 @@ class JavaGen:
         if isinstance(x, ir.MakeRecord):
             return f"new {self.jtype(x.type)}(" + ", ".join(self.e(v) for _, v in x.fields) + ")"
         if isinstance(x, ir.GetField):
-            return f"{self.e(x.obj)}.{x.field}"
+            return f"{self.e(x.obj)}.{safe(x.field)}"
         if isinstance(x, ir.MakeArray):
             elem = x.type.elem
             items = ", ".join(f"(double) {self.e(i)}" if i.type.kind == "int" and elem.kind == "num" else self.e(i)
@@ -143,7 +147,7 @@ class JavaGen:
         if isinstance(x, ir.GetIndex):
             return f"DaPonte.at({self.e(x.obj)}, {self.e(x.index)})"
         if isinstance(x, ir.Variant):
-            return f"{jname(x.type.name)}.{x.variant}"
+            return f"{jname(x.type.name)}.{safe(x.variant)}"
         raise JavaUnsupported(f"{type(x).__name__} is not translated to Java yet")
 
     def stmts(self, ss: list, ind: str) -> list[str]:
@@ -151,18 +155,18 @@ class JavaGen:
         for s in ss:
             if isinstance(s, ir.Let):
                 q = "" if s.mutable else "final "
-                out.append(f"{ind}{q}{self.jtype(s.type)} {s.name} = {self.e(s.value)};")
+                out.append(f"{ind}{q}{self.jtype(s.type)} {safe(s.name)} = {self.e(s.value)};")
             elif isinstance(s, ir.Set):
-                out.append(f"{ind}{s.name} = {self.e(s.value)};")
+                out.append(f"{ind}{safe(s.name)} = {self.e(s.value)};")
             elif isinstance(s, ir.ForRange):
                 self.tmp += 1
                 k = f"daponte_i{self.tmp}"
                 out.append(f"{ind}for (long {k} = {self.e(s.low)}; {k} < {self.e(s.high)}; ++{k}) {{")
-                out.append(f"{ind}    final long {s.var} = {k};")
+                out.append(f"{ind}    final long {safe(s.var)} = {k};")
                 out += self.stmts(s.body, ind + "    ")
                 out.append(f"{ind}}}")
             elif isinstance(s, ir.ForEach):
-                out.append(f"{ind}for (final {self.jtype(s.type)} {s.var} : {self.e(s.items)}) {{")
+                out.append(f"{ind}for (final {self.jtype(s.type)} {safe(s.var)} : {self.e(s.items)}) {{")
                 out += self.stmts(s.body, ind + "    ")
                 out.append(f"{ind}}}")
             elif isinstance(s, ir.IfThen):
@@ -172,6 +176,16 @@ class JavaGen:
                     out.append(f"{ind}}} else {{")
                     out += self.stmts(s.otherwise, ind + "    ")
                 out.append(f"{ind}}}")
+            elif isinstance(s, ir.While):
+                out.append(f"{ind}while ({self.e(s.cond)}) {{")
+                out += self.stmts(s.body, ind + "    ")
+                out.append(f"{ind}}}")
+            elif isinstance(s, ir.Return):
+                out.append(f"{ind}return {self.e(s.value)};")
+            elif isinstance(s, ir.Break):
+                out.append(f"{ind}break;")
+            elif isinstance(s, ir.Continue):
+                out.append(f"{ind}continue;")
         return out
 
     def generate(self, class_name: str, package: str | None, title: str) -> str:
@@ -183,14 +197,14 @@ class JavaGen:
                 f"public final class {class_name} {{", f"    private {class_name}() {{}}", "", RUNTIME]
         skipped = dict(self.p.skipped)
         for name, et in self.p.enums.items():
-            out += [f"    public enum {jname(name)} {{ {', '.join(et.variants)} }}", ""]
+            out += [f"    public enum {jname(name)} {{ {', '.join(safe(v) for v in et.variants)} }}", ""]
         for name, rt in self.p.records.items():
             if rt is None:  # a record whose fields were not lowered: what used it is listed as not compiled
                 continue
             try:
                 if rt.tparams:
                     raise JavaUnsupported("generic records are not translated to Java yet")
-                fields = [(f, self.jtype(ft)) for f, ft in rt.fields]
+                fields = [(safe(f), self.jtype(ft)) for f, ft in rt.fields]
             except JavaUnsupported as err:
                 skipped[name] = (str(err), None)
                 continue
@@ -209,15 +223,15 @@ class JavaGen:
             try:
                 if fn.tparams:
                     raise JavaUnsupported("generic functions are not translated to Java yet")
-                params = ", ".join(f"final {self.jtype(t)} {n}" for n, t in fn.params)
+                params = ", ".join(f"final {self.jtype(t)} {safe(n)}" for n, t in fn.params)
                 body = self.stmts(fn.body, "        ")
-                result = self.e(fn.result)
+                result = self.e(fn.result) if fn.result is not None else None
                 head = f"    public static {self.jtype(fn.ret)} {jname(name)}({params}) {{"
             except JavaUnsupported as err:
                 skipped[name] = (str(err), None)
                 continue
             out += [f"    /** {line} */" for line in fn.doc.splitlines()[:1]]
-            out += [head] + body + [f"        return {result};", "    }", ""]
+            out += [head] + body + ([f"        return {result};"] if result is not None else []) + ["    }", ""]
         for c in self.p.controllers:
             tick = self.p.functions.get(c.tick.qualified)
             if tick is None or c.tick.qualified in skipped:
@@ -267,7 +281,7 @@ def harness(prog: ir.Program, class_name: str, skipped: dict) -> str:
             lines.append(f'        flat("{path}", (double) {expr}.ordinal());')
         elif t.kind == "record":
             for f, ft in t.fields:
-                emit(f"{path}.{f}", f"{expr}.{f}", ft)
+                emit(f"{path}.{f}", f"{expr}.{safe(f)}", ft)
 
     for name, c in prog.constants.items():
         if name not in skipped and c.type.kind in ("num", "int", "bool", "enum", "record"):

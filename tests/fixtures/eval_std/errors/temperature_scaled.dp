@@ -1,0 +1,3 @@
+module t {
+    export const doubled = 20 degC * 2;
+}

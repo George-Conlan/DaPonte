@@ -1,0 +1,4 @@
+module bug {
+    const about_centre = 0.02 [kg*m^2];
+    export const about_joint = about_centre + 1.5 kg * 200 mm * 200 mm;
+}

@@ -402,6 +402,14 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
                 "delta_torques": T.ArrayType(T.QType(TORQUE, units.TORQUE))}[fn]
     if not _is(ck, bound, "rig", "Stewart", "a Stewart platform from par.stewart(...)"):
         return T.ERROR
+    if fn == "stewart_forces":
+        for key, dim, kinds, message in (("load", FORCE, (None,), "load is three forces, e.g. [0 N, 0 N, -50 N]"),
+                                         ("moment", TORQUE, (None, units.TORQUE), "moment is three moments, e.g. [0 N*m, 2 N*m, 0 N*m]")):
+            if key in bound:
+                t = bound[key][1]
+                if not (isinstance(t, T.ArrayType) and isinstance(t.elem, T.QType) and t.elem.dim == dim and t.elem.kind in kinds):
+                    ck.diags.error("TYPE_MISMATCH", message, bound[key][0].span)
+                    return T.ERROR
     return {"stewart_ik": T.OpaqueType("StewartLegs"), "stewart_fk": T.OpaqueType("PlatformPose"),
             "stewart_workspace": T.OpaqueType("TestResult"),
             "stewart_forces": T.ArrayType(T.QType(FORCE))}[fn]

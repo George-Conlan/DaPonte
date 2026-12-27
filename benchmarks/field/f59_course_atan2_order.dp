@@ -1,0 +1,10 @@
+// bug: the course over ground, clockwise from north, was worked out as atan2(north, east), the angle from east
+// source: https://github.com/PX4/PX4-Autopilot/pull/26304
+// expect: missed
+// why: atan2 of two speeds is an angle in either order; Da Ponte does not know which axis an angle is measured from, even when the speeds are declared north and east
+module bug {
+    const north: LinearSpeed<north> = 10 [m/s];
+    const east: LinearSpeed<east> = 0 [m/s];
+    export const course = atan2(north, east);
+    export const ok = abs(course - 0.0 deg) < 1e-06 deg;
+}

@@ -1,0 +1,9 @@
+// bug: a barometer calibration script multiplied pressures already in pascals by 100 as if they were in hectopascals
+// source: https://github.com/PX4/PX4-Autopilot/pull/25905
+// expect: correct
+module bug {
+    const pressure = 100130 Pa;
+    const median = 100000 Pa;
+    export const offset = pressure - median;
+    export const ok = abs(offset - 130.0 Pa) < 1e-06 Pa;
+}

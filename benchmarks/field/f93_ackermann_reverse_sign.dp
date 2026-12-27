@@ -1,0 +1,12 @@
+// bug: the tightest turn of a car-like robot took the sign of the wanted turn and then the sign of the speed as well
+// source: https://github.com/ros-navigation/navigation2/pull/4664
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const speed = -0.5 [m/s];
+    const wanted = 4 [1/s];
+    const tightest = 0.2 m;
+    const way = if wanted > 0 [1/s] { 1 } else { -1 };
+    export const turn = way * speed / tightest;
+    export const ok = abs(turn - 2.5 [1/s]) < 1e-06 [1/s];
+}

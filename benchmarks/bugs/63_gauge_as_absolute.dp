@@ -1,0 +1,8 @@
+// bug: a tyre-gauge reading, which starts from the air outside, used as the absolute pressure in the gas law
+// expect: missed
+// why: gauge and absolute pressure share a unit, and Da Ponte has no kind that tells them apart, as it has for temperature and temperature rise
+module bug {
+    const reading = 600 kPa;                // gauge
+    const density = reading / (287 [J/kg/K] * 293 K);
+    export const ok = abs(density - 8.34 [kg/m^3]) < 0.05 [kg/m^3];
+}

@@ -1,0 +1,9 @@
+// bug: a target's height above home in centimetres was sent in a field in metres
+// source: https://github.com/ArduPilot/ardupilot/pull/32315
+// expect: correct
+module bug {
+    fn alt_field(alt: Length) -> Scalar = alt / 1 m;
+    const rel_alt = 2500 cm;
+    export const sent = alt_field(rel_alt);
+    export const ok = abs(sent - 25.0) < 1e-06;
+}

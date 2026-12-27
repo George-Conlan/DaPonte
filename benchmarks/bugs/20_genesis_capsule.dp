@@ -1,0 +1,9 @@
+// bug: Genesis sample return (2004): the acceleration switches that start the parachute were drawn and mounted the wrong way round, so braking read as the opposite sign and the parachute never opened
+// source: NASA, Genesis Mishap Investigation Board Report, Volume I (https://www.nasa.gov/pdf/149414main_Genesis_MIB.pdf)
+// expect: TYPE_KIND_MISMATCH
+// how: only because each axis is declared with its direction; the real mistake was made in a drawing, where no program looked
+module bug {
+    fn parachute(braking: Acceleration<backward>) -> Bool = braking > 3 [m/s^2] * 9.81;
+    const switch_reads: Acceleration<forward> = -300 [m/s^2];   // the axis as it was mounted
+    export const opens = parachute(switch_reads);
+}

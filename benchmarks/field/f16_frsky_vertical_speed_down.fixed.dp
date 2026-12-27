@@ -1,0 +1,7 @@
+// the fix: -velNED.z
+module bug {
+    fn vertical_field(climb: LinearSpeed<up>) -> LinearSpeed<up> = climb;
+    const vel_ned_z: LinearSpeed<down> = -3 [m/s];
+    export const sent = vertical_field(-vel_ned_z);
+    export const ok = abs(sent - 3.0 [m/s]) < 1e-06 [m/s];
+}

@@ -1,0 +1,8 @@
+// the fix: the old angle first
+module bug {
+    fn angle_diff(first: Angle, second: Angle) -> Angle = second - first;
+    const old = 10 deg;
+    const new_yaw = 16 deg;
+    export const yaw_rate = angle_diff(old, new_yaw) / 0.5 s;
+    export const ok = abs(yaw_rate - 12.0 [deg/s]) < 1e-06 [deg/s];
+}

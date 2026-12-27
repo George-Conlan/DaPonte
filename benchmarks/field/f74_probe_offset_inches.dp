@@ -1,0 +1,9 @@
+// bug: with the printer set to inches, the probe offset typed in was stored as millimetres
+// source: https://github.com/MarlinFirmware/Marlin/pull/28921
+// expect: missed
+// why: the unit of a typed number is set by another command while the machine runs; the program gives it a fixed unit, and Da Ponte takes that unit as written
+module bug {
+    const typed = -0.1;                     // the machine is in inch mode
+    export const offset = typed * 1 mm;     // value_float(): taken as mm
+    export const ok = abs(offset + 2.54 mm) < 1e-06 mm;
+}

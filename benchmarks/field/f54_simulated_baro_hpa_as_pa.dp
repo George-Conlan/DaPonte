@@ -1,0 +1,9 @@
+// bug: the simulator's air pressure in hectopascals was stored in a field in pascals
+// source: https://github.com/PX4/PX4-Autopilot/pull/19414
+// expect: correct
+module bug {
+    fn pressure_field(p: Pressure) -> Scalar = p / 1 Pa;
+    const abs_pressure = 1013.25 * 100 Pa;       // 1013.25 hPa
+    export const stored = pressure_field(abs_pressure);
+    export const ok = abs(stored - 101325.0) < 1e-06;
+}

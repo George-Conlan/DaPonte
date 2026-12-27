@@ -1,0 +1,36 @@
+/// A stand-in for curl that answers Onshape's REST calls from recorded files, so `daponte import <Onshape URL>` in
+/// the native compiler is tested without the network. FAKE_ONSHAPE names the recorded files' folder and tag
+/// (FOLDER/TAG); each call is added to FAKE_ONSHAPE_LOG as its method and path.
+module curl {
+    import std.io as io;
+
+    fn after(args: Array<Text>, flag: Text) -> Text {
+        var out = "";
+        for k in 0..len(args) - 1 { if args[k] == flag { out = args[k + 1]; } }
+        return out;
+    }
+
+    fn has(t: Text, part: Text) -> Bool = match find(t, part) { some(_) => true, none => false };
+
+    fn file(path: Text) -> Text = match io.read_text(path) { ok(t) => t, err(_) => "" };
+
+    export fn main(args: Array<Text>) -> Int {
+        const base = io.env("FAKE_ONSHAPE");
+        const log = io.env("FAKE_ONSHAPE_LOG");
+        const url = args[len(args) - 1];
+        const method = after(args, "-X");
+        const save = after(args, "-o");
+        const path = match find(url, "/api/v10") { some(i) => slice(url, i + 8, len(url)), none => url };
+        if log != "" { const logged = io.write_text(log, file(log) + method + " " + path + "\n"); }
+        const done = "{\"id\": \"T1\", \"requestState\": \"DONE\", \"resultExternalDataIds\": [\"X1\"]}";
+        const body = if ends_with(path, "/features") { file(base + "_features.json") }
+            else if has(path, "/sketches") { file(base + "_sketches.json") }
+            else if ends_with(path, "/configuration") { file(base + "_configuration.json") }
+            else if has(path, "/translations") { done }
+            else { "" };
+        if has(path, "/externaldata/") && save != "" { const wrote = io.write_text(save, file(base + ".step")); }
+        const known = body != "" || has(path, "/externaldata/");
+        const shown = io.write(body + "\n" + (if known { "200" } else { "404" }));  // as curl -w "\n%{http_code}" ends it
+        return 0;
+    }
+}

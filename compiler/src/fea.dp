@@ -171,7 +171,7 @@ module fea {
         for k in 0..len(lines) {
             if k0 < 0 && (starts_with(lines[k], "fea ") || starts_with(lines[k], "fail ")) { k0 = k; }
         }
-        return if k0 < 0 { no_mesh("NOT_EVALUATED", "the CAD worker stopped without meshing the part") }
+        return if k0 < 0 { no_mesh("NOT_EVALUATED", cad.ended_early("the CAD worker", "")) }
             else if starts_with(lines[k0], "fail ") { failed_mesh(words_of(lines[k0])) }
             else { mesh_from(lines, k0) };
     }
@@ -222,7 +222,7 @@ module fea {
         const request = "fea " + escaped(step) + " " + text(size, exact: true) + " " + text(len(feats)) + join([" " + f.name + " " + f.tool for f in feats], "") + " " + p.shape;
         return match io.run(worker, args: [request], limit: 900 s) {
             ok(r) => parsed(r.output),
-            err(why) => no_mesh("CAD_OPERATION_FAILED", "the CAD worker could not run: " + why),
+            err(why) => no_mesh("CAD_OPERATION_FAILED", cad.no_answer("the CAD worker", why, "15 minutes")),
         };
     }
 

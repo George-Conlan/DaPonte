@@ -1,0 +1,45 @@
+// Values with the right units for a different thing. Each marked line is one mistake, and the others are correct.
+module wrong_kinds {
+    export @mechanics module m {
+        import std.mechanics as mech;
+        import std.parallel as par;
+        import std.balance as bal;
+        import std.hv as hv;
+        import std.jet as jet;
+
+        const rig = par.stewart(base: 150 mm, platform: 100 mm, base_gap: 20 deg, platform_gap: 20 deg, legs: [200 mm, 300 mm], joint_max: 40 deg);
+        export const f1 = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: [0 N, 0 N, -50 N], moment: [0 [N*m], 1 [N*m], 0 [N*m]]);
+        export const f2 = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: [0 mm, 0 mm, -50 mm]); // wrong
+        export const f3 = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: 50 N); // wrong
+        export const f4 = par.stewart_forces(rig, at: [0 mm, 0 mm, 250 mm], load: [0 N, 0 N, -50 N], moment: [0 J, 1 J, 0 J]); // wrong
+
+        const bot = bal.wheeled(body: 1.2 kg, height: 80 mm, wheel: 40 mm, wheels: 0.1 kg, max_torque: 0.6 [N*m]);
+        export const k1 = bal.lqr(bot, rate: 200 Hz, tilt_rate: 60 [deg/s]);
+        export const k2 = bal.lqr(bot, rate: 200 Hz, tilt_rate: 60 Hz); // wrong
+
+        export const j1 = jet.turbojet(name: "a", mass_flow: 0.25 [kg/s], pressure_ratio: 3.5, turbine_inlet: 1100 K);
+        export const j2 = jet.turbojet(name: "b", mass_flow: 0.25 [kg/s], pressure_ratio: 3.5, turbine_inlet: 1100 delta_K); // wrong
+
+        export const i1 = hv.inverter(name: "SiC", device: "mosfet", on_resistance: 2 mohm, switching_energy: 1 mJ, ref_voltage: 600 V, ref_current: 200 A, frequency: 10 kHz, max_current: 500 A, device_voltage: 1200 V);
+        const twist: Torque = 0.001 [N*m];
+        export const i2 = hv.inverter(name: "SiC", device: "mosfet", on_resistance: 2 mohm, switching_energy: twist, ref_voltage: 600 V, ref_current: 200 A, frequency: 10 kHz, max_current: 500 A, device_voltage: 1200 V); // wrong
+    }
+
+    export @electrical module e {
+        import std.board as brd;
+        export const b1 = brd.board(name: "a", outline: [[0 mm, 0 mm], [10 mm, 0 mm], [10 mm, 10 mm]], temp_rise: 10 delta_K);
+        export const b2 = brd.board(name: "b", outline: [[0 mm, 0 mm], [10 mm, 0 mm], [10 mm, 10 mm]], temp_rise: 10 degC); // wrong
+        export const b3 = brd.board(name: "c", outline: [[0 mm, 0 mm], [10 mm, 0 mm], [10 mm, 10 mm]], temp_rise: 5 A); // wrong
+    }
+
+    export @test module t {
+        import std.test as t;
+        export const a1 = t.near(20 degC, expected: 21 degC, within: 1 delta_K);
+        export const a2 = t.near(20 degC, expected: 20 delta_K, within: 1 delta_K); // wrong
+        export const a3 = t.at_most(5 J, limit: 6 J);
+        const turn: Torque = 5 [N*m];
+        export const a4 = t.at_most(5 J, limit: turn); // wrong
+        export const a5 = t.at_least(5 [rad/s], limit: 4 Hz); // wrong
+        export const a6 = t.at_most(5 [kg*m^2/s^2], limit: 6 J);
+    }
+}

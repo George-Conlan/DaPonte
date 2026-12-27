@@ -1,0 +1,9 @@
+// the fix: times the wheel's radius
+module bug {
+    fn update_from_velocity(left: Length, right: Length) -> Length = (left + right) / 2;
+    const feedback = 10 [rad/s];
+    const period = 0.01 s;
+    const radius = 50 mm;
+    export const travelled = update_from_velocity(feedback / 1 rad * radius * period, feedback / 1 rad * radius * period);
+    export const ok = abs(travelled - 0.005 m) < 1e-06 m;
+}

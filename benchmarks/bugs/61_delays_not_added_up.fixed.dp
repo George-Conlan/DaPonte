@@ -1,0 +1,7 @@
+module bug {
+    import std.signal as sig;
+    const glove = sig.source("glove", sample: 0 deg, rate: 200 Hz, latency: 4 ms, max_age: 40 ms);
+    const command = sig.stage(glove, name: "retarget", latency: 9 ms);
+    const servo = sig.stage(command, name: "servo bus", latency: 6 ms, output: 0 deg);
+    export const budget = sig.latency_budget(from: glove, to: servo, deadline: 40 ms);
+}

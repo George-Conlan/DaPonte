@@ -1,0 +1,11 @@
+// bug: a mission item's altitude above home was labelled as above sea level, and the other way round
+// source: https://github.com/PX4/PX4-Autopilot/pull/1346
+// expect: missed
+// why: the two altitude frames are names in an enum, and either name is a legal answer in either branch
+module bug {
+    enum AltFrame { above_sea, above_home }
+    const is_relative = true;
+    export const sent = if is_relative { AltFrame.above_sea } else { AltFrame.above_home };
+    export const right = sent == AltFrame.above_home;
+    export const ok = right;
+}

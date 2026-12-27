@@ -19,7 +19,7 @@
 \definecolor{st}{HTML}{9A3A1F}
 \definecolor{bg}{HTML}{F6F7F9}
 \lstdefinelanguage{Da Ponte}{
-  morekeywords={module,import,export,const,var,fn,record,enum,as,return,if,else,for,match,true,false,none,choose,
+  morekeywords={module,import,export,const,var,fn,record,enum,as,return,if,else,for,while,break,continue,match,true,false,none,choose,
                 in,tol,minimizing,maximizing,subject},
   morecomment=[l]{//},
   morestring=[b]",
@@ -181,6 +181,10 @@ export const stiffness = 25 [N/mm];
 
 \texttt{100 km/h} without brackets is an error. Write \texttt{100 [km/h]}. Parentheses are not allowed inside brackets: write \texttt{[kg/kW/h]}, not \texttt{[kg/(kW*h)]}. An exponent is a whole number from -12 to 12 (\texttt{[m\textasciicircum{}2]}, \texttt{[s\textasciicircum{}-{}1]}).
 
+The SI prefixes run from \texttt{f} (1e-15) and \texttt{p} through \texttt{n}, \texttt{u}, \texttt{m}, \texttt{k}, \texttt{M}, \texttt{G} and \texttt{T} to \texttt{P}, \texttt{E}, \texttt{Z} and \texttt{Y} (1e24), on m, s, N, Hz, A, V, W, J and Pa: \texttt{4 Gm}, \texttt{2 Tm}, \texttt{1.5 TW}, \texttt{382.8 YW}. Mass is in g up to \texttt{kg}, then in tonnes: \texttt{t}, \texttt{kt}, \texttt{Mt}, \texttt{Gt}. Long distances have \texttt{AU}, \texttt{ly} and \texttt{pc}; lengths hold any size, so \texttt{1 AU} and \texttt{4.2 ly} work as constants and in builds.
+
+A result is shown in the unit it was written in. When that unit is lost in arithmetic it is shown in a named unit where one fits: \texttt{1361 W / 1 [m\textasciicircum{}2]} is \texttt{1361 W/m\textasciicircum{}2}, \texttt{5 kg / 1 [m\textasciicircum{}2]} is \texttt{5 kg/m\textasciicircum{}2}, a mass times a speed squared is in J, and a force times a length stays in N·m.
+
 A type can be written as a unit in brackets too, for quantities that have no name of their own. The type is the unit's dimension, so any unit of it fits:
 
 \begin{lstlisting}[style=daponte]
@@ -200,7 +204,7 @@ export const spring: [N/mm] = 2 [kN/m];     // 2 N/mm
 \item an angle never needs \texttt{* 180 / pi}: a factor of 180/pi or pi/180 written out next to an Angle converts it a second time (warning ANGLE\_CONVERTED\_BY\_HAND), and an angle in radians written as a rounded pi (\texttt{3.1416 rad}) gives the warning ANGLE\_NEAR\_PI: write it exactly, \texttt{180 deg};
 \item an angular velocity (\texttt{rpm}, \texttt{[deg/s]}) is not a frequency (\texttt{Hz}).
 \end{itemize}
-\item \textbf{Temperatures.} An absolute temperature (\texttt{K}, \texttt{degC}, \texttt{degF}) is not a temperature difference (\texttt{delta\_K}, \texttt{delta\_degC}). Subtracting two absolute temperatures gives a difference. A negative temperature written down is fine (\texttt{-{}20 degC} is 253.15 K), but negating a temperature value (\texttt{-{}t}) is an error: it has no physical meaning. An absolute temperature is scaled on the kelvin scale, the one where scaling has a meaning: \texttt{2 * 20 degC} is 586.3 K, shown as 313.15 degC, and \texttt{1 [W/K] * 20 degC} is 293.15 W.
+\item \textbf{Temperatures.} An absolute temperature (\texttt{K}, \texttt{degC}, \texttt{degF}) is not a temperature difference (\texttt{delta\_K}, \texttt{delta\_degC}). Subtracting two absolute temperatures gives a difference. A negative temperature written down is fine (\texttt{-{}20 degC} is 253.15 K), but negating a temperature value (\texttt{-{}t}) is an error: it has no physical meaning. Multiplying or dividing an absolute temperature by a plain number is an error too: \texttt{20 degC * 2} would scale it from absolute zero and give 313.15 degC. Scale a difference instead (\texttt{(t - 0 degC) * 2}), or the number of kelvin (\texttt{t / 1 K * 2}). A number times \texttt{1 K} makes a temperature (\texttt{x * 1 K}), and a temperature times a unit that is not a plain number works in kelvin: \texttt{1 [W/K] * 20 degC} is 293.15 W.
 \end{itemize}
 
 Named quantity types for declarations include \texttt{Length}, \texttt{Mass}, \texttt{Time}, \texttt{Angle}, \texttt{Force}, \texttt{Torque}, \texttt{Energy}, \texttt{Power}, \texttt{Voltage}, \texttt{Current}, \texttt{Resistance}, \texttt{Frequency}, \texttt{LinearSpeed}, \texttt{AngularVelocity}, \texttt{Acceleration}, \texttt{AngularAcceleration}, \texttt{Pressure}, \texttt{Area}, \texttt{Volume}, \texttt{Density}, \texttt{VolumeFlow}, \texttt{MassFlow}, \texttt{Momentum}, \texttt{AngularMomentum}, \texttt{MomentOfInertia}, \texttt{GravitationalParameter}, \texttt{Irradiance}, \texttt{ArealDensity} and \texttt{Scalar}.
@@ -251,7 +255,7 @@ export const middle = stops[1];                                     // 45 deg
 \item \textbf{Bits of an Int.} \texttt{bit\_and(a, b)}, \texttt{bit\_or(a, b)} and \texttt{bit\_xor(a, b)} work on the 64 bits of two's complement; \texttt{shift\_left(a, n)} is \texttt{a} times 2\textasciicircum{}n and \texttt{shift\_right(a, n)} divides by 2\textasciicircum{}n rounding down, \texttt{n} from 0 to 63. A bit shifted out of range is an overflow, as any Int arithmetic is.
 \item \textbf{Truth values} are \texttt{true} and \texttt{false}, combined with \texttt{\&\&}, \texttt{\textbar{}\textbar{}} and \texttt{!}.
 \item \textbf{Lists} (\texttt{Array\textless{}T\textgreater{}}) hold one type. Indexes are \texttt{Int} and start at 0. \texttt{[0 s, 10 s]} is fine; \texttt{[2 mm, 3 s]} is not. An empty \texttt{[]} takes its element type from where it goes: \texttt{var out: Array\textless{}Length\textgreater{} = [];}, an argument \texttt{count([])}, a field, a function's result, or the other branch \texttt{if ok \{ [] \} else \{ [x] \}}. On its own, \texttt{const a = [];} says nothing about what it holds, so it is an error. \texttt{xs + ys} joins two lists, so a loop builds one with \texttt{out = out + [x];}, and \texttt{len(xs)} is its length.
-\item \textbf{Working with lists.} \texttt{[2 * x for x in xs if x \textgreater{} 1 mm]} builds a new list (also \texttt{for i in 0..n}). \texttt{sum(xs)}, \texttt{min(xs)}, \texttt{max(xs)} (or \texttt{max(a, b)}), \texttt{any(flags)} and \texttt{all(flags)} reduce one; \texttt{first(xs)} and \texttt{get(xs, i)} are Options, so an empty list or an index past the end is a \texttt{none} to handle, not a fault.
+\item \textbf{Working with lists.} \texttt{[2 * x for x in xs if x \textgreater{} 1 mm]} builds a new list (also \texttt{for i in 0..n}). Several \texttt{for} clauses run nested, the first outermost, and each may have its own \texttt{if}: \texttt{[x for row in grid for x in row]} flattens a list of lists. A comprehension inside another builds a list of lists: \texttt{[[i * j for j in 1..4] for i in 1..4]}. \texttt{sum(xs)}, \texttt{min(xs)}, \texttt{max(xs)} (or \texttt{max(a, b)}), \texttt{any(flags)} and \texttt{all(flags)} reduce one; \texttt{first(xs)} and \texttt{get(xs, i)} are Options, so an empty list or an index past the end is a \texttt{none} to handle, not a fault.
 \item \textbf{Maps} (\texttt{Map\textless{}K, V\textgreater{}}) look values up by a Text, Int or enum key: \texttt{const density = ["pla": 1.24 [g/cm\textasciicircum{}3], "petg": 1.27 [g/cm\textasciicircum{}3]];}. \texttt{get(m, key)} is an Option, \texttt{has(m, key)} a Bool, \texttt{keys(m)} and \texttt{values(m)} lists in the order written, \texttt{len(m)} the count; \texttt{[:]} is an empty map, its types from a declaration: \texttt{const m: Map\textless{}Text, Length\textgreater{} = [:];}. \texttt{put(m, key, value)} gives a map with that entry and \texttt{remove(m, key)} one without it; \texttt{m} itself is unchanged.
 \end{itemize}
 
@@ -276,7 +280,7 @@ export fn clamp(a: Angle, lo: Angle, hi: Angle) -> Angle =
     if a < lo { lo } else if a > hi { hi } else { a };
 \end{lstlisting}
 
-A function with a block body ends with \texttt{return}:
+A function with a block body returns with \texttt{return}:
 
 \begin{lstlisting}[style=daponte]
 export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
@@ -286,6 +290,19 @@ export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
     return next;
 }
 \end{lstlisting}
+
+\texttt{return} may also come earlier, inside an \texttt{if} or a loop, to leave the function at once:
+
+\begin{lstlisting}[style=daponte]
+export fn first_long(parts: Array<Length>, limit: Length) -> Option<Length> {
+    for p in parts {
+        if p > limit { return some(p); }
+    }
+    return none;
+}
+\end{lstlisting}
+
+The checker follows every path through the body. If one can reach the closing brace without a \texttt{return}, that is \texttt{RETURN\_MISSING}; an \texttt{if} that returns in both branches counts as returning. Code placed after a \texttt{return}, \texttt{break} or \texttt{continue} that always runs can never run, and is reported as \texttt{STATEMENT\_UNREACHABLE}.
 
 \begin{center}\small
 \begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}X}
@@ -297,16 +314,19 @@ Local variable & \texttt{var x = e;} then \texttt{x = e;} \\
 Local function & \texttt{fn name(a: T) -{}\textgreater{} R = e;} or with a block body \\
 Branch & \texttt{if cond \{ ... \} else if cond \{ ... \} else \{ ... \}} \\
 Loop over a range & \texttt{for i in 0..n \{ ... \}} (0 up to but not including \texttt{n}) \\
-Loop over a list & \texttt{for x in xs \{ ... \}} \\
+Loop over a list & \texttt{for x in xs \{ ... \}} (loops nest: \texttt{for row in grid \{ for x in row \{ ... \} \}}) \\
+Loop while true & \texttt{while cond \{ ... \}} \\
+Leave a loop & \texttt{break;} ends the innermost loop, \texttt{continue;} starts its next turn \\
 Precondition & \texttt{require(x \textgreater{} 0 mm, "x must be positive");} (stops with an error at the caller) \\
-Result & \texttt{return e;} (the last statement) \\
+Result & \texttt{return e;} (anywhere in the body) \\
 \bottomrule
 \end{tabularx}
 \end{center}
 
 \begin{itemize}
 \item \textbf{}\texttt{if} as an expression** needs an \texttt{else} and braces around each value: \texttt{if a \textgreater{} b \{ a \} else \{ b \}}.
-\item \textbf{Loops always end.} There is no \texttt{while}: a robot's controller must finish every tick.
+\item \textbf{\texttt{while}} repeats while its \texttt{Bool} condition holds. \texttt{break} and \texttt{continue} work in \texttt{for} and \texttt{while}; written outside a loop they are \texttt{LOOP\_CONTROL\_OUTSIDE\_LOOP}. A \texttt{while} the evaluator runs is held to the same step budget as everything else (\texttt{loop\_steps} under \texttt{[limits]} in \texttt{daponte.toml}), so a loop that never ends stops with \texttt{EVAL\_BUDGET\_EXCEEDED} instead of hanging.
+\item \textbf{Control ticks have no \texttt{while}.} A robot's controller must finish every tick in bounded time, so a \texttt{while} reached from a \texttt{@control} tick is \texttt{CONTROL\_LOOP\_UNBOUNDED}. Loop over a constant range there and \texttt{break} when done: \texttt{for i in 0..MAX \{ if done \{ break; \} ... \}}.
 \item \textbf{}\texttt{var x = 0} is an \texttt{Int}.** Write \texttt{var x = 0.0} for a real number, or \texttt{var total = 0 mm} for a length.
 \item \textbf{Locals} cannot shadow other locals or be redeclared.
 \item \textbf{A local function} is declared inside a body and used in the rest of it (including by itself, so it may recurse). It reads the enclosing function's parameters and the constants declared before it, but not its \texttt{var}s, whose value would depend on when it is called (\texttt{LOCAL\_FN\_CAPTURES\_VAR}); pass those in as arguments. It cannot be generic (\texttt{LOCAL\_FN\_GENERIC}): declare a generic function at module level.
@@ -316,7 +336,17 @@ Result & \texttt{return e;} (the last statement) \\
 
 \textbf{Calls.} Positional arguments come first, then named ones: \texttt{cnc.end\_mill(number: 1, diameter: 6 mm)}. Arguments are evaluated once, left to right. A parameter declared \texttt{Option\textless{}T\textgreater{}} takes a plain value as \texttt{some(value)}, so \texttt{f(cap: 10 mm)} and \texttt{f(cap: some(10 mm))} mean the same.
 
-\textbf{Numeric functions.} \texttt{sqrt}, \texttt{abs}, \texttt{round}, \texttt{floor}, \texttt{ceil}; \texttt{sin}, \texttt{cos} and \texttt{tan} of an angle; \texttt{asin}, \texttt{acos} and \texttt{atan} of a plain number, and \texttt{atan2(y, x)} of two quantities of one dimension, give angles; \texttt{exp} and \texttt{ln} take plain numbers (divide by a unit first: \texttt{ln(p / 1 bar)}). An exponent is written as a number (\texttt{x \textasciicircum{} 2}, \texttt{r \textasciicircum{} 0.5}), since it decides the result's units; only a plain number may be raised to a computed power (\texttt{(p / k) \textasciicircum{} (1 / n)}). \texttt{verdict(ok, "why")} makes a check's pass or fail result; given an \texttt{Option\textless{}Bool\textgreater{}}, \texttt{none} makes it unknown (a check that cannot be decided, such as a motor's top speed when none is given).
+\textbf{Functions as values.} A function can be passed by name where its type is written \texttt{fn(Params) -{}\textgreater{} Result}. A parameter of that type is called like any function, with its arguments in order (it has no parameter names):
+
+\begin{lstlisting}[style=daponte]
+fn doubled(x: Length) -> Length = x * 2;
+fn twice(f: fn(Length) -> Length, x: Length) -> Length = f(f(x));
+export const a = twice(doubled, 3 mm);      // 12 mm
+\end{lstlisting}
+
+The types must match exactly, parameters and result alike. Local constants, record fields and a function's result can hold a function too: \texttt{const g = doubled;} then \texttt{g(1 mm)}. A generic function, a local function that reads the values around it, and a C function of an \texttt{@native} module cannot be passed (\texttt{FUNCTION\_VALUE\_UNSUPPORTED}). There are no lambdas; declare a small named function instead. Functions as values run on the host, in the evaluator and in programs built by \texttt{daponte compile -{}-program}. Device code and firmware cannot hold one, and the compiler says so.
+
+\textbf{Numeric functions.} \texttt{sqrt}, \texttt{cbrt}, \texttt{abs}, \texttt{round}, \texttt{floor}, \texttt{ceil}; \texttt{sin}, \texttt{cos} and \texttt{tan} of an angle; \texttt{asin}, \texttt{acos} and \texttt{atan} of a plain number, and \texttt{atan2(y, x)} of two quantities of one dimension, give angles; \texttt{exp}, \texttt{ln}, \texttt{log} (the same as \texttt{ln}) and \texttt{log10} take plain numbers (divide by a unit first: \texttt{ln(p / 1 bar)}). The square root of an area is a length, and so is the cube root of a volume: \texttt{cbrt(27 [cm\textasciicircum{}3])} is 3 cm. An exponent is written as a number (\texttt{x \textasciicircum{} 2}, \texttt{r \textasciicircum{} 0.5}), since it decides the result's units; only a plain number may be raised to a computed power (\texttt{(p / k) \textasciicircum{} (1 / n)}). \texttt{verdict(ok, "why")} makes a check's pass or fail result; given an \texttt{Option\textless{}Bool\textgreater{}}, \texttt{none} makes it unknown (a check that cannot be decided, such as a motor's top speed when none is given).
 
 \needspace{10\baselineskip}
 \section{Records and enums}
@@ -344,7 +374,8 @@ export const resting = Mode.idle;
 
   ``\texttt{daponte   export record Joint \{       name: Text; lower: Angle; upper: Angle;       /// The joint's full travel.       fn range(self) -{}\textgreater{} Angle = self.upper -{} self.lower;   \}   }\texttt{}
 \begin{itemize}
-\item Enum values are written \texttt{Enum.variant} and compared with \texttt{==} and \texttt{!=}. Records are not compared with \texttt{==}; compare their fields.
+\item Enum values are written \texttt{Enum.variant} and compared with \texttt{==} and \texttt{!=}.
+\item \textbf{Records compare field by field} with \texttt{==} and \texttt{!=}, when both sides are the same record type. Every field must be something \texttt{==} compares itself: a quantity, a \texttt{Bool}, a \texttt{Text}, an enum without data, or another such record. A record with a list, an Option, a map, a function or a toleranced field is not compared this way (\texttt{TYPE\_MISMATCH} or \texttt{TOLERANCE\_DROPPED} names the field); compare the fields you mean. Quantities compare exactly, as \texttt{==} on numbers does everywhere.
 \end{itemize}
 
 \needspace{10\baselineskip}
@@ -476,6 +507,10 @@ export @cad module parts {
 
 Solids to start from: \texttt{cad.box(size: [x, y, z])}, \texttt{cad.cylinder(radius:, height:)}, \texttt{cad.sphere(radius:)} and \texttt{cad.sphere\_cap(radius:, height:)} (a dome on a flat base at z = 0), besides sketches that are extruded, revolved, lofted or swept.
 
+\texttt{cad.extrude(sketch, height:)} makes a solid from a closed sketch, and \texttt{symmetric: true} grows it half each way. \texttt{draft:} leans the sides inward by an angle, so the far end is smaller. A negative draft leans them outward. The angle must be less than 90 deg either way. If the sides would meet before the full height, you get an error that says where they meet. Add \texttt{closes: true} when you want the part to stop there, which is how drafted extrudes from Onshape come across. \texttt{cad.shell} that would leave no space inside is an error too. \texttt{cad.mass(part)} uses the density of the material \texttt{mat.assign} gave the part, and \texttt{density:} gives one instead.
+
+\texttt{cad.holes(part, at: [...], diameter: 3.4 mm, name: "m")} drills a hole at each point and names them \texttt{m\_1}, \texttt{m\_2} and so on. The checker has to know how many there are, so write the list out or build it with a comprehension over fixed ranges, such as \texttt{[[i * 20 mm, j * 15 mm] for i in 0..5 for j in 0..4]}.
+
 \texttt{cad.outline(start:, segments:)} draws a sketch from its start point through a list of segments. The outline closes itself back to the start. \texttt{cad.line(to)} is a straight line. \texttt{cad.arc(to, through:)} is an arc through a middle point. \texttt{cad.tangent(to)} is an arc that carries on from the curve before it. \texttt{cad.spline(to, through: [...])} is a smooth curve through the points. Give it \texttt{start:} and \texttt{end:} to set the way it leaves its start and arrives at its end. Each is two plain numbers, and only the direction counts:
 
 \begin{lstlisting}[style=daponte]
@@ -486,6 +521,22 @@ const cam = cad.outline(start: [0 mm, 0 mm], segments: [
 \end{lstlisting}
 
 Give both directions or neither. Splines from other CAD programs often fix their end directions, and this is how they come across. Lengths instead of plain numbers, such as \texttt{start: [40 mm, 0 mm]}, are exact derivatives. The curve is then a cubic that runs from 0 to 1 along the points, spaced by the square root of the distance between them. This is Onshape's interpolated spline. Don't mix lengths and plain numbers in one spline.
+
+A spline can also be drawn from its poles. Poles are points that pull the curve towards them. \texttt{cad.bspline(to, poles: [...])} is a B-spline from the end of the curve before it to \texttt{to}, with the poles in between. It is cubic unless you give \texttt{degree:}. Its knots are evenly spaced unless you give \texttt{knots:}. They need the poles' count, plus the degree, plus one, and that count includes the start and \texttt{to}. The first and last knots repeat degree + 1 times, so the curve starts and ends on the outline. \texttt{weights:} makes it rational, one weight for each pole. This is how a spline from Onshape's feature list comes across, and an exact quarter circle looks like this:
+
+\begin{lstlisting}[style=daponte]
+const quarter = cad.outline(start: [10 mm, 0 mm], segments: [
+    cad.bspline(to: [0 mm, 10 mm], poles: [[10 mm, 10 mm]], degree: 2,
+                weights: [1, 0.7071067811865476, 1]),
+    cad.line(to: [0 mm, 0 mm])]);
+\end{lstlisting}
+
+A hole can go into a sloped face too. Give \texttt{z:} with \texttt{x:} and \texttt{y:} to say where the hole starts. Give \texttt{along:} to say which way the drill goes. The hole is drilled square to \texttt{along:}. Start it on the face the drill meets first. Counterbores, countersinks and blind depths work as they do on a flat face:
+
+\begin{lstlisting}[style=daponte]
+const vent = cad.hole(wedge, x: 5 mm, y: 0 mm, z: 15 mm,
+                      along: [0, 0.5, -0.866], diameter: 4 mm, name: "vent");
+\end{lstlisting}
 
 A sweep can follow a sketched path, as in Onshape or SolidWorks. \texttt{cad.path(start:, segments:)} takes the same segments as \texttt{cad.outline}, but it is not closed back to its start. Put it on a plane with \texttt{cad.on}. Then \texttt{cad.sweep(profile, along: path)} sweeps the profile along it. The profile stays where you drew it. Draw it across the path's start. The profile turns with the path, a sharp corner is mitred, and the ends are capped. This bends a paperclip from a 4 mm wire:
 
@@ -499,7 +550,27 @@ const clip = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
 const wire = cad.sweep(cad.on(cad.circle(2 mm), plane: "yz"), along: clip);
 \end{lstlisting}
 
-A path is open, so it has no inside. Only \texttt{cad.on}, \texttt{cad.on\_face} and \texttt{along:} take one. With \texttt{path:} instead, \texttt{cad.sweep(sketch, path: [[x, y, z], ...])} runs along a smooth spline through the points, the sketch moved to its start.
+A sweep along a path can change size on the way. \texttt{scale: 0.7} shrinks the profile evenly until it is 0.7 of its size at the far end, and a scale above 1 grows it. A scaled sweep needs a path of one segment, so draw a curved path as one \texttt{cad.spline}. A sweep can also be thin. Then the profile's outline is swept instead of its face, and a wall grows from it: \texttt{inside:} thick toward the middle of the profile and \texttt{outside:} thick away from it. Give one or both. This is Onshape's thin sweep. This horn is a 2 mm wall that narrows as it bends:
+
+\begin{lstlisting}[style=daponte]
+const horn_line = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
+    cad.spline(to: [20 mm, 40 mm], through: [[4 mm, 20 mm]])]), plane: "xz");
+const horn = cad.sweep(cad.on(cad.circle(10 mm), plane: "xy"), along: horn_line, scale: 0.7,
+                       inside: 1 mm, outside: 1 mm);
+\end{lstlisting}
+
+\texttt{scale:}, \texttt{inside:} and \texttt{outside:} work only with \texttt{along:}. A scale must be more than 0, and the walls can't be negative.
+
+A path can also become a wall. Give \texttt{cad.extrude} a path and \texttt{left:} or \texttt{right:}, or both. The wall stands up from the path's plane by \texttt{height:} and is as thick as the two added together. Left and right are seen from the side the plane's normal points to, facing along the path. Corners stay sharp. This is Onshape's thin extrude, and its thicken of an extruded surface. This fence is 2 mm thick:
+
+\begin{lstlisting}[style=daponte]
+const fence_line = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
+    cad.line(to: [40 mm, 0 mm]),
+    cad.line(to: [40 mm, 25 mm])]), plane: "xy");
+const fence = cad.extrude(fence_line, height: 15 mm, left: 2 mm);
+\end{lstlisting}
+
+A path is open, so it has no inside. Only \texttt{cad.on}, \texttt{cad.on\_face}, \texttt{along:} and a wall's \texttt{cad.extrude} take one. A wall takes neither \texttt{symmetric:} nor \texttt{draft:}. With \texttt{path:} instead, \texttt{cad.sweep(sketch, path: [[x, y, z], ...])} runs along a smooth spline through the points, the sketch moved to its start.
 
 Wings, blades and vanes are lofted through sections. \texttt{cad.airfoil(naca: "2412", chord: 40 mm)} is a NACA 4-digit airfoil, its leading edge at \texttt{x:}, \texttt{y:} and its chord along +x, turned anticlockwise by \texttt{angle:} about the leading edge. \texttt{cad.blade\_section(chord:, inlet:, outlet:, thickness:)} is a compressor or turbine blade section that turns the flow from its inlet to its outlet angle (both measured from +x, the flow's direction), \texttt{thickness} its greatest thickness per chord and \texttt{edge:} an optional trailing-edge thickness. Its centroid sits at \texttt{x:}, \texttt{y:}, so sections stacked at one point make a blade that spinning does not bend:
 
@@ -515,6 +586,23 @@ A blade's angles can come from its stage's analysis, so the shape follows the cy
 \texttt{cad.intersect(a, b)} keeps only what two parts share, such as a row of blades trimmed to the shroud's shape. \texttt{cad.section(part, y: 0 mm)} cuts a part with the plane y = 0 mm (through its Z axis) and gives the cut's rings as \texttt{[x, z]} points, such as a turned part's profile; \texttt{tolerance:} sets how closely curves are followed (1 µm by default). \texttt{cad.triangles(part, tolerance: 0.05 mm)} gives the part's surface as triangles, each three \texttt{[x, y, z]} corners anticlockwise seen from outside, no point of the surface further than the tolerance from them (what std.lpbf reads). Volumes, masses and inertias are measured three ways (Open CASCADE's Gauss rule, its adaptive rule, and the Gauss rule on a copy split at every knot), each of which is far out on some spline shapes, and the middle one kept, so lofted blades and thin spline outlines weigh what they should.
 
 Blades, ribs and fins standing on a base are joined with \texttt{cad.root\_fillet(base: hub, walls: blades, radius: 1.5 mm)}: a fillet both sides of each wall's root, built along where the wall meets the base and trimmed flush with its ends. It is exact on a flat base; on a curved hub each round is the rolling ball for the hub's tightest curvature along that root. Each wall needs two parallel flat sides.
+
+Moving and turning a part: \texttt{cad.translate(part, x:, y:, z:)} moves it, and \texttt{cad.rotate(part, axis: "z", angle: 30 deg)} turns it about an axis through the origin (or through \texttt{about: [x, y, z]}). The axis is \texttt{"x"}, \texttt{"y"}, \texttt{"z"} or any direction as three numbers, such as \texttt{axis: [1, 1, 0]}. \texttt{cad.circular} takes the same axes. \texttt{cad.torus(major: 20 mm, minor: 4 mm)} is a ring about the Z axis, centred on the origin. \texttt{major} runs from the axis to the middle of the tube, and \texttt{minor} is the tube's radius, which must be the smaller of the two.
+
+\texttt{cad.offset(sketch, -2 mm)} insets an outline and \texttt{cad.offset(sketch, 2 mm)} grows it. An inset can only go so far before the outline closes up. Past that point it is refused, and the message gives the most it can be inset: a 10 mm square takes an inset of less than 5 mm. Outlines must not cross themselves either. A bow-tie polygon, or a \texttt{cad.outline} of straight lines whose edges cross, is refused with the two edges and the point where they meet.
+
+Parts go into an assembly with \texttt{asm.place(part, id: "base", at: [x, y, z])}, and \texttt{asm.assembly([...])} checks that no two parts overlap. Even a part a micrometre across counts. The id can be worked out, so a loop can name its parts:
+
+\begin{lstlisting}[style=daponte]
+fn hub(k: Int) -> PartInstance = asm.place(cad.translate(wheel, x: 60 mm * k), id: "hub_" + text(k));
+export const row = asm.assembly([hub(k) for k in 0..3]);
+\end{lstlisting}
+
+\texttt{PartInstance} is the type of a placed part, which is what \texttt{asm.place} gives. (\texttt{cad.translate} and \texttt{cad.rotate} give a \texttt{Part}.) A written id is checked for twins before anything runs. A worked-out one is checked when the program runs, with the same error, \texttt{ASSEMBLY\_ID\_DUPLICATE}. So is an item taken from a list of placed parts: \texttt{asm.assembly([s[0], s[1]])} is fine, and \texttt{[s[0], s[0]]} stops when it runs.
+
+When an assembly is exported (STEP, STL, SolidWorks), each part is defined once and placed where each copy stands. Copies made with \texttt{cad.translate} or \texttt{cad.rotate} are one part placed several times, so three coils moved apart come out as one coil used three times, each in its place.
+
+A part is built once, however many copies of it there are. A function that makes a part, called once for each copy, gives the same part each time it is called with the same values. The copies then share it, and it is meshed once for the STL. A part read with \texttt{cad.import\_step} can be placed like any other. Each part's own STEP file names its products after the part: a part of three bodies written as \texttt{bracket.step} holds \texttt{bracket}, \texttt{bracket\_body1}, \texttt{bracket\_body2} and \texttt{bracket\_body3}. Two such files can be open in SolidWorks at once without their parts' names clashing.
 
 Named features (\texttt{name: "mount"}) can be referred to later as \texttt{parts.bracket.features.mount}, by a machining step for example. A reference to a feature that no longer exists is an error. Da Ponte never silently picks a different face.
 
@@ -568,6 +656,8 @@ PASS    checks.strong_enough: 0.101989 N·m is at most 0.8 N·m
 
 Every check is \textbf{pass}, \textbf{fail} or \textbf{unknown}, and unknown is never counted as a pass. A finite-element study whose mesh has not converged, for example, gives unknown. A check on a toleranced value must name its \texttt{method}: \texttt{"worst\_case\_linear"}, \texttt{"rss"} or \texttt{"interval"}.
 
+A \texttt{Bool} constant in a \texttt{@test} module is a test too: \texttt{export const ok = gap > 2 mm;} fails when it is false. So is each element of a list of checks (\texttt{all[0]}, \texttt{all[1]}) and each check or \texttt{Bool} field of a record (\texttt{pair.clear}). \texttt{t.expect(cond, "why")} prints its reason only when it fails. \texttt{daponte test} names the exported constants that are not tests and leaves them out (an FEA study kept in a \texttt{@test} module, say). A run that finds no test at all, though \texttt{@test} modules declare constants, is an error, so a check can never vanish into ``0 tests''.
+
 \subsection*{A controller (\texttt{@control})}
 
 A controller runs on a board at a fixed rate. Its state is explicit: each tick takes the state and the input, and returns the next state and a command. This one moves both of the arm's joints toward their targets, at most 1.5 deg per tick each; \texttt{fw.body} below needs its command to be a record with one angle per joint.
@@ -615,6 +705,7 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
 \item \textbf{Faults on the board.} Where the host stops with an error, the board calls \texttt{daponte::fault} (define \texttt{DAPONTE\_FAULT\_HANDLER} to stop the motors) and carries on with 0: an Int overflow, a division by zero, an index out of range, and a function of a number outside its domain (\texttt{sqrt} or \texttt{ln} of a negative, \texttt{asin(2)}, \texttt{tan(90 deg)}, a power or \texttt{exp} that is not finite). \texttt{sin} and \texttt{cos} come from the board's own maths library, so for angles of millions of turns they can differ from the host's in the last few digits.
 \item \textbf{Compiling.} \texttt{daponte compile} turns the controller into C++. A number computed on the host, such as a gain from \texttt{bal.lqr(...)}, can be used in the tick through a constant, and is compiled in as its value. The C++ is written by the compiler written in Da Ponte.
 \item \textbf{Other targets.} \texttt{daponte compile -{}-{}target java} writes Java (for an FTC robot's code) and \texttt{-{}-{}target js} writes one JavaScript module, for a web page or a simulator. In JavaScript, numbers are plain SI values, an \texttt{Int} stays exact (a 64-bit \texttt{BigInt}, checked for overflow), and each controller is a class with a \texttt{state} and a \texttt{step(input)}. A number that goes wrong (an overflow, \texttt{sqrt} of a negative) is recorded in \texttt{DaPonte.lastFault} and the value becomes 0, as on a board; it never throws. \texttt{-{}-{}check} runs the output (g++, javac or Node) and compares every value with Da Ponte's.
+\item \textbf{Names that are keywords there.} A name that C++, Java or JavaScript keeps for itself gets an underscore after it in the code written: a function \texttt{double} is \texttt{double\_}, and a field \texttt{new} is \texttt{new\_}. It is the same in every target, and in the firmware that calls the controller.
 \end{itemize}
 
 \subsection*{Wiring and firmware (\texttt{@device})}
@@ -1277,7 +1368,7 @@ Postfix & \texttt{.member}, \texttt{call(...)}, \texttt{list[index]} \\
 
 \subsection*{Keywords}
 
-\texttt{module} \texttt{import} \texttt{export} \texttt{const} \texttt{var} \texttt{fn} \texttt{record} \texttt{enum} \texttt{as} \texttt{return} \texttt{if} \texttt{else} \texttt{for} \texttt{match} \texttt{true} \texttt{false} \texttt{none} \texttt{choose}
+\texttt{module} \texttt{import} \texttt{export} \texttt{const} \texttt{var} \texttt{fn} \texttt{record} \texttt{enum} \texttt{as} \texttt{return} \texttt{if} \texttt{else} \texttt{for} \texttt{while} \texttt{break} \texttt{continue} \texttt{match} \texttt{true} \texttt{false} \texttt{none} \texttt{choose}
 
 Words with a meaning only in place, usable as names elsewhere: \texttt{frame} \texttt{clock} \texttt{quantity} \texttt{in} \texttt{tol} \texttt{to} \texttt{minimizing} \texttt{maximizing} \texttt{subject} \texttt{with} \texttt{require}.
 

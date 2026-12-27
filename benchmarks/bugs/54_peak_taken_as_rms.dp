@@ -1,0 +1,8 @@
+// bug: the 325 V peak of the mains used where the heater's power needs the RMS voltage, so the power comes out double
+// expect: missed
+// why: peak and RMS are both voltages
+module bug {
+    const mains = 325 V;                    // peak
+    const power: Power = mains * mains / 53 ohm;
+    export const ok = power < 1100 W;
+}

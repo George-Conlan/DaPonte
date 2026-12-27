@@ -1,0 +1,8 @@
+// bug: a heading in tenths of a degree was used as the heading to hold, in degrees
+// source: https://github.com/iNavFlight/inav/pull/9329
+// expect: correct
+module bug {
+    const override = 900 * 0.1 deg;
+    export const target: Angle = override;
+    export const ok = abs(target - 90.0 deg) < 1e-06 deg;
+}

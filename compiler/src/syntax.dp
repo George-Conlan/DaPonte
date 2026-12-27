@@ -25,8 +25,9 @@ module syntax {
         array(span: Span, items: Array<Expr>),
         map(span: Span, entries: Array<Entry>),
         /// [elem for var in items if cond], or in low..high.
+        /// `flat`: elem is an inner comprehension (`[x for row in grid for x in row]`), whose lists are joined.
         comprehension(span: Span, elem: Expr, variable: Text, var_span: Span, low: Option<Expr>, high: Option<Expr>,
-                      items: Option<Expr>, cond: Option<Expr>),
+                      items: Option<Expr>, cond: Option<Expr>, flat: Bool),
         unary(span: Span, op: Text, operand: Expr),
         binary(span: Span, op: Text, left: Expr, right: Expr),
         /// nominal ± dev (symmetric), or nominal + plus - minus tol.
@@ -91,6 +92,14 @@ module syntax {
         call(span: Span, call: Expr),
         /// a function declared inside a function body
         local_fn(span: Span, decl: Decl),
+        /// `while cond { ... }`
+        while_loop(span: Span, cond: Expr, body: Array<Stmt>),
+        /// `return e;` before the end of a function body (the final one is the body's result)
+        returned(span: Span, value: Expr),
+        /// `break;`
+        break_loop(span: Span),
+        /// `continue;`
+        continue_loop(span: Span),
     }
 
     // ---------------------------------------------------------------- declarations
@@ -105,11 +114,11 @@ module syntax {
 
     export record Variant { span: Span; name: Text; fields: Array<Field>; doc: Option<Text>; }
 
-    /// A function's body: an expression after `=`, a block of statements ending in `return`, or none (an
-    /// @interface operation).
+    /// A function's body: an expression after `=`, a block of statements (its result the final `return`'s value,
+    /// none when every path returns earlier), or none (an @interface operation).
     export enum Body {
         expr(e: Expr),
-        block(span: Span, stmts: Array<Stmt>, result: Expr),
+        block(span: Span, stmts: Array<Stmt>, result: Option<Expr>),
         nobody,
     }
 

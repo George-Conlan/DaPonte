@@ -1,0 +1,6 @@
+module bug {
+    const rate = 2000 [N/m];
+    const travel = 15 mm;
+    const push: Force = rate * travel;
+    export const ok = abs(push - 30 N) < 0.001 N;
+}

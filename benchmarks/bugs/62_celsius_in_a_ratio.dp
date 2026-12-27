@@ -1,0 +1,8 @@
+// bug: the pressure of a warmed tank worked out with a ratio of Celsius temperatures
+// expect: correct
+module bug {
+    const cold = 20 degC;
+    const hot = 80 degC;
+    const pressure = 300 kPa * (hot / cold);
+    export const ok = abs(pressure - 361.4 kPa) < 0.1 kPa;
+}

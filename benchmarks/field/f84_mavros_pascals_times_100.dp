@@ -1,0 +1,9 @@
+// bug: a pressure that had become pascals was still multiplied by 100 as if in millibars
+// source: https://github.com/mavlink/mavros/pull/1002
+// expect: correct
+module bug {
+    fn fluid_pressure(p: Pressure) -> Scalar = p / 1 Pa;
+    const abs_pressure = 98000 Pa;
+    export const published = fluid_pressure(abs_pressure);
+    export const ok = abs(published - 98000.0) < 1e-06;
+}

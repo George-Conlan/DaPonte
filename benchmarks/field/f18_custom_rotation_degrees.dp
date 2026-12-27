@@ -1,0 +1,9 @@
+// bug: the board's custom roll, pitch and yaw parameters, in degrees, were passed to from_euler(), which takes radians
+// source: https://github.com/ArduPilot/ardupilot/pull/12323
+// expect: correct
+module bug {
+    fn from_euler(roll: Angle) -> Scalar = sin(roll);   // one entry of the rotation matrix
+    const custom_roll = 90 deg;
+    export const r21 = from_euler(custom_roll);
+    export const ok = abs(r21 - 1.0) < 1e-06;
+}

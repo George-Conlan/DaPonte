@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from .checker import Checker, Symbol, check
 from .diagnostics import Diagnostic, Severity, DaPonteError
 from .driver import CheckResult, EvalResult, evaluate
-from .evaluator import Q, fmt_value, value_key
+from .evaluator import Q, RecordVal, fmt_value, value_key
 from .loader import Program, load_program
 from .parser import parse_expression
 from .source import SourceFile
@@ -69,6 +69,7 @@ class ImpactReport:
     now_fail: dict[str, object] | None = None  # name -> Diagnostic that now fails
     not_run: list[str] | None = None  # not evaluated because a dependency failed
     choices: dict[str, tuple] | None = None  # `choose` re-searched for --to: name -> (old, new or None, Diagnostic)
+    fields: dict[str, list[tuple[str, str, str]]] | None = None  # a changed record: (field path, before, after)
 
 
 def _find_const_node(program: Program, target: Symbol) -> Const | None:
@@ -94,7 +95,25 @@ def _values(ev: EvalResult) -> dict[str, object]:
     return {s.qualified: v for s, v in ev.values}
 
 
-def impact(result: CheckResult, name: str, to: str | None) -> ImpactReport:
+def _some_values(ck: Checker, wanted: list[Symbol]) -> dict[str, object]:
+    """The values of the constants wanted (and nothing they do not need), by qualified name."""
+    from .evaluator import Evaluator
+
+    ev = Evaluator(ck)
+    out: dict[str, object] = {}
+    try:
+        for s in wanted:
+            if s.kind == "const":
+                out[s.qualified] = ev.const(s)
+    except DaPonteError:
+        raise ValueError("the unchanged program does not evaluate; run `daponte eval` first") from None
+    return out
+
+
+def impact(result: CheckResult, name: str, to: str | None, target_only: bool = False) -> ImpactReport:
+    """What a change to `name` affects. With no new value nothing needs the whole program evaluated: only the
+    constant itself is worked out (`target_only`, for the text report) or it and what depends on it (the JSON
+    report gives each one's value), so a design with slow checks elsewhere still answers at once."""
     if not result.ok or result.checker is None:
         raise ValueError("fix check errors before running impact analysis")
     ck = result.checker
@@ -106,10 +125,13 @@ def impact(result: CheckResult, name: str, to: str | None) -> ImpactReport:
     affected_set = set(affected) | {target}
     unaffected = [s for s in ck.symbols if s.kind == "const" and s not in affected_set]
 
-    before_eval = evaluate(result)
-    if not before_eval.ok:
-        raise ValueError("the unchanged program does not evaluate; run `daponte eval` first")
-    before_vals = _values(before_eval)
+    if to is None:
+        before_vals = _some_values(ck, [target] if target_only else [target] + affected)
+    else:
+        before_eval = evaluate(result)
+        if not before_eval.ok:
+            raise ValueError("the unchanged program does not evaluate; run `daponte eval` first")
+        before_vals = _values(before_eval)
     before = {k: fmt_value(v) for k, v in before_vals.items()}  # type: ignore[arg-type]
 
     after = None
@@ -118,6 +140,7 @@ def impact(result: CheckResult, name: str, to: str | None) -> ImpactReport:
     changed: set[str] | None = None
     now_fail = None
     not_run = None
+    fields: dict[str, list[tuple[str, str, str]]] = {}
     choice_changes: dict[str, tuple] = {}  # name -> (old pick, new pick or None, Diagnostic or None)
     if to is not None:
         if target.kind != "const":
@@ -174,6 +197,7 @@ def impact(result: CheckResult, name: str, to: str | None) -> ImpactReport:
             after = {k: fmt_value(v) for k, v in after_vals.items()}  # type: ignore[arg-type]
             changed = {k for k, bv in before_vals.items()
                        if k in after_vals and value_key(bv) != value_key(after_vals[k])}
+            fields = {k: f for k in changed if (f := field_changes(before_vals[k], after_vals[k]))}
             for k, bv in before_vals.items():
                 av = after_vals.get(k)
                 if isinstance(bv, bool) and (now_fail and k in now_fail or not_run and k in not_run):
@@ -186,7 +210,24 @@ def impact(result: CheckResult, name: str, to: str | None) -> ImpactReport:
                     }[(bv, av)]
                     checks.setdefault(label, []).append(k)
     return ImpactReport(target, affected, unaffected, before, after, checks, after_eval, changed,
-                        now_fail if to is not None else None, not_run if to is not None else None, choice_changes)
+                        now_fail if to is not None else None, not_run if to is not None else None, choice_changes,
+                        fields)
+
+
+def field_changes(before, after, path: str = "") -> list[tuple[str, str, str]] | None:
+    """The fields that differ between two values of one record type, nested records followed (`report.area`),
+    as (field path, before, after); None when the values are not both records of the same type."""
+    if not (isinstance(before, RecordVal) and isinstance(after, RecordVal)
+            and before.decl.qualified == after.decl.qualified and list(before.fields) == list(after.fields)):
+        return None
+    out: list[tuple[str, str, str]] = []
+    for k, b in before.fields.items():
+        a = after.fields[k]
+        if value_key(a) == value_key(b):
+            continue
+        inner = field_changes(b, a, path + k + ".")
+        out += inner if inner else [(path + k, fmt_value(b), fmt_value(a))]
+    return out
 
 
 def _pick(info, rec: dict | None) -> str | None:
@@ -244,7 +285,7 @@ def render(report: ImpactReport, to: str | None) -> str:
             out.append("")
         out.append(f"{label} ({len(changed)})")
         for s in changed:
-            out.append(f"  {s.qualified:<28} {report.before[s.qualified]} → {report.after[s.qualified]}")
+            out.extend(_changed_lines(report, s.qualified))
         if same:
             out.append(f"depends on it, value unchanged ({len(same)})")
             for s in same:
@@ -266,6 +307,16 @@ def render(report: ImpactReport, to: str | None) -> str:
             for k in report.checks.get(label, []):
                 out.append(f"  {marks[label]} {label:<14} {k}")
     return "\n".join(out)
+
+
+def _changed_lines(report: ImpactReport, name: str) -> list[str]:
+    """A changed constant: its value before and after, or for a record, each field that changed."""
+    fields = (report.fields or {}).get(name)
+    if not fields:
+        return [f"  {name:<28} {report.before[name]} → {report.after[name]}"]  # type: ignore[index]
+    kind = report.before[name].split("(", 1)[0]
+    head = f"  {name:<28} {kind}: {len(fields)} field{'s' if len(fields) != 1 else ''} changed"
+    return [head] + [f"    {name + '.' + f:<26} {b} → {a}" for f, b, a in fields]
 
 
 ARTIFACT_WORDS = {"cad": "part", "simulation": "robot", "manufacturing": "job"}
@@ -355,6 +406,8 @@ def to_json(report: ImpactReport, checker: Checker | None = None) -> dict:
             else:
                 e["after"] = after.get(s.qualified)
                 e["status"] = "changed" if s.qualified in (report.changed or set()) else "unchanged"
+                if (report.fields or {}).get(s.qualified):
+                    e["fields"] = [{"name": f, "before": b, "after": a} for f, b, a in report.fields[s.qualified]]  # type: ignore[index]
         return e
 
     arts: dict[str, list[str]] = {"parts": [], "robots": [], "jobs": []}

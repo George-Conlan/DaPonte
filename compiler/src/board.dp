@@ -491,7 +491,7 @@ module board {
                 const skip = (a.net != "" && a.net == c.net) || (a.net == "" && c.net == "") || !shares(a.layers, c.layers);
                 if !skip {
                     const gp = gap(a, c);
-                    const need = if a.net == "" || c.net == "" { b.hole_clearance } else { b.clearance };
+                    const need = if j >= len(cu) { b.hole_clearance } else { b.clearance };  // an unused pad is copper like any other
                     if gp < need - 1e-9 { worst = worst + [Clash(g: gp, a: a.what, c: c.what, na: a.net, nb: c.net, need: need)]; }
                 }
             }
@@ -669,7 +669,9 @@ module board {
         const tree = kc.parse(read(kc.footprint_path(l, fp_id).path));
         var pads: Array<Pad> = [];
         for p in kc.kids(tree, "pad") {
-            if kc.at(p, 2) != "np_thru_hole" {
+            // a pad on no copper layer is an opening in the paste or the mask alone, as under a chip's ground pad
+            const copper = match kc.kid(p, "layers") { some(x) => any([ends_with(kc.word(y), ".Cu") for y in from_index(kc.items(x), 1)]), none => true };
+            if kc.at(p, 2) != "np_thru_hole" && copper {
                 const at = match kc.kid(p, "at") { some(x) => x, none => kc.Sx.list(items: []) };
                 const size = match kc.kid(p, "size") { some(x) => x, none => kc.Sx.list(items: []) };
                 const drill = match kc.kid(p, "drill") { some(x) => [x], none => [] };
@@ -1269,8 +1271,9 @@ module board {
 
     record Drc { status: Text; lines: Array<Text>; }
 
+    /// What a violation is between, in order of name: KiCad gives the two in either order from run to run.
     fn descriptions(v: json.Value) -> Text =
-        join([match json.field(i, "description") { some(d) => json.text_of(d), none => "" } for i in match json.field(v, "items") { some(xs) => json.items_of(xs), none => [] }], "; ");
+        join(checker.sorted_texts([match json.field(i, "description") { some(d) => json.text_of(d), none => "" } for i in match json.field(v, "items") { some(xs) => json.items_of(xs), none => [] }]), "; ");
 
     /// The net of a missing connection. KiCad names one pair of items it would join, but which pair, among equally
     /// near ones, changes from run to run (even for the same file), so only their net is reported.
@@ -1330,7 +1333,7 @@ module board {
         }
         const unconnected = jitems(j, "unconnected_items");
         const missing = checker.sorted_texts(["✗ unconnected: a missing connection on net " + unconnected_net(u) for u in unconnected]);
-        const lines = ["✗ " + x for x in errs] + missing + ["- " + x for x in warns];
+        const lines = ["✗ " + x for x in checker.sorted_texts(errs)] + missing + ["- " + x for x in checker.sorted_texts(warns)];
         const ok = len(errs) == 0 && len(unconnected) == 0;
         const head = "KiCad's rule check (kicad-cli " + version + "): " + text(len(errs)) + " errors, " + text(len(unconnected)) + " unconnected, " + text(len(warns)) + " warnings";
         return Drc(status: if ok { "pass" } else { "fail" }, lines: [head] + lines);

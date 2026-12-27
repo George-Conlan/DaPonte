@@ -1,0 +1,4 @@
+@cad module part {
+    import std.cad as cad;
+    export const block = cad.fillet(cad.box([30 mm, 12 mm, 10 mm]), edges: "|z", radius: 5 mm);
+}

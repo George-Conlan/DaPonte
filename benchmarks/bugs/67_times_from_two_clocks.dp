@@ -1,0 +1,9 @@
+// bug: a time stamped by the board subtracted from one stamped by the laptop, whose clocks started at different moments
+// expect: CLOCK_MISMATCH
+module bug {
+    clock board;
+    clock laptop;
+    const sent = timestamp(12.500 s, clock: board);
+    const received = timestamp(8041.212 s, clock: laptop);
+    export const delay = received - sent;
+}

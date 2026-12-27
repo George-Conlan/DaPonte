@@ -1,0 +1,9 @@
+// bug: when the origin was raised, the reported jump of the down-positive height had the wrong sign
+// source: https://github.com/PX4/PX4-Autopilot/pull/29052
+// expect: missed
+// why: declaring the directions does not help: the origin's rise is an up value, minus it is a down value, so the wrong line is the one the types accept. The right line needs the reasoning that raising the origin lowers everything measured from it
+module bug {
+    const origin_rise = 10 m;                       // altitude minus the old origin's altitude
+    export const reported_jump = -origin_rise;      // of z, down-positive
+    export const ok = abs(reported_jump - 10.0 m) < 1e-06 m;
+}

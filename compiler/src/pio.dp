@@ -428,10 +428,10 @@ module pio {
                "        if (!driving) {  // torque comes on from where the joints are, never from the controller's start", "            bool known = true;",
                "            for (int i = 0; i < JOINTS; i++) if (isnan(position[i])) known = false;",
                "            if (!known) { monitor(); return; }  // wait until every servo has reported its position", "            local_on();"]
-            + ["            controller.state.at." + fields[k] + " = position[" + text(k) + "];" for k in 0..n]
+            + ["            controller.state.at." + device.safe(fields[k]) + " = position[" + text(k) + "];" for k in 0..n]
             + ["            driving = true;", "        }", "        " + c.input + " input;"]
-            + ["        input.target." + fields[k] + " = target[" + text(k) + "];" for k in 0..n]
-            + ["        input.age = age;", "        auto step = controller.step(input);", "        double q[JOINTS] = {" + join(["step.command." + f for f in fields], ", ") + "};",
+            + ["        input.target." + device.safe(fields[k]) + " = target[" + text(k) + "];" for k in 0..n]
+            + ["        input.age = age;", "        auto step = controller.step(input);", "        double q[JOINTS] = {" + join(["step.command." + device.safe(f) for f in fields], ", ") + "};",
                "        outputs_to(q);", "        flags |= daponte_link::TORQUE_ON;", "        if (step.stale) flags |= daponte_link::STALE;", "    }", "    monitor();",
                "    if (faulted) flags |= daponte_link::FAULTED;", "    if (estop) flags |= daponte_link::ESTOP;", "    if (refused) flags |= daponte_link::REFUSED;",
                "    if (++ticks % 10 == 0) {  // telemetry at a tenth of the control rate",
@@ -576,7 +576,7 @@ module pio {
                      "    " + c.input + " input;"]
             + [if index_of(imu_names, f) >= 0 { "    input." + f + " = " + imu_codes[index_of(imu_names, f)] + ";" } else { "    input." + f + " = " + stick(cs, sc[index_of(sf, f)]) + ";" } for f in fields]
             + ["    auto step = controller.step(input);  // stale input (age > max_input_age): its on_stale decides"]
-            + ["    esc_write(" + text(i) + ", daponte_flight::esc_pulse_us(step.command." + motors[i] + ", true));" for i in 0..len(motors)] + ["}", ""];
+            + ["    esc_write(" + text(i) + ", daponte_flight::esc_pulse_us(step.command." + device.safe(motors[i]) + ", true));" for i in 0..len(motors)] + ["}", ""];
         return join(head + setup + run, "\n");
     }
 
@@ -1010,16 +1010,16 @@ module pio {
                if among(stop_on, "disconnected") { "    if (age > DISCONNECT_S) {  // disconnected: stop (the device system's fault policy)" } else { "    if (age > DISCONNECT_S) {  // disconnected" },
                "        if (running) Serial.println(\"glove lost: outputs off\");", "        outputs_off();", "        running = false;", "        return;", "    }",
                "    daponte_teleop::Status st = retarget.step(p.raw);", "    if (!retarget.have_last) return;  // nothing valid yet", "    " + c.input + " input;"]
-            + ["    input.target." + joints[k] + " = retarget.last[" + text(k) + "];" for k in 0..len(joints)]
-            + ["    input.target." + t_of(raw[k], "field") + " = " + r(n_of(raw[k], "scale")) + " * retarget.value[" + text(index_of(chs, t_of(raw[k], "source"))) + "] + " + r(n_of(raw[k], "offset"))
+            + ["    input.target." + device.safe(joints[k]) + " = retarget.last[" + text(k) + "];" for k in 0..len(joints)]
+            + ["    input.target." + device.safe(t_of(raw[k], "field")) + " = " + r(n_of(raw[k], "scale")) + " * retarget.value[" + text(index_of(chs, t_of(raw[k], "source"))) + "] + " + r(n_of(raw[k], "offset"))
                + ";  // follows the glove's " + t_of(raw[k], "source") for k in 0..len(raw) if t_of(raw[k], "source") != "joint"]
             + ["    input.age = age;", "    auto step = controller.step(input);", "    (void)st;"]
             + (if any([pin_of(s, "enable") >= 0 for s in steppers]) { ["    if (!running) motors_on();"] } else { [] })
             + ["    running = true;"]
-            + ["    servo_to(" + text(i) + ", step.command." + pwm[i].field + ");" for i in 0..len(pwm)]
-            + ["    stepper_to(" + text(i) + ", step.command." + steppers[i].field + ");" for i in 0..len(steppers)]
-            + ["    dc_to(" + text(i) + ", step.command." + dcs[i].field + ");" for i in 0..len(dcs)]
-            + (if len(bus) > 0 { ["    double bus_angles[BUS_SERVOS] = {" + join(["step.command." + s.field for s in bus], ", ") + "};", "    bus_to(bus_angles);", "    bus_monitor();"] } else { [] })
+            + ["    servo_to(" + text(i) + ", step.command." + device.safe(pwm[i].field) + ");" for i in 0..len(pwm)]
+            + ["    stepper_to(" + text(i) + ", step.command." + device.safe(steppers[i].field) + ");" for i in 0..len(steppers)]
+            + ["    dc_to(" + text(i) + ", step.command." + device.safe(dcs[i].field) + ");" for i in 0..len(dcs)]
+            + (if len(bus) > 0 { ["    double bus_angles[BUS_SERVOS] = {" + join(["step.command." + device.safe(s.field) for s in bus], ", ") + "};", "    bus_to(bus_angles);", "    bus_monitor();"] } else { [] })
             + ["}", ""];
         return join(head, "\n");
     }

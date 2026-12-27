@@ -1,0 +1,4 @@
+module bug {
+    const delay: Time = 1000 ohm * 10 uF;
+    export const ok = delay < 20 ms;
+}

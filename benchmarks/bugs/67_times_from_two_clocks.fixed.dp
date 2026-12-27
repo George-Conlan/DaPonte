@@ -1,0 +1,6 @@
+module bug {
+    clock board;
+    const sent = timestamp(12.500 s, clock: board);
+    const received = timestamp(12.512 s, clock: board);
+    export const delay = received - sent;
+}

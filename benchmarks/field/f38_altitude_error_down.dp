@@ -1,0 +1,10 @@
+// bug: the altitude error in a telemetry field that is positive when the vehicle is too low was filled with the down-positive error
+// source: https://github.com/ArduPilot/ardupilot/pull/34952
+// expect: TYPE_KIND_MISMATCH
+// how: get_pos_error_D_m is down-positive by name; the field counts up
+module bug {
+    fn alt_error_field(e: Length<up>) -> Length<up> = e;
+    const pos_error_d: Length<down> = -4 m;      // the target is 4 m above
+    export const sent = alt_error_field(pos_error_d);
+    export const ok = abs(sent - 4.0 m) < 1e-06 m;
+}

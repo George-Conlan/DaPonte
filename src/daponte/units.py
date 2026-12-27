@@ -33,6 +33,12 @@ def dim_pow(a: Dim, n: int) -> Dim:
     return tuple(x * n for x in a)  # type: ignore[return-value]
 
 
+def dim_third(a: Dim) -> Dim | None:
+    if any(x % 3 for x in a):
+        return None
+    return tuple(x // 3 for x in a)  # type: ignore[return-value]
+
+
 def dim_half(a: Dim) -> Dim | None:
     if any(x % 2 for x in a):
         return None
@@ -95,7 +101,8 @@ def _add(sym: str, scale: float, d: Dim, kind: str | None = None) -> None:
     _BASE_UNITS[sym] = Unit(sym, scale, d, kind)
 
 
-_PREFIXES = {"n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9}
+_PREFIXES = {"n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9,
+             "T": 1e12, "P": 1e15, "E": 1e18, "Z": 1e21, "Y": 1e24, "p": 1e-12, "f": 1e-15}
 
 for _sym, _d, _kind in [
     ("m", dim(L=1), None),
@@ -127,7 +134,7 @@ _add("bar", 1e5, dim(M=1, L=-1, T=-2))
 _add("min", 60.0, dim(T=1))
 _add("h", 3600.0, dim(T=1))
 # energy in watt-hours (batteries, drive cycles), volume in litres (fuel), speed in miles per hour
-for _p, _f in (("", 1.0), ("k", 1e3), ("M", 1e6)):
+for _p, _f in (("", 1.0), ("k", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12)):
     _add(_p + "Wh", 3600.0 * _f, dim(M=1, L=2, T=-2), ENERGY)
 _add("L", 1e-3, dim(L=3))
 _add("mL", 1e-6, dim(L=3))
@@ -138,6 +145,11 @@ _add("T", 1.0, dim(M=1, T=-2, I=-1))
 _add("mT", 1e-3, dim(M=1, T=-2, I=-1))
 # astronomy: the astronomical unit (IAU 2012, exact), the day and the Julian year
 _add("AU", 1.495978707e11, dim(L=1))
+_add("ly", 9460730472580800.0, dim(L=1))  # the light-year (IAU: a Julian year at c)
+_add("pc", 3.0856775814913673e16, dim(L=1))  # the parsec (IAU 2015: 648000/pi AU)
+# the metric tonne and its multiples (a megagram is written t, not Mg)
+for _p, _f in (("", 1.0), ("k", 1e3), ("M", 1e6), ("G", 1e9)):
+    _add(_p + "t", 1000.0 * _f, dim(M=1))
 _add("d", 86400.0, dim(T=1))
 _add("yr", 3.15576e7, dim(T=1))
 # battery charge in amp-hours, resistance in ohms (written "ohm": the Greek letter is hard to type)
@@ -179,7 +191,8 @@ _add("delta_degC", 1.0, dim(Th=1), TEMP_DIFF)
 _add("delta_degF", 5.0 / 9.0, dim(Th=1), TEMP_DIFF)
 
 # Remove prefixed forms that collide with real units or read badly.
-for _bad in ("mmin", "Mm", "Gm", "nm", "Mg", "Gg", "µrad", "urad", "nrad", "krad", "Mrad", "Grad"):
+for _bad in ("mmin", "nm", "Mg", "Gg", "Tg", "Pg", "Eg", "Zg", "Yg", "µrad", "urad", "nrad", "prad", "frad", "krad",
+             "Mrad", "Grad", "Trad", "Prad", "Erad", "Zrad", "Yrad"):
     _BASE_UNITS.pop(_bad, None)
 _add("nm", 1e-9, dim(L=1))  # nanometre is legitimate; keep explicitly
 
@@ -329,7 +342,17 @@ _DISPLAY[(dim(L=2), None)] = compose([(lookup("mm"), 2)])  # type: ignore[list-i
 _DISPLAY[(dim(L=3), None)] = compose([(lookup("cm"), 3)])  # type: ignore[list-item]
 _DISPLAY[(dim(M=1, L=-3), None)] = compose([(lookup("kg"), 1), (lookup("m"), -3)])  # type: ignore[list-item]
 _DISPLAY[(dim(T=-1), ANGULAR_VELOCITY)] = compose([(lookup("deg"), 1), (lookup("s"), -1)])  # type: ignore[list-item]
+# per area, per second, and the like: named units over base ones, as an engineer writes them
+for _d, _parts in ((dim(M=1, T=-3), (("W", 1), ("m", -2))), (dim(M=1, L=-2), (("kg", 1), ("m", -2))),
+                   (dim(M=1, T=-1), (("kg", 1), ("s", -1))), (dim(L=3, T=-1), (("m", 3), ("s", -1))),
+                   (dim(M=1, L=1, T=-1), (("N", 1), ("s", 1))), (dim(M=1, L=2), (("kg", 1), ("m", 2))),
+                   (dim(M=1, L=2, T=-1), (("kg", 1), ("m", 2), ("s", -1))), (dim(L=3, T=-2), (("m", 3), ("s", -2))),
+                   (dim(M=1, L=2, T=-3, Th=-1), (("W", 1), ("K", -1))), (dim(M=1, L=1, T=-3, Th=-1), (("W", 1), ("m", -1), ("K", -1))),
+                   (dim(M=1, T=-3, Th=-1), (("W", 1), ("m", -2), ("K", -1))), (dim(L=2, T=-2, Th=-1), (("J", 1), ("kg", -1), ("K", -1)))):
+    _DISPLAY[(_d, None)] = compose([(lookup(_s), _e) for _s, _e in _parts])  # type: ignore[misc]
 _disp(dim(Th=1), TEMPERATURE, "degC")
+ENERGY_DIM = dim(M=1, L=2, T=-2)
+JOULE = _BASE_UNITS["J"]
 DIFF_K = Unit("K", 1.0, dim(Th=1), TEMP_DIFF)  # a difference displays in plain kelvin
 _DISPLAY[(dim(Th=1), TEMP_DIFF)] = DIFF_K
 _DISPLAY[(dim(Th=1), None)] = Unit("K", 1.0, dim(Th=1))
@@ -350,13 +373,13 @@ def display_unit(d: Dim, kind: str | None) -> Unit:
         return _DISPLAY[(d, None)]
     if d == DIMLESS:
         return Unit("", 1.0, DIMLESS, kind)
-    parts = []
-    for sym, e in zip(BASE, d):
-        if e == 1:
-            parts.append(sym)
-        elif e != 0:
-            parts.append(f"{sym}^{e}")
-    return Unit("·".join(parts), 1.0, d, kind)
+    # written as it is read, as compose writes units: kg/s^3, not kg·s^-3
+    num = [sym if e == 1 else f"{sym}^{e}" for sym, e in zip(BASE, d) if e > 0]
+    den = [sym if e == -1 else f"{sym}^{-e}" for sym, e in zip(BASE, d) if e < 0]
+    text = "·".join(num) or "1"
+    if den:
+        text += "/" + "/".join(den)
+    return Unit(text, 1.0, d, kind)
 
 
 _SUPERSCRIPT = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")

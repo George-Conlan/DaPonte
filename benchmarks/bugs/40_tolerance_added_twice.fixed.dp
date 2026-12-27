@@ -1,0 +1,4 @@
+module bug {
+    const pin = 6 mm ± 0.05 mm;
+    export const plated = pin + (0 mm ± 0.01 mm);
+}

@@ -1,0 +1,11 @@
+module bug {
+    frame base;
+    @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 120 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("elbow", axis: "y", offset: [180 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg)],
+            tool: [140 mm, 0 mm, 0 mm]);
+        export const tip = mech.fk(arm, [80 deg, 0 deg]);
+    }
+}

@@ -1,0 +1,6 @@
+// the fix: add them
+module bug {
+    const count = 400;
+    export const reading = 25 degC + count * 0.0125 delta_degC;
+    export const ok = abs(reading - 30.0 degC) < 1e-06 delta_degC;
+}

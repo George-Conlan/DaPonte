@@ -157,6 +157,15 @@ export const stiffness = 25 [N/mm];
 `100 km/h` without brackets is an error. Write `100 [km/h]`. Parentheses are not allowed inside brackets: write
 `[kg/kW/h]`, not `[kg/(kW*h)]`. An exponent is a whole number from -12 to 12 (`[m^2]`, `[s^-1]`).
 
+The SI prefixes run from `f` (1e-15) and `p` through `n`, `u`, `m`, `k`, `M`, `G` and `T` to `P`, `E`, `Z` and `Y`
+(1e24), on m, s, N, Hz, A, V, W, J and Pa: `4 Gm`, `2 Tm`, `1.5 TW`, `382.8 YW`. Mass is in g up to `kg`, then in
+tonnes: `t`, `kt`, `Mt`, `Gt`. Long distances have `AU`, `ly` and `pc`; lengths hold any size, so `1 AU` and
+`4.2 ly` work as constants and in builds.
+
+A result is shown in the unit it was written in. When that unit is lost in arithmetic it is shown in a named
+unit where one fits: `1361 W / 1 [m^2]` is `1361 W/m^2`, `5 kg / 1 [m^2]` is `5 kg/m^2`, a mass times a speed
+squared is in J, and a force times a length stays in N·m.
+
 A type can be written as a unit in brackets too, for quantities that have no name of their own. The type is the
 unit's dimension, so any unit of it fits:
 
@@ -182,8 +191,10 @@ A constant declared in a unit is shown in that unit: `const density: [N*m/kg] = 
 - **Temperatures.** An absolute temperature (`K`, `degC`, `degF`) is not a temperature difference (`delta_K`,
   `delta_degC`). Subtracting two absolute temperatures gives a difference. A negative temperature written down is
   fine (`-20 degC` is 253.15 K), but negating a temperature value (`-t`) is an error: it has no physical meaning.
-  An absolute temperature is scaled on the kelvin scale, the one where scaling has a meaning: `2 * 20 degC` is
-  586.3 K, shown as 313.15 degC, and `1 [W/K] * 20 degC` is 293.15 W.
+  Multiplying or dividing an absolute temperature by a plain number is an error too: `20 degC * 2` would scale it
+  from absolute zero and give 313.15 degC. Scale a difference instead (`(t - 0 degC) * 2`), or the number of
+  kelvin (`t / 1 K * 2`). A number times `1 K` makes a temperature (`x * 1 K`), and a temperature times a unit
+  that is not a plain number works in kelvin: `1 [W/K] * 20 degC` is 293.15 W.
   A temperature worked out by multiplying or dividing (power times a thermal resistance) is a difference, so it
   cannot be declared `Temperature`: declare it `TemperatureDifference`, or add it to one (`ambient + rise`).
 
@@ -279,7 +290,10 @@ export const middle = stops[1];                                     // 45 deg
   `count([])`, a field, a function's result, or the other branch `if ok { [] } else { [x] }`. On its own,
   `const a = [];` says nothing about what it holds, so it is an error.
   `xs + ys` joins two lists, so a loop builds one with `out = out + [x];`, and `len(xs)` is its length.
-- **Working with lists.** `[2 * x for x in xs if x > 1 mm]` builds a new list (also `for i in 0..n`). `sum(xs)`, `min(xs)`, `max(xs)` (or `max(a, b)`), `any(flags)` and `all(flags)` reduce one; `first(xs)` and `get(xs, i)` are Options, so an empty list or an index past the end is a `none` to handle, not a fault.
+- **Working with lists.** `[2 * x for x in xs if x > 1 mm]` builds a new list (also `for i in 0..n`). Several
+  `for` clauses run nested, the first outermost, and each may have its own `if`: `[x for row in grid for x in row]`
+  flattens a list of lists. A comprehension inside another builds a list of lists:
+  `[[i * j for j in 1..4] for i in 1..4]`. `sum(xs)`, `min(xs)`, `max(xs)` (or `max(a, b)`), `any(flags)` and `all(flags)` reduce one; `first(xs)` and `get(xs, i)` are Options, so an empty list or an index past the end is a `none` to handle, not a fault.
 - **Maps** (`Map<K, V>`) look values up by a Text, Int or enum key: `const density = ["pla": 1.24 [g/cm^3], "petg": 1.27 [g/cm^3]];`. `get(m, key)` is an Option, `has(m, key)` a Bool, `keys(m)` and `values(m)` lists in the order written, `len(m)` the count; `[:]` is an empty map, its types from a declaration: `const m: Map<Text, Length> = [:];`. `put(m, key, value)` gives a map with that entry and `remove(m, key)` one without it; `m` itself is unchanged.
 
 ## 7. Constants and functions
@@ -303,7 +317,7 @@ export fn clamp(a: Angle, lo: Angle, hi: Angle) -> Angle =
     if a < lo { lo } else if a > hi { hi } else { a };
 ```
 
-A function with a block body ends with `return`:
+A function with a block body returns with `return`:
 
 ```daponte
 export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
@@ -314,6 +328,21 @@ export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
 }
 ```
 
+`return` may also come earlier, inside an `if` or a loop, to leave the function at once:
+
+```daponte
+export fn first_long(parts: Array<Length>, limit: Length) -> Option<Length> {
+    for p in parts {
+        if p > limit { return some(p); }
+    }
+    return none;
+}
+```
+
+The checker follows every path through the body. If one can reach the closing brace without a `return`, that is
+`RETURN_MISSING`; an `if` that returns in both branches counts as returning. Code placed after a `return`, `break`
+or `continue` that always runs can never run, and is reported as `STATEMENT_UNREACHABLE`.
+
 | Statement | Form |
 | --- | --- |
 | Local constant | `const x = e;` |
@@ -321,12 +350,20 @@ export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
 | Local function | `fn name(a: T) -> R = e;` or with a block body |
 | Branch | `if cond { ... } else if cond { ... } else { ... }` |
 | Loop over a range | `for i in 0..n { ... }` (0 up to but not including `n`) |
-| Loop over a list | `for x in xs { ... }` |
+| Loop over a list | `for x in xs { ... }` (loops nest: `for row in grid { for x in row { ... } }`) |
+| Loop while true | `while cond { ... }` |
+| Leave a loop | `break;` ends the innermost loop, `continue;` starts its next turn |
 | Precondition | `require(x > 0 mm, "x must be positive");` (stops with an error at the caller) |
-| Result | `return e;` (the last statement) |
+| Result | `return e;` (anywhere in the body) |
 
 - **`if` as an expression** needs an `else` and braces around each value: `if a > b { a } else { b }`.
-- **Loops always end.** There is no `while`: a robot's controller must finish every tick.
+- **`while`** repeats while its `Bool` condition holds. `break` and `continue` work in `for` and `while`; written
+  outside a loop they are `LOOP_CONTROL_OUTSIDE_LOOP`. A `while` the evaluator runs is held to the same step budget
+  as everything else (`loop_steps` under `[limits]` in `daponte.toml`), so a loop that never ends stops with
+  `EVAL_BUDGET_EXCEEDED` instead of hanging.
+- **Control ticks have no `while`.** A robot's controller must finish every tick in bounded time, so a `while`
+  reached from a `@control` tick is `CONTROL_LOOP_UNBOUNDED`. Loop over a constant range there and `break` when
+  done: `for i in 0..MAX { if done { break; } ... }`.
 - **`var x = 0` is an `Int`.** Write `var x = 0.0` for a real number, or `var total = 0 mm` for a length.
 - **Locals** cannot shadow other locals or be redeclared.
 - **A local function** is declared inside a body and used in the rest of it (including by itself, so it may
@@ -346,10 +383,27 @@ export fn step_toward(now: Angle, goal: Angle, most: Angle) -> Angle {
 are evaluated once, left to right. A parameter declared `Option<T>` takes a plain value as `some(value)`, so
 `f(cap: 10 mm)` and `f(cap: some(10 mm))` mean the same.
 
-**Numeric functions.** `sqrt`, `abs`, `round`, `floor`, `ceil`; `sin`, `cos` and `tan` of an angle; `asin`,
-`acos` and `atan` of a plain number, and `atan2(y, x)` of two quantities of one dimension, give angles; `exp`
-and `ln` take plain numbers (divide by a unit first: `ln(p / 1 bar)`). An exponent is written as a number
-(`x ^ 2`, `r ^ 0.5`), since it decides the result's units; only a plain number may be raised to a computed power
+**Functions as values.** A function can be passed by name where its type is written `fn(Params) -> Result`. A
+parameter of that type is called like any function, with its arguments in order (it has no parameter names):
+
+```daponte
+fn doubled(x: Length) -> Length = x * 2;
+fn twice(f: fn(Length) -> Length, x: Length) -> Length = f(f(x));
+export const a = twice(doubled, 3 mm);      // 12 mm
+```
+
+The types must match exactly, parameters and result alike. Local constants, record fields and a function's result
+can hold a function too: `const g = doubled;` then `g(1 mm)`. A generic function, a local function that reads the
+values around it, and a C function of an `@native` module cannot be passed (`FUNCTION_VALUE_UNSUPPORTED`). There
+are no lambdas; declare a small named function instead. Functions as values run on the host, in the evaluator and
+in programs built by `daponte compile --program`. Device code and firmware cannot hold one, and the compiler says so.
+
+**Numeric functions.** `sqrt`, `cbrt`, `abs`, `round`, `floor`, `ceil`; `sin`, `cos` and `tan` of an angle;
+`asin`, `acos` and `atan` of a plain number, and `atan2(y, x)` of two quantities of one dimension, give angles;
+`exp`, `ln`, `log` (the same as `ln`) and `log10` take plain numbers (divide by a unit first: `ln(p / 1 bar)`).
+The square root of an area is a length, and so is the cube root of a volume: `cbrt(27 [cm^3])` is 3 cm. An
+exponent is written as a number
+(`x^2`, `r^0.5`), since it decides the result's units; only a plain number may be raised to a computed power
 (`(p / k) ^ (1 / n)`). `verdict(ok, "why")` makes a check's pass or fail result; given an `Option<Bool>`, `none`
 makes it unknown (a check that cannot be decided, such as a motor's top speed when none is given).
 
@@ -385,8 +439,12 @@ export const resting = Mode.idle;
       fn range(self) -> Angle = self.upper - self.lower;
   }
   ```
-- Enum values are written `Enum.variant` and compared with `==` and `!=`. Records are not compared with `==`;
-  compare their fields.
+- Enum values are written `Enum.variant` and compared with `==` and `!=`.
+- **Records compare field by field** with `==` and `!=`, when both sides are the same record type. Every field must
+  be something `==` compares itself: a quantity, a `Bool`, a `Text`, an enum without data, or another such record.
+  A record with a list, an Option, a map, a function or a toleranced field is not compared this way
+  (`TYPE_MISMATCH` or `TOLERANCE_DROPPED` names the field); compare the fields you mean. Quantities compare exactly,
+  as `==` on numbers does everywhere.
 
 ## 9. Option, Result and match
 
@@ -526,6 +584,17 @@ Solids to start from: `cad.box(size: [x, y, z])`, `cad.cylinder(radius:, height:
 `cad.sphere_cap(radius:, height:)` (a dome on a flat base at z = 0), besides sketches that are extruded, revolved,
 lofted or swept.
 
+`cad.extrude(sketch, height:)` makes a solid from a closed sketch, and `symmetric: true` grows it half each way.
+`draft:` leans the sides inward by an angle, so the far end is smaller. A negative draft leans them outward. The
+angle must be less than 90 deg either way. If the sides would meet before the full height, you get an error that
+says where they meet. Add `closes: true` when you want the part to stop there, which is how drafted extrudes from
+Onshape come across. `cad.shell` that would leave no space inside is an error too. `cad.mass(part)` uses the
+density of the material `mat.assign` gave the part, and `density:` gives one instead.
+
+`cad.holes(part, at: [...], diameter: 3.4 mm, name: "m")` drills a hole at each point and names them `m_1`,
+`m_2` and so on. The checker has to know how many there are, so write the list out or build it with a
+comprehension over fixed ranges, such as `[[i * 20 mm, j * 15 mm] for i in 0..5 for j in 0..4]`.
+
 `cad.outline(start:, segments:)` draws a sketch from its start point through a list of segments. The outline closes
 itself back to the start. `cad.line(to)` is a straight line. `cad.arc(to, through:)` is an arc through a middle
 point. `cad.tangent(to)` is an arc that carries on from the curve before it. `cad.spline(to, through: [...])` is a
@@ -544,6 +613,29 @@ they come across. Lengths instead of plain numbers, such as `start: [40 mm, 0 mm
 curve is then a cubic that runs from 0 to 1 along the points, spaced by the square root of the distance between
 them. This is Onshape's interpolated spline. Don't mix lengths and plain numbers in one spline.
 
+A spline can also be drawn from its poles. Poles are points that pull the curve towards them. `cad.bspline(to, poles:
+[...])` is a B-spline from the end of the curve before it to `to`, with the poles in between. It is cubic unless you
+give `degree:`. Its knots are evenly spaced unless you give `knots:`. They need the poles' count, plus the degree,
+plus one, and that count includes the start and `to`. The first and last knots repeat degree + 1 times, so the curve
+starts and ends on the outline. `weights:` makes it rational, one weight for each pole. This is how a spline from
+Onshape's feature list comes across, and an exact quarter circle looks like this:
+
+```daponte
+const quarter = cad.outline(start: [10 mm, 0 mm], segments: [
+    cad.bspline(to: [0 mm, 10 mm], poles: [[10 mm, 10 mm]], degree: 2,
+                weights: [1, 0.7071067811865476, 1]),
+    cad.line(to: [0 mm, 0 mm])]);
+```
+
+A hole can go into a sloped face too. Give `z:` with `x:` and `y:` to say where the hole starts. Give `along:` to say
+which way the drill goes. The hole is drilled square to `along:`. Start it on the face the drill meets first. Counterbores,
+countersinks and blind depths work as they do on a flat face:
+
+```daponte
+const vent = cad.hole(wedge, x: 5 mm, y: 0 mm, z: 15 mm,
+                      along: [0, 0.5, -0.866], diameter: 4 mm, name: "vent");
+```
+
 A sweep can follow a sketched path, as in Onshape or SolidWorks. `cad.path(start:, segments:)` takes the same
 segments as `cad.outline`, but it is not closed back to its start. Put it on a plane with `cad.on`. Then
 `cad.sweep(profile, along: path)` sweeps the profile along it. The profile stays where you drew it. Draw it across
@@ -560,9 +652,37 @@ const clip = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
 const wire = cad.sweep(cad.on(cad.circle(2 mm), plane: "yz"), along: clip);
 ```
 
-A path is open, so it has no inside. Only `cad.on`, `cad.on_face` and `along:` take one. With `path:` instead,
-`cad.sweep(sketch, path: [[x, y, z], ...])` runs along a smooth spline through the points, the sketch moved to its
-start.
+A sweep along a path can change size on the way. `scale: 0.7` shrinks the profile evenly until it is 0.7 of its size
+at the far end, and a scale above 1 grows it. A scaled sweep needs a path of one segment, so draw a curved path as one
+`cad.spline`. A sweep can also be thin. Then the profile's outline is swept instead of its face, and a wall grows from
+it: `inside:` thick toward the middle of the profile and `outside:` thick away from it. Give one or both. This is
+Onshape's thin sweep. This horn is a 2 mm wall that narrows as it bends:
+
+```daponte
+const horn_line = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
+    cad.spline(to: [20 mm, 40 mm], through: [[4 mm, 20 mm]])]), plane: "xz");
+const horn = cad.sweep(cad.on(cad.circle(10 mm), plane: "xy"), along: horn_line, scale: 0.7,
+                       inside: 1 mm, outside: 1 mm);
+```
+
+`scale:`, `inside:` and `outside:` work only with `along:`. A scale must be more than 0, and the walls can't be
+negative.
+
+A path can also become a wall. Give `cad.extrude` a path and `left:` or `right:`, or both. The wall stands up from
+the path's plane by `height:` and is as thick as the two added together. Left and right are seen from the side the
+plane's normal points to, facing along the path. Corners stay sharp. This is Onshape's thin extrude, and its
+thicken of an extruded surface. This fence is 2 mm thick:
+
+```daponte
+const fence_line = cad.on(cad.path(start: [0 mm, 0 mm], segments: [
+    cad.line(to: [40 mm, 0 mm]),
+    cad.line(to: [40 mm, 25 mm])]), plane: "xy");
+const fence = cad.extrude(fence_line, height: 15 mm, left: 2 mm);
+```
+
+A path is open, so it has no inside. Only `cad.on`, `cad.on_face`, `along:` and a wall's `cad.extrude` take one.
+A wall takes neither `symmetric:` nor `draft:`. With `path:` instead, `cad.sweep(sketch, path: [[x, y, z], ...])`
+runs along a smooth spline through the points, the sketch moved to its start.
 
 A sketch is drawn on the xy plane. `cad.on(sketch, plane: "xz", at: 5 mm)` moves it to another main plane, 5 mm
 along that plane's axis. For any other plane, give its origin, the direction of the sketch's x, and the normal:
@@ -648,6 +768,42 @@ a fillet both sides of each wall's root, built along where the wall meets the ba
 It is exact on a flat base; on a curved hub each round is the rolling ball for the hub's tightest curvature along
 that root. Each wall needs two parallel flat sides.
 
+Moving and turning a part: `cad.translate(part, x:, y:, z:)` moves it, and `cad.rotate(part, axis: "z", angle:
+30 deg)` turns it about an axis through the origin (or through `about: [x, y, z]`). The axis is `"x"`, `"y"`, `"z"`
+or any direction as three numbers, such as `axis: [1, 1, 0]`. `cad.circular` takes the same axes, and a count of 1 gives the
+part back. `cad.torus(major:
+20 mm, minor: 4 mm)` is a ring about the Z axis, centred on the origin. `major` runs from the axis to the middle of
+the tube, and `minor` is the tube's radius, which must be the smaller of the two.
+
+`cad.offset(sketch, -2 mm)` insets an outline and `cad.offset(sketch, 2 mm)` grows it. An inset can only go so far
+before the outline closes up. Past that point it is refused, and the message gives the most it can be inset: a
+10 mm square takes an inset of less than 5 mm. Outlines must not cross themselves either. A bow-tie polygon, or a
+`cad.outline` of straight lines whose edges cross, is refused with the two edges and the point where they meet.
+
+Parts go into an assembly with `asm.place(part, id: "base", at: [x, y, z])`, and `asm.assembly([...])` checks that no
+two parts overlap. Even a part a micrometre across counts. The id can be worked out, so a loop can name its parts:
+
+```daponte
+fn hub(k: Int) -> PartInstance = asm.place(cad.translate(wheel, x: 60 mm * k), id: "hub_" + text(k));
+export const row = asm.assembly([hub(k) for k in 0..3]);
+```
+
+`PartInstance` is the type of a placed part, which is what `asm.place` gives. (`cad.translate` and `cad.rotate`
+give a `Part`.) A written id is checked for twins before anything runs. A worked-out one is checked when the
+program runs, with the same error, `ASSEMBLY_ID_DUPLICATE`. So is an item taken from a list of placed parts:
+`asm.assembly([s[0], s[1]])` is fine, and `[s[0], s[0]]` stops when it runs.
+
+When an assembly is exported (STEP, STL, SolidWorks), each part is defined once and placed where each copy stands.
+Copies made with `cad.translate` or `cad.rotate` are one part placed several times, so three coils moved apart
+come out as one coil used three times, each in its place.
+
+A part is built once, however many copies of it there are. A function that makes a part, called once for each
+copy, gives the same part each time it is called with the same values. The copies then share it, and it is meshed
+once for the STL. A part read with `cad.import_step`
+can be placed like any other. Each part's own STEP file names its products after the part: a part of three bodies
+written as `bracket.step` holds `bracket`, `bracket_body1`, `bracket_body2` and `bracket_body3`. Two such files can be
+open in SolidWorks at once without their parts' names clashing.
+
 Named features (`name: "mount"`) can be referred to later as `parts.bracket.features.mount`, by a machining step for
 example. A reference to a feature that no longer exists is an error. Da Ponte never silently picks a different face.
 
@@ -703,6 +859,12 @@ PASS    checks.strong_enough: 0.101989 N·m is at most 0.8 N·m
 Every check is **pass**, **fail** or **unknown**, and unknown is never counted as a pass. A finite-element study
 whose mesh has not converged, for example, gives unknown. A check on a toleranced value must name its `method`:
 `"worst_case_linear"`, `"rss"` or `"interval"`.
+
+A `Bool` constant in a `@test` module is a test too: `export const ok = gap > 2 mm;` fails when it is false. So is
+each element of a list of checks (`all[0]`, `all[1]`) and each check or `Bool` field of a record (`pair.clear`).
+`t.expect(cond, "why")` prints its reason only when it fails. `daponte test` names the exported constants that are
+not tests and leaves them out (an FEA study kept in a `@test` module, say). A run that finds no test at all, though
+`@test` modules declare constants, is an error, so a check can never vanish into "0 tests".
 
 ### A controller (`@control`)
 
@@ -764,6 +926,9 @@ export @control(rate: 100 Hz, max_input_age: 50 ms) module drive {
   number that goes wrong (an overflow, `sqrt` of a negative) is recorded in `DaPonte.lastFault` and the value becomes
   0, as on a board; it never throws. `--check` runs the output (g++, javac or Node) and compares every value with
   Da Ponte's.
+- **Names that are keywords there.** A name that C++, Java or JavaScript keeps for itself gets an underscore after it
+  in the code written: a function `double` is `double_`, and a field `new` is `new_`. It is the same in every
+  target, and in the firmware that calls the controller.
 
 ### Wiring and firmware (`@device`)
 
@@ -1455,7 +1620,7 @@ module count_lines {
 ```
 
 - `io.read_text`, `io.write_text`, `io.write_bytes` (a list of Ints, each 0 to 255), `io.read_bytes` (a file's bytes, the same), `io.list`, `io.rename` (a file or folder moved to `to:`), `io.remove_tree` (a folder and everything in it, read-only files too), `io.copy` (a file copied to `to:`), `io.link` (a second name for a file at `to:`, a hard link; an `err` where the system cannot make one), `io.size` (a file's size in bytes), `io.make_dir` (a folder
-  and any missing parents) and `io.remove` (a file; one not there is fine) give a `Result`: a missing file is an `err` you handle. `io.exists(path)` is a Bool; `io.print(line)` and `io.print_error(line)` write a line; `io.utc_now()` is the time now in UTC as
+  and any missing parents; the Int it gives is 1 when this call made the folder and 0 when it was there already) and `io.remove` (a file; one not there is fine) give a `Result`: a missing file is an `err` you handle. `io.exists(path)` is a Bool; `io.print(line)` and `io.print_error(line)` write a line; `io.utc_now()` is the time now in UTC as
   Text, ISO 8601 to the second (`2026-12-10T18:04:05+00:00`); `io.working_folder()` is the folder the program was started in, as a whole path; `io.program_folder()` is the folder the running program is in, for files shipped beside it; `io.env(name)` is an environment variable as Text, `""` when it is not set.
 - The standard input and output as a stream, for a program that talks to another (a language server):
   `io.read_line()` is the next line of the input without its line end, and `io.read_input(count)` that many bytes
@@ -1800,8 +1965,13 @@ distance, two distances, or a distance and an angle), shells, hole features, and
 mirrors of features or parts. A sketch's curves may cross. The import splits them into regions, and an extrude may
 take the whole sketch or only the regions you clicked in Onshape. An extrude may also start from a flat face of the
 part, start some distance off its sketch, run between two sketch points, or go up to a face. Extrudes can add, cut
-or intersect, and may have draft. A sketch may lie on a tilted plane, and its lines may overlap. It also writes lofts between outlines on parallel planes, sweeps along a sketched path, Boolean
-features that join, cut or intersect whole parts, and splines drawn through points. A derived part
+or intersect, and may have draft. An extrude may go up to a cap face that a later boolean changed. A sketch may lie
+on a tilted plane, and its lines may overlap. It also writes lofts between outlines on parallel planes, sweeps along
+a sketched path, Boolean features that join, cut or intersect whole parts, and splines drawn through points. A
+surface extruded from sketch curves and then thickened becomes a wall (`cad.extrude` of the path with `left:` and
+`right:`). Onshape's offset faces are a close fit, not exact, so such a part is checked to 1e-5 of its volume. A
+fillet on edges that a cut just split can fail in Open CASCADE. The import then rounds the whole edges before the
+cut and makes the cut again. A derived part
 comes in as its own STEP file, which the import saves next to the code and reads with `cad.import_step`. A Part
 Studio with several parts gives each part its own const (`bracket_1`, `bracket_2`), and `bracket` is all of them
 together.
@@ -1809,11 +1979,11 @@ together.
 The code is built and checked against Onshape's STEP before it is written. A few of Onshape's choices do not show in
 its feature list, such as which way a part of a turn goes, or which of two overlapping circles' regions you clicked.
 The import tries each way and keeps the one that matches the STEP. When the list has a feature this version cannot
-write, such as a thicken, the part is read
+write, such as a thin sweep, the part is read
 from its shape as above, and the output says which feature stopped it.
 
-The downloadable Da Ponte imports Onshape parts too, with their fillet and chamfer names. For now it always reads
-the part from its shape. Writing the part from Onshape's feature list isn't in the download yet.
+The downloadable Da Ponte does all of this too. It writes the same code from the feature list and checks it against
+the STEP in the same way.
 
 Run `daponte import` again after the part changes in the CAD program and the change is carried into the file without
 losing yours: constants you renamed, comments and lines you added stay, a moved hole takes its new place and a hole
@@ -1894,8 +2064,8 @@ When the checker reports an error, its code (`TYPE_UNIT_MISMATCH`, `MATCH_NOT_EX
 
 ### Keywords
 
-`module` `import` `export` `const` `var` `fn` `record` `enum` `as` `return` `if` `else` `for` `match` `true` `false`
-`none` `choose`
+`module` `import` `export` `const` `var` `fn` `record` `enum` `as` `return` `if` `else` `for` `while` `break`
+`continue` `match` `true` `false` `none` `choose`
 
 Words with a meaning only in place, usable as names elsewhere: `frame` `clock` `quantity` `in` `tol` `to`
 `minimizing` `maximizing` `subject` `with` `require`.

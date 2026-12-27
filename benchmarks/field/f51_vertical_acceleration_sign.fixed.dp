@@ -1,0 +1,8 @@
+// the fix: no minus sign
+module bug {
+    const before: LinearSpeed<down> = 1 [m/s];
+    const now: LinearSpeed<down> = 2 [m/s];
+    const dt = 0.5 s;
+    export const acceleration: Acceleration<down> = (now - before) / dt;
+    export const ok = abs(acceleration - 2.0 [m/s^2]) < 1e-06 [m/s^2];
+}

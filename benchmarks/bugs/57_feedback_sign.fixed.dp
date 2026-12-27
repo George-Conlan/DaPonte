@@ -1,0 +1,7 @@
+module bug {
+    const kp = 3 [N*m/rad];
+    const target = 30 deg;
+    const measured = 20 deg;
+    const push = kp * (target - measured);
+    export const ok = push > 0 [N*m];
+}

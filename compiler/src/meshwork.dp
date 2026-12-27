@@ -34,7 +34,7 @@ module meshwork {
         export fn vy_occt_tessellate(path: Text, tolerance: Scalar, angular: Scalar) -> Tess;
         export fn vy_occt_tessellate_exact(path: Text, tolerance: Scalar, angular: Scalar) -> Tess;
         export fn vy_occt_write_stl(path: Text, out: Text, tolerance: Scalar, angular: Scalar) -> Int;
-        export fn vy_occt_write_step(path: Text, out: Text) -> Int;
+        export fn vy_occt_write_step(path: Text, out: Text, name: Text) -> Int;
 
         export record Cuts { paths: Int; xy: Array<Scalar>; counts: Array<Int>; }
 
@@ -53,10 +53,10 @@ module meshwork {
 
     fn arg(args: Array<Text>, k: Int) -> Text = if k < len(args) { args[k] } else { "" };
 
-    /// A part's file for `daponte build`: STL or STEP.
+    /// A part's file for `daponte build`: STL or STEP (`step BREP OUT NAME`, its products named after NAME).
     fn written(args: Array<Text>) -> Int {
         const stl = args[0] == "stl";
-        const n = if stl { occt.vy_occt_write_stl(arg(args, 1), arg(args, 2), num_at(args, 3), num_at(args, 4)) } else { occt.vy_occt_write_step(arg(args, 1), arg(args, 2)) };
+        const n = if stl { occt.vy_occt_write_stl(arg(args, 1), arg(args, 2), num_at(args, 3), num_at(args, 4)) } else { occt.vy_occt_write_step(arg(args, 1), arg(args, 2), arg(args, 3)) };
         io.print(if n < 0 { "fail CAD_OPERATION_FAILED the part could not be written to " + arg(args, 2) } else if stl { "stl " + text(n) } else { "step" });
         return 0;
     }

@@ -1,0 +1,7 @@
+// the fix: 0.02 s times the rate: 0.16 deg
+module bug {
+    const brake_rate = 8 [deg/s];
+    const pilot_roll = 5 deg;
+    export const braking = pilot_roll < 0.02 s * brake_rate;
+    export const ok = !braking;
+}

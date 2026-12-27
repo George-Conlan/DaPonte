@@ -71,6 +71,9 @@ def _scale(u) -> tuple[float, bool] | None:
     return None
 
 
+CAD_REACH = 1.0e9  # metres: a million kilometres
+
+
 def dimensions(text: str, name: str = "<source>") -> list[Dim]:
     """The file's dimensions, in the order they are written."""
     root = parse_source(SourceFile(name, text))
@@ -83,7 +86,8 @@ def dimensions(text: str, name: str = "<source>") -> list[Dim]:
             elif isinstance(d, S.Const):
                 q = _quantity(d.value)
                 sc = _scale(q.unit) if q is not None else None
-                if sc is not None:
+                # a length past a million kilometres (an orbit, a light-year) is no part's dimension
+                if sc is not None and (sc[1] or abs(float(q.value) * q.unit.scale) < CAD_REACH):
                     start = q.span.start
                     found.append((".".join(path), d.name, float(q.value), sc[0], sc[1], start, _number_end(text, start)))
 

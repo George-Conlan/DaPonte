@@ -1,0 +1,6 @@
+// bug: a daily energy use in kWh taken as the power of a heater
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    fn breaker(load: Power) -> Current = load / 230 V;
+    export const amps = breaker(12 kWh);
+}

@@ -1,0 +1,5 @@
+module bug {
+    const mains = 325 V / sqrt(2);
+    const power: Power = mains * mains / 53 ohm;
+    export const ok = power < 1100 W;
+}

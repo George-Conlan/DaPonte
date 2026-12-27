@@ -134,6 +134,14 @@ class BothCompilers(unittest.TestCase):
         for unit in (0, 3):
             self.assertEqual(self.native_pull_dims(SRC, eqs, unit), _python_pull_dims(SRC, eqs, unit))
 
+    def test_astronomical_lengths_are_no_dimensions(self):
+        """1 AU is 1.5e14 mm: past a million kilometres a length is no part's dimension, and is not sent to SolidWorks
+        (the compiler written in Da Ponte once stopped with INT_OVERFLOW writing it in millionths)."""
+        text = "module m {\n    export const r = 1 AU;\n    export const far = 4.2 ly;\n    export const near = 9e8 m;\n" \
+               "    export const plate = 30 mm;\n}\n"
+        self.assertEqual([d.name for d in pull.dimensions(text)], ["near", "plate"])
+        self.assertEqual(self.native_pull_dims(text, ['"plate" = 31mm'], 0), _python_pull_dims(text, ['"plate" = 31mm'], 0))
+
     def test_every_example(self):
         files = sorted(p for p in (ROOT / "examples").rglob("*.dp") if "build" not in p.parts)
         seen = 0

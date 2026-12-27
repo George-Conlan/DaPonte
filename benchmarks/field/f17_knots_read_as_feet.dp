@@ -1,0 +1,9 @@
+// bug: the simulator's calibrated airspeed is in knots, and the code turned it into m/s with the factor for feet
+// source: https://github.com/ArduPilot/ardupilot/pull/10608
+// expect: missed
+// why: the unit the author gave the simulator's number is the wrong one; Da Ponte checks units once written, not whether they match the other program's documentation
+module bug {
+    const vcas = 100;                          // as JSBSim sends it: knots
+    export const airspeed = vcas * 1 [ft/s];   // as the code took it
+    export const ok = abs(airspeed - 51.4444 [m/s]) < 0.001 [m/s];
+}

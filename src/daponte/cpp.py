@@ -34,7 +34,10 @@ def messages_json(prog: ir.Program) -> str:
 
 
 def cname(qualified: str) -> str:
-    return qualified.replace(".", "__")
+    return ir.safe_name(qualified.replace(".", "__"))
+
+
+safe = ir.safe_name
 
 
 def unit_comment(t: ir.IRType) -> str:
@@ -59,7 +62,7 @@ class CppGen:
 
     def ctype(self, t: ir.IRType) -> str:
         if t.kind == "param":
-            return t.name
+            return safe(t.name)
         if t.kind == "record" and t.targs:
             return f"{cname(t.name)}<{', '.join(self.ctype(a) for a in t.targs)}>"
         if t.kind == "num":
@@ -95,7 +98,7 @@ class CppGen:
             v = repr(float(x.value))
             return v if ("." in v or "e" in v or "inf" in v) else v + ".0"
         if isinstance(x, ir.Local):
-            return x.name
+            return safe(x.name)
         if isinstance(x, ir.Global):
             return cname(x.qualified)
         if isinstance(x, ir.CallFn):
@@ -104,7 +107,7 @@ class CppGen:
         if isinstance(x, ir.Builtin):
             fn = {"sqrt": "daponte::fsqrt", "abs": "fabs", "sin": "sin", "cos": "cos", "pow": "daponte::fpow",
                   "tan": "daponte::ftan", "asin": "daponte::fasin", "acos": "daponte::facos", "atan": "atan", "atan2": "atan2",
-                  "exp": "daponte::fexp", "ln": "daponte::fln",
+                  "exp": "daponte::fexp", "ln": "daponte::fln", "log": "daponte::fln", "log10": "daponte::flog10", "cbrt": "cbrt",
                   "ipow": "daponte::ipow", "round": "daponte::iround", "floor": "daponte::ifloor",
                   "ceil": "daponte::iceil", "shift_left": "daponte::ishl", "shift_right": "daponte::ishr"}.get(x.name)
             if x.name in ("bit_and", "bit_or", "bit_xor"):
@@ -134,7 +137,7 @@ class CppGen:
         if isinstance(x, ir.MakeRecord):
             return f"{self.ctype(x.type)}{{" + ", ".join(self.e(v) for _, v in x.fields) + "}"
         if isinstance(x, ir.GetField):
-            return f"{self.e(x.obj)}.{x.field}"
+            return f"{self.e(x.obj)}.{safe(x.field)}"
         if isinstance(x, ir.MakeArray):
             elem = self.ctype(x.type.elem)  # type: ignore[arg-type]
             return (f"daponte::List<{elem}>(daponte::Array<{elem}, {len(x.items)}>{{{{"
@@ -142,7 +145,7 @@ class CppGen:
         if isinstance(x, ir.GetIndex):
             return f"daponte::at({self.e(x.obj)}, {self.e(x.index)})"
         if isinstance(x, ir.Variant):
-            return f"{cname(x.type.name)}::{x.variant}"
+            return f"{cname(x.type.name)}::{safe(x.variant)}"
         if isinstance(x, ir.MakeOption):
             elem = self.ctype(x.type.elem)  # type: ignore[arg-type]
             if x.value is None:
@@ -171,14 +174,14 @@ class CppGen:
             bound = ""
             if bind is not None:
                 src = "error" if kind == "err" else "value"
-                bound = f"const auto {bind} = {m}.{src}; (void){bind}; "
+                bound = f"const auto {safe(bind)} = {m}.{src}; (void){safe(bind)}; "
             ret = f"{bound}return {self.e(body)};"
             if i == len(x.arms) - 1 or kind == "wild":
                 parts.append(ret)  # the match is exhaustive, so the last arm needs no test
                 break
             cond = {"some": f"{m}.has", "none": f"!{m}.has", "ok": f"{m}.ok", "err": f"!{m}.ok"}.get(kind)
             if cond is None:
-                cond = f"{m} == {cname(x.subject.type.name)}::{variant}"
+                cond = f"{m} == {cname(x.subject.type.name)}::{safe(variant)}"
             parts.append(f"if ({cond}) {{ {ret} }}")
         if self.in_fn:
             parts.append("}()")
@@ -206,18 +209,19 @@ class CppGen:
         for s in ss:
             if isinstance(s, ir.Let):
                 q = "" if s.mutable else "const "
+                name = safe(s.name)
                 if isinstance(s.value, ir.MakeArray):
-                    out.append(f"{ind}{self.storage(s.name + '_items', s.value)}")
-                    out.append(f"{ind}{q}{self.ctype(s.type)} {s.name} = {s.name}_items;")
+                    out.append(f"{ind}{self.storage(name + '_items', s.value)}")
+                    out.append(f"{ind}{q}{self.ctype(s.type)} {name} = {name}_items;")
                 else:
-                    out.append(f"{ind}{q}{self.ctype(s.type)} {s.name}{unit_comment(s.type)} = {self.e(s.value)};")
+                    out.append(f"{ind}{q}{self.ctype(s.type)} {name}{unit_comment(s.type)} = {self.e(s.value)};")
             elif isinstance(s, ir.Set):
-                out.append(f"{ind}{s.name} = {self.e(s.value)};")
+                out.append(f"{ind}{safe(s.name)} = {self.e(s.value)};")
             elif isinstance(s, ir.ForRange):
                 self.tmp += 1
                 k = f"daponte_i{self.tmp}"
                 out.append(f"{ind}for (int64_t {k} = {self.e(s.low)}; {k} < {self.e(s.high)}; ++{k}) {{")
-                out.append(f"{ind}    const int64_t {s.var} = {k};")
+                out.append(f"{ind}    const int64_t {safe(s.var)} = {k};")
                 out += self.stmts(s.body, ind + "    ")
                 out.append(f"{ind}}}")
             elif isinstance(s, ir.ForEach):
@@ -229,7 +233,7 @@ class CppGen:
                 else:
                     out.append(f"{ind}const {self.ctype(s.items.type)} {lst} = {self.e(s.items)};")
                 out.append(f"{ind}for (size_t {k} = 0; {k} < {lst}.len; ++{k}) {{")
-                out.append(f"{ind}    const {self.ctype(s.type)} {s.var} = {lst}.data[{k}];")
+                out.append(f"{ind}    const {self.ctype(s.type)} {safe(s.var)} = {lst}.data[{k}];")
                 out += self.stmts(s.body, ind + "    ")
                 out.append(f"{ind}}}")
             elif isinstance(s, ir.IfThen):
@@ -239,6 +243,16 @@ class CppGen:
                     out.append(f"{ind}}} else {{")
                     out += self.stmts(s.otherwise, ind + "    ")
                 out.append(f"{ind}}}")
+            elif isinstance(s, ir.While):
+                out.append(f"{ind}while ({self.e(s.cond)}) {{")
+                out += self.stmts(s.body, ind + "    ")
+                out.append(f"{ind}}}")
+            elif isinstance(s, ir.Return):
+                out.append(f"{ind}return {self.e(s.value)};")
+            elif isinstance(s, ir.Break):
+                out.append(f"{ind}break;")
+            elif isinstance(s, ir.Continue):
+                out.append(f"{ind}continue;")
         return out
 
     # ---- file
@@ -260,18 +274,18 @@ class CppGen:
                 out.append(f"//   {n}: {_comment_safe(words)}")
             out.append("")
         for name, et in self.p.enums.items():
-            out.append(f"enum class {cname(name)} {{ {', '.join(et.variants)} }};")
+            out.append(f"enum class {cname(name)} {{ {', '.join(safe(v) for v in et.variants)} }};")
             out.append("")
         for name, rt in _record_order(self.p.records):
             if rt.tparams:
-                out.append("template <" + ", ".join(f"typename {p}" for p in rt.tparams) + ">")
+                out.append("template <" + ", ".join(f"typename {safe(p)}" for p in rt.tparams) + ">")
             out.append(f"struct {cname(name)} {{")
             for f, ft in rt.fields:
-                out.append(f"    {self.ctype(ft)} {f};{unit_comment(ft)}")
+                out.append(f"    {self.ctype(ft)} {safe(f)};{unit_comment(ft)}")
             out.append("};")
             out.append("")
         for name, fn in self.p.functions.items():
-            params = ", ".join(f"{self.ctype(t)} {n}{unit_comment(t)}" for n, t in fn.params)
+            params = ", ".join(f"{self.ctype(t)} {safe(n)}{unit_comment(t)}" for n, t in fn.params)
             out.append(f"{_template(fn)}inline {self.ctype(fn.ret)} {cname(name)}({params});")
         if self.p.functions:
             out.append("")
@@ -288,15 +302,18 @@ class CppGen:
             out.append("")
         self.in_fn = True
         for name, fn in self.p.functions.items():
-            params = ", ".join(f"{self.ctype(t)} {n}" for n, t in fn.params)
+            params = ", ".join(f"{self.ctype(t)} {safe(n)}" for n, t in fn.params)
             out += [f"/// {line}".rstrip() for line in fn.doc.splitlines()]  # the Da Ponte doc comment, kept
             out.append(f"{_template(fn)}inline {self.ctype(fn.ret)} {cname(name)}({params}) {{")
             used = _locals_used(fn)
             for n, _ in fn.params:
                 if n not in used:
-                    out.append(f"    (void){n};  // not used by the Da Ponte source")
+                    out.append(f"    (void){safe(n)};  // not used by the Da Ponte source")
             out += self.stmts(fn.body, "    ")
-            out.append(f"    return {self.e(fn.result)};")
+            if fn.result is not None:
+                out.append(f"    return {self.e(fn.result)};")
+            else:  # every path has returned (the checker makes sure)
+                out.append("    __builtin_unreachable();")
             out.append("}")
             out.append("")
         self.in_fn = False
@@ -396,7 +413,7 @@ def _constant_order(constants: dict) -> list:
 
 def _template(fn: ir.Function) -> str:
     """`template <typename T> ` for a generic function (spec 5.6), else nothing."""
-    return ("template <" + ", ".join(f"typename {p}" for p in fn.tparams) + "> ") if fn.tparams else ""
+    return ("template <" + ", ".join(f"typename {safe(p)}" for p in fn.tparams) + "> ") if fn.tparams else ""
 
 
 def _locals_used(fn: ir.Function) -> set[str]:
@@ -432,7 +449,8 @@ def _locals_used(fn: ir.Function) -> set[str]:
                     st(sub)
 
     st(fn.body)
-    ex(fn.result)
+    if fn.result is not None:
+        ex(fn.result)
     return used
 
 
@@ -455,7 +473,7 @@ def harness(prog: ir.Program, header_name: str) -> str:
             lines.append(f'    flat("{path}", (double)(int){expr});')
         elif t.kind == "record":
             for f, ft in t.fields:
-                emit(f"{path}.{f}", f"{expr}.{f}", ft)
+                emit(f"{path}.{f}", f"{expr}.{safe(f)}", ft)
         elif t.kind == "option":
             lines.append(f'    flat("{path}.has", {expr}.has ? 1.0 : 0.0);')
             lines.append(f"    if ({expr}.has) {{")

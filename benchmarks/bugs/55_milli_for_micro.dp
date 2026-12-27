@@ -1,0 +1,7 @@
+// bug: a 10 µF capacitor typed as 10 mF, so the filter is a thousand times too slow
+// expect: missed
+// why: the unit is right and only its size is wrong; the mutation benchmark counts this kind apart for the same reason
+module bug {
+    const delay: Time = 1000 ohm * 10 mF;
+    export const ok = delay < 20 ms;
+}

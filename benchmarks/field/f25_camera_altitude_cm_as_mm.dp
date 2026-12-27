@@ -1,0 +1,9 @@
+// bug: a camera's altitude in centimetres was sent in a field in millimetres
+// source: https://github.com/ArduPilot/ardupilot/pull/27753
+// expect: correct
+module bug {
+    fn alt_field(alt: Length) -> Scalar = alt / 1 mm;
+    const loc_alt = 58400 cm;
+    export const sent = alt_field(loc_alt);
+    export const ok = abs(sent - 584000.0) < 1e-06;
+}

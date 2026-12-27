@@ -24,7 +24,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import ir
-from .ir_host import (TEXT, Check, Do, HostMatch, ListFrom, MakeMap, MakeVariant, StdCall)
+from .ir_host import (TEXT, CallValue, Check, Do, FnValue, HostMatch, ListFrom, MakeMap, MakeVariant, StdCall)
 
 # The host runtime: one file, shared with the back end written in Da Ponte (compiler/src/emit.dp).
 RUNTIME_FILE = Path(__file__).resolve().parent / "runtime" / "vy_host.hpp"
@@ -61,7 +61,8 @@ from .std_io import DEFAULT_LIMIT_S as DEFAULT_RUN_LIMIT  # noqa: E402  (io.run'
 # (checked where the evaluator refuses: vy::fpow, vy::fsqrt ... fail with its code rather than give an inf or a nan)
 BUILTIN_MATH = {"sqrt": "vy::fsqrt", "abs": "std::fabs", "sin": "vy::m::sin", "cos": "vy::m::cos", "pow": "vy::fpow",
                 "tan": "vy::ftan", "asin": "vy::fasin", "acos": "vy::facos", "atan": "vy::m::atan",
-                "atan2": "vy::m::atan2", "exp": "vy::fexp", "ln": "vy::fln", "ipow": "vy::ipow",
+                "atan2": "vy::m::atan2", "exp": "vy::fexp", "ln": "vy::fln", "log": "vy::fln",
+                "log10": "vy::flog10", "cbrt": "vy::m::cbrt", "ipow": "vy::ipow",
                 "round": "vy::iround", "floor": "vy::ifloor", "ceil": "vy::iceil"}
 
 
@@ -98,6 +99,9 @@ class HostGen:
             return cname("ve_", t.name)
         if k == "denum":
             return cname("vd_", t.name)
+        if k == "fn":  # a function passed as a value
+            *ps, r = t.targs
+            return f"std::function<{self.ctype(r)}({', '.join(self.param_type(p) for p in ps)})>"
         raise NotCompiled(f"{t.describe()} values are not compiled for the host yet")
 
     def param_type(self, t: ir.IRType) -> str:
@@ -136,6 +140,12 @@ class HostGen:
             for a, (_, pt) in zip(x.args, fn.params if fn else [(None, None)] * len(x.args)):
                 args.append(self.num(a) if pt is not None and pt.kind == "num" else self.e(a))
             return cname("vf_", x.qualified) + "(" + ", ".join(args) + ")"
+        if isinstance(x, FnValue):
+            return cname("vf_", x.qualified)
+        if isinstance(x, CallValue):
+            ps = x.callee.type.targs[:-1]
+            args = [self.num(a) if pt.kind == "num" else self.e(a) for a, pt in zip(x.args, ps)]
+            return "(" + self.e(x.callee) + ")(" + ", ".join(args) + ")"
         if isinstance(x, ir.Builtin):
             return self.builtin(x)
         if isinstance(x, ir.BinOp):
@@ -351,8 +361,8 @@ class HostGen:
         items = "" if x.items is None else (self.e(x.items) if not held else c)
         head = (f"for (int64_t v_{x.var} = {self.e(x.low)}; v_{x.var} < {self.e(x.high)}; ++v_{x.var})"  # type: ignore[arg-type]
                 if x.items is None else f"for (const auto& v_{x.var} : {items})")
-        elem = self.num(x.elem) if x.type.elem.kind == "num" else self.e(x.elem)  # type: ignore[union-attr]
-        push = f"{out}.push_back({elem});"
+        elem = self.num(x.elem) if x.type.elem.kind == "num" and not x.flat else self.e(x.elem)  # type: ignore[union-attr]
+        push = f"vy::append({out}, {elem});" if x.flat else f"{out}.push_back({elem});"
         if x.cond is not None:
             push = f"if ({self.e(x.cond)}) {push}"
         return f"[&]() {{ vy::List<{el}> {out}; {held}{head} {{ {push} }} return {out}; }}()"
@@ -395,6 +405,17 @@ class HostGen:
                     out.append(f"{ind}}} else {{")
                     out += self.stmts(s.otherwise, ind + "    ")
                 out.append(f"{ind}}}")
+            elif isinstance(s, ir.While):
+                out.append(f"{ind}while ({self.e(s.cond)}) {{")
+                out += self.stmts(s.body, ind + "    ")
+                out.append(f"{ind}}}")
+            elif isinstance(s, ir.Return):
+                ret = getattr(self, "ret", None)
+                out.append(f"{ind}return {self.num(s.value) if ret is not None and ret.kind == 'num' else self.e(s.value)};")
+            elif isinstance(s, ir.Break):
+                out.append(f"{ind}break;")
+            elif isinstance(s, ir.Continue):
+                out.append(f"{ind}continue;")
             else:
                 raise NotCompiled(f"{type(s).__name__} statements are not compiled for the host yet")
         return out
@@ -527,9 +548,13 @@ class HostGen:
         for f in funcs:
             params = ", ".join(f"{self.param_type(t)} v_{n}" for n, t in f.params)
             out.append(f"{self.ctype(f.ret)} {cname('vf_', f.qualified)}({params}) {{")
+            self.ret = f.ret
             out += self.stmts(f.body, "    ")
-            r = self.num(f.result) if f.ret.kind == "num" else self.e(f.result)
-            out.append(f"    return {r};")
+            if f.result is not None:
+                r = self.num(f.result) if f.ret.kind == "num" else self.e(f.result)
+                out.append(f"    return {r};")
+            else:  # every path has returned (the checker makes sure)
+                out.append("    __builtin_unreachable();")
             out.append("}")
         if entry is None:  # the constants, each in the canonical form, for comparison
             out += [""] + self.shows() + ["", "int main() {"]
@@ -548,7 +573,7 @@ class HostGen:
 
 def _may_act(x) -> bool:
     """Whether an expression calls a function that may act: one of the program's, or of std.io."""
-    if isinstance(x, (ir.CallFn, StdCall)):
+    if isinstance(x, (ir.CallFn, StdCall, CallValue)):
         return True
     if isinstance(x, (list, tuple)):
         return any(_may_act(v) for v in x)
@@ -590,7 +615,7 @@ def reachable(prog, entry: str) -> set[str]:
         stack = [node]
         while stack:
             x = stack.pop()
-            if isinstance(x, (ir.CallFn, ir.Global)):
+            if isinstance(x, (ir.CallFn, ir.Global, FnValue)):
                 todo.append(x.qualified)
             if isinstance(x, (list, tuple)):
                 stack.extend(x)
@@ -661,8 +686,10 @@ def compile_constants(result):
                     node = prog.functions.get(dep)
                     gen = HostGen(prog)
                     if node is not None:
+                        gen.ret = node.ret
                         gen.stmts(node.body, "")
-                        gen.e(node.result)
+                        if node.result is not None:
+                            gen.e(node.result)
                         gen.ctype(node.ret)
                         for _, pt in node.params:
                             gen.ctype(pt)

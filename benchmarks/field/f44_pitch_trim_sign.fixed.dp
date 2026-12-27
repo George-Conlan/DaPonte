@@ -1,0 +1,8 @@
+// the fix: negate the whole of stick minus trim
+module bug {
+    const stick = 0.5;
+    const pitch_max = 45 deg;
+    const trim = 3 deg;
+    export const pitch_sp = -(stick * pitch_max - trim);
+    export const ok = abs(pitch_sp + 19.5 deg) < 1e-06 deg;
+}

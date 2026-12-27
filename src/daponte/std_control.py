@@ -129,7 +129,7 @@ def _constant(ck, e) -> bool:
 
 def check_module(ck, scope) -> None:
     from .checker import StdFnRef
-    from .syntax import Call, ForStmt
+    from .syntax import Call, ForStmt, WhileStmt
 
     a = next(x for x in scope.node.annotations if x.name == "control")
     rate = _literal(ck, a, "rate", units.dim(T=-1), "frequency, e.g. 500 Hz")
@@ -206,6 +206,10 @@ def check_module(ck, scope) -> None:
                 if bound is not None and not _constant(ck, bound):
                     ck.diags.error("CONTROL_LOOP_UNBOUNDED", "a loop in a control tick needs a constant bound",
                                    bound.span, help="e.g. const MAX = 8; for i in 0..MAX { ... }")
+            if isinstance(n, WhileStmt):
+                ck.diags.error("CONTROL_LOOP_UNBOUNDED", "a while loop in a control tick has no bound",
+                               n.cond.span, help="loop over a constant range and break when done: "
+                               "const MAX = 8; for i in 0..MAX { if done { break; } ... }")
     if len(ck.diags.items) == errors:
         from . import ir
 
@@ -296,14 +300,7 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
 
 
 def _invoke(ev, fn_sym, args: dict):
-    from .syntax import Block
-
-    node = fn_sym.node
-    env = dict(args)
-    if isinstance(node.body, Block):
-        ev._exec(node.body.stmts, env, fn_sym, keep=True)
-        return ev.eval(node.body.result, env, fn_sym)
-    return ev.eval(node.body, env, fn_sym)
+    return ev.run_body(fn_sym.node, dict(args), fn_sym)
 
 
 def call(ev, fn: str, e, env, owner):

@@ -386,7 +386,7 @@ module blueprint {
             }
         }
         const cyl = [k for k in at..len(w) if w[k] == "cylat" && k + 5 < len(w)];
-        const others = [k for k in at..len(w) if w[k] == "rotate" || w[k] == "mirror"];
+        const others = [k for k in at..len(w) if w[k] == "rotate" || w[k] == "mirror" || w[k] == "ring"];
         var p = if len(cyl) > 0 { [num_of(w[cyl[0] + 3]), num_of(w[cyl[0] + 4]), num_of(w[cyl[0] + 5])] } else { [] };
         for j in 0..len(maps) {
             const m = maps[len(maps) - 1 - j];

@@ -1,0 +1,19 @@
+The rule for benchmarks/field, written on 2026-12-27 before any fixture from f16 on was written or tested.
+(f01-f15 were chosen earlier, without a written rule; all fifteen meet this one.)
+
+Where we looked: merged pull requests found by searching titles for units, radians, degrees, sign, wrong frame,
+milliseconds, conversion and the like, in the public repositories of ArduPilot, PX4, INAV, Betaflight, Marlin,
+MAVROS, Navigation2, MoveIt, ros2_controllers, OpenRocket, Drake and others named by the links.
+
+A bug goes in when all of these hold:
+ 1. The fix is public and merged, and we read its diff (and its description) before writing the fixture.
+ 2. The fix changes a value that is calculated, compared or passed on. A comment, a log label or a document is not
+    enough, and neither is a rewrite that changes no result.
+ 3. What was wrong is a unit, a sign, a frame, an angle or a time.
+ 4. The mistake can be seen in the program text by someone who knows what each value is and what the place it goes
+    to expects. A wrong measured number, a hardware fault and an integer that overflows cannot.
+ 5. It can be stated in a few lines without changing it. Where the surrounding code is needed to see it, it is left out.
+
+How it is written: each value gets the unit, direction or frame that the original code, its names, its comments or
+its documentation give it, and the mistaken step is kept as it was. What Da Ponte says about it does not decide whether
+it goes in. If Da Ponte misses it, it stays, marked missed, with the reason.

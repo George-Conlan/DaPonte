@@ -118,5 +118,51 @@ class Command(unittest.TestCase):
             self.assertNotIn("PASS", text)  # passing tests are listed only with -v
 
 
+class EveryCheckCounts(unittest.TestCase):
+    """A failing check must never vanish: Bools, lists and records of checks are tests too (user report)."""
+
+    SOURCE = ('module m {\n    @test module checks {\n        import std.test as t;\n'
+              '        record Pair { clear: TestResult; seen: Bool; size: Length; }\n'
+              '        export const ok = 3 < 2;\n'
+              '        export const all = [t.expect(1 > 0, "one is positive"), t.expect(2 < 1, "parts overlap")];\n'
+              '        export const pair = Pair(clear: t.expect(true, "never shown"), seen: false, size: 2 mm);\n'
+              '        export const load = 5 N;\n    }\n}\n')
+
+    def test_bools_lists_and_records_are_tests(self):
+        r = check_text(self.SOURCE)
+        self.assertTrue(r.ok, [d.render() for d in r.diags])
+        got = {o.name.split("checks.")[-1]: (o.status, o.message) for o in testing.run(r)}
+        self.assertEqual(got, {"ok": ("fail", "is false"), "all[0]": ("pass", ""), "all[1]": ("fail", "parts overlap"),
+                               "pair.clear": ("pass", ""), "pair.seen": ("fail", "is false")})
+        self.assertEqual([n.split(".")[-1] for n, _ in testing.not_tests(r)], ["load"])
+
+    def run_cli(self, *args) -> tuple[int, str]:
+        return Command.run_cli(self, *args)
+
+    def file(self, tmp: str, text: str) -> str:
+        path = Path(tmp) / "t.dp"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_command_fails_on_a_false_bool(self):
+        for engine in ([], ["--python"]):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                rc, text = self.run_cli("test", self.file(tmp, self.SOURCE), "-v", *engine)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("5 tests: 2 passed, 3 failed, 0 unknown", text)
+                self.assertIn("FAIL    checks.all[1]: parts overlap", text)
+                self.assertIn("PASS    checks.all[0]\n", text)  # a pass does not print the failure's reason
+                self.assertIn("note: not tests, so left out: checks.load (Force)", text)
+
+    def test_a_test_module_with_no_tests_is_an_error(self):
+        for engine in ([], ["--python"]):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                path = self.file(tmp, "module m {\n    @test module checks {\n        export const load = 5 N;\n    }\n}\n")
+                rc, text = self.run_cli("test", path, *engine)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("error: no tests found, though the @test modules of " + path, text)
+                self.assertIn("0 tests: 0 passed, 0 failed, 0 unknown", text)
+
+
 if __name__ == "__main__":
     unittest.main()

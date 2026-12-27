@@ -1,0 +1,9 @@
+// bug: in acro mode the thrust setpoint, positive up, was put into the body frame's z component, which points down
+// source: https://github.com/PX4/PX4-Autopilot/pull/19709
+// expect: missed
+// why: PX4 keeps thrust as a plain number from 0 to 1, and a plain number has no direction in Da Ponte (Force<down> would, but the original has no force)
+module bug {
+    const thrust_setpoint = 0.6;                 // up
+    export const thrust_body_z = thrust_setpoint;    // the body's z points down
+    export const ok = abs(thrust_body_z + 0.6) < 1e-06;
+}

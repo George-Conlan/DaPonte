@@ -76,7 +76,7 @@ class Standalone(unittest.TestCase):
         from daponte import __version__
 
         code, out, _ = self.standalone("--version")
-        self.assertEqual((code, out), (0, f"daponte {__version__} (spec revision 0.5)\n"))
+        self.assertEqual((code, out), (0, f"daponte {__version__} (spec revision 1.0)\n"))
         code, out, _ = self.standalone("--help")
         self.assertEqual(code, 0)
         for cmd in ("check", "eval", "run", "build", "test", "fmt", "lsp", "setup"):

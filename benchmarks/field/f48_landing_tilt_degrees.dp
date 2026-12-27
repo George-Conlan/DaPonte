@@ -1,0 +1,9 @@
+// bug: the largest tilt while landing, a parameter in degrees, was used as radians
+// source: https://github.com/PX4/PX4-Autopilot/pull/12324
+// expect: correct
+module bug {
+    const tiltmax_lnd = 12 deg;
+    const tilt = 0.5 rad;
+    export const allowed = tilt <= tiltmax_lnd;
+    export const ok = !allowed;
+}

@@ -1,0 +1,6 @@
+module bug {
+    import std.signal as sig;
+    const glove = sig.source("glove", sample: 0 deg, rate: 400 Hz, latency: 4 ms, max_age: 30 ms);
+    fn smooth(s: Signal<Angle, 100 Hz>) -> Signal<Angle, 100 Hz> = s;
+    export const out = smooth(sig.resample(glove, to: 100 Hz, policy: "decimate"));
+}

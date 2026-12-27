@@ -396,7 +396,7 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
                            bound["compressor"][0].span)
             return T.ERROR
         for key, d, eg in (("mass_flow", units.dim(M=1, T=-1), "0.25 [kg/s]"), ("turbine_inlet", units.dim(Th=1), "1100 K")):
-            if getattr(bound[key][1], "dim", None) != d:
+            if getattr(bound[key][1], "dim", None) != d or bound[key][1].kind == units.TEMP_DIFF:
                 ck.diags.error("TYPE_MISMATCH", f"{key} is like {eg}", bound[key][0].span)
                 return T.ERROR
         if "gas" in bound and bound["gas"][0].value.value not in ("two_gamma", "real"):

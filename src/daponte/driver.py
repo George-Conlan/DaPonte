@@ -9,7 +9,7 @@ from .checker import Checker, Symbol, check
 from .diagnostics import DiagnosticBag, DaPonteError
 from .evaluator import Evaluator, Value
 from .loader import Program, load_program
-from .source import SourceFile
+from .source import SourceFile, named
 from .syntax import Module
 
 
@@ -61,7 +61,7 @@ def check_text(text: str, name: str = "<input>", path: Path | None = None, resol
     if entry is None:
         diags = program.diags
         return CheckResult(SourceFile(name, text), None, None, diags, program, path)
-    choices_path = entry.package.root / ch.FILE_NAME if path is not None else None
+    choices_path = entry.package.root / named(entry.package.root, ch.FILE_NAME) if path is not None else None
     data = choices if choices is not None else ch.load(choices_path)
     checker = check(program, resolving=resolving, choices_data=data)
     return CheckResult(entry.source, entry.module, checker, checker.diags, program, path, choices_path)

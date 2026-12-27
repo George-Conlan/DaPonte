@@ -1,0 +1,7 @@
+// the fix: -get_pos_error_D_m()
+module bug {
+    fn alt_error_field(e: Length<up>) -> Length<up> = e;
+    const pos_error_d: Length<down> = -4 m;
+    export const sent = alt_error_field(-pos_error_d);
+    export const ok = abs(sent - 4.0 m) < 1e-06 m;
+}

@@ -1,0 +1,7 @@
+// the fix: -speedD
+module bug {
+    fn pack_vertical(v: LinearSpeed<up>) -> LinearSpeed<up> = v;
+    const speed_d: LinearSpeed<down> = 1.5 [m/s];
+    export const packed = pack_vertical(-speed_d);
+    export const ok = abs(packed + 1.5 [m/s]) < 1e-06 [m/s];
+}

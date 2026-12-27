@@ -20,6 +20,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .source import named
+
 LOCK_FILE = "daponte.lock"
 LOCK_VERSION = 1
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -140,8 +142,8 @@ def digest(root: Path) -> str:
     files = []
     for p in root.rglob("*"):
         rel = p.relative_to(root)
-        if p.is_file() and not (set(rel.parts) & _SKIP_DIRS) and (p.suffix == ".dp" or p.name in (
-                "daponte.toml", "daponte.choices")):
+        if p.is_file() and not (set(rel.parts) & _SKIP_DIRS) and (p.suffix in (".dp", ".vey") or p.name in (
+                "daponte.toml", "daponte.choices", "veyra.toml", "veyra.choices")):
             files.append((rel.as_posix(), p))
     for rel, p in sorted(files):
         h.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
@@ -160,7 +162,7 @@ def resolve_all(entry_root: Path):
     def walk(pkg) -> None:
         edges[pkg.root] = []
         for alias, dep_root in sorted(pkg.deps.items()):
-            if not (dep_root / "daponte.toml").is_file():
+            if not (dep_root / named(dep_root, "daponte.toml")).is_file():
                 continue
             dep = loader.read_manifest(dep_root)
             edges[pkg.root].append((alias, dep.root))
@@ -198,7 +200,7 @@ def _source_of(root_pkg, pkgs: dict, pkg) -> str:
 def read_lock(entry_root: Path) -> list[dict] | None:
     import tomllib
 
-    path = entry_root / LOCK_FILE
+    path = entry_root / named(entry_root, LOCK_FILE)
     if not path.is_file():
         return None
     return tomllib.loads(path.read_text(encoding="utf-8")).get("package", [])

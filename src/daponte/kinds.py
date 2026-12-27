@@ -478,10 +478,33 @@ def check_kind(ck, ref, pname: str, kind: str, arg, at) -> bool:
             return False
         else:
             pass
+    if kind == "id":
+        # an instance's id: a name written in the source, or text worked out when the program runs ("hub_" + text(i))
+        if isinstance(arg.value, TextLit):
+            if not arg.value.value.isidentifier():
+                ck.diags.error("FEATURE_NAME_INVALID", f"{ref}: '{pname}' must be a valid name (letters, digits and _, "
+                               'not starting with a digit), e.g. "elbow"', arg.span)
+                return False
+        elif not isinstance(at, (T.TextType, T.ErrorType)):
+            ck.diags.error("TYPE_MISMATCH", f"{ref}: '{pname}' must be text, e.g. \"hub\" or \"hub_\" + text(i)", arg.span)
+            return False
     if kind == "angle" and not ck._want_q((arg, at), T.ANGLE, str(ref), pname):
         return False
     if kind == "mass" and not ck._want_q((arg, at), T.QType(units.dim(M=1)), str(ref), pname):
         return False
+    if kind == "axis_any":
+        # "x", "y" or "z", or any direction as three numbers
+        el = at.elem if isinstance(at, T.ArrayType) else None
+        if isinstance(arg.value, TextLit) and arg.value.value in ("x", "y", "z"):
+            return True
+        if not (isinstance(el, T.QType) and el.is_plain_scalar):
+            ck.diags.error("AXIS_INVALID", f'{ref}: \'{pname}\' must be "x", "y", "z" or a direction as three '
+                           'numbers, e.g. [1, 1, 0]', arg.span)
+            return False
+        if isinstance(arg.value, ArrayLit) and len(arg.value.items) != 3:
+            ck.diags.error("AXIS_INVALID", f"{ref}: '{pname}' needs exactly 3 numbers (x, y, z), "
+                             f"found {len(arg.value.items)}", arg.span)
+            return False
     if kind == "axis":
         if not (isinstance(arg.value, TextLit) and arg.value.value in ("x", "y", "z")):
             ck.diags.error("AXIS_INVALID", f'{ref}: \'{pname}\' must be "x", "y" or "z"', arg.span)

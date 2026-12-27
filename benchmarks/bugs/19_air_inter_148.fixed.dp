@@ -1,0 +1,4 @@
+module bug {
+    fn descend(rate: LinearSpeed) -> LinearSpeed = -rate;
+    export const climb = descend(800 [ft/min]);
+}

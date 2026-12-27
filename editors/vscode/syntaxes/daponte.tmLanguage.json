@@ -89,7 +89,7 @@
     },
     "keywords": {
       "patterns": [
-        { "name": "keyword.control.daponte", "match": "\\b(return|choose|if|else|for|match)\\b" },
+        { "name": "keyword.control.daponte", "match": "\\b(return|choose|if|else|for|while|break|continue|match)\\b" },
         { "name": "keyword.other.daponte", "match": "\\b(import|export|as)\\b" },
         { "name": "keyword.other.choose.daponte", "match": "\\b(minimizing|maximizing|subject|to|with|in|tol)\\b" },
         { "name": "constant.language.boolean.daponte", "match": "\\b(true|false|none)\\b" }

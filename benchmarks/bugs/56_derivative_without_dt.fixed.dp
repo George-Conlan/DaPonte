@@ -1,0 +1,5 @@
+module bug {
+    const kd = 0.3 [N*m*s/rad];
+    const change = 2 deg;                   // since the last tick
+    export const damping: Torque = torque(kd * change / 2 ms);
+}

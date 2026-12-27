@@ -1,0 +1,10 @@
+// bug: to avoid other aircraft an up-positive velocity was given to a function that takes it down-positive, so the vehicle flew towards them
+// source: https://github.com/ArduPilot/ardupilot/pull/35551
+// expect: TYPE_KIND_MISMATCH
+// how: velocity_neu and set_vel_NED_ms say which way each is measured
+module bug {
+    fn set_vel_ned(z: LinearSpeed<down>) -> LinearSpeed<down> = z;
+    const velocity_neu_z: LinearSpeed<up> = 2.5 [m/s];
+    export const commanded = set_vel_ned(velocity_neu_z);
+    export const ok = abs(commanded + 2.5 [m/s]) < 1e-06 [m/s];
+}

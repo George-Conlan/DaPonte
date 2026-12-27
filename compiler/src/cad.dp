@@ -132,8 +132,36 @@ module cad {
     fn handed(worker: Text, request: Text) -> Bool {
         const path = request_file(worker, request);
         const same = match io.read_text(path) { ok(t) => t == request, err(_) => false };
-        return same || match io.write_text(path, request) { ok(_) => true, err(_) => false };
+        return same || placed(path, request);
     }
+
+    /// A request written in a folder only this run made, then moved to its place whole: another run about to read the
+    /// same request never meets it half-written.
+    fn placed(path: Text, request: Text) -> Bool {
+        var own = "";
+        for k in 0..100 {
+            if own == "" && match io.make_dir(path + "." + text(k)) { ok(made) => made == 1, err(_) => false } { own = path + "." + text(k); }
+        }
+        const wrote = own != "" && match io.write_text(own + "/request", request) { ok(_) => true, err(_) => false };
+        const moved = wrote && match io.rename(own + "/request", to: path) { ok(_) => true, err(_) => false };
+        const cleared = own != "" && match io.remove_tree(own) { ok(_) => true, err(_) => false };
+        return moved || match io.read_text(path) { ok(t) => t == request, err(_) => false };
+    }
+
+    /// Why a worker gave no answer: `who` is "the CAD worker", say. One stopped at its time limit did run, so it is
+    /// not said to be unable to.
+    export fn no_answer(who: Text, why: Text, limit: Text) -> Text =
+        if val.is_found(find(why, "did not finish within its time limit")) {
+            who + " was still working after " + limit + " and was stopped" + mech.help_mark
+            + "build the shape in steps to find the slow one; a cut that only just touches a face, or many cuts sharing an edge, can take the CAD kernel very long, and moving or turning it slightly often helps"
+        }
+        else { who + " could not run: " + why };
+
+    /// Why a worker ended without its answers: what it wrote on its errors, or that it said nothing.
+    export fn ended_early(who: Text, errors: Text) -> Text =
+        if trim(errors) != "" { who + " stopped: " + trim(errors) }
+        else { who + " stopped partway without saying why: it crashed or ran out of memory" + mech.help_mark
+               + "build the shape in steps to find the one that does it, and try it with less detail" };
 
     export fn ask(worker: Text, statements: Array<Text>) -> Asked {
         const kept = [if worker != "" && keepable(s) { kept_answer(worker, s) } else { "" } for s in statements];
@@ -155,13 +183,52 @@ module cad {
         return if fresh.code != "" { fresh } else { Asked(lines: lines + [fresh.lines[j] for j in m..len(fresh.lines)], code: "", message: "") };
     }
 
+    /// Many questions asked of up to `jobs` workers side by side: the answers in the questions' order, as `ask` gives
+    /// them. Questions dealt out in turn, so that a slow part's are shared among the workers.
+    export fn ask_side_by_side(worker: Text, statements: Array<Text>, jobs: Int) -> Asked {
+        const kept = [if worker != "" && keepable(s) { kept_answer(worker, s) } else { "" } for s in statements];
+        const missing = [statements[k] for k in 0..len(statements) if kept[k] == ""];
+        const size = sum_of([len(s) + 1 for s in missing]);
+        const n = max(min(jobs, ceil(len(missing) / 2)), ceil(size / 12000));
+        const groups = [[missing[k] for k in 0..len(missing) if k % n == g] for g in 0..n];
+        const alone = worker == "" || len(missing) < 4 || any([len(join(g, ";")) > 30000 for g in groups]);
+        const none_run: Array<Array<Text>> = [];
+        const got = io.run_each(worker, runs: if alone { none_run } else { [[join(g, ";")] for g in groups] }, limit: 600 s, jobs: jobs);
+        const said = [match got[g] {
+            ok(x) => answered(groups[g], [trim(l) for l in split(x.output, "\n") if trim(l) != ""], x.errors),
+            err(why) => Asked(lines: [], code: "CAD_OPERATION_FAILED", message: no_answer("the CAD worker", why, "10 minutes")),
+        } for g in 0..len(got)];
+        const failed = [a for a in said if a.code != ""];
+        var lines: Array<Text> = [];
+        var m = 0;
+        if !alone && len(failed) == 0 {
+            for k in 0..len(statements) {
+                if kept[k] != "" { lines = lines + [kept[k]]; }
+                else {
+                    const line = said[m % n].lines[floor(m / n)];
+                    const wrote = keepable(statements[k]) && keep_answer(worker, statements[k], line);
+                    lines = lines + [line];
+                    m = m + 1;
+                }
+            }
+        }
+        return if alone { ask(worker, statements) } else if len(failed) > 0 { failed[0] }
+            else { Asked(lines: lines, code: "", message: "") };
+    }
+
+    fn sum_of(xs: Array<Int>) -> Int {
+        var t = 0;
+        for x in xs { t = t + x; }
+        return t;
+    }
+
     fn asked_worker(worker: Text, statements: Array<Text>) -> Asked {
         const request = join(statements, ";");
         return if worker == "" { Asked(lines: [], code: "NOT_EVALUATED", message: "std.cad parts need Gmsh set up for Da Ponte (daponte setup gmsh)") }
             else if len(request) > 30000 && !handed(worker, request) { Asked(lines: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker's request file could not be written beside it") }
             else { match io.run(worker, args: [if len(request) > 30000 { "@" + request_file(worker, request) } else { request }], limit: 600 s) {
                 ok(r) => answered(statements, [trim(x) for x in split(r.output, "\n") if trim(x) != ""], r.errors),
-                err(why) => Asked(lines: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker could not run: " + why),
+                err(why) => Asked(lines: [], code: "CAD_OPERATION_FAILED", message: no_answer("the CAD worker", why, "10 minutes")),
             } };
     }
 
@@ -189,7 +256,7 @@ module cad {
         match io.write_text(answer_file(worker, s), line + "\n.\n") { ok(_) => true, err(_) => false };
 
     fn answered(statements: Array<Text>, lines: Array<Text>, errors: Text) -> Asked =
-        if len(lines) < len(statements) { Asked(lines: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker stopped: " + trim(errors)) }
+        if len(lines) < len(statements) { Asked(lines: [], code: "CAD_OPERATION_FAILED", message: ended_early("the CAD worker", errors)) }
         else { Asked(lines: lines, code: "", message: "") };
 
     export fn words(line: Text) -> Array<Text> = [w for w in split(line, " ") if w != ""];
@@ -210,11 +277,13 @@ module cad {
 
     /// The help cad_shapes gives with a failure the CAD worker reports.
     fn worker_help(message: Text) -> Text =
-        if starts_with(message, "extruding up to the part failed") { "the sketch must face the part: extruded along its plane's normal (+Z for xy, -Y for xz, +X for yz) it has to run into the part" }
+        if val.is_found(find(message, "went wrong in the CAD kernel")) { "move or turn one of them a little, or let them overlap more: faces that only just touch are what the kernel gets wrong" }
+        else if starts_with(message, "extruding up to the part failed") { "the sketch must face the part: extruded along its plane's normal (+Z for xy, -Y for xz, +X for yz) it has to run into the part" }
         else if starts_with(message, "the loft") { "each sketch must be one closed outline, on its own plane, in order along the loft" }
         else if starts_with(message, "the sweep failed") { "the path must bend more gently than the sketch is wide" }
         else if starts_with(message, "the tube could not be made") { "a path that crosses itself, or runs closer to itself than the tube is wide, has no solid" }
         else if starts_with(message, "shelling to a ") { "the wall must be thinner than half the part's thinnest section" }
+        else if ends_with(message, "mm wall leaves no hollow in this part") { "the wall must be thinner than half the part's thinnest section" }
         else { "" };
 
     export fn num(t: Text) -> Scalar = match parse_number(t) { some(x) => x, none => 0.0 };
@@ -303,11 +372,12 @@ module cad {
 
     fn work(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out =
         if op == "box" { box(a, worker) } else if op == "cylinder" { cylinder(a, worker) } else if op == "sphere" { sphere(a, worker) }
+        else if op == "torus" { torus(a, worker) }
         else if op == "sphere_cap" { sphere_cap(a, worker) } else if op == "bore" { bore(a, worker) }
         else if op == "root_fillet" { root_fillet(a, worker) }
         else if op == "translate" { translate(a, worker) }
         else if op == "rect" || op == "circle" || op == "polygon" { sketch(op, a) }
-        else if op == "line" || op == "arc" || op == "tangent" || op == "spline" { segment(op, a) }
+        else if op == "line" || op == "arc" || op == "tangent" || op == "spline" { segment(op, a) } else if op == "bspline" { bspline_segment(a) }
         else if op == "outline" || op == "path" { outline(op, a) } else if op == "rounded_rect" { rounded_rect(a) } else if op == "on" { on_plane(a) }
         else if op == "round_corners" { round_corners(a, worker) } else if op == "offset" { offset_sketch(a) }
         else if op == "as_built" { as_built(a) }
@@ -323,7 +393,8 @@ module cad {
         else if op == "fillet" || op == "chamfer" { edged(op, a, worker) } else if op == "fillet_edges" { fillet_edges(a, worker) }
         else if op == "bounds" { bounded(part_of(mech.arg(a, "part"))) }
         else if op == "volume" { mech.gave(val.number(val.Q(val.scalar(part_of(mech.arg(a, "part")).volume / 1.0e9), dim: volume_dim))) }
-        else if op == "mass" { mech.gave(val.number(val.qmul(val.Q(val.scalar(part_of(mech.arg(a, "part")).volume / 1.0e9), dim: volume_dim), val.q_of(mech.arg(a, "density"))))) }
+        else if op == "mass" { mech.gave(val.number(val.qmul(val.Q(val.scalar(part_of(mech.arg(a, "part")).volume / 1.0e9), dim: volume_dim),
+            if given(a, "density") { val.q_of(mech.arg(a, "density")) } else { val.q_of(val.member_of(val.member_of(mech.arg(a, "part"), "@material"), "density")) }))) }
         else { mech.fail("NOT_EVALUATED", "the standard operation std.cad." + op + " is not worked out by the evaluator in Da Ponte yet") };
 
     fn given(a: Map<Text, val.Value>, k: Text) -> Bool = match get(a, k) { some(v) => match v { val.Value.empty => false, _ => true }, none => false };
@@ -358,6 +429,17 @@ module cad {
         const r = mm(q(a, "radius"));
         return if r <= 0.0 { mech.fail("CAD_INVALID", "sphere radius must be positive") }
             else { plain("sphere " + n(r), 4.0 / 3.0 * pi * r * r * r, [-r, -r, -r], [r, r, r], worker) };
+    }
+
+    /// A ring of round section about the Z axis, centred on the origin: `major` from the axis to the middle of the tube,
+    /// `minor` the tube's radius (std_cad's torus).
+    fn torus(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const big = mm(q(a, "major"));
+        const r = mm(q(a, "minor"));
+        return if big <= 0.0 || r <= 0.0 { mech.fail("CAD_INVALID", "a torus's major and minor radii must be positive") }
+            else if r >= big { mech.fail("CAD_INVALID", "a torus's tube (minor " + val.g_sig(r, 6) + " mm) must be thinner than its major radius ("
+                                         + val.g_sig(big, 6) + " mm), or the ring closes up on itself" + mech.help_mark + "make the minor radius less than the major") }
+            else { plain("torus " + n(big) + " " + n(r), 2.0 * pi * pi * big * r * r, [-big - r, -big - r, -r], [big + r, big + r, r], worker) };
     }
 
     /// The part of a sphere `height` tall cut off by a plane, its flat base on z = 0, revolved from the exact profile
@@ -509,6 +591,51 @@ module cad {
                                                  xmin: cx - r, plane: "xy", at: 0.0))) };
     }
 
+    fn pt2(p: Array<Scalar>) -> Text = "(" + val.g_sig(p[0], 6) + ", " + val.g_sig(p[1], 6) + ")";
+
+    fn turn3(o: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>) -> Scalar = (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+    fn within(p: Array<Scalar>, a: Array<Scalar>, b: Array<Scalar>, near: Scalar) -> Bool =
+        min(a[0], b[0]) - near <= p[0] && p[0] <= max(a[0], b[0]) + near && min(a[1], b[1]) - near <= p[1] && p[1] <= max(a[1], b[1]) + near;
+
+    /// Where edge a-b and edge c-d cross or touch ([] when they do not), as cad_shapes.edges_cross finds it.
+    fn edge_hit(a: Array<Scalar>, b: Array<Scalar>, c: Array<Scalar>, d: Array<Scalar>, eps: Scalar, near: Scalar) -> Array<Scalar> {
+        const d1 = turn3(c, d, a);
+        const d2 = turn3(c, d, b);
+        const d3 = turn3(a, b, c);
+        const d4 = turn3(a, b, d);
+        const t = if d1 != d2 { d1 / (d1 - d2) } else { 0.0 };
+        return if ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps)) { [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])] }
+            else if abs(d1) <= eps && within(a, c, d, near) { a } else if abs(d2) <= eps && within(b, c, d, near) { b }
+            else if abs(d3) <= eps && within(c, a, b, near) { c } else if abs(d4) <= eps && within(d, a, b, near) { d } else { [] };
+    }
+
+    /// Why the closed outline through the corners (mm) is not a simple outline (cad_shapes.edges_cross): two edges that
+    /// cross or touch and where, or a corner where it turns straight back; "" when it is simple.
+    fn edges_cross(pts: Array<Array<Scalar>>, what: Text) -> Text {
+        const k = len(pts);
+        const scale = max(1.0, max([max(abs(p[0]), abs(p[1])) for p in pts]));
+        const eps = 1.0e-9 * scale * scale;
+        const near = 1.0e-9 * scale;
+        const back = [c for c in 0..k if abs(turn3(pts[(c + k - 1) % k], pts[c], pts[(c + 1) % k])) <= eps
+                      && (pts[c][0] - pts[(c + k - 1) % k][0]) * (pts[(c + 1) % k][0] - pts[c][0]) + (pts[c][1] - pts[(c + k - 1) % k][1]) * (pts[(c + 1) % k][1] - pts[c][1]) < 0.0];
+        var why = if len(back) > 0 { what + " turns straight back on itself at " + pt2(pts[back[0]]) + " mm (corner " + text(back[0] + 1) + ")" } else { "" };
+        for i in 0..k {
+            for j in (i + 2)..k {
+                if why == "" && !(i == 0 && j == k - 1) {
+                    const hit = edge_hit(pts[i], pts[(i + 1) % k], pts[j], pts[(j + 1) % k], eps, near);
+                    if len(hit) == 2 {
+                        why = what + "'s edges cross: edge " + text(i + 1) + " (" + pt2(pts[i]) + " to " + pt2(pts[(i + 1) % k]) + " mm) meets edge " + text(j + 1)
+                            + " (" + pt2(pts[j]) + " to " + pt2(pts[(j + 1) % k]) + " mm) at " + pt2(hit) + " mm";
+                    }
+                }
+            }
+        }
+        return why;
+    }
+
+    const cross_help = mech.help_mark + "list the corners in order around the outline, so that no two edges cross";
+
     fn polygon(a: Map<Text, val.Value>) -> mech.Out {
         const pts = [[mm(val.q_of(c)) for c in val.items_of(p)] for p in val.items_of(mech.arg(a, "points"))];
         const k = len(pts);
@@ -527,6 +654,7 @@ module cad {
         const ys = [p[1] for p in pts];
         return if k < 3 { mech.fail("CAD_INVALID", "a polygon needs at least 3 points, found " + text(k)) }
             else if repeated { mech.fail("CAD_INVALID", "a polygon repeats a point; list each corner once (it closes itself)") }
+            else if edges_cross(pts, "the polygon") != "" { mech.fail("CAD_INVALID", edges_cross(pts, "the polygon") + cross_help) }
             else if abs(area2) < 1.0e-9 { mech.fail("CAD_INVALID", "the polygon's points are in a line, so it has no area") }
             else { mech.gave(sketch_value(Sketch(kind: "polygon", profile: "poly " + text(k) + " " + join([n(p[0]) + " " + n(p[1]) for p in pts], " "),
                                                  x: length_q((val.lowest(xs) + val.highest(xs)) / 2.0), y: length_q((val.lowest(ys) + val.highest(ys)) / 2.0),
@@ -558,10 +686,25 @@ module cad {
         const f = if on_xy && s.at == 0.0 { flat(s.profile) } else { Flat(area: 0.0, low: [], high: [], known: false) };
         const ws = words(s.profile);
         const closed = len(ws) == 4 && ws[0] == "circle" && num(ws[3]) <= 0.0;
+        // a cad.path with left: or right: makes a wall of even thickness along it (a thin extrude)
+        const walled = given(a, "left") || given(a, "right");
+        const left = if given(a, "left") { mm(q(a, "left")) } else { 0.0 };
+        const right = if given(a, "right") { mm(q(a, "right")) } else { 0.0 };
+        const wall_help = "cad.extrude(cad.on(cad.path(...), plane: \"xy\"), height: 20 mm, left: 2 mm)";
         return if h <= 0.0 { mech.fail("CAD_INVALID", "extrude height must be positive") }
+            else if (s.kind == "path") != walled {
+                mech.fail_help("CAD_INVALID", if walled { "cad.extrude makes a wall along a cad.path, given left: or right:, and a solid from a closed sketch, given neither" }
+                                              else { "cad.extrude needs a closed sketch, or a cad.path with left: or right: (a wall)" }, wall_help) }
+            else if walled && (symmetric || given(a, "draft")) { mech.fail("CAD_INVALID", "a wall along a path takes neither symmetric: nor draft:") }
+            else if walled && (left < 0.0 || right < 0.0 || left + right <= 0.0) {
+                mech.fail_help("CAD_INVALID", "a wall's left: and right: are not negative, and one of them is more than 0", "cad.extrude(path, height: 20 mm, left: 2 mm)") }
+            else if walled { wall_failed(made("wall " + n(h) + " " + n(left) + " " + n(right) + " " + section(s), [], worker)) }
             else if symmetric && draft != 0.0 { mech.fail("CAD_INVALID", "a symmetric extrude cannot also have draft" + mech.help_mark + "extrude each side on its own, or drop the draft") }
             else if closed && !symmetric && draft == 0.0 { mech.fail_help("CAD_OPERATION_FAILED", "extrude with 0 deg of draft failed (Null TopoDS_Shape object)",
                                                                        "draft that narrows the outline to nothing before the end cannot work") }
+            else if abs(draft) >= 90.0 { mech.fail_help("CAD_INVALID", "a draft must be less than 90 deg either way, found " + g(draft) + " deg",
+                                                       "draft tilts each side away from square to the sketch: at 90 deg the sides would lie flat") }
+            else if draft > 0.0 && !(given(a, "closes") && val.bool_of(mech.arg(a, "closes"))) && !inset_fits(s.profile, h * val.r_tan(draft * pi / 180.0)) { draft_closes(s.profile, h, draft) }
             else if draft != 0.0 { drafted(s, h, draft, worker) }
             else if f.known { plain(shape, f.area * h, [f.low[0], f.low[1], z0], [f.high[0], f.high[1], z0 + h], worker) }
             else { made(shape, [], worker) };
@@ -590,6 +733,20 @@ module cad {
                                                                + join([n(x) for x in far + ax[1] + ax[2]], " ") + " inset " + n(-inset) + " " + s.profile, [], worker), degrees) }
             else { made(shape, [], worker) };
     }
+
+    /// A draft that closes the outline up before the extrude's height: where it closes, and the most it can take.
+    fn draft_closes(profile: Text, h: Scalar, degrees: Scalar) -> mech.Out {
+        const tan = val.r_tan(degrees * pi / 180.0);
+        const limit = inset_limit(profile, 0.0, h * tan, 40);
+        const reach = limit / tan;
+        const most = val.r_atan2(limit, h) * 180.0 / pi;
+        return mech.fail_help("CAD_INVALID", "a " + g(degrees) + " deg draft closes this outline up " + val.g_sig(reach, 3) + " mm from the sketch, before the "
+                              + g(h) + " mm height", "make the extrude less than " + val.g_sig(reach, 3) + " mm tall, use less than " + val.g_sig(most, 3) + " deg of draft, or add closes: true to let the sides meet");
+    }
+
+    /// A wall the CAD worker could not make, said as cad_shapes.thin_wall says it.
+    fn wall_failed(o: mech.Out) -> mech.Out =
+        if o.code == "CAD_OPERATION_FAILED" { mech.fail_help(o.code, o.message, "the path must bend more gently than the wall is thick") } else { o };
 
     /// A drafted extrude the CAD worker could not make, said as cad_shapes says it.
     fn draft_failed(o: mech.Out, degrees: Scalar) -> mech.Out =
@@ -712,6 +869,62 @@ module cad {
 
     // ---------------------------------------------------------------- outlines
 
+    const bspline_help = "list the whole knot vector, its first degree + 1 knots equal and its last degree + 1 equal, or leave knots: out for evenly spaced ones";
+
+    /// A B-spline's whole knot vector (evenly spaced and clamped when none is given) for n poles, its start and end
+    /// included, or why the degree, knots or weights do not fit them (cad_shapes.bspline_knots).
+    record Knots { ks: Array<Scalar>; code: Text; message: Text; }
+
+    fn bspline_knots(n: Int, d: Int, knots: Array<Scalar>, has_knots: Bool, weights: Array<Scalar>, has_weights: Bool) -> Knots {
+        const ks = if has_knots { knots } else if d >= 1 && n >= d + 1 { [0.0 for i in 0..d + 1] + [1.0 * i / (n - d) for i in 1..n - d] + [1.0 for i in 0..d + 1] } else { [] };
+        const m = len(ks);
+        const fits = d >= 1 && n >= d + 1 && m == n + d + 1;
+        const rising = fits && all([ks[i + 1] >= ks[i] for i in 0..m - 1]);
+        const clamped = fits && all([ks[i] == ks[0] for i in 0..d + 1]) && all([ks[m - 1 - i] == ks[m - 1] for i in 0..d + 1]);
+        // the inner knots repeated more than d times: the first such knot and how many times
+        var over = 0;
+        var over_at = 0.0;
+        if fits && clamped {
+            const inner = [ks[i] for i in d + 1..n];
+            var i = 0;
+            while i < len(inner) {
+                var j = i;
+                while j + 1 < len(inner) && inner[j + 1] == inner[i] { j = j + 1; }
+                if over == 0 && j - i + 1 > d { over = j - i + 1; over_at = inner[i]; }
+                i = j + 1;
+            }
+        }
+        const bad = Knots(ks: ks, code: "CAD_INVALID", message: "");
+        return if d < 1 { Knots(bad, message: "a B-spline's degree must be 1 or more, found " + text(d) + mech.help_mark + "degree: 3 makes a cubic, the usual choice; degree: 1 joins the poles with lines") }
+            else if n < d + 1 { Knots(bad, message: "a B-spline of degree " + text(d) + " needs at least " + text(d + 1) + " poles, its start and to: included; it has " + text(n) + mech.help_mark + "give more poles:, or a lower degree:") }
+            else if m != n + d + 1 { Knots(bad, message: "a B-spline of degree " + text(d) + " with " + text(n) + " poles (its start and to: included) takes " + text(n + d + 1) + " knots; found " + text(m) + mech.help_mark + bspline_help) }
+            else if !rising { Knots(bad, message: "a B-spline's knots must never decrease" + mech.help_mark + bspline_help) }
+            else if ks[m - 1] <= ks[0] { Knots(bad, message: "a B-spline's last knot must be greater than its first" + mech.help_mark + bspline_help) }
+            else if !clamped { Knots(bad, message: "a B-spline's first " + text(d + 1) + " knots must be equal, and so must its last " + text(d + 1) + ", so that it starts at the outline's last point and ends at to:" + mech.help_mark + bspline_help) }
+            else if over > 0 { Knots(bad, message: "a B-spline's inner knot " + g(over_at) + " is repeated " + text(over) + " times, more than its degree (" + text(d) + ")" + mech.help_mark + "repeat an inner knot at most degree times (that many make a corner)") }
+            else if has_weights && len(weights) != n { Knots(bad, message: "a B-spline with " + text(n) + " poles (its start and to: included) takes " + text(n) + " weights; found " + text(len(weights)) + mech.help_mark + "give one weight for each pole, or leave weights: out") }
+            else if has_weights && any([w <= 0.0 for w in weights]) { Knots(bad, message: "a B-spline's weights must all be more than 0") }
+            else { Knots(ks: ks, code: "", message: "") };
+    }
+
+    /// cad.bspline: from the outline's last point to `to` by its poles between them; the poles in @through, the
+    /// degree, whole knot vector and weights beside them.
+    fn bspline_segment(a: Map<Text, val.Value>) -> mech.Out {
+        const to = [mm(val.q_of(c)) for c in val.items_of(mech.arg(a, "to"))];
+        const poles = if given(a, "poles") { flat_points(mech.arg(a, "poles")) } else { [] };
+        const d = if given(a, "degree") { floor(q(a, "degree").n + 0.5) } else { 3 };
+        const weights = if given(a, "weights") { nums(mech.arg(a, "weights")) } else { [] };
+        const k = bspline_knots(floor(len(poles) / 2) + 2, d, if given(a, "knots") { nums(mech.arg(a, "knots")) } else { [] }, given(a, "knots"), weights, given(a, "weights"));
+        return if k.code != "" { mech.fail(k.code, k.message) }
+            else { mech.gave(val.Value.thing(cls: "Segment", shown: "Segment(bspline to (" + g(to[0]) + " mm, " + g(to[1]) + " mm))",
+                                             names: ["@kind", "@to", "@through", "@tangents", "@exact", "@degree", "@knots", "@weights"],
+                                             fields: [val.Value.words(t: "bspline"), val.Value.seq(items: [val.number(val.scalar(x)) for x in to]),
+                                                      val.Value.seq(items: [val.number(val.scalar(x)) for x in poles]), val.Value.seq(items: []),
+                                                      val.Value.words(t: ""), val.number(val.scalar(1.0 * d)),
+                                                      val.Value.seq(items: [val.number(val.scalar(x)) for x in k.ks]),
+                                                      val.Value.seq(items: [val.number(val.scalar(x)) for x in weights])])) };
+    }
+
     fn segment(op: Text, a: Map<Text, val.Value>) -> mech.Out {
         const to = [mm(val.q_of(c)) for c in val.items_of(mech.arg(a, "to"))];
         const through = if op == "arc" { [mm(val.q_of(c)) for c in val.items_of(mech.arg(a, "through"))] }
@@ -805,6 +1018,7 @@ module cad {
         var dir = [0.0, 0.0];
         var after_spline = false;
         var repeats = false;
+        var straight = "";
         for k in 0..len(segs) {
             const to = nums(val.member_of(segs[k], "@to"));
             const through = nums(val.member_of(segs[k], "@through"));
@@ -820,7 +1034,13 @@ module cad {
                 after_spline = false;
             } else if kinds[k] == "arc" {
                 parts = parts + ["A " + n(through[0]) + " " + n(through[1]) + " " + n(to[0]) + " " + n(to[1])];
-                dir = arc_end_tangent(cur, through, to);
+                const scale = max(1.0, max([abs(cur[0]), abs(cur[1]), abs(through[0]), abs(through[1]), abs(to[0]), abs(to[1])]));
+                const flat = abs((through[0] - cur[0]) * (to[1] - cur[1]) - (through[1] - cur[1]) * (to[0] - cur[0])) <= 1.0e-9 * scale * scale;
+                if flat && straight == "" {
+                    straight = what + "'s arc " + text(k + 1) + " from " + pt2(cur) + " through " + pt2([through[0], through[1]]) + " to " + pt2(to)
+                        + " mm is a straight line, so no circle passes through its points";
+                }
+                dir = if flat { [to[0] - cur[0], to[1] - cur[1]] } else { arc_end_tangent(cur, through, to) };
                 after_spline = false;
             } else if kinds[k] == "tangent" && after_spline {
                 // tangent to a spline (or to an arc tangent to one): the CAD worker takes the curve's end tangent
@@ -830,6 +1050,21 @@ module cad {
                 parts = parts + ["A " + n(m[0]) + " " + n(m[1]) + " " + n(to[0]) + " " + n(to[1])];
                 dir = if k > 0 { arc_end_tangent(cur, m, to) } else { dir };
                 after_spline = false;
+            } else if kinds[k] == "bspline" {
+                // B: the poles after the start (the last is to:), the degree, the distinct knots and how many times
+                // each is repeated, and the weights (1, then one for each pole, the start included) or 0
+                const knots = nums(val.member_of(segs[k], "@knots"));
+                const weights = nums(val.member_of(segs[k], "@weights"));
+                var distinct: Array<Scalar> = [];
+                var mults: Array<Int> = [];
+                for x in knots {
+                    if len(distinct) > 0 && x == distinct[len(distinct) - 1] { mults = [mults[i] + (if i == len(mults) - 1 { 1 } else { 0 }) for i in 0..len(mults)]; }
+                    else { distinct = distinct + [x]; mults = mults + [1]; }
+                }
+                parts = parts + ["B " + text(floor(len(through) / 2) + 1) + " " + join([n(x) for x in through + to], " ") + " " + text(floor(val.q_of(val.member_of(segs[k], "@degree")).n + 0.5))
+                                 + " " + text(len(distinct)) + " " + join([n(x) for x in distinct], " ") + " " + join([text(m) for m in mults], " ")
+                                 + (if len(weights) > 0 { " 1 " + join([n(x) for x in weights], " ") } else { " 0" })];
+                after_spline = true;
             } else {
                 // ST: a spline with its start and end directions after its points; SD: with its end derivatives
                 const tangents = nums(val.member_of(segs[k], "@tangents"));
@@ -843,9 +1078,16 @@ module cad {
             cur = to;
         }
         const profile = "path " + text(len(segs)) + " " + n(start[0]) + " " + n(start[1]) + " " + join(parts, " ");
+        const all_lines = op == "outline" && all([kd == "line" for kd in kinds]);
+        const ends = if all_lines { [start] + [nums(val.member_of(sg, "@to")) for sg in segs] } else { [] };
+        const shut = len(ends) > 1 && sqrt((ends[len(ends) - 1][0] - start[0]) * (ends[len(ends) - 1][0] - start[0]) + (ends[len(ends) - 1][1] - start[1]) * (ends[len(ends) - 1][1] - start[1])) <= 1.0e-9;
+        const corners = if shut { [ends[c] for c in 0..len(ends) - 1] } else { ends };
+        const crossed = if len(corners) >= 3 { edges_cross(corners, "the outline") } else { "" };
         return if len(segs) == 0 { mech.fail("CAD_INVALID", what + " needs at least one segment after its start") }
             else if kinds[0] == "tangent" { mech.fail("CAD_INVALID", what + " cannot start with a tangent arc: there is nothing to be tangent to" + mech.help_mark + "start with cad.line(...) or cad.arc(...)") }
+            else if straight != "" { mech.fail("CAD_INVALID", straight + mech.help_mark + "move through: off the line from the arc's start to to:, or use cad.line") }
             else if repeats { mech.fail("CAD_INVALID", "a spline with derivatives at its ends cannot pass a point twice in a row") }
+            else if crossed != "" { mech.fail("CAD_INVALID", crossed + cross_help) }
             else { mech.gave(sketch_value(sketch_from(op, profile, xs, ys))) };
     }
 
@@ -1196,14 +1438,54 @@ module cad {
 
     fn axis_vector(name: Text) -> Array<Scalar> = if name == "x" { [1.0, 0.0, 0.0] } else if name == "y" { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
 
+    /// An axis given as "x", "y" or "z", or as three numbers (a direction, not made unit length).
+    fn axis_given(v: val.Value) -> Array<Scalar> = match v { val.Value.words(t) => axis_vector(t), _ => [val.q_of(c).n for c in val.items_of(v)] };
+
+    fn no_direction(ax: Array<Scalar>) -> Bool = len(ax) != 3 || sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) < 1e-12;
+
+    const no_axis_help = mech.help_mark + "give a direction such as [1, 1, 0], or \"x\", \"y\" or \"z\"";
+
     fn rotated_text(shape: Text, o: Array<Scalar>, ax: Array<Scalar>, rad: Scalar) -> Text =
         "rotate " + join([n(x) for x in o + ax + [rad]], " ") + " " + shape;
+
+    fn round12(x: Scalar) -> Scalar = (0.0 + floor(x * 1.0e12 + 0.5)) / 1.0e12;
+
+    /// The 3x4 transform (mm, by rows) that turns by rad about the axis through o (std_cad.turn_matrix).
+    fn turn_rows(o: Array<Scalar>, axis: Array<Scalar>, rad: Scalar) -> Array<Scalar> {
+        const size = sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+        const k = [c / size for c in axis];
+        const c = round12(val.r_cos(rad));
+        const s = round12(val.r_sin(rad));
+        const m = [c + (1.0 - c) * k[0] * k[0], (1.0 - c) * k[0] * k[1] - s * k[2], (1.0 - c) * k[0] * k[2] + s * k[1],
+                   (1.0 - c) * k[1] * k[0] + s * k[2], c + (1.0 - c) * k[1] * k[1], (1.0 - c) * k[1] * k[2] - s * k[0],
+                   (1.0 - c) * k[2] * k[0] - s * k[1], (1.0 - c) * k[2] * k[1] + s * k[0], c + (1.0 - c) * k[2] * k[2]];
+        var out: Array<Scalar> = [];
+        for i in 0..3 { out = out + [m[3 * i], m[3 * i + 1], m[3 * i + 2], o[i] - (m[3 * i] * o[0] + m[3 * i + 1] * o[1] + m[3 * i + 2] * o[2])]; }
+        return out;
+    }
+
+    /// A feature turned with its part by m (std_cad.turned_feature); `turn` is the turn as the worker reads it.
+    fn turned_feat(f: Feat, m: Array<Scalar>, turn: Text) -> Feat {
+        const x = val.qadd(val.qadd(val.qmul(f.x, val.scalar(m[0])), val.qmul(f.y, val.scalar(m[1]))), length_q(m[3]));
+        const y = val.qadd(val.qadd(val.qmul(f.x, val.scalar(m[4])), val.qmul(f.y, val.scalar(m[5]))), length_q(m[7]));
+        const out = Feat(f, x: x, y: y, tool: if f.tool == "" { "" } else { turn + f.tool },
+                         axis: [m[4 * i] * f.axis[0] + m[4 * i + 1] * f.axis[1] + m[4 * i + 2] * f.axis[2] + 0.0 for i in 0..3]);
+        const flat = f.kind == "pocket" || f.kind == "slot";
+        return if !flat { out }
+            else if abs(m[10] - 1.0) > 1.0e-9 { Feat(out, outline: "polygon") }
+            else if f.kind == "slot" || f.outline == "slot" { Feat(out, angle: f.angle + val.r_atan2(m[4], m[0])) }
+            else if f.outline == "rect" && abs(m[0]) < 1.0e-9 { Feat(out, width: f.length, length: f.width) }
+            else if f.outline == "rect" && abs(m[4]) > 1.0e-9 { Feat(out, outline: "polygon") }
+            else { out };
+    }
 
     fn rotate(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
         const p = part_of(mech.arg(a, "part"));
         const o = if given(a, "about") { [mm(val.q_of(c)) for c in val.items_of(mech.arg(a, "about"))] } else { [0.0, 0.0, 0.0] };
         const rad = mech.degrees_of(q(a, "angle").n) * (pi / 180.0);
-        return made(rotated_text(p.shape, o, axis_vector(val.text_value(mech.arg(a, "axis"))), rad), [], worker);
+        const ax = axis_given(mech.arg(a, "axis"));
+        return if no_direction(ax) { mech.fail("CAD_INVALID", "the axis has no direction: its three numbers are all zero" + no_axis_help) }
+            else { made(rotated_text(p.shape, o, ax, rad), [turned_feat(f, turn_rows(o, ax, rad), rotated_text("", o, ax, rad)) for f in p.feats], worker) };
     }
 
     fn mirror(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
@@ -1218,15 +1500,12 @@ module cad {
     fn pattern(op: Text, a: Map<Text, val.Value>, worker: Text) -> mech.Out {
         const p = part_of(mech.arg(a, "part"));
         const count = floor(q(a, "count").n + 0.5);
-        const ax = axis_vector(if given(a, "axis") { val.text_value(mech.arg(a, "axis")) } else { "z" });
+        const ax = if given(a, "axis") { axis_given(mech.arg(a, "axis")) } else { axis_vector("z") };
         const step = if op == "linear" { [mm(val.q_of(c)) for c in val.items_of(mech.arg(a, "step"))] } else { [0.0, 0.0, 0.0] };
-        var shape = p.shape;
-        for k in 1..max(count, 1) {
-            const copy = if op == "circular" { rotated_text(p.shape, [0.0, 0.0, 0.0], ax, 360.0 * k / count * (pi / 180.0)) }
-                         else { "move " + n(step[0] * k) + " " + n(step[1] * k) + " " + n(step[2] * k) + " " + p.shape };
-            shape = "union " + shape + " " + copy;
-        }
-        return if count < 2 { mech.fail("CAD_INVALID", "a " + op + " pattern needs at least 2 copies, found " + text(count)) }
+        const by = if op == "linear" { step } else { ax };
+        const shape = if count < 2 { p.shape } else { (if op == "linear" { "row " } else { "ring " }) + text(count) + " " + n(by[0]) + " " + n(by[1]) + " " + n(by[2]) + " " + p.shape };
+        return if count < 1 { mech.fail("CAD_INVALID", "a " + op + " pattern needs at least 1 copy, found " + text(count)) }
+            else if no_direction(ax) { mech.fail("CAD_INVALID", "the axis has no direction: its three numbers are all zero" + no_axis_help) }
             else { made(shape, p.feats, worker) };
     }
 
@@ -1507,7 +1786,7 @@ module cad {
             else if failed { Tess(code: words(wrote.lines[0])[1], message: join([words(wrote.lines[0])[k] for k in 2..len(words(wrote.lines[0]))], " "), nodes: [], tris: []) }
             else { match ran {
                 ok(r) => tess_of([trim(x) for x in split(r.output, "\n") if trim(x) != ""]),
-                err(why) => Tess(code: "CAD_OPERATION_FAILED", message: "the mesh worker could not run: " + why, nodes: [], tris: []),
+                err(why) => Tess(code: "CAD_OPERATION_FAILED", message: no_answer("the mesh worker", why, "10 minutes"), nodes: [], tris: []),
             } };
     }
 
@@ -1532,8 +1811,8 @@ module cad {
         for f in formats {
             if out.code == "" {
                 const path = stem + "." + f;
-                const ran = io.run(mesher, args: if f == "stl" { ["stl", file, path, text(tol, exact: true), text(angular, exact: true)] } else { ["step", file, path] }, limit: 600 s);
-                const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] };
+                const ran = io.run(mesher, args: if f == "stl" { ["stl", file, path, text(tol, exact: true), text(angular, exact: true)] } else { ["step", file, path, last_part(stem)] }, limit: 600 s);
+                const lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED " + no_answer("the mesh worker", why, "10 minutes")] };
                 const last = if len(lines) > 0 { words(lines[len(lines) - 1]) } else { ["fail", "CAD_OPERATION_FAILED", "the mesh worker gave no answer"] };
                 out = if len(last) > 0 && last[0] == f { Written(out, files: out.files + [path]) }
                     else { Written(files: out.files, code: if len(last) > 1 && last[0] == "fail" { last[1] } else { "CAD_OPERATION_FAILED" },
@@ -1543,8 +1822,14 @@ module cad {
         return out;
     }
 
+    /// The last part of a path, a part's STEP names its products by (std_cad.export: stem.name).
+    fn last_part(p: Text) -> Text {
+        const parts = split(join(split(p, "\\"), "/"), "/");
+        return parts[len(parts) - 1];
+    }
+
     /// The version of Da Ponte its files say made them (src/daponte/__init__.py's __version__).
-    export const daponte_version = "0.8.1";
+    export const daponte_version = "0.8.2";
 
     /// A part as 3MF, as CadQuery's exporter writes it and std_cad._finish_3mf finishes it: the part triangulated
     /// (0.01 mm, 0.1 rad) as one mesh object inside a component, with its title, Da Ponte's version and a description
@@ -1727,7 +2012,7 @@ module cad {
             else if failed { Tess(code: words(wrote.lines[0])[1], message: join([words(wrote.lines[0])[k] for k in 2..len(words(wrote.lines[0]))], " "), nodes: [], tris: []) }
             else { match ran {
                 ok(r) => tess_of([trim(x) for x in split(r.output, "\n") if trim(x) != ""]),
-                err(why) => Tess(code: "CAD_OPERATION_FAILED", message: "the mesh worker could not run: " + why, nodes: [], tris: []),
+                err(why) => Tess(code: "CAD_OPERATION_FAILED", message: no_answer("the mesh worker", why, "30 minutes"), nodes: [], tris: []),
             } };
     }
 
@@ -1823,7 +2108,57 @@ module cad {
     /// The sketch's outline moved `d` outward (inward if negative), as CadQuery's offset2D with arc joins: each line
     /// moved square to itself, each arc about its centre, a corner the move opens filled with an arc of radius |d|
     /// about it, one it closes cut back where the two lines meet.
+    /// The points that bound a piece: its ends, and an arc's middle and the points of its circle furthest each way
+    /// along x and y that lie on it (on the side of its chord its middle is on).
+    fn piece_extremes(p: Piece) -> Array<Array<Scalar>> {
+        const c = if p.arc { centre_of(p.s, p.m, p.e) } else { [0.0, 0.0] };
+        const r = sqrt((p.s[0] - c[0]) * (p.s[0] - c[0]) + (p.s[1] - c[1]) * (p.s[1] - c[1]));
+        const chord = [p.e[0] - p.s[0], p.e[1] - p.s[1]];
+        const side = p.arc && cross2(chord, [p.m[0] - p.s[0], p.m[1] - p.s[1]]) > 0.0;
+        const far = [[c[0] + r, c[1]], [c[0] - r, c[1]], [c[0], c[1] + r], [c[0], c[1] - r]];
+        return if p.arc { [p.s, p.m, p.e] + [x for x in far if (cross2(chord, [x[0] - p.s[0], x[1] - p.s[1]]) > 0.0) == side] } else { [p.s, p.e] };
+    }
+
+    /// The box of pieces: [xmin, ymin, xmax, ymax].
+    fn pieces_box(ps: Array<Piece>) -> Array<Scalar> {
+        var pts: Array<Array<Scalar>> = [];
+        for p in ps { pts = pts + piece_extremes(p); }
+        return [min([x[0] for x in pts]), min([x[1] for x in pts]), max([x[0] for x in pts]), max([x[1] for x in pts])];
+    }
+
+    /// Whether the outline inset by d (mm, d > 0) is still an outline, as cad_shapes._inset_fits says: something is
+    /// left, all of it at least d inside the outline's box. An outline this cannot work out (a spline, an arc the inset
+    /// closes) is left to the CAD worker, which says so when the part is made.
+    fn inset_fits(profile: Text, d: Scalar) -> Bool {
+        const ws = words_of(profile);
+        const got = pieces_of(profile);
+        const m = if got.ok && len(got.list) > 0 { offset_list(got.list, -d) } else { Moved(ok: false, list: [], why: "") };
+        const box = if m.ok { pieces_box(got.list) } else { [0.0, 0.0, 0.0, 0.0] };
+        const b = if m.ok && len(m.list) > 0 { pieces_box(m.list) } else { [0.0, 0.0, 0.0, 0.0] };
+        const tol = 1.0e-6 * max(1.0, max(box[2] - box[0], box[3] - box[1]));
+        return if len(ws) > 0 && ws[0] == "circle" { num_at(ws, 3) - d > 1.0e-6 * max(1.0, 2.0 * num_at(ws, 3)) }
+            else if !m.ok { true }
+            else { len(m.list) > 0 && b[0] >= box[0] + d - tol && b[2] <= box[2] - d + tol && b[1] >= box[1] + d - tol && b[3] <= box[3] - d + tol
+                   && b[2] - b[0] > tol && b[3] - b[1] > tol };
+    }
+
+    /// The most an outline can be inset, between lo (it fits) and hi (it does not), found by halving 40 times.
+    fn inset_limit(profile: Text, lo: Scalar, hi: Scalar, k: Int) -> Scalar {
+        const mid = (lo + hi) / 2.0;
+        return if k == 0 { hi } else if inset_fits(profile, mid) { inset_limit(profile, mid, hi, k - 1) } else { inset_limit(profile, lo, mid, k - 1) };
+    }
+
     fn offset_sketch(a: Map<Text, val.Value>) -> mech.Out {
+        const s0 = sketch_of(mech.arg(a, "sketch"));
+        const d0 = mm(q(a, "distance"));
+        return if d0 < 0.0 && !inset_fits(s0.profile, -d0) {
+                mech.fail("CAD_INVALID", "an inset of " + val.g_sig(-d0, 6) + " mm closes this outline up. It can be inset by less than "
+                          + val.g_sig(inset_limit(s0.profile, 0.0, -d0, 40), 3) + " mm" + mech.help_mark
+                          + "an inset that large leaves nothing of the outline: inset it less, or draw the smaller outline itself") }
+            else { offset_made(a) };
+    }
+
+    fn offset_made(a: Map<Text, val.Value>) -> mech.Out {
         const s = sketch_of(mech.arg(a, "sketch"));
         const d = mm(q(a, "distance"));
         const ws = words_of(s.profile);
@@ -1962,23 +2297,40 @@ module cad {
         const s = sketch_of(mech.arg(a, "sketch"));
         return if given(a, "path") == given(a, "along") { mech.fail("CAD_INVALID", "a sweep follows either path: (points a spline runs through) or along: (a cad.path), and needs one of them"
                                                                        + mech.help_mark + "cad.sweep(profile, along: cad.on(cad.path(...), plane: \"xy\"))") }
-            else if given(a, "along") { swept_along(s, sketch_of(mech.arg(a, "along")), worker) }
+            else if given(a, "along") { swept_along(s, sketch_of(mech.arg(a, "along")), a, worker) }
+            else if given(a, "scale") || given(a, "inside") || given(a, "outside") {
+                mech.fail_help("CAD_INVALID", "scale:, inside: and outside: go with a sweep along: a cad.path", "cad.sweep(profile, along: cad.on(cad.path(...), plane: \"xy\"), scale: 0.5)") }
             else if count < 2 { mech.fail("CAD_INVALID", "a sweep's path needs at least two points") }
             else { made("sweep " + text(count) + " " + join([n(x) for x in pts], " ") + " " + s.profile, [], worker) };
     }
 
     /// cad.sweep(profile, along: path): "pipe PROFILE-SECTION PATH-SECTION", each a plane (origin, x and y) and its
-    /// profile, the path's an open "path" the worker does not close. The profile stays where cad.on put it.
-    fn swept_along(s: Sketch, p: Sketch, worker: Text) -> mech.Out =
-        if p.kind != "path" { mech.fail("CAD_INVALID", "a sweep's along: is a cad.path (an open chain of lines, arcs and splines)"
+    /// profile, the path's an open "path" the worker does not close. The profile stays where cad.on put it. With
+    /// scale:, inside: or outside: "pipelaw SCALE INSIDE OUTSIDE PROFILE-SECTION PATH-SECTION" (SCALE 0 for none, both
+    /// walls 0 for a solid sweep), as cad_shapes._swept_along makes it.
+    fn swept_along(s: Sketch, p: Sketch, a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+        const scaled = given(a, "scale");
+        const scale = if scaled { q(a, "scale").n } else { 0.0 };
+        const thin = given(a, "inside") || given(a, "outside");
+        const t_in = if given(a, "inside") { mm(q(a, "inside")) } else { 0.0 };
+        const t_out = if given(a, "outside") { mm(q(a, "outside")) } else { 0.0 };
+        const ws = words(p.profile);
+        const segments = if len(ws) > 1 && ws[0] == "path" { floor(num(ws[1])) } else { 0 };
+        return if p.kind != "path" { mech.fail("CAD_INVALID", "a sweep's along: is a cad.path (an open chain of lines, arcs and splines)"
                                         + mech.help_mark + "cad.sweep(profile, along: cad.on(cad.path(start: [0 mm, 0 mm], segments: [...]), plane: \"xy\"))") }
-        else { made("pipe " + section(s) + " " + section(p), [], worker) };
+            else if scaled && scale <= 0.0 { mech.fail_help("CAD_INVALID", "a sweep's scale: is more than 0, not " + g(scale), "scale: 0.5 makes the profile half its size at the path's end") }
+            else if thin && (t_in < 0.0 || t_out < 0.0 || t_in + t_out <= 0.0) {
+                mech.fail_help("CAD_INVALID", "a thin sweep's inside: and outside: are not negative, and one of them is more than 0", "cad.sweep(profile, along: path, inside: 1 mm, outside: 1 mm)") }
+            else if scaled && segments != 1 { mech.fail_help("CAD_INVALID", "a sweep with scale: follows a path of one segment, not " + text(segments), "draw the path as one cad.spline, or sweep each segment on its own") }
+            else if scaled || thin { made("pipelaw " + n(scale) + " " + n(t_in) + " " + n(t_out) + " " + section(s) + " " + section(p), [], worker) }
+            else { made("pipe " + section(s) + " " + section(p), [], worker) };
+    }
 
     /// A cad.path is open: it bounds no face, so only cad.on, cad.on_face and cad.sweep's along: take it.
     fn open_path(v: val.Value) -> Bool = match v { val.Value.thing(cls) => cls == "Sketch" && val.text_value(val.member_of(v, "@kind")) == "path", _ => false };
 
     fn path_misused(op: Text, a: Map<Text, val.Value>) -> Bool =
-        (op != "on" && op != "on_face" && given(a, "sketch") && open_path(mech.arg(a, "sketch")))
+        (op != "on" && op != "on_face" && op != "extrude" && given(a, "sketch") && open_path(mech.arg(a, "sketch")))
         || (given(a, "sketches") && any([open_path(v) for v in val.items_of(mech.arg(a, "sketches"))]))
         || (op != "sweep" && given(a, "along") && open_path(mech.arg(a, "along")));
 
@@ -2407,21 +2759,23 @@ module cad {
     /// The volume a hole cuts (as the worker reads it) and its widest diameter at the face, or why it cannot be cut.
     record Tool { shape: Text; head: Scalar; code: Text; message: Text; }
 
-    fn hole_tool(p: Part, h: Hole) -> Tool {
+    fn hole_tool(p: Part, h: Hole, meets: Array<Scalar>) -> Tool {
         const x = mm(h.x);
         const y = mm(h.y);
         const d = h.d;
-        const top = p.high[2];
-        const zlen = size_of(p, 2);
+        const top = if len(meets) == 2 { meets[0] } else { p.high[2] };
+        const zlen = top - (if len(meets) == 2 { meets[1] } else { p.low[2] });
+        const clear = p.high[2] - top;  // how much of the part stands higher than the face the drill meets
         const depth = if len(h.depth) > 0 { [mm(h.depth[0])] } else { [] };
         const reach = if len(depth) > 0 { depth[0] } else { zlen };
         const sink = if len(h.cs) > 0 { (h.cs[0] - d) / 2.0 / val.r_tan(45.0 * (pi / 180.0)) } else { 0.0 };
         const tip = d / 2.0 / val.r_tan(59.0 * (pi / 180.0));
         const head = if len(h.cb) > 0 { h.cb[0] } else if len(h.cs) > 0 { h.cs[0] } else { d };
-        const drilled = if len(depth) == 0 { cyl_at(d / 2.0, zlen + 2.0, x, y, p.low[2] - 1.0) }
-            else { "union " + cyl_at(d / 2.0, depth[0] + 1.0, x, y, top - depth[0]) + " " + cone_at(0.0, d / 2.0, tip, x, y, top - depth[0] - tip) };
-        const bored = if len(h.cb) > 0 && len(h.cbd) > 0 { "union " + drilled + " " + cyl_at(h.cb[0] / 2.0, h.cbd[0] + 1.0, x, y, top - h.cbd[0]) } else { drilled };
+        const drilled = if len(depth) == 0 { cyl_at(d / 2.0, size_of(p, 2) + 2.0, x, y, p.low[2] - 1.0) }
+            else { "union " + cyl_at(d / 2.0, depth[0] + clear + 1.0, x, y, top - depth[0]) + " " + cone_at(0.0, d / 2.0, tip, x, y, top - depth[0] - tip) };
+        const bored = if len(h.cb) > 0 && len(h.cbd) > 0 { "union " + drilled + " " + cyl_at(h.cb[0] / 2.0, h.cbd[0] + clear + 1.0, x, y, top - h.cbd[0]) } else { drilled };
         const sunk = if len(h.cs) > 0 { "union " + bored + " " + cone_at(d / 2.0, h.cs[0] / 2.0 + 1.0, sink + 1.0, x, y, top - sink) } else { bored };
+        const cut_away = if len(h.cs) > 0 && clear > 0.0 { "union " + sunk + " " + cyl_at(h.cs[0] / 2.0, clear + 1.0, x, y, top) } else { sunk };
         const what = if h.thread != "" && len(h.thread_depth) > 0 { "tapped " + h.thread + " " + g(h.thread_depth[0]) + " mm deep, drilled " + g(reach) + " mm" } else { g(reach) + " mm deep" };
         return if len(depth) > 0 && depth[0] <= 0.0 { Tool(shape: "", head: head, code: "CAD_INVALID", message: "hole '" + h.name + "': depth must be positive") }
             else if len(depth) > 0 && depth[0] >= zlen - 1.0e-9 { Tool(shape: "", head: head, code: "FEATURE_INVALID", message: "hole '" + h.name + "' is " + g(depth[0]) + " mm deep but the part is only " + g(zlen) + " mm thick" + mech.help_mark + "leave out depth: for a hole all the way through") }
@@ -2432,20 +2786,63 @@ module cad {
             else if len(h.cs) > 0 && h.cs[0] <= d { Tool(shape: "", head: head, code: "CAD_INVALID", message: "hole '" + h.name + "': the countersink (⌀" + g(h.cs[0]) + " mm at the face) must be wider than the hole (⌀" + g(d) + " mm)") }
             else if len(h.cs) > 0 && sink >= reach - 1.0e-9 { Tool(shape: "", head: head, code: "FEATURE_INVALID", message: "hole '" + h.name + "': the countersink is deeper than the hole") }
             else if len(depth) > 0 && depth[0] + tip >= zlen - 1.0e-6 { Tool(shape: "", head: head, code: "FEATURE_INVALID", message: "hole '" + h.name + "' (" + what + ") breaks through the bottom of the " + g(zlen) + " mm part with its drill's point (" + val.fixed_text(tip, 2) + " mm more)" + mech.help_mark + "make it shallower, or leave out depth: for a hole all the way through") }
-            else { Tool(shape: sunk, head: head, code: "", message: "") };
+            else { Tool(shape: cut_away, head: head, code: "", message: "") };
     }
 
-    /// The points that must be inside the part for a hole of diameter d at (x, y): its centre, and 24 just outside
-    /// its wall, half way up the part.
-    fn ring(p: Part, x: Scalar, y: Scalar, d: Scalar) -> Text {
-        const z = (p.low[2] + p.high[2]) / 2.0;
+    /// The worker's question whether the centre of a hole of diameter d at (x, y) and 24 points just outside its wall
+    /// are inside the part, at each of the heights zs: 25 answers for each.
+    fn rings(p: Part, x: Scalar, y: Scalar, d: Scalar, zs: Array<Scalar>) -> Text {
         const r = d / 2.0 + 0.05;
-        var pts = [n(x) + " " + n(y) + " " + n(z)];
-        for k in 0..24 {
-            const ang = 2.0 * pi * k / 24.0;
-            pts = pts + [n(x + r * val.r_cos(ang)) + " " + n(y + r * val.r_sin(ang)) + " " + n(z)];
+        var pts: Array<Text> = [];
+        for z in zs {
+            pts = pts + [n(x) + " " + n(y) + " " + n(z)];
+            for k in 0..24 {
+                const ang = 2.0 * pi * k / 24.0;
+                pts = pts + [n(x + r * val.r_cos(ang)) + " " + n(y + r * val.r_sin(ang)) + " " + n(z)];
+            }
         }
-        return "inside " + p.shape + " 25 " + join(pts, " ");
+        return "inside " + p.shape + " " + text(25 * len(zs)) + " " + join(pts, " ");
+    }
+
+    /// Half way up the part, where a hole is looked at first.
+    fn ring(p: Part, x: Scalar, y: Scalar, d: Scalar) -> Text = rings(p, x, y, d, [(p.low[2] + p.high[2]) / 2.0]);
+
+    /// The heights (mm) where a drill coming down at (x, y) first meets the part and where it leaves it for good
+    /// (std_cad._drill_meets): the material along a thin line on its axis. None when nothing is under it.
+    fn drill_meets(p: Part, x: Scalar, y: Scalar, worker: Text) -> Array<Scalar> {
+        const needle = "common " + p.shape + " " + cyl_at(0.005, size_of(p, 2) + 2.0, x, y, p.low[2] - 1.0);
+        const r = ask(worker, ["volume " + needle]);
+        const v = if r.code == "" && len(r.lines) > 0 && !fails(r.lines[0]) { num_at(words(r.lines[0]), 1) } else { 0.0 };
+        const m = if v > 1.0e-9 { ask(worker, ["measure " + needle]) } else { r };
+        const w = if v > 1.0e-9 && m.code == "" && len(m.lines) > 0 && !fails(m.lines[0]) { words(m.lines[0]) } else { [] };
+        const none_met: Array<Scalar> = [];
+        return if len(w) < 8 { none_met }
+            else { [if p.high[2] - num(w[7]) > 1.0e-5 { num(w[7]) } else { p.high[2] }, if num(w[4]) - p.low[2] > 1.0e-5 { num(w[4]) } else { p.low[2] }] };
+    }
+
+    /// Whether a hole is surrounded by material, from the answers half way up the part (std_cad._check_hole_inside):
+    /// where there is only air there (the foot of an angle bracket), it is looked at where the drill meets the part.
+    fn surrounded(p: Part, name: Text, x: Scalar, y: Scalar, d: Scalar, half_way: Array<Text>, known: Array<Scalar>, worker: Text) -> mech.Out {
+        const solid = all([w == "1" for w in half_way]);
+        const wall = len(half_way) > 0 && half_way[0] == "1";
+        const met = if solid || wall { known } else if len(known) == 2 { known } else { drill_meets(p, x, y, worker) };
+        const looked = !solid && !wall && len(met) == 2;
+        const top = if len(met) == 2 { met[0] } else { 0.0 };
+        const low = if len(met) == 2 { met[1] } else { 0.0 };
+        const skin = min(0.05, (top - low) / 4.0);
+        const r = if looked { ask(worker, [rings(p, x, y, d, [top - skin, low + skin, (top + low) / 2.0, top + skin])]) } else { Asked(lines: [], code: "", message: "") };
+        const w = if looked && r.code == "" && !fails(r.lines[0]) { words(r.lines[0]) } else { [] };
+        const beside = looked && (any([m == "1" for m in half_way]) || (p.high[2] - top > skin && len(w) == 101 && any([w[k] == "1" for k in 76..101])));
+        const held = len(w) == 101 && any([all([w[1 + 25 * i + k] == "1" for k in 0..25]) for i in 0..3]);
+        const what = "hole '" + name + "' (⌀" + g(d) + " mm at " + g(x) + ", " + g(y) + " mm)";
+        return if solid { mech.gave(val.Value.empty) }
+            else if r.code != "" { mech.fail(r.code, r.message) }
+            else if looked && fails(r.lines[0]) { fail_out(r.lines[0]) }
+            else if !wall && len(met) != 2 { mech.fail("FEATURE_INVALID", "hole '" + name + "' at (" + g(x) + " mm, " + g(y) + " mm) is not inside the part" + mech.help_mark + extent_hint(p)) }
+            else if beside { mech.fail("FEATURE_INVALID", what + " would cut into the part beside it, above the face it is drilled in (z = " + g(num(val.fixed_text(top, 3)) + 0.0) + " mm)"
+                                       + mech.help_mark + "move it further from the wall beside it, or make it smaller") }
+            else if !held { mech.fail("FEATURE_INVALID", what + " breaks out through the edge of the part or into another hole" + mech.help_mark + extent_hint(p)) }
+            else { mech.gave(val.Value.empty) };
     }
 
     /// A tapped hole's thread as its feature keeps it: its name, pitch and thread depth (blank when through),
@@ -2458,9 +2855,11 @@ module cad {
         const args = hole_args(a, name, x, y);
         const h = args.hole;
         const simple = len(h.depth) == 0 && len(h.cb) == 0 && len(h.cbd) == 0 && len(h.cs) == 0;
+        const no_meets: Array<Scalar> = [];
+        const meets = if args.code != "" || h.d <= 0.0 || simple { no_meets } else { drill_meets(p, mm(x), mm(y), worker) };
         const t = if args.code != "" || h.d <= 0.0 { Tool(shape: "", head: 0.0, code: "", message: "") }
             else if simple { Tool(shape: cyl_at(h.d / 2.0, size_of(p, 2) + 2.0, mm(x), mm(y), p.low[2] - 1.0), head: h.d, code: "", message: "") }
-            else { hole_tool(p, h) };
+            else { hole_tool(p, h, meets) };
         const feat = Feat(name: name, kind: "bore", x: x, y: y, diameter: [h.diameter], width: [], length: [], depth: h.depth, tool: t.shape,
                           outline: "", angle: 0.0, thread: thread_text(h), axis: [0.0, 0.0, 1.0]);
         const shape = "cut " + p.shape + " " + (if simple { drill(p, h.d, mm(x), mm(y)) } else { t.shape });
@@ -2469,9 +2868,11 @@ module cad {
         const in_order = if len(keep) > 0 { [if f.name == name { feat } else { f } for f in p.feats] } else { feats };
         const l = lineage(befores, Part(shape: shape, volume: 0.0, low: [], high: [], feats: in_order, material: []));
         const ready = args.code == "" && h.d > 0.0 && t.code == "";
-        const r = if ready { ask(worker, [ring(p, mm(x), mm(y), if simple { h.d } else { max(h.d, t.head) }), "measure " + shape] + l.statements) }
+        const wide = if simple { h.d } else { max(h.d, t.head) };
+        const r = if ready { ask(worker, [ring(p, mm(x), mm(y), wide), "measure " + shape] + l.statements) }
                   else { Asked(lines: [], code: "", message: "") };
-        const inside = if ready && r.code == "" && !fails(r.lines[0]) { words(r.lines[0]) } else { [] };
+        const inside = if ready && r.code == "" && !fails(r.lines[0]) { [w for w in words(r.lines[0]) if w == "0" || w == "1"] } else { [] };
+        const seat = if len(inside) > 0 { surrounded(p, name, mm(x), mm(y), wide, inside, meets, worker) } else { mech.gave(val.Value.empty) };
         const check = if ready && r.code == "" && !fails(r.lines[1]) { lineage_check("hole", l, r.lines, 2) } else { mech.gave(val.Value.empty) };
         const after = if ready && r.code == "" && !fails(r.lines[1]) { measured(shape, r.lines[1], in_order) } else { p };
         const out = if args.code != "" { mech.fail(args.code, args.message) }
@@ -2479,8 +2880,7 @@ module cad {
             else if t.code != "" { mech.fail(t.code, t.message) }
             else if r.code != "" { mech.fail(r.code, r.message) }
             else if fails(r.lines[0]) { fail_out(r.lines[0]) }
-            else if len(inside) > 1 && inside[1] == "0" { mech.fail("FEATURE_INVALID", "hole '" + name + "' at (" + g(mm(x)) + " mm, " + g(mm(y)) + " mm) is not inside the part" + mech.help_mark + extent_hint(p)) }
-            else if any([w == "0" for w in inside]) { mech.fail("FEATURE_INVALID", "hole '" + name + "' (⌀" + g(h.d) + " mm at " + g(mm(x)) + ", " + g(mm(y)) + " mm) breaks out through the edge of the part or into another hole" + mech.help_mark + extent_hint(p)) }
+            else if seat.code != "" { seat }
             else if fails(r.lines[1]) { fail_out(r.lines[1]) }
             else if after.volume >= p.volume - 1.0e-9 { mech.fail("FEATURE_INVALID", "hole '" + name + "' at (" + g(mm(x)) + " mm, " + g(mm(y)) + " mm) does not cut the part" + mech.help_mark + extent_hint(p)) }
             else if check.code != "" { check }
@@ -2497,7 +2897,58 @@ module cad {
     }
 
     fn hole_any(p: Part, a: Map<Text, val.Value>, name: Text, x: val.Q, y: val.Q, befores: Array<Part>, worker: Text) -> Holed =
-        if other_face(a) { hole_on_face(p, a, name, x, y, befores, worker) } else { hole(p, a, name, x, y, befores, worker) };
+        if given(a, "along") || given(a, "z") { hole_along(p, a, name, x, y, befores, worker) }
+        else if other_face(a) { hole_on_face(p, a, name, x, y, befores, worker) } else { hole(p, a, name, x, y, befores, worker) };
+
+    /// The plane a hole drilled along `d` (a unit vector) starts on, as face_axes gives a face's: its origin (left
+    /// for the caller), x direction, y direction and normal (against the drill). Its x is the global x (or y, when
+    /// the hole runs near x) made square to the normal (std_cad.hole_frame).
+    fn hole_axes(o: Array<Scalar>, d: Array<Scalar>) -> Array<Array<Scalar>> {
+        const nv = [-d[0], -d[1], -d[2]];
+        const r = if abs(nv[0]) < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        const dot = r[0] * nv[0] + r[1] * nv[1] + r[2] * nv[2];
+        const x0 = [r[i] - dot * nv[i] for i in 0..3];
+        const size = sqrt(x0[0] * x0[0] + x0[1] * x0[1] + x0[2] * x0[2]);
+        const x = [c / size for c in x0];
+        return [o, x, [nv[1] * x[2] - nv[2] * x[1], nv[2] * x[0] - nv[0] * x[2], nv[0] * x[1] - nv[1] * x[0]], nv];
+    }
+
+    /// cad.hole with z: and along: (as Python): the part turned so the hole's start is the origin and the drill
+    /// points down Z, the hole made there, and turned back; the feature keeps its x and y and takes the plane's
+    /// normal as its axis.
+    fn hole_along(p: Part, a: Map<Text, val.Value>, name: Text, x: val.Q, y: val.Q, befores: Array<Part>, worker: Text) -> Holed {
+        const both = given(a, "along") && given(a, "z");
+        const d0 = if both { nums(mech.arg(a, "along")) } else { [0.0, 0.0, 0.0] };
+        const size = if len(d0) == 3 { sqrt(d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2]) } else { 0.0 };
+        const origin = if both { [mm(x), mm(y), mm(q(a, "z"))] } else { [0.0, 0.0, 0.0] };
+        const ok = both && !given(a, "face") && size > 0.0;
+        const ax = hole_axes(origin, if ok { [c / size for c in d0] } else { [0.0, 0.0, -1.0] });
+        const turned = if ok { made(face_map(ax, true) + " " + p.shape, [], worker) } else { mech.gave(val.Value.empty) };
+        const local = if ok && turned.code == "" { part_of(turned.v) } else { p };
+        const met = if ok && turned.code == "" && len(local.high) == 3 { drill_meets(local, 0.0, 0.0, worker) } else { [] };
+        const top = if len(met) == 2 { met[0] } else if ok && turned.code == "" && len(local.high) == 3 { local.high[2] } else { 0.0 };
+        const at = join([g(c) for c in origin], ", ");
+        const placed = ok && turned.code == "" && abs(top) <= 1.0e-6;
+        const got = if placed { hole(local, a, name, zero(), zero(), [], worker) } else { Holed(out: mech.gave(val.Value.empty), part: p) };
+        const back = face_map(ax, false);
+        const made_feat = [f for f in got.part.feats if f.name == name];
+        const feat = if len(made_feat) > 0 { Feat(made_feat[0], x: x, y: y, tool: back + " " + made_feat[0].tool, axis: ax[3]) } else { Feat(name: "", kind: "", x: zero(), y: zero(), diameter: [], width: [], length: [], depth: [], tool: "", outline: "", angle: 0.0, thread: "", axis: [0.0, 0.0, 1.0]) };
+        const kept = any([f.name == name for f in p.feats]);
+        const feats = if kept { [if f.name == name { feat } else { f } for f in p.feats] } else { p.feats + [feat] };
+        const shape = back + " " + got.part.shape;
+        const out = if !placed || got.out.code != "" { mech.gave(val.Value.empty) }
+                    else if len(befores) > 0 { edited("hole", shape, feats, befores, worker) } else { made(shape, feats, worker) };
+        const start_help = "start the hole on the part's outermost face square to along:, the face the drill meets first";
+        return if !both { Holed(out: mech.fail("CAD_INVALID", "hole '" + name + "': z: and along: go together, the point the hole starts at and the way it is drilled" + mech.help_mark + "e.g. x: 10 mm, y: 0 mm, z: 20 mm, along: [0, 0.5, -0.866]"), part: p) }
+            else if given(a, "face") { Holed(out: mech.fail("CAD_INVALID", "hole '" + name + "' takes face: or along:, not both" + mech.help_mark + "face: drills square into a face facing +x ... -z; along: drills from a point any way"), part: p) }
+            else if size == 0.0 { Holed(out: mech.fail("CAD_INVALID", "hole '" + name + "': along: is [0, 0, 0], which has no direction" + mech.help_mark + "give the way the drill goes, e.g. [0, 0, -1] straight down"), part: p) }
+            else if turned.code != "" { Holed(out: turned, part: p) }
+            else if top > 1.0e-6 { Holed(out: mech.fail("FEATURE_INVALID", "hole '" + name + "' starts at (" + at + ") mm, but the part reaches " + g(top) + " mm past that point against along:" + mech.help_mark + start_help), part: p) }
+            else if top < -1.0e-6 { Holed(out: mech.fail("FEATURE_INVALID", "hole '" + name + "' starts at (" + at + ") mm, " + g(-top) + " mm off the part" + mech.help_mark + start_help), part: p) }
+            else if got.out.code != "" { got }
+            else if out.code != "" { Holed(out: out, part: p) }
+            else { Holed(out: mech.gave(val.Value.empty), part: part_of(out.v)) };
+    }
 
     /// The affine map (3 rows of 4) carrying a face's plane to the origin with its x along X and its normal along
     /// Z (`back` false: the plane's own map, from the origin to the face).

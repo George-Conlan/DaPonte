@@ -77,6 +77,20 @@ module manifest {
         if sep == "/" && len(parts) > 0 && ends_with(parts[0], ":") { join(parts, "/") }
         else if sep == "/" { "/" + join(parts, "/") } else if len(parts) == 1 { parts[0] + "\\" } else { join(parts, "\\") };
 
+    /// The name a package's file has in its folder: `name` ("daponte.toml"), or the name from when the language was
+    /// called Veyra ("veyra.toml") where only that one is there.
+    export fn file_in(root: Text, name: Text) -> Text {
+        const old = "veyra" + slice(name, 7, len(name));
+        return if !is_file(walk(root, name)) && is_file(walk(root, old)) { old } else { name };
+    }
+
+    /// Whether a file's name says it is a source: .dp, or .vey from when the language was called Veyra.
+    export fn is_source(name: Text) -> Bool = ends_with(name, ".dp") || ends_with(name, ".vey");
+
+    /// A source's name without its ending.
+    export fn stem(name: Text) -> Text =
+        if ends_with(name, ".dp") { slice(name, 0, len(name) - 3) } else if ends_with(name, ".vey") { slice(name, 0, len(name) - 4) } else { name };
+
     export fn is_file(path: Text) -> Bool = io.exists(path) && match io.list(path) { ok(_) => false, err(_) => true };
 
     export fn is_dir(path: Text) -> Bool = io.exists(path) && match io.list(path) { ok(_) => true, err(_) => false };
@@ -246,7 +260,7 @@ module manifest {
     /// The package whose root folder this is (it has a daponte.toml), with what its manifest says is wrong.
     export fn read(root: Text) -> Package {
         const sep = path_sep(root);
-        const file = walk(root, "daponte.toml");
+        const file = walk(root, file_in(root, "daponte.toml"));
         const text = match io.read_text(file) { ok(t) => join(split(t, char(13) + "\n"), "\n"), err(_) => "" };
         const parsed = toml.parse(text);
         const data = match parsed { ok(v) => v, err(_) => json.Value.object(keys: [], fields: [:]) };
@@ -407,7 +421,7 @@ module manifest {
             for name in match io.list(here) { ok(xs) => xs, err(_) => [] } {
                 const r = if rel == "" { name } else { rel + "/" + name };
                 if is_dir(walk(here, name)) { if name != "build" && name != ".git" && name != "__pycache__" { out = out + package_files(root, r, depth + 1); } }
-                else if ends_with(name, ".dp") || name == "daponte.toml" || name == "daponte.choices" { out = out + [r]; }
+                else if is_source(name) || any([name == n for n in ["daponte.toml", "daponte.choices", "veyra.toml", "veyra.choices"]]) { out = out + [r]; }
             }
         }
         return out;
@@ -428,7 +442,7 @@ module manifest {
         var edge: Array<Text> = [];
         for alias in json.sorted_texts(keys(p.deps)) {
             const at = match get(p.deps, alias) { some(x) => x, none => "" };
-            if at != "" && is_file(walk(at, "daponte.toml")) {
+            if at != "" && is_file(walk(at, file_in(at, "daponte.toml"))) {
                 edge = edge + [alias + "=" + at];
                 if !any([q.root == at for q in r.packages]) && depth < 100 {
                     const dep = read(at);
@@ -482,7 +496,7 @@ module manifest {
     export record LockIssue { name: Text; problem: Text; note: Bool; }
 
     export fn verify(root: Text, packages: Array<Package>) -> Array<LockIssue> {
-        const lock_file = walk(root, "daponte.lock");
+        const lock_file = walk(root, file_in(root, "daponte.lock"));
         const locked = if is_file(lock_file) { match io.read_text(lock_file) {
                 ok(t) => match toml_of(t) { some(v) => json.items_of(match json.field(v, "package") { some(x) => x, none => json.Value.array(items: []) }), none => [] },
                 err(_) => [] } } else { [] };
@@ -635,7 +649,7 @@ module manifest {
         len(t) > 0 && !digit(t[0]) && all([digit(t[i]) || t[i] == "_" || (code(t[i]) >= 65 && code(t[i]) <= 90) || (code(t[i]) >= 97 && code(t[i]) <= 122) || code(t[i]) > 127 for i in 0..len(t)]);
 
     /// The version of Da Ponte an extension's language requirement is compared with.
-    export const language_version = "0.8.1";
+    export const language_version = "0.8.2";
 
     /// A text field of a package's [extension] ("" when it is not there).
     export fn extension_text(p: Package, key: Text) -> Text =

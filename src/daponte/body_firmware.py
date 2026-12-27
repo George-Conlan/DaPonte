@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .reserved import safe_name
 from .firmware import Board, FirmwareError, ServoOut, platformio_ini
 
 
@@ -220,12 +221,12 @@ def body_main(fw: BodyFirmware, ctl: str, header: str, input_type: str, target_f
           "            for (int i = 0; i < JOINTS; i++) if (isnan(position[i])) known = false;",
           "            if (!known) { monitor(); return; }  // wait until every servo has reported its position",
           "            local_on();"]
-    L += [f"            controller.state.at.{field_of(j)} = position[{k}];" for k, j in enumerate(fw.joints)]
+    L += [f"            controller.state.at.{safe_name(field_of(j))} = position[{k}];" for k, j in enumerate(fw.joints)]
     L += ["            driving = true;", "        }",
           f"        {input_type} input;"]
-    L += [f"        input.target.{field_of(j)} = target[{k}];" for k, j in enumerate(fw.joints)]
+    L += [f"        input.target.{safe_name(field_of(j))} = target[{k}];" for k, j in enumerate(fw.joints)]
     L += ["        input.age = age;", "        auto step = controller.step(input);",
-          "        double q[JOINTS] = {" + ", ".join(f"step.command.{field_of(j)}" for j in fw.joints) + "};",
+          "        double q[JOINTS] = {" + ", ".join(f"step.command.{safe_name(field_of(j))}" for j in fw.joints) + "};",
           "        outputs_to(q);", "        flags |= daponte_link::TORQUE_ON;",
           "        if (step.stale) flags |= daponte_link::STALE;", "    }",
           "    monitor();",

@@ -13,6 +13,8 @@ CODE = r"[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+"
 # quoted UPPER_SNAKE names that are not diagnostics: environment variables, a tool's end-of-run marker, cell names
 NOT_CODES = {"EDGE_SETS", "DAPONTE_CACHE", "DAPONTE_SLICER", "DAPONTE_HOME", "DAPONTE_DONE", "DAPONTE_EVAL", "DAPONTE_PROFILE", "DAPONTE_RUN", "DAPONTE_NO_GUI", "DAPONTE_HLR_INLINE", "DAPONTE_BACKENDS", "CLKBUF_X2", "CLKBUF_X3",
              "PWR_FLAG"}  # KiCad's power-flag symbol
+# Onshape's own option names, query types and key variables, read by onshape.py and onshape_features.py
+NOT_CODES |= {"AT_ORIGIN", "CAP_EDGE", "CAP_FACE", "CHAMFER_TYPES", "EQUAL_OFFSETS", "FILLET_TYPES", "OFFSET_ANGLE", "OFFSET_SURFACE", "ONE_DIRECTION", "ONSHAPE_ACCESS_KEY", "ONSHAPE_SECRET_KEY", "ORIGINAL_DEPENDENCY", "SKETCH_ENTITY", "SWEPT_BODY", "SWEPT_EDGE", "SWEPT_FACE", "THROUGH_ALL", "TWO_DIRECTIONS", "TWO_OFFSETS", "UP_TO_FACE", "UP_TO_NEXT", "UP_TO_SURFACE", "UP_TO_VERTEX"}
 
 
 def codes_in_source() -> set[str]:

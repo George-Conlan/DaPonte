@@ -1,0 +1,14 @@
+// bug: a target 400 mm away given to an arm that reaches 320 mm
+// expect: SOLVER_INCONCLUSIVE
+// how: it stops and says how far short the best try fell (80 mm), but not that the target is out of reach: that is proven only past 440 mm, which counts the 120 mm post
+module bug {
+    frame base;
+    @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 120 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("elbow", axis: "y", offset: [180 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg)],
+            tool: [140 mm, 0 mm, 0 mm]);
+        export const pose = mech.ik(arm, point(400 mm, 0 mm, 120 mm, frame: base));
+    }
+}

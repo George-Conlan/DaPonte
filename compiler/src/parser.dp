@@ -489,39 +489,46 @@ module parser {
 
     // ---------------------------------------------------------------- statements
 
-    /// A function body: statements, ending with `return expr;`.
+    /// A function body: statements, usually ending with `return expr;`. A `return` may also come earlier, inside an
+    /// `if` or a loop; the checker makes sure every path ends in one.
     fn block(ts: Array<lexer.Token>, a0: At) -> PBody {
         const start = tspan(tok(ts, a0));
-        const ss = statements(ts, expect_p(ts, a0, "{"), true, [], none);
-        const end_tok = tok(ts, ss.at);
+        const ss = statements(ts, expect_p(ts, a0, "{"), [], none);
         const a = expect_p(ts, ss.at, "}");
-        const result = match ss.result { some(r) => r, none => no_expr };
-        const a2 = match ss.result {
-            some(_) => a,
-            none => if failed(a) { a } else { fail_at(a, end_tok, "a function body must end with a 'return' statement", "SYNTAX_ERROR") },
-        };
-        return PBody(body: ast.Body.block(span: span_from(ts, a2, start), stmts: ss.stmts, result: result), at: a2);
+        const n = len(ss.stmts);
+        const result = if n > 0 { match ss.stmts[n - 1] { ast.Stmt.returned(value) => some(value), _ => no_result } } else { no_result };
+        const stmts = match result { some(_) => [ss.stmts[k] for k in 0..n - 1], none => ss.stmts };
+        return PBody(body: ast.Body.block(span: span_from(ts, a, start), stmts: stmts, result: result), at: a);
     }
 
-    fn statements(ts: Array<lexer.Token>, a: At, allow_return: Bool, sofar: Array<ast.Stmt>,
-                  result: Option<ast.Expr>) -> PStmts {
+    const no_result: Option<ast.Expr> = none;
+
+    fn statements(ts: Array<lexer.Token>, a: At, sofar: Array<ast.Stmt>, result: Option<ast.Expr>) -> PStmts {
         return if failed(a) || at_p(ts, a, "}") { PStmts(stmts: sofar, result: result, at: a) }
             else if at_kind(ts, a, "EOF") { PStmts(stmts: sofar, result: result, at: fail(ts, a, "unclosed block: expected '}', found {found}")) }
-            else if at_kw(ts, a, "return") { return_stmt(ts, a, allow_return, sofar) }
-            else { statement_then(ts, statement(ts, a), allow_return, sofar, result) };
+            else { statement_then(ts, statement(ts, a), sofar, result) };
     }
 
-    fn statement_then(ts: Array<lexer.Token>, s: PStmt, allow_return: Bool, sofar: Array<ast.Stmt>,
-                      result: Option<ast.Expr>) -> PStmts =
-        statements(ts, s.at, allow_return, if failed(s.at) { sofar } else { sofar + [s.s] }, result);
+    fn statement_then(ts: Array<lexer.Token>, s: PStmt, sofar: Array<ast.Stmt>, result: Option<ast.Expr>) -> PStmts =
+        statements(ts, s.at, if failed(s.at) { sofar } else { sofar + [s.s] }, result);
 
-    fn return_stmt(ts: Array<lexer.Token>, a: At, allow_return: Bool, sofar: Array<ast.Stmt>) -> PStmts {
-        const a1 = if allow_return { advance(ts, a) } else {
-            fail(ts, a, "'return' is only allowed as the last statement of a function body") };
-        const e = if failed(a1) { PExpr(e: no_expr, at: a1) } else { expr(ts, a1) };
+    fn return_stmt(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const e = expr(ts, advance(ts, a));
         const a2 = expect_p(ts, e.at, ";");
-        const a3 = if at_p(ts, a2, "}") { a2 } else { fail(ts, a2, "'return' must be the last statement in a function body; found {found}") };
-        return PStmts(stmts: sofar, result: some(e.e), at: a3);
+        return PStmt(s: ast.Stmt.returned(span: span_from(ts, a2, s), value: e.e), at: a2);
+    }
+
+    /// `break;` or `continue;`
+    fn loop_control(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const leaves = tok(ts, a).text == "break";
+        const a2 = expect_p(ts, advance(ts, a), ";");
+        return PStmt(s: if leaves { ast.Stmt.break_loop(span: span_from(ts, a2, s)) } else { ast.Stmt.continue_loop(span: span_from(ts, a2, s)) }, at: a2);
+    }
+
+    fn while_stmt(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
+        const cond = expr(ts, advance(ts, a));
+        const body = nested_block(ts, cond.at);
+        return PStmt(s: ast.Stmt.while_loop(span: span_from(ts, body.at, s), cond: cond.e, body: body.stmts), at: body.at);
     }
 
     const no_stmt = ast.Stmt.call(span: nowhere, call: ast.Expr.nothing(span: nowhere));
@@ -529,14 +536,17 @@ module parser {
     fn statement(ts: Array<lexer.Token>, a: At) -> PStmt {
         const s = tspan(tok(ts, a));
         return if at_kw(ts, a, "const") || at_kw(ts, a, "var") { local_stmt(ts, a, s) }
+            else if at_kw(ts, a, "return") { return_stmt(ts, a, s) }
+            else if at_kw(ts, a, "break") || at_kw(ts, a, "continue") { loop_control(ts, a, s) }
             else if at_kw(ts, a, "fn") { local_fn(ts, a, s) }
             else if at_kw(ts, a, "for") { for_stmt(ts, a) }
+            else if at_kw(ts, a, "while") { while_stmt(ts, a, s) }
             else if at_kw(ts, a, "if") { if_stmt(ts, a) }
             else if at_kind(ts, a, "IDENT") && tok(ts, a).text == "require" && is_tok(peek(ts, a, 1), "PUNCT", "(") {
                 require_stmt(ts, a) }
             else if at_kind(ts, a, "IDENT") && is_tok(peek(ts, a, 1), "PUNCT", "=") { assign_stmt(ts, a, s) }
             else if at_kind(ts, a, "IDENT") { call_stmt(ts, a, s) }
-            else { PStmt(s: no_stmt, at: fail(ts, a, "expected a statement (const, var, fn, assignment, for, if, require, "
+            else { PStmt(s: no_stmt, at: fail(ts, a, "expected a statement (const, var, fn, assignment, for, while, if, require, "
                                                      + "return or a call), found {found}")) };
     }
 
@@ -570,14 +580,14 @@ module parser {
     fn call_stmt(ts: Array<lexer.Token>, a: At, s: ast.Span) -> PStmt {
         const e = expr(ts, a);
         const a1 = if is_call(e.e) || failed(e.at) { e.at } else {
-            fail_at(e.at, ts[e.at.pos - 1], "expected a statement (const, var, fn, assignment, for, if, require, return "
-                    + "or a call), found an expression whose value would be lost", "SYNTAX_ERROR") };
+            fail_at(e.at, ts[e.at.pos - 1], "expected a statement (const, var, fn, assignment, for, while, if, require, "
+                    + "return or a call), found an expression whose value would be lost", "SYNTAX_ERROR") };
         const a2 = expect_p(ts, a1, ";");
         return PStmt(s: ast.Stmt.call(span: span_from(ts, a2, s), call: e.e), at: a2);
     }
 
     fn nested_block(ts: Array<lexer.Token>, a: At) -> PStmts {
-        const ss = statements(ts, expect_p(ts, a, "{"), false, [], none);
+        const ss = statements(ts, expect_p(ts, a, "{"), [], none);
         return PStmts(stmts: ss.stmts, result: none, at: expect_p(ts, ss.at, "}"));
     }
 
@@ -650,7 +660,27 @@ module parser {
         } else { PNames(names: sofar, last: tok(ts, a), at: a) };
     }
 
-    fn type_expr(ts: Array<lexer.Token>, a: At) -> PType = if at_p(ts, a, "[") { unit_type(ts, a) } else { named_type(ts, a) };
+    fn type_expr(ts: Array<lexer.Token>, a: At) -> PType =
+        if at_p(ts, a, "[") { unit_type(ts, a) } else if at_kw(ts, a, "fn") { fn_type(ts, a) } else { named_type(ts, a) };
+
+    /// A function's type, `fn(Length, Angle) -> Length`: kept as the type "fn" with its parameters then its result.
+    fn fn_type(ts: Array<lexer.Token>, a: At) -> PType {
+        const start = tspan(tok(ts, a));
+        const ps = fn_type_params(ts, expect_p(ts, advance(ts, a), "("), []);
+        const r = type_expr(ts, expect_p(ts, expect_p(ts, ps.args.at, ")"), "->"));
+        return PType(t: ast.Type.named(span: span_from(ts, r.at, start), name: "fn", args: ps.types + [ast.TypeArg.of_type(t: r.t)], named: []), at: r.at);
+    }
+
+    record PTypeList { types: Array<ast.TypeArg>; args: PType; }
+
+    fn fn_type_params(ts: Array<lexer.Token>, a: At, sofar: Array<ast.TypeArg>) -> PTypeList {
+        return if failed(a) || at_p(ts, a, ")") { PTypeList(types: sofar, args: PType(t: no_type, at: a)) }
+            else { fn_type_more(ts, type_expr(ts, a), sofar) };
+    }
+
+    fn fn_type_more(ts: Array<lexer.Token>, t: PType, sofar: Array<ast.TypeArg>) -> PTypeList =
+        if !failed(t.at) && at_p(ts, t.at, ",") { fn_type_params(ts, advance(ts, t.at), sofar + [ast.TypeArg.of_type(t: t.t)]) }
+        else { PTypeList(types: sofar + [ast.TypeArg.of_type(t: t.t)], args: PType(t: no_type, at: t.at)) };
 
     /// A quantity type written as its unit, `[W/m^2/K]`: its unit is kept as a type argument (a quantity of 1).
     fn unit_type(ts: Array<lexer.Token>, a: At) -> PType {
@@ -930,7 +960,26 @@ module parser {
         PExpr(e: ast.Expr.map(span: span_from(ts, a, start), entries: entries), at: a);
 
     /// The rest of `[elem for x in xs if cond]` (or `in lo..hi`) after its first expression.
+    /// One `for x in xs if cond` of a comprehension.
+    record Clause { at: ast.Span; v: lexer.Token; low: Option<ast.Expr>; high: Option<ast.Expr>; items: Option<ast.Expr>; cond: Option<ast.Expr>; }
+    record PClauses { cs: Array<Clause>; at: At; }
+
+    /// The rest of `[elem for x in xs if cond]` (or `in lo..hi`), after its first expression. More `for`s nest:
+    /// `[x for row in grid for x in row]` is the inner lists joined, the first `for` outermost.
     fn comprehension(ts: Array<lexer.Token>, a0: At, start: ast.Span, elem: ast.Expr) -> PExpr {
+        const cs = clauses(ts, a0, []);
+        const a2 = expect_p(ts, cs.at, "]");
+        var out = elem;
+        for j in 0..len(cs.cs) {  // an inner loop's place runs from its `for` to the `]`
+            const k = len(cs.cs) - 1 - j;
+            const c = cs.cs[k];
+            out = ast.Expr.comprehension(span: span_from(ts, a2, if k == 0 { start } else { c.at }), elem: out, variable: c.v.text, var_span: tspan(c.v), low: c.low, high: c.high,
+                                         items: c.items, cond: c.cond, flat: k < len(cs.cs) - 1);
+        }
+        return PExpr(e: out, at: a2);
+    }
+
+    fn clauses(ts: Array<lexer.Token>, a0: At, sofar: Array<Clause>) -> PClauses {
         const v = ident(ts, advance(ts, a0), "loop variable");
         const a1 = if at_word(ts, v.at, "in") { advance(ts, v.at) } else { fail(ts, v.at, "expected 'in' after the loop variable, found {found}") };
         const first = additive(ts, a1);
@@ -938,12 +987,9 @@ module parser {
         const high = if ranged { additive(ts, advance(ts, first.at)) } else { PExpr(e: no_expr, at: first.at) };
         const filtered = at_kw(ts, high.at, "if");
         const cond = if filtered { expr(ts, advance(ts, high.at)) } else { PExpr(e: no_expr, at: high.at) };
-        const a2 = expect_p(ts, cond.at, "]");
-        return PExpr(e: ast.Expr.comprehension(span: span_from(ts, a2, start), elem: elem, variable: v.t.text,
-                                               var_span: tspan(v.t), low: if ranged { some(first.e) } else { none },
-                                               high: if ranged { some(high.e) } else { none },
-                                               items: if ranged { none } else { some(first.e) },
-                                               cond: if filtered { some(cond.e) } else { none }), at: a2);
+        const c = Clause(at: tspan(tok(ts, a0)), v: v.t, low: if ranged { some(first.e) } else { none }, high: if ranged { some(high.e) } else { none },
+                         items: if ranged { none } else { some(first.e) }, cond: if filtered { some(cond.e) } else { none });
+        return if !failed(cond.at) && at_kw(ts, cond.at, "for") { clauses(ts, cond.at, sofar + [c]) } else { PClauses(cs: sofar + [c], at: cond.at) };
     }
 
     // ---------------------------------------------------------------- numbers and units

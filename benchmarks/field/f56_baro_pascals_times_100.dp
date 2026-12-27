@@ -1,0 +1,9 @@
+// bug: a pressure already in pascals was multiplied by 100 as if it were in millibars
+// source: https://github.com/PX4/PX4-Autopilot/pull/19816
+// expect: correct
+module bug {
+    fn pressure_field(p: Pressure) -> Scalar = p / 1 Pa;
+    const baro = 101325 Pa;
+    export const sent = pressure_field(baro);
+    export const ok = abs(sent - 101325.0) < 1e-06;
+}

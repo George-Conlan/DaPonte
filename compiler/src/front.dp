@@ -19,8 +19,8 @@ module front {
     import self.setup as setup_lib;
 
     /// Da Ponte's version, as `daponte --version` says it (src/daponte/__init__.py has the same).
-    export const version = "0.8.1";
-    export const spec_revision = "0.5";
+    export const version = "0.8.2";
+    export const spec_revision = "1.0";
 
     // ---------------------------------------------------------------- where things are
 
@@ -87,22 +87,23 @@ module front {
     fn has_gmsh(folder: Text) -> Bool = any([(starts_with(n, "gmsh") || starts_with(n, "libgmsh")) && !ends_with(n, ".a") && !ends_with(n, ".lib")
                                              for n in match io.list(folder) { ok(ns) => ns, err(_) => [] }]);
 
-    /// A worker usable here: beside this program, or in the Da Ponte home's c/lib where `daponte setup gmsh` places the
-    /// two that load Gmsh beside it; "" when there is none (what it would work out is then refused by name).
+    /// A worker usable here: beside this program, or (the two that load Gmsh) its copy in the Da Ponte home's c/lib,
+    /// beside the Gmsh that `daponte setup gmsh` puts there; "" when there is none (what it would work out is then refused by name).
     export fn worker(name: Text) -> Text {
         const gmsh = name == "cadwork" || name == "meshwork";
         var found = "";
         const mine = walk(walk(here(), "workers"), exe(name));
-        if gmsh && is_file(mine) && has_gmsh(c_lib()) { refreshed(mine, walk(c_lib(), exe(name))); }
-        for folder in [walk(here(), "workers"), c_lib()] {
-            const p = walk(folder, exe(name));
-            if found == "" && is_file(p) && (!gmsh || has_gmsh(folder)) { found = p; }
+        // the copy beside Gmsh carries this version's number: another version's doesn't know this one's questions
+        const copied = walk(c_lib(), exe(if gmsh { name + "-" + version } else { name }));
+        if gmsh && is_file(mine) && has_gmsh(c_lib()) { refreshed(mine, copied); }
+        for p in [mine, copied] {
+            if found == "" && is_file(p) && (!gmsh || has_gmsh(if p == mine { walk(here(), "workers") } else { c_lib() })) { found = p; }
         }
         return found;
     }
 
-    /// A worker that loads Gmsh runs from the Da Ponte home's c/lib, where `daponte setup gmsh` put Gmsh. A copy left
-    /// there by an older version doesn't know this version's questions, so it is replaced by the one beside this program.
+    /// A worker that loads Gmsh runs from the Da Ponte home's c/lib, where `daponte setup gmsh` put Gmsh: the one
+    /// beside this program copied there, and copied again when it isn't the same.
     fn refreshed(src: Text, dst: Text) -> Bool {
         const same = io.exists(dst) && match io.size(dst) { ok(a) => match io.size(src) { ok(b) => a == b, err(_) => false }, err(_) => false };
         const cleared = same || !io.exists(dst) || match io.remove(dst) { ok(_) => true, err(_) => false };
@@ -202,16 +203,18 @@ module front {
         return if given != "" { if io.exists(given) { given } else { "" } } else { found };
     }
 
-    /// A new empty folder of this run's own in the Da Ponte home's tmp/ (removed when the command is done).
+    /// A new empty folder of this run's own in the Da Ponte home's tmp/ (removed when the command is done). It is
+    /// taken only when this run is the one that made it, so runs started in the same second never share one.
     fn scratch(kind: Text) -> Text {
         const base = walk(home(), "tmp");
         const stamp = join(split(join(split(join(split(io.utc_now(), ":"), ""), "-"), ""), "+"), "");
         var out = "";
         for k in 0..1000 {
-            const p = walk(base, kind + "-" + stamp + "-" + text(k));
-            if out == "" && !io.exists(p) { out = p; }
+            if out == "" {
+                const p = walk(base, kind + "-" + stamp + "-" + text(k));
+                if match io.make_dir(p) { ok(made) => made == 1, err(_) => false } { out = p; }
+            }
         }
-        const made = io.make_dir(out);
         return out;
     }
 
@@ -257,7 +260,7 @@ module front {
         return refused(code);
     }
 
-    fn refused(code: Int) -> Int = if code == 3 { failed("error: this needs a part of Da Ponte that is not written in Da Ponte yet (it was left to the Python compiler); please report it at https://github.com/George-Conlan/DaPonte/issues") } else { code };
+    fn refused(code: Int) -> Int = if code == 3 { failed("error: the installed Da Ponte can't do this one; the line above says what it stopped on. If that looks wrong, please report it at https://github.com/George-Conlan/DaPonte/issues") } else { code };
 
     fn failed(line: Text) -> Int {
         const said = io.print_error(line);
@@ -461,7 +464,7 @@ module front {
             else if c.name == "import" && (starts_with(path, "https://") || starts_with(path, "http://")) { "" }  // an Onshape Part Studio's URL
             else if !io.exists(path) { path + ": no such file or folder" }
             else if is_dir(path) && any([x == c.name for x in one_file]) && !(c.name == "run" && given(g, "--target")) { path + " is a folder; give a .dp file" }
-            else if ends_with(path, ".dp") { match io.read_text(path) { ok(_) => "", err(why) => path + " cannot be read: " + why } }
+            else if manifest.is_source(path) { match io.read_text(path) { ok(_) => "", err(why) => path + " cannot be read: " + why } }
             else { "" };
         return if problem != "" { failed("error: " + problem) } else { carried_out(c, g) };
     }
@@ -733,7 +736,7 @@ module front {
         const path = pos(g, 1, ".");
         return if what == "" { failed("error: the following arguments are required: what") }
             else if is_code(what) { attached(["--explain-code", what]) }
-            else if is_file(what) && !ends_with(what, ".dp") { refused(attached(["--explain-artifact", whole(what), stdlib(), what])) }
+            else if is_file(what) && !manifest.is_source(what) { refused(attached(["--explain-artifact", whole(what), stdlib(), what])) }
             else { evaluated("--explain-name", path, [what], shown(path)) };
     }
 
@@ -917,6 +920,7 @@ module front {
         var unknown = 0;
         var broken = 0;
         var stopped = 0;
+        var empty: Array<Text> = [];  // files whose @test modules declare constants but hold no test
         for f in files {
             if stopped == 0 {
                 const work = scratch("test");
@@ -926,7 +930,10 @@ module front {
                 else if r.status != 0 { stopped = refused(r.status); }
                 else {
                     const lines = split(r.output, "\n");
+                    const skipped = [slice(l, 7, len(l)) for l in lines if starts_with(l, "@@skip ")];
+                    if len(skipped) > 0 { const p = io.print(not_tests_note(skipped)); }
                     var k = 0;
+                    var found = 0;
                     for step in 0..len(lines) {
                         if k < len(lines) && starts_with(lines[k], "@@test ") {
                             const head = split(slice(lines[k], 7, len(lines[k])), " ");
@@ -936,24 +943,41 @@ module front {
                             for i in k + 1..len(lines) { if end == k + 1 && lines[i] == "@@end" { end = i; } }
                             const message = join([lines[i] for i in k + 1..end], "\n");
                             if status == "pass" { pass = pass + 1; } else if status == "fail" { fail = fail + 1; } else { unknown = unknown + 1; }
-                            if flag(g, "--verbose") || status != "pass" { const p = io.print(pad(upper(status), 8) + name + ": " + message); }
+                            if flag(g, "--verbose") || status != "pass" { const p = io.print(pad(upper(status), 8) + name + (if message != "" { ": " + message } else { "" })); }
+                            found = found + 1;
                             k = end + 1;
                         } else { k = k + 1; }
                     }
+                    if found == 0 && any([l == "@@consts" for l in lines]) { empty = empty + [f]; }
                 }
             }
         }
         const total = pass + fail + unknown;
+        // a check that is not counted must not read as a pass
+        const no_tests = total == 0 && len(empty) > 0;
+        if no_tests && stopped == 0 { const p = io.print("error: no tests found, though the @test modules of " + join(empty, ", ") + " declare constants: a test is a check (test.expect, test.at_most ...), a Bool, or a list or record of them"); }
         const summary = text(total) + " test" + (if total != 1 { "s" } else { "" }) + ": " + text(pass) + " passed, " + text(fail) + " failed, " + text(unknown) + " unknown"
             + (if broken > 0 { "; " + text(broken) + " file" + (if broken != 1 { "s" } else { "" }) + " did not check" } else { "" });
         return if stopped != 0 { stopped }
-            else { test_summary(summary, pass, fail, unknown, broken) };
+            else { test_summary(summary, pass, fail, unknown, broken + (if no_tests { 1 } else { 0 })) };
     }
 
     fn test_summary(summary: Text, pass: Int, fail: Int, unknown: Int, broken: Int) -> Int {
         const s = io.print(summary);
         if unknown > 0 && fail == 0 { const u = io.print("unknown is not a pass: those checks could not be decided either way"); }
         return if fail == 0 && unknown == 0 && broken == 0 { 0 } else { 1 };
+    }
+
+    /// One line naming the exported constants of @test modules that are not tests, each "NAME TYPE" as eval.tests
+    /// gives it (the first six, then a count; testing.not_tests_note).
+    fn not_tests_note(skipped: Array<Text>) -> Text {
+        const named = [named_type(skipped[k]) for k in 0..min(6, len(skipped))];
+        return "note: not tests, so left out: " + join(named, ", ") + (if len(skipped) > 6 { " and " + text(len(skipped) - 6) + " more" } else { "" });
+    }
+
+    fn named_type(s: Text) -> Text {
+        const head = split(s, " ");
+        return head[0] + " (" + join([head[i] for i in 1..len(head)], " ") + ")";
     }
 
     fn pad(t: Text, n: Int) -> Text = t + spaces(n - len(t));
@@ -977,7 +1001,7 @@ module front {
         for n in match io.list(folder) { ok(ns) => ns, err(_) => [] } {
             const p = walk(folder, n);
             if is_dir(p) { out = out + files_under(p); }
-            else if ends_with(n, ".dp") { out = out + [p]; }
+            else if manifest.is_source(n) { out = out + [p]; }
         }
         return out;
     }

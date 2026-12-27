@@ -1,0 +1,8 @@
+// bug: Air Inter 148 (1992): a 3.3° descent angle dialled in while the autopilot was in vertical speed mode, which took it as 3300 ft/min; the investigation called this mode confusion fairly probable, not proven
+// source: Commission d'enquête, rapport final sur l'accident du 20 janvier 1992, Airbus A320 F-GGED (https://bea.aero/uploads/tx_elydbrapports/F-GGED.pdf), 32.41
+// expect: TYPE_UNIT_MISMATCH
+// how: the dial showed 33 for both; a setting that carries its unit cannot be read in the other mode
+module bug {
+    fn descend(rate: LinearSpeed) -> LinearSpeed = -rate;
+    export const climb = descend(3.3 deg);
+}

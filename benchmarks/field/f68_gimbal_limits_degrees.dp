@@ -1,0 +1,9 @@
+// bug: a gimbal's pitch limits, parameters in degrees, were used as radians, so the pitch was never limited
+// source: https://github.com/PX4/PX4-Autopilot/pull/30477
+// expect: correct
+module bug {
+    const max_pitch = 45 deg;
+    const wanted = 60 deg;
+    export const command = min(wanted, max_pitch);
+    export const ok = abs(command - 45.0 deg) < 1e-06 deg;
+}

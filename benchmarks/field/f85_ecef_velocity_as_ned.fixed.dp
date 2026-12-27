@@ -1,0 +1,11 @@
+// the fix: rotate into the local frame first
+module bug {
+    frame ecef;
+    frame ned;
+    const moved = vector(0 m, 0 m, 2 m, frame: ecef);
+    const to_ned = transform(from: ecef, to: ned, rotation: rot_y(90 deg), translation: vector(0 m, 0 m, 0 m, frame: ned));
+    const local = to_ned.apply(moved);
+    const dt = 1 s;
+    export const vn = local.x / dt;
+    export const ok = abs(vn - 2.0 [m/s]) < 1e-06 [m/s];
+}

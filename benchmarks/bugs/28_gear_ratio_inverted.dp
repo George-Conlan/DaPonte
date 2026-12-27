@@ -1,0 +1,9 @@
+// bug: a 5:1 reduction applied the wrong way round, so the output torque is 25 times too small
+// expect: missed
+// why: a gear ratio has no unit, so multiplying and dividing by it both give a torque
+module bug {
+    const motor: Torque = torque(0.4 [N*m]);
+    const ratio = 5;                          // motor turns per output turn
+    const output = motor / ratio;
+    export const ok = output > motor;
+}

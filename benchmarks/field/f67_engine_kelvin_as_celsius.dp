@@ -1,0 +1,9 @@
+// bug: an engine's cylinder head temperature in kelvin was sent in a field in degrees Celsius
+// source: https://github.com/PX4/PX4-Autopilot/pull/30354
+// expect: correct
+module bug {
+    fn celsius_field(t: Temperature) -> Scalar = (t - 0 degC) / 1 delta_degC;
+    const cylinder_head = 373.15 K;
+    export const sent = celsius_field(cylinder_head);
+    export const ok = abs(sent - 100.0) < 1e-06;
+}

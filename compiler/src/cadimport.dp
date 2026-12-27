@@ -31,6 +31,7 @@ module cadimport {
     import self.syntax as ast;
     import self.cadsync as cs;
     import self.asm as asm;
+    import self.osfeatures as of;
 
     const tol = 1.0e-6;
     const pi = 3.141592653589793;
@@ -65,7 +66,7 @@ module cadimport {
     /// A rebuilt part compared with the file's: their volumes (mm^3), what each has that the other has not (1e300
     /// when the boolean failed), how far apart their boxes' sides are (mm) and, when counted, how many of 20,000
     /// points one holds and the other not (-1 when not counted). why: why it could not be compared ("" when it was).
-    export record Compared { volume: Scalar; rebuilt: Scalar; extra: Scalar; missing: Scalar; box: Scalar; disagree: Scalar; why: Text; }
+    export record Compared { volume: Scalar; rebuilt: Scalar; extra: Scalar; missing: Scalar; box: Scalar; disagree: Scalar; why: Text; near: Scalar; }
 
     /// What `daponte import` did: the source written, whether it is features (true) or the STEP solid kept, and the
     /// sentence saying so.
@@ -2153,10 +2154,10 @@ module cadimport {
 
     /// The part the written source makes, as the worker reads it, or why it cannot be built (_built).
     fn built(source: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text) -> Result<Text, Text> {
-        const found = checker.rendered(source, backends, folder, stdlib, file, file);
+        const found = checker.rendered(source, backends, folder, stdlib, file, "<input>");
         const errors = [d for d in found if !d.warning];
         const parsed = match lexer.tokenize(source) { ok(ts) => some(parser.parse_file(ts)), err(_) => none };
-        return if len(errors) > 0 { err("the written source does not check: " + errors[0].lines[0]) }
+        return if len(errors) > 0 { err("the written source does not check: " + join(errors[0].lines, "\n")) }
             else { match parsed { none => err("the written source does not check: it cannot be read"), some(p) => evaluated_part(p.root, source, modname, part, worker, stdlib, backends, folder, file) } };
     }
 
@@ -2170,33 +2171,57 @@ module cadimport {
         const r = eval.constant(cx, eval.start(), q);
         const cls = match r.v { val.Value.thing(cls: c) => c, _ => "" };
         return if len(named) == 0 { err("the written source has no constant " + name) }
-            else if len(r.ev.error) > 0 { err("the written source does not build: " + r.ev.error[0].message) }
+            else if len(r.ev.error) > 0 { err("the written source does not build: " + join(checker.rendered_about(ck, source, "<input>", [r.ev.error[0]], false)[0].lines, "\n")) }
             else if cls == "Part" { ok(cad.part_of(r.v).shape) } else { err("the written source did not make the part (" + q + " is " + (if cls == "" { "not a thing" } else { "a " + cls }) + ")") };
     }
 
     fn compared_from(w: Array<Text>) -> Compared {
         const ns = [number(w[k]) for k in 1..len(w)];
         return Compared(volume: ns[0], rebuilt: ns[1], extra: if ns[2] < 0.0 { 1.0e300 } else { ns[2] }, missing: if ns[3] < 0.0 { 1.0e300 } else { ns[3] },
-                        box: ns[4], disagree: ns[5], why: "");
+                        box: ns[4], disagree: ns[5], why: "", near: -1.0);
     }
 
     /// The file's part and a rebuild compared (compare): both written as BREP files the worker reads back.
-    fn compared(worker: Text, original: Text, rebuilt: Text, work: Text) -> Compared {
+    fn compared(worker: Text, original: Text, rebuilt: Text, work: Text) -> Compared = compared_as(worker, original, rebuilt, work, false, false);
+
+    /// compared, with both solids measured with their faces made B-splines when `nurbs` (onshape_features._nurbs).
+    /// With `near`, when the volumes agree to 1e-4 but do not match, the gap between the two parts' faces is measured
+    /// too (onshape_features._with_gap).
+    fn compared_as(worker: Text, original: Text, rebuilt: Text, work: Text, nurbs: Bool, near: Bool) -> Compared {
         const a = work + "/vy_import_a.brep";
         const b = work + "/vy_import_b.brep";
-        const fail = Compared(volume: 0.0, rebuilt: 0.0, extra: 1.0e300, missing: 1.0e300, box: 1.0e300, disagree: -1.0, why: "");
+        const fail = Compared(volume: 0.0, rebuilt: 0.0, extra: 1.0e300, missing: 1.0e300, box: 1.0e300, disagree: -1.0, why: "", near: -1.0);
         const wa = asked(worker, "brep " + cad.escaped(a) + " " + original);
         const wb = asked(worker, "brep " + cad.escaped(b) + " " + rebuilt);
-        const d = match wa { err(e) => err(e), ok(_) => match wb { err(e) => err("this way of writing it builds an empty part"), ok(_) => asked(worker, "differ " + cad.escaped(a) + " " + cad.escaped(b)) } };
+        const d = match wa { err(e) => err(e), ok(_) => match wb { err(e) => err("this way of writing it builds an empty part"), ok(_) => asked(worker, "differ " + cad.escaped(a) + " " + cad.escaped(b) + (if nurbs { " nurbs" } else { "" })) } };
+        const c = match d { err(e) => Compared(fail, why: e), ok(line) => compared_from(words(line)) };
+        const gap = if near && c.why == "" && !matches(c) && abs(c.volume - c.rebuilt) <= 1.0e-4 * c.volume { asked(worker, "gap " + cad.escaped(a) + " " + cad.escaped(b)) } else { err("") };
         const ra = io.remove(a);
         const rb = io.remove(b);
-        return match d { err(e) => Compared(fail, why: e), ok(line) => compared_from(words(line)) };
+        return match gap { ok(line) => Compared(c, near: number(words(line)[1])), err(_) => c };
     }
 
     export fn matches(c: Compared) -> Bool {
         const same = abs(c.volume - c.rebuilt) <= 1.0e-6 * c.volume && c.box <= 1.0e-5;
         return c.why == "" && same && ((c.extra <= 1.0e-6 * c.volume && c.missing <= 1.0e-6 * c.volume) || c.disagree == 0.0);
     }
+
+    /// matches() for a part with walls made by offsetting a surface (a thicken), as onshape_features.offset_matches:
+    /// Onshape's offset surfaces are approximations, a few hundred-thousandths of a millimetre from the exact offset
+    /// Open CASCADE makes, so the volumes must agree to 1e-5 and the boxes to 0.1 um, and nothing one has that the
+    /// other has not, as before.
+    fn offset_matches(c: Compared) -> Bool =
+        c.why == "" && abs(c.volume - c.rebuilt) <= 1.0e-5 * c.volume && c.box <= 1.0e-4 && c.extra <= 1.0e-6 * c.volume && c.missing <= 1.0e-6 * c.volume;
+
+    /// How close a rebuild's faces and Onshape's must lie where Onshape approximates them (near_matches), in mm.
+    const NEAR = 5.0e-3;
+
+    /// matches() for a part with faces Onshape approximates more loosely than a thicken's, as
+    /// onshape_features.near_matches: the inside of a shelled loft and the faces of a thin or scaled sweep. Every point
+    /// sampled on either part's faces lies within NEAR of the other's, and the volumes agree to 1e-4.
+    fn near_matches(c: Compared) -> Bool = c.why == "" && abs(c.volume - c.rebuilt) <= 1.0e-4 * c.volume && c.near >= 0.0 && c.near <= NEAR;
+
+    fn os_ok(c: Compared, walls: Bool, near: Bool) -> Bool = matches(c) || (walls && offset_matches(c)) || (near && near_matches(c));
 
     // ---------------------------------------------------------------- the file's name and where it is
 
@@ -2234,7 +2259,7 @@ module cadimport {
         const v = if code(u[0]) >= 48 && code(u[0]) <= 57 { "part_" + u } else { u };
         // a word of Da Ponte's own (module.step) gets _part
         const words = ["module", "import", "export", "const", "fn", "record", "enum", "as", "return", "true", "false",
-                       "choose", "var", "if", "else", "for", "match", "none"];
+                       "choose", "var", "if", "else", "for", "while", "break", "continue", "match", "none"];
         return if any([w == v for w in words]) { v + "_part" } else { v };
     }
 
@@ -2292,7 +2317,7 @@ module cadimport {
     /// worker's files; the search stops after `budget` seconds.
     export fn convert(step: Text, modname: Text, part: Text, folder: Text, file: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Converted {
         const rel = relative(step, folder);
-        const original = "step " + cad.escaped(step);
+        const original = "osstep " + cad.escaped(step);
         const read = solid_of(worker, original);
         const pre = if solid_why(read) != "" { solid_why(read) } else { first_why(solid_got(read)) };
         return if pre != "" { kept(modname, part, step, rel, pre) } else { searched(step, modname, part, folder, file, worker, stdlib, backends, work, budget, rel, original) };
@@ -2306,7 +2331,7 @@ module cadimport {
         var timed = false;
         var tried = false;
         var broke = "";
-        var last = Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "none");
+        var last = Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "none", near: -1.0);
         var done: Array<Converted> = [];
         const turns = [Orientation(axis: "", angle: 0.0), Orientation(axis: "y", angle: 90.0), Orientation(axis: "x", angle: -90.0)];
         const ways = turns + turns;
@@ -2366,6 +2391,217 @@ module cadimport {
         const parts = split(src, "\nmodule ");
         const marked = parts[0] + checked + join([parts[k] for k in 1..len(parts)], "\nmodule ");
         return Converted(source: marked, features: true, said: "converted (" + how + "); the rebuild matches the file (volume " + g(c.volume, 6) + " mm^3, " + shared + ")");
+    }
+
+    // ---------------------------------------------------------------- Onshape's feature list (onshape_features.translate)
+
+    /// What translating an Onshape Part Studio's features gave: the checked source and what was done, or why not.
+    export record Translated { source: Text; done: Text; ok: Bool; }
+
+    fn os_kind(kind: Text) -> Int =
+        if kind == "touch" { 1 } else if kind == "box" { 2 } else if kind == "rays" { 3 } else if kind == "capface" { 4 } else if kind == "capedges" { 5 }
+        else if kind == "shellface" { 6 } else if kind == "edges" { 7 } else if kind == "edgepoints" { 8 } else if kind == "capwires" { 9 } else { 0 };
+
+    /// The code with each derived part's STEP named where it is, so it builds from here (translate's build).
+    fn os_buildable(src: Text, derived: Map<Text, of.Derived>) -> Text {
+        var out = src;
+        for k in keys(derived) {
+            const d = match get(derived, k) { some(x) => x, none => of.Derived(path: "", step: "", sketches_only: true) };
+            if !d.sketches_only { out = join(split(out, "cad.import_step(\"" + d.path + "\")"), "cad.import_step(\"" + d.step + "\")"); }
+        }
+        return out;
+    }
+
+    /// The CAD worker's answer to a question the translator asks about the part so far.
+    fn os_answer(key: Text, part: Text, derived: Map<Text, of.Derived>, worker: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text, work: Text) -> of.Got {
+        const qn = of.question_of(key);
+        const kind = os_kind(qn.kind);
+        var why = if kind == 0 { "it needs the shape of the part so far in a way the native import does not measure yet" } else { "" };
+        var paths: Array<Text> = [];
+        for i in 0..len(qn.exprs) {
+            if why == "" {
+                const src = os_buildable(write_source("probe", part, qn.lines + ["export const " + part + " = " + qn.exprs[i] + ";"], ""), derived);
+                const b = built(src, "probe", part, worker, stdlib, backends, folder, file);
+                const path = work + "/vy_os_" + text(i) + ".brep";
+                if built_why(b) != "" { why = char(1) + built_why(b); }
+                else {
+                    const w = asked(worker, "brep " + cad.escaped(path) + " " + rebuilt_of(b));
+                    const wy = match w { err(e) => e, ok(_) => "" };
+                    if wy != "" { why = char(1) + wy; } else { paths = paths + [path]; }
+                }
+            }
+        }
+        const a = if why == "" { asked(worker, "osgeo " + text(kind) + " " + text(len(qn.nums)) + " " + join([text(x, exact: true) for x in qn.nums], " ") + " " + join([cad.escaped(x) for x in paths], " ")) } else { err(why) };
+        for x in paths { const r = io.remove(x); }
+        const none_n: Array<Scalar> = [];
+        return match a { err(e) => of.Got(nums: none_n, why: e), ok(line) => of.Got(nums: [number(w) for w in tail_words(line)], why: "") };
+    }
+
+    fn tail_words(line: Text) -> Array<Text> {
+        const w = words(line);
+        return [w[k] for k in 1..len(w)];
+    }
+
+    record OsRun { r: of.Outcome; answers: Map<Text, of.Got>; }
+
+    /// The translation with these flips, each question the translator asks answered by the worker and the
+    /// translation run again.
+    fn os_run(studio: of.Studio, part: Text, flips: Array<Text>, answers0: Map<Text, of.Got>, worker: Text, stdlib: Text, backends: Array<Text>, folder: Text, file: Text, work: Text) -> OsRun {
+        var answers = answers0;
+        var r = of.run(of.start(studio, part, flips, answers));
+        for step in 0..400 {
+            if !r.ok && r.ask != "" {
+                answers = put(answers, r.ask, os_answer(r.ask, part, studio.derived, worker, stdlib, backends, folder, file, work));
+                r = of.run(of.start(studio, part, flips, answers));
+            }
+        }
+        return OsRun(r: r, answers: answers);
+    }
+
+    /// The rebuilt parts against Onshape's (onshape_features._compared): one part as the shape import compares it;
+    /// several, each with the STEP's solid nearest it in volume, their volumes and differences added up. One part
+    /// that a cut split into pieces (Onshape then makes a part of each) is compared piece by piece in the same way.
+    /// With `walls` (a thicken's offset faces) each is measured with its faces made B-splines, to 1e-5.
+    fn os_compared(src: Text, modname: Text, part: Text, n: Int, solids: Int, step: Text, original: Text, worker: Text, stdlib: Text, backends: Array<Text>,
+                   folder: Text, file: Text, work: Text, walls: Bool, near: Bool) -> Compared {
+        const fail = Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "", near: -1.0);
+        var total = fail;
+        var done = false;
+        const one = if n == 1 { built(src, modname, part, worker, stdlib, backends, folder, file) } else { err("") };
+        const mine = if n == 1 && solids != 1 { match one { ok(shape) => match solid_of(worker, shape) { ok(x) => x.solids, err(_) => 1 }, err(_) => 1 } } else { n };
+        var m = n;
+        if n == 1 && solids == 1 {
+            total = match one { err(e) => Compared(fail, why: e), ok(shape) => compared_as(worker, original, shape, work, walls, near) };
+            done = true;
+        } else if n == 1 && built_why(one) != "" { total = Compared(fail, why: built_why(one)); done = true; }
+        else if n == 1 && mine != solids { total = Compared(fail, why: "Onshape's STEP holds " + text(solids) + " solids and the code makes one"); done = true; }
+        else if n == 1 { m = mine; }
+        else if solids != n { total = Compared(fail, why: "Onshape's STEP holds " + text(solids) + " solids and the code makes " + text(n) + " parts"); done = true; }
+        var left = [k for k in 0..solids];
+        for j in 1..m + 1 {
+            if !done {
+                const b = if n == 1 { ok("piece " + text(j - 1) + " " + rebuilt_of(one)) } else { built(src, modname, part + "_" + text(j), worker, stdlib, backends, folder, file) };
+                const bw = built_why(b);
+                const shape = rebuilt_of(b);
+                if bw != "" { total = Compared(fail, why: bw); done = true; }
+                var best = -1;
+                var best_c = fail;
+                for o in left {
+                    if !done {
+                        const c = compared_as(worker, "osstepsolid " + cad.escaped(step) + " " + text(o), shape, work, walls, near);
+                        if c.why != "" { total = c; done = true; }
+                        else if best < 0 || (os_ok(c, walls, near) && !os_ok(best_c, walls, near))
+                            || (os_ok(c, walls, near) == os_ok(best_c, walls, near) && abs(c.volume - c.rebuilt) < abs(best_c.volume - best_c.rebuilt)) { best = o; best_c = c; }
+                    }
+                }
+                if !done {
+                    left = [o for o in left if o != best];
+                    if !os_ok(best_c, walls, near) { total = best_c; done = true; }
+                    else { total = Compared(total, volume: total.volume + best_c.volume, rebuilt: total.rebuilt + best_c.rebuilt, extra: total.extra + best_c.extra,
+                                            missing: total.missing + best_c.missing, box: max(total.box, best_c.box),
+                                            near: if best_c.near >= 0.0 { max(max(total.near, 0.0), best_c.near) } else { total.near }); }
+                }
+            }
+        }
+        return total;
+    }
+
+    /// Onshape's features as Da Ponte source, checked against Onshape's STEP (onshape_features.translate): the
+    /// conventions Onshape's answers leave open are each tried the other way round until the rebuild matches.
+    export fn os_translate(studio: of.Studio, step: Text, modname: Text, part: Text, title: Text, worker: Text, stdlib: Text, backends: Array<Text>,
+                           folder: Text, file: Text, work: Text) -> Translated {
+        const note = part + ", translated from Onshape's feature list" + (if title != "" { " for " + title } else { "" }) + " by `daponte import` (roadmap item 191i): each value is named after its Onshape feature.";
+        const original = "osstep " + cad.escaped(step);
+        const read = solid_of(worker, original);
+        const solids = match read { ok(x) => x.solids, err(_) => 0 };
+        const no_flips: Array<Text> = [];
+        var tried: Array<Array<Text>> = [no_flips];
+        var first = "";
+        var answers: Map<Text, of.Got> = [:];
+        var done: Array<Translated> = [];
+        var stop_why = "";
+        for attempt in 0..300 {
+            if len(tried) > 0 && len(done) == 0 && stop_why == "" {
+                const flips = tried[0];
+                tried = [tried[k] for k in 1..len(tried)];
+                const o = os_run(studio, part, flips, answers, worker, stdlib, backends, folder, file, work);
+                answers = o.answers;
+                const r = o.r;
+                const broke = match find(r.stopped, char(1)) { some(i) => i, none => -1 };
+                if !r.ok { if first == "" { stop_why = if broke >= 0 { "the part so far does not build (" + slice(r.stopped, broke + 1, len(r.stopped) - 1) + ")" } else { "stopped at " + r.stopped }; } }
+                else {
+                    const src = write_source(modname, part, r.lines, note);
+                    const c = os_compared(os_buildable(src, studio.derived), modname, part, r.parts, solids, step, original, worker, stdlib, backends, folder, file, work, r.walls, r.near);
+                    const used = of.sorted_texts(r.flippable);
+                    var subsets: Array<Array<Text>> = [];
+                    for m in 1..shift_left(1, min(len(used), 12)) { subsets = subsets + [[used[k] for k in 0..len(used) if shift_right(m, k) % 2 == 1]]; }
+                    if c.why != "" {
+                        if first == "" && len(used) == 0 { stop_why = "the translated code does not build the part (" + c.why + ")"; }
+                        else if first == "" {  // another reading may build it, or make as many parts as Onshape's STEP holds
+                            first = "the translated code does not build the part (" + c.why + ")";
+                            tried = subsets;
+                        }
+                    }
+                    else if os_ok(c, r.walls, r.near) {
+                        const n = r.translated;
+                        const near = if matches(c) { "" } else { " (to 1e-5: Onshape's offset surfaces are approximations)" };
+                        const strict = matches(c) || offset_matches(c);
+                        const how = if strict { "volume " + g(c.volume, 9) + " mm^3 as Onshape's STEP" + near + ", nothing one has that the other has not." }
+                            else { "every face within " + g(NEAR * 1000.0, 6) + " um of Onshape's STEP and the volume (" + g(c.volume, 9) + " mm^3) to 1e-4. Onshape's swept and offset faces are approximations." };
+                        const checked = "\n// Checked: rebuilt from this source, " + how + "\nmodule ";
+                        const parts = split(src, "\nmodule ");
+                        done = [Translated(source: parts[0] + checked + join([parts[k] for k in 1..len(parts)], "\nmodule "),
+                                           done: "translated from Onshape's feature list (" + text(n) + " feature" + (if n != 1 { "s" } else { "" }) + "); the rebuild matches Onshape's STEP (volume " + g(c.volume, 6) + " mm^3)", ok: true)];
+                    } else if first == "" {
+                        first = "the translated code builds a different part from Onshape's (volume " + g(c.rebuilt, 6) + " against " + g(c.volume, 6) + " mm^3)";
+                        tried = subsets;
+                    }
+                }
+            }
+        }
+        return if len(done) > 0 { done[0] } else if stop_why != "" { Translated(source: "", done: stop_why, ok: false) }
+            else { Translated(source: "", done: if first != "" { first } else { "the translation did not finish" }, ok: false) };
+    }
+
+    fn json_file(path: Text) -> json.Value = if path == "" || path == "-" { json.Value.null_value } else {
+        match io.read_text(path) { ok(t) => match json.parse(t) { some(v) => v, none => json.Value.null_value }, err(_) => json.Value.null_value } };
+
+    /// The hidden `--os-translate MODE FEATURES SKETCHES CONFIG STEP STDLIB` the tests run on recorded Onshape
+    /// answers: the sketches' regions, the translation without the part's shape, or the whole translation checked
+    /// against the STEP, printed as the Python reference prints them.
+    export fn os_dev(mode: Text, features: Text, sketches: Text, config: Text, step: Text, modname0: Text, part0: Text, worker: Text, stdlib: Text, backends: Array<Text>,
+                      work: Text, derived_file: Text) -> Int {
+        const modname = if modname0 != "" { modname0 } else { "onshape_part" };
+        const part = if part0 != "" { part0 } else { "part" };
+        // the derived parts, as {"derived": {feature id: {"path": ..., "step": ...} or null}, "derived_sketches": {feature id: sketches}}
+        const dj = json_file(derived_file);
+        const dd = match json.field(dj, "derived") { some(x) => x, none => json.Value.null_value };
+        const ds = match json.field(dj, "derived_sketches") { some(x) => x, none => json.Value.null_value };
+        var derived: Map<Text, of.Derived> = [:];
+        var derived_sketches: Map<Text, json.Value> = [:];
+        for k in json.keys_of(dd) {
+            const v = match json.field(dd, k) { some(x) => x, none => json.Value.null_value };
+            const path = match json.field(v, "path") { some(x) => json.text_of(x), none => "" };
+            const st = match json.field(v, "step") { some(x) => json.text_of(x), none => "" };
+            derived = put(derived, k, of.Derived(path: path, step: st, sketches_only: len(json.keys_of(v)) == 0));
+        }
+        for k in json.keys_of(ds) { derived_sketches = put(derived_sketches, k, match json.field(ds, k) { some(x) => x, none => json.Value.null_value }); }
+        const studio = of.Studio(features: json_file(features), sketches: json_file(sketches), configuration: json_file(config), derived: derived, derived_sketches: derived_sketches);
+        if mode == "regions" { for ln in of.sketch_regions_text(studio) { const s = io.print(ln); } }
+        else if mode == "run" {
+            const r = of.run(of.start(studio, part, [], [:]));
+            if r.ok { for ln in r.lines { const s = io.print(ln); } } else { const s = io.print("STOPPED " + r.stopped); }
+        } else {
+            const made = io.make_dir(work);
+            const t = os_translate(studio, checker.whole_path(step), modname, part, "", worker, stdlib, backends, work, work + "/" + modname + ".dp", work);
+            if t.ok { const s = io.print(t.source); }
+            else {  // what the first attempt wrote, for whoever looks into why
+                const o = os_run(studio, part, [], [:], worker, stdlib, backends, work, work + "/" + modname + ".dp", work);
+                for ln in o.r.lines { const e = io.print_error("# " + ln); }
+            }
+            const d = io.print((if t.ok { "DONE " } else { "WHY " }) + t.done);
+        }
+        return 0;
     }
 
     // ---------------------------------------------------------------- daponte import --cnc (cad_connect.cnc_starter)
@@ -2603,7 +2839,7 @@ module cadimport {
                 boxes = [if j == used[n] { box } else { boxes[j] } for j in 0..len(boxes)];
                 if len(lines) == 0 || !starts_with(lines[len(lines) - 1], "step") { failed = said_error("error: " + pstep + " could not be written"); }
                 else {
-                    const code = part_imported(pstep, pvey, p.ident, p.ident, force, worker, mesher, stdlib, backends, work, budget);
+                    const code = part_imported(pstep, pvey, p.ident, p.ident, force, worker, mesher, stdlib, backends, work, budget, no_direct());
                     const src = match io.read_text(pvey) { ok(x) => x, err(_) => "" };
                     if code != 0 { failed = 1; }
                     else {
@@ -2713,13 +2949,23 @@ module cadimport {
     /// `daponte import STEP`: the .dp file written (a new one, or one replaced with --force), or one an earlier import
     /// wrote updated from the changed STEP file with the person's edits kept (cad_sync.imported).
     export fn imported(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text,
-                       budget: Scalar) -> Int {
+                       budget: Scalar) -> Int = imported_as(step, out0, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget, no_direct());
+
+    /// Onshape's answers when its feature list is translated before the shape is read (cad_sync.imported's
+    /// direct), and its tree, which names the fillets and chamfers of a part read from the shape instead.
+    record Direct { on: Bool; studio: of.Studio; tree: sworks.Tree; }
+
+    fn no_direct() -> Direct = Direct(on: false, studio: of.Studio(features: json.Value.null_value, sketches: json.Value.null_value, configuration: json.Value.null_value,
+                                                                    derived: [:], derived_sketches: [:]), tree: sworks.Tree(step: "", features: [], problem: ""));
+
+    fn imported_as(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text,
+                   budget: Scalar, d: Direct) -> Int {
         const out = if out0 != "" { out0 } else { beside(step) };
         const t = if io.exists(step) && worker != "" { tree_of(worker, checker.whole_path(step), work) } else { Tree(protos: [], insts: [], read: false) };
         const several = len(t.insts) > 1 || len(t.protos) > 1;
         const code = if t.read && len(t.insts) == 0 { said_error("error: " + base_name(step) + " holds no solid") }
             else if several { assembled(step, out, t, force, cnc, worker, mesher, stdlib, backends, work, budget) }
-            else { part_imported(step, out, module0, part0, force, worker, mesher, stdlib, backends, work, budget) };
+            else { part_imported(step, out, module0, part0, force, worker, mesher, stdlib, backends, work, budget, d) };
         return if code == 0 && cnc && !several { part_cnc(out, step, worker) } else { code };
     }
 
@@ -2740,38 +2986,34 @@ module cadimport {
                            io.print(base_name(doc) + ": " + text(len(t.features)) + " features in SolidWorks' tree" + (if len(rounds) > 0 { "; fillets and chamfers: " + join(rounds, ", ") } else { "" }))) };
     }
 
-    /// `daponte import https://cad.onshape.com/documents/...` (cli.cmd_import, roadmap item 191g): Onshape exports
-    /// the Part Studio's STEP (to .daponte/import beside the .dp file, named after it) and lists its feature tree;
-    /// the STEP is imported, and each fillet and chamfer written takes the name it has in Onshape.
+    /// `daponte import https://cad.onshape.com/documents/...` (cli.cmd_import, roadmap items 191g and 191i): Onshape
+    /// exports the Part Studio's STEP (to .daponte/import beside the .dp file, named after it) and lists its features
+    /// and solved sketches. The features are written as Da Ponte code one by one and checked against the STEP; when
+    /// that cannot be done the STEP is imported by its shape, and each fillet and chamfer written takes the name it
+    /// has in Onshape.
     export fn os_imported(url: Text, out0: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
                           work: Text, budget: Scalar) -> Int {
         const out = if out0 != "" { out0 } else { checker.whole_path("part.dp") };
         const folder = folder_or_here(out) + "/.daponte/import";
         const made = io.make_dir(folder);
-        const t = onshape.tree(url, checker.whole_path(folder + "/" + stem_of(out) + ".step"), work);
+        const got = onshape.studio(url, checker.whole_path(folder + "/" + stem_of(out) + ".step"), work);
+        const t = got.tree;
+        var derived: Map<Text, of.Derived> = [:];
+        var derived_sketches: Map<Text, json.Value> = [:];
+        for x in got.derived {
+            derived = put(derived, x.fid, of.Derived(path: x.shown, step: x.step, sketches_only: x.sketches_only));
+            if x.read_sketches { derived_sketches = put(derived_sketches, x.fid, x.sketches); }
+        }
+        const studio = of.Studio(features: got.features, sketches: got.sketches, configuration: got.configuration, derived: derived, derived_sketches: derived_sketches);
         const rounds = [f.name + " (" + f.kind + ")" for f in t.features if any([k == f.kind for k in onshape.fillet_types + onshape.chamfer_types])];
         return if t.problem != "" { said_error("error: " + t.problem) }
-            else { os_then(t, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget,
+            else { os_then(t, studio, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget,
                            io.print(stem_of(out) + ": " + text(len(t.features)) + " features in Onshape's tree" + (if len(rounds) > 0 { "; fillets and chamfers: " + join(rounds, ", ") } else { "" }))) };
     }
 
-    fn os_then(t: sworks.Tree, out: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
-               work: Text, budget: Scalar, shown: Int) -> Int {
-        const c = imported(t.step, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget);
-        return if c != 0 { c } else { os_renamed(out, t) };
-    }
-
-    fn os_renamed(out: Text, t: sworks.Tree) -> Int {
-        const now = match io.read_text(out) { ok(x) => x, err(_) => "" };
-        const r = onshape.named_from_tree(now, t);
-        for i in 0..len(r.olds) { const s = io.print("  " + r.olds[i] + " is " + r.news[i] + " in Onshape"); }
-        if len(r.olds) > 0 {
-            const k = cs.kept(snapshot_path(out));
-            const wrote = io.write_text(out, r.text);
-            const saved = save_snapshot(out, onshape.named_from_tree(k.source, t).text, k.modname, k.part, t.step);
-        }
-        return 0;
-    }
+    fn os_then(t: sworks.Tree, studio: of.Studio, out: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
+               work: Text, budget: Scalar, shown: Int) -> Int =
+        imported_as(t.step, out, module0, part0, force, cnc, worker, mesher, stdlib, backends, work, budget, Direct(on: true, studio: studio, tree: t));
 
     fn sw_then(t: sworks.Tree, out: Text, module0: Text, part0: Text, force: Bool, cnc: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>,
                work: Text, budget: Scalar, shown: Int) -> Int {
@@ -2792,7 +3034,8 @@ module cadimport {
     }
 
     /// One part's import (cad_sync.imported).
-    fn part_imported(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
+    fn part_imported(step: Text, out0: Text, module0: Text, part0: Text, force: Bool, worker: Text, mesher: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar,
+                     d: Direct) -> Int {
         const out = if out0 != "" { out0 } else { beside(step) };
         const k = if io.exists(out) && !force { cs.kept(snapshot_path(out)) } else { cs.Kept(found: false, modname: "", part: "", source: "", step_hash: "", dp_hash: "") };
         const problem = if !io.exists(step) { "error: " + step + ": no such file" }
@@ -2802,15 +3045,28 @@ module cadimport {
         const modname = if module0 != "" { module0 } else if k.modname != "" { k.modname } else { ident(stem_of(step)) };
         const part = if part0 != "" { part0 } else if k.part != "" { k.part } else { ident(stem_of(step)) };
         return if problem != "" { said_error(problem) }
-            else if k.found { updated_import(step, out, modname, part, k, worker, stdlib, backends, work, budget) }
-            else { written_import(step, out, modname, part, worker, stdlib, backends, work, budget) };
+            else if k.found { updated_import(step, out, modname, part, k, worker, stdlib, backends, work, budget, d) }
+            else { written_import(step, out, modname, part, worker, stdlib, backends, work, budget, d) };
     }
 
-    fn converted_here(step: Text, out: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Converted =
-        convert(checker.whole_path(step), modname, part, checker.folder_of(out), checker.whole_path(out), worker, stdlib, backends, work, budget);
+    fn converted_here(step: Text, out: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar, d: Direct) -> Converted {
+        const none_t = Translated(source: "", done: "", ok: false);
+        const t = if d.on { os_translate(d.studio, checker.whole_path(step), modname, part, "", worker, stdlib, backends, checker.folder_of(out), checker.whole_path(out), work) } else { none_t };
+        const c = if t.ok { Converted(source: t.source, features: true, said: t.done) }
+            else { convert(checker.whole_path(step), modname, part, checker.folder_of(out), checker.whole_path(out), worker, stdlib, backends, work, budget) };
+        return if t.ok || !d.on { c }
+            else { Converted(source: os_named(c.source, d.tree), features: c.features, said: t.done + "; " + (if c.features { "converted" } else { "read" }) + " from the shape instead: " + c.said) };
+    }
 
-    fn written_import(step: Text, out: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
-        const c = converted_here(step, out, modname, part, worker, stdlib, backends, work, budget);
+    /// The source with each fillet and chamfer named as in Onshape's tree, each rename said.
+    fn os_named(src: Text, t: sworks.Tree) -> Text {
+        const r = onshape.named_from_tree(src, t);
+        for i in 0..len(r.olds) { const s = io.print("  " + r.olds[i] + " is " + r.news[i] + " in Onshape"); }
+        return r.text;
+    }
+
+    fn written_import(step: Text, out: Text, modname: Text, part: Text, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar, d: Direct) -> Int {
+        const c = converted_here(step, out, modname, part, worker, stdlib, backends, work, budget, d);
         const wrote = io.write_text(out, c.source);
         const saved = save_snapshot(out, c.source, modname, part, step);
         const shown = io.print(out + ": " + c.said);
@@ -2827,8 +3083,8 @@ module cadimport {
     }
 
     /// The changed STEP file converted again and the change carried into the person's file (cad_sync.imported).
-    fn updated_import(step: Text, out: Text, modname: Text, part: Text, k: cs.Kept, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
-        const c = converted_here(step, out, modname, part, worker, stdlib, backends, work, budget);
+    fn updated_import(step: Text, out: Text, modname: Text, part: Text, k: cs.Kept, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar, d: Direct) -> Int {
+        const c = converted_here(step, out, modname, part, worker, stdlib, backends, work, budget, d);
         const mine = match io.read_text(out) { ok(t) => t, err(_) => "" };
         const m = if c.features { cs.merge(k.source, c.source, mine) } else { cs.Merged(text: mine, conflicts: [], changed: 0) };
         return if !c.features { said_error("error: " + out + " not updated: the changed part cannot be written as features (" + c.said + ")") }
@@ -2845,7 +3101,7 @@ module cadimport {
 
     fn merged_written(step: Text, out: Text, modname: Text, part: Text, source: Text, m: cs.Merged, worker: Text, stdlib: Text, backends: Array<Text>, work: Text) -> Int {
         const b = built(m.text, modname, part, worker, stdlib, backends, checker.folder_of(out), checker.whole_path(out));
-        const again = if built_why(b) == "" { compared(worker, "step " + cad.escaped(checker.whole_path(step)), rebuilt_of(b), work) } else { Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "") };
+        const again = if built_why(b) == "" { compared(worker, "step " + cad.escaped(checker.whole_path(step)), rebuilt_of(b), work) } else { Compared(volume: 0.0, rebuilt: 0.0, extra: 0.0, missing: 0.0, box: 0.0, disagree: -1.0, why: "", near: -1.0) };
         return if built_why(b) != "" { said_error("error: " + out + " not updated: the merged source does not build the part (" + built_why(b) + ")") }
             else if again.why != "" || !matches(again) {
                 said_error("error: " + out + " not updated: the merged source builds a different part from " + base_name(step) + " (volume " + g(again.rebuilt, 6) + " against "
@@ -2869,10 +3125,10 @@ module cadimport {
         const cad_changed = k.found && hash_of(step) != k.step_hash;
         const code_changed = k.found && hash_of(out) != k.dp_hash;
         return if !k.found && !io.exists(step) { said_error("error: " + step + ": no such file") }
-            else if !k.found { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget) }
+            else if !k.found { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget, no_direct()) }
             else if cad_changed && code_changed { said_error("error: both " + base_name(step) + " and " + base_name(out) + " changed since they last agreed, so neither is written; `daponte import "
                                                              + base_name(step) + "` carries the CAD change into the code where it does not clash with your edits, then sync again") }
-            else if cad_changed { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget) }
+            else if cad_changed { part_imported(step, out, "", "", false, worker, mesher, stdlib, backends, work, budget, no_direct()) }
             else if code_changed { written_step(step, out, k, worker, mesher, stdlib, backends, work, budget) }
             else { 0 };
     }
@@ -2897,7 +3153,7 @@ module cadimport {
     }
 
     fn step_written(step: Text, out: Text, k: cs.Kept, worker: Text, stdlib: Text, backends: Array<Text>, work: Text, budget: Scalar) -> Int {
-        const c = converted_here(step, out, k.modname, k.part, worker, stdlib, backends, work, budget);
+        const c = converted_here(step, out, k.modname, k.part, worker, stdlib, backends, work, budget, no_direct());
         const saved = save_snapshot(out, if c.features { c.source } else { k.source }, k.modname, k.part, step);
         const shown = io.print(step + ": written from " + base_name(out) + " (re-open or reload it in the CAD program)");
         return 0;

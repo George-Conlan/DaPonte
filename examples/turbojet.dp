@@ -171,11 +171,14 @@ module turbojet {
         export const cover_turned = cad.rotate(cover, axis: "x", angle: 180 deg);
 
         // the vaned diffuser, milled from 7075 plate: 17 straight vanes (17 against the wheel's 12, so no two line
-        // up at once) from 35 to 52 mm out, as tall as the wheel's tip (4 mm), turning the air from the wheel's
-        // swirl toward the casing; under the wheel a recess tip_gap below its back face; the air goes down to the
-        // combustor through 12 slots outside the vanes; a rim the casing slides over. Drawn with its underside at 0.
+        // up at once) from 35 to 52 mm out, as tall as the wheel's tip (4 mm). They meet the air the way it leaves
+        // the wheel, about 62 degrees round from straight out (346 m/s of swirl, from the tip speed less the slip,
+        // against 188 m/s outward, from the mass flow), and thicken outward so the passages between them widen by
+        // about 10 degrees, slowly enough for the flow to stay attached. Under the wheel is a recess tip_gap below its
+        // back face; the air goes down to the combustor through 12 slots outside the vanes; a rim the casing slides
+        // over. Drawn with its underside at 0.
         fn polar(r: Length, a: Angle) -> Array<Length> = [r * cos(a), r * sin(a)];
-        const vane = cad.extrude(cad.polygon([polar(35 mm, -0.6 deg), polar(52 mm, 68 deg), polar(52 mm, 72.5 deg), polar(35 mm, 0.6 deg)]), 4 mm);
+        const vane = cad.extrude(cad.polygon([polar(35 mm, -0.6 deg), polar(52 mm, 22 deg), polar(52 mm, 29.5 deg), polar(35 mm, 0.6 deg)]), 4 mm);
         const slot = cad.extrude(cad.rounded_rect(width: 20 mm, height: 5 mm, radius: 2.4 mm, y: 55.8 mm), 6 mm);
         const plate = cad.cut(cad.cut(cad.cut(
             cad.translate(cad.cylinder(radius: casing_radius, height: 6 mm), z: 3 mm),

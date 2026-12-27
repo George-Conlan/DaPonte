@@ -1,0 +1,11 @@
+// bug: the derivative of a compass calibration's fit added the offset to each sample where the fit subtracts it
+// source: https://github.com/PX4/PX4-Autopilot/pull/10350
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const x = 30;
+    const offset = 5;
+    const length = 50;
+    export const slope = -(x + offset) / length;
+    export const ok = abs(slope + 0.5) < 1e-06;
+}

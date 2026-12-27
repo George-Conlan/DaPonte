@@ -483,7 +483,7 @@ def check(b: BoardVal):
             if not (A.layers & B.layers):
                 continue
             g = gap(A, B)
-            need = b.hole_clearance if A.net is None or B.net is None else b.clearance
+            need = b.hole_clearance if j >= len(cu) else b.clearance  # an unused pad is copper like any other
             if g < need - 1e-9:
                 worst.append((g, A.what, B.what, A.net, B.net, need))
     worst.sort()
@@ -941,6 +941,11 @@ def _unconnected_net(u: dict) -> str:
     return "?"
 
 
+def _where(v: dict) -> str:
+    """What a violation is between, in order of name: KiCad gives the two in either order from run to run."""
+    return "; ".join(sorted(i.get("description", "") for i in v.get("items", [])))
+
+
 def run_drc(b: BoardVal):
     """(status, lines) from KiCad's own rule check; unknown without kicad-cli."""
     from .pcb_refresh import kicad_cli
@@ -964,15 +969,15 @@ def run_drc(b: BoardVal):
     for v in data.get("violations", []):
         if v.get("type") in IGNORED:
             continue
-        where = "; ".join(i.get("description", "") for i in v.get("items", []))
+        where = _where(v)
         line = f"{v.get('type')}: {v.get('description')}" + (f" ({where})" if where else "")
         (errs if v.get("severity") == "error" else warns).append(line)
     for v in data.get("schematic_parity", []):
-        where = "; ".join(i.get("description", "") for i in v.get("items", []))
+        where = _where(v)
         errs.append(f"schematic parity, {v.get('type')}: {v.get('description')}" + (f" ({where})" if where else ""))
     unconnected = [u for u in data.get("unconnected_items", [])]
     missing = sorted(f"✗ unconnected: a missing connection on net {_unconnected_net(u)}" for u in unconnected)
-    lines = [f"✗ {x}" for x in errs] + missing + [f"- {x}" for x in warns]
+    lines = [f"✗ {x}" for x in sorted(errs)] + missing + [f"- {x}" for x in sorted(warns)]
     ok = not errs and not unconnected
     head = (f"KiCad's rule check (kicad-cli {version}): {len(errs)} errors, {len(unconnected)} unconnected, "
             f"{len(warns)} warnings")
@@ -1101,6 +1106,9 @@ def real_footprint(fp_id: str) -> FootprintVal:
     for p in K.kids(tree, "pad"):
         if str(p[2]) == "np_thru_hole":
             continue  # a bare hole, no copper: KiCad's own check covers it
+        on = K.kid(p, "layers")
+        if on is not None and not any(str(x).endswith(".Cu") for x in on[1:]):
+            continue  # an opening in the paste or the mask alone, as under a chip's ground pad: no copper
         at, size, drill = K.kid(p, "at"), K.kid(p, "size"), K.kid(p, "drill")
         d = None
         if drill is not None:
@@ -1241,6 +1249,11 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
             if key in bound and not _is_list_of(bound[key][1], kind):
                 ck.diags.error("TYPE_MISMATCH", f"std.board: '{key}' must be a list of brd.{maker}(...)",
                                bound[key][0].span)
+                return T.ERROR
+        if "temp_rise" in bound:
+            t = bound["temp_rise"][1]
+            if not (isinstance(t, T.QType) and t.dim == units.dim(Th=1) and t.kind == units.TEMP_DIFF):
+                ck.diags.error("TYPE_MISMATCH", "temp_rise is a temperature difference, e.g. 10 delta_K", bound["temp_rise"][0].span)
                 return T.ERROR
         return T.OpaqueType("Board")
     if not need("board", "Board", "a board from brd.board(...)"):

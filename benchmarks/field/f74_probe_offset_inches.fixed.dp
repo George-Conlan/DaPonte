@@ -1,0 +1,7 @@
+// the fix: multiply by the current linear unit
+module bug {
+    const typed = -0.1;
+    const mode = 1 inch;                    // the current linear unit
+    export const offset = typed * mode;
+    export const ok = abs(offset + 2.54 mm) < 1e-06 mm;
+}

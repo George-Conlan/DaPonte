@@ -1,0 +1,10 @@
+// bug: the check that the vehicle is not rotating compared the rate with a limit without taking its size, so any negative rate passed
+// source: https://github.com/ArduPilot/ardupilot/pull/35057
+// expect: missed
+// why: a rate below a limit is a legal comparison; that both directions matter is known only to the author
+module bug {
+    const rate = -40 [deg/s];
+    const limit = 5 [deg/s];
+    export const level = rate <= limit;
+    export const ok = !level;
+}

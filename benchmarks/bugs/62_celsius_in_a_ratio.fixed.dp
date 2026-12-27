@@ -1,0 +1,6 @@
+module bug {
+    const cold = 293.15 K;
+    const hot = 353.15 K;
+    const pressure = 300 kPa * (hot / cold);
+    export const ok = abs(pressure - 361.4 kPa) < 0.1 kPa;
+}

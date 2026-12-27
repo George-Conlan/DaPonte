@@ -1,0 +1,10 @@
+// bug: Emirates 407 (2009): a take-off weight of 262.9 t typed instead of 362.9 t, so the take-off speeds were too low and the tail struck the runway
+// source: ATSB, final report AO-2009-012, Tailstrike and runway overrun, Melbourne Airport, 20 March 2009, A6-ERG (weights read in a summary that cites the report)
+// expect: missed
+// why: a wrong digit has the right unit; only a second source for the weight, compared by hand, would show it
+module bug {
+    const typed = 262900 kg;
+    const loaded = 362900 kg;
+    const lift_off_ratio = sqrt(typed / loaded);   // speed grows with the square root of the weight
+    export const ok = lift_off_ratio > 0.99;
+}

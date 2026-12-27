@@ -110,6 +110,8 @@ class Comprehension(Expr):
     high: Expr | None
     items: Expr | None  # list form
     cond: Expr | None = None
+    # `[e for row in grid for x in row]`: elem is the inner comprehension, and the lists it makes are joined
+    flat: bool = False
 
 
 @dataclass(eq=False)
@@ -275,13 +277,39 @@ class Require(Node):
     code_span: Span | None = None
 
 
-Stmt = LocalConst | Assign | ForStmt | IfStmt | Require
+@dataclass(eq=False)
+class WhileStmt(Node):
+    """`while cond { ... }`: runs the body while cond holds. The evaluator counts its steps against loop_steps, and a
+    control tick may not use one (CONTROL_LOOP_UNBOUNDED)."""
+
+    cond: Expr
+    body: list
+
+
+@dataclass(eq=False)
+class ReturnStmt(Node):
+    """`return e;` anywhere in a function body but its end (there it is the Block's result)."""
+
+    value: Expr
+
+
+@dataclass(eq=False)
+class BreakStmt(Node):
+    """`break;` leaves the innermost loop."""
+
+
+@dataclass(eq=False)
+class ContinueStmt(Node):
+    """`continue;` goes on to the innermost loop's next step."""
+
+
+Stmt = LocalConst | Assign | ForStmt | WhileStmt | IfStmt | Require | ReturnStmt | BreakStmt | ContinueStmt
 
 
 @dataclass(eq=False)
 class Block(Node):
     stmts: list
-    result: Expr
+    result: Expr | None  # the final `return e;`; None when the body ends otherwise (every path returns earlier)
 
 
 @dataclass(eq=False)

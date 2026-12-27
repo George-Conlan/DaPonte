@@ -16,6 +16,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from .reserved import safe_name
+
 PLATFORM = "espressif32@6.9.0"  # Arduino-ESP32 2.0.17: ledcSetup/ledcAttachPin, esp_now callbacks with a MAC
 RP2040_PLATFORM = "raspberrypi@1.17.0"  # the Arduino mbed core for the RP2040
 AVR_PLATFORM = "atmelavr@5.1.0"
@@ -500,10 +502,10 @@ def arm_main(fw: ArmFirmware, target_fields: list[str], command_fields: list[str
         if name not in target_fields:
             raise FirmwareError("FIRMWARE_CONTROLLER_SHAPE", f"the controller's target has no field '{name}' for "
                                 f"joint {name}", help="target: " + ", ".join(target_fields))
-        L.append(f"    input.target.{name} = retarget.last[{k}];")
+        L.append(f"    input.target.{safe_name(name)} = retarget.last[{k}];")
     for s in fw.servos:
         if s.source != "joint":
-            L.append(f"    input.target.{s.field} = {float(s.scale)!r} * retarget.value[{chans[s.source]}] + {float(s.offset)!r};"
+            L.append(f"    input.target.{safe_name(s.field)} = {float(s.scale)!r} * retarget.value[{chans[s.source]}] + {float(s.offset)!r};"
                      f"  // follows the glove's {s.source}")
     missing = [f for f in target_fields if f not in joints and f not in {s.field for s in fw.servos}]
     if missing:
@@ -518,13 +520,13 @@ def arm_main(fw: ArmFirmware, target_fields: list[str], command_fields: list[str
             raise FirmwareError("FIRMWARE_CONTROLLER_SHAPE", f"the controller's command has no field '{s.field}'",
                                 help="command: " + ", ".join(command_fields))
     for i, s in enumerate(pwm):
-        L.append(f"    servo_to({i}, step.command.{s.field});")
+        L.append(f"    servo_to({i}, step.command.{safe_name(s.field)});")
     for i, s in enumerate(steppers):
-        L.append(f"    stepper_to({i}, step.command.{s.field});")
+        L.append(f"    stepper_to({i}, step.command.{safe_name(s.field)});")
     for i, s in enumerate(dcs):
-        L.append(f"    dc_to({i}, step.command.{s.field});")
+        L.append(f"    dc_to({i}, step.command.{safe_name(s.field)});")
     if bus:
-        L.append("    double bus_angles[BUS_SERVOS] = {" + ", ".join(f"step.command.{s.field}" for s in bus) + "};")
+        L.append("    double bus_angles[BUS_SERVOS] = {" + ", ".join(f"step.command.{safe_name(s.field)}" for s in bus) + "};")
         L.append("    bus_to(bus_angles);")
         L.append("    bus_monitor();")
     L += ["}", ""]

@@ -1,0 +1,6 @@
+module bug {
+    frame base;
+    const at_wrist = wrench(force: [0 N, 0 N, -10 N], moment: [0 [N*m], 0 [N*m], 0 [N*m]], about: point(300 mm, 0 mm, 0 mm, frame: base));
+    const at_base = wrench(force: [0 N, 0 N, -5 N], moment: [0 [N*m], 0 [N*m], 0 [N*m]], about: point(0 mm, 0 mm, 0 mm, frame: base));
+    export const total = at_base + at_wrist.moved_to(point(0 mm, 0 mm, 0 mm, frame: base));
+}

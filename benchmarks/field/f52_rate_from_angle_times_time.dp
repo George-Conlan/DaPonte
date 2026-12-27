@@ -1,0 +1,11 @@
+// bug: a turn rate was worked out as the angle turned times the time it took, instead of divided by it
+// source: https://github.com/PX4/PX4-Autopilot/pull/15856
+// expect: TYPE_UNIT_MISMATCH
+// how: an angle times a time is not a rate, so the gyro's bias, a rate, cannot be subtracted from it
+module bug {
+    const delta_ang = 0.02 rad;
+    const dt = 0.01 s;
+    const gyro_bias = 0.1 [rad/s];
+    export const rate = delta_ang * dt - gyro_bias;
+    export const ok = abs(rate - 1.9 [rad/s]) < 1e-06 [rad/s];
+}

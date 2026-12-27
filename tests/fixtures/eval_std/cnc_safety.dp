@@ -1,0 +1,39 @@
+// Jobs on a part whose origin is not its centre, with pockets of any outline, blind and counterbored holes, a wide hole
+// cleared of its core, tabs through a flip, and what the plan leaves uncut (roadmap item 200a).
+module cnc_safety {
+    export @cad module parts {
+        import std.cad as cad;
+        const block = cad.extrude(cad.rect(90 mm, 60 mm, x: 45 mm, y: 30 mm), 12 mm);
+        const a = cad.pocket(block, cad.on(cad.rounded_rect(30 mm, 18 mm, 5 mm, x: 20 mm, y: 14 mm), plane: "xy"), name: "round", depth: 4 mm);
+        const b = cad.pocket(a, cad.polygon([[42 mm, 6 mm], [64 mm, 6 mm], [64 mm, 26 mm], [57 mm, 26 mm], [57 mm, 14 mm], [49 mm, 14 mm],
+                                             [49 mm, 26 mm], [42 mm, 26 mm]]), name: "u", depth: 3 mm);
+        const c = cad.pocket(b, cad.circle(6 mm, x: 78 mm, y: 14 mm), name: "cup", depth: 5 mm);
+        const d = cad.hole(c, x: 12 mm, y: 45 mm, diameter: 5 mm, depth: 7 mm, name: "blind");
+        const e = cad.hole(d, x: 28 mm, y: 45 mm, diameter: 5 mm, counterbore: 11 mm, counterbore_depth: 4 mm, name: "cap");
+        const f = cad.hole(e, x: 52 mm, y: 44 mm, diameter: 22 mm, name: "bearing");
+        const g = cad.hole(f, x: 74 mm, y: 48 mm, thread: "M6", name: "tapped");
+        const h = cad.hole(g, x: 84 mm, y: 40 mm, diameter: 3 mm, countersink: 6 mm, name: "sunk");
+        export const part = cad.hole(h, x: 45 mm, y: 6 mm, face: "-y", diameter: 3 mm, depth: 5 mm, name: "side");
+        const low = cad.extrude(cad.rect(50 mm, 30 mm), 4 mm);
+        export const stepped = cad.union(low, cad.translate(cad.extrude(cad.rect(60 mm, 40 mm), 6 mm), z: 4 mm));
+    }
+    export @fabricate(process: cnc) module mill {
+        import std.cnc as cnc;
+        const router = cnc.machine(name: "router", travel: [300 mm, 300 mm, 60 mm], max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+        const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2, spindle: 18000 rpm, feed: 600 [mm/min]);
+        const em3 = cnc.end_mill(number: 2, diameter: 3 mm, flutes: 2, spindle: 20000 rpm, feed: 400 [mm/min]);
+        const d5 = cnc.drill_bit(number: 3, diameter: 5 mm, spindle: 3000 rpm, feed: 200 [mm/min]);
+        const stock = cnc.stock_for(parts.part, margin: 5 mm, extra_top: 1 mm, extra_bottom: 1 mm, material: "6061");
+        export const top = cnc.job(part: parts.part, stock: stock, machine: router, steps: [
+            cnc.face(em6), cnc.pocket(parts.part.features.round, em6, finish: 0.2 mm), cnc.pocket(parts.part.features.u, em3),
+            cnc.pocket(parts.part.features.cup, em3, stepover: 2.5 mm), cnc.holes(d5), cnc.counterbore(parts.part.features.cap, em3),
+            cnc.helical_bore(parts.part.features.bearing, em6), cnc.profile(tool: em6, tabs: 4, tab_height: 2 mm),
+            cnc.flip(), cnc.face(em6)]);
+        export const both = cnc.job(part: parts.part, stock: stock, machine: router, steps: [
+            cnc.face(em6), cnc.helical_bore(parts.part.features.cap, em3), cnc.flip(about: "x"), cnc.face(em6), cnc.holes(em3),
+            cnc.profile(tool: em6, tabs: 3)]);
+        export const wide = cnc.job(part: parts.stepped, stock: cnc.stock_for(parts.stepped, margin: 5 mm, material: "6061"), machine: router,
+                                    steps: [cnc.profile(tool: em6)]);
+        export const time = cnc.estimated_time(top);
+    }
+}

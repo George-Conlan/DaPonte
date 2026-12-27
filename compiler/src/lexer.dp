@@ -28,7 +28,7 @@ module lexer {
     export const keywords: Map<Text, Bool> = [
         "module": true, "import": true, "export": true, "const": true, "fn": true, "record": true, "enum": true,
         "as": true, "return": true, "true": true, "false": true, "choose": true, "var": true, "if": true,
-        "else": true, "for": true, "match": true, "none": true,
+        "else": true, "for": true, "match": true, "none": true, "while": true, "break": true, "continue": true,
     ];
 
     /// Punctuation, longest first, so `==` is never read as two `=`.

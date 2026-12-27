@@ -1,0 +1,7 @@
+// the fix: atan2(east, north)
+module bug {
+    const north: LinearSpeed<north> = 10 [m/s];
+    const east: LinearSpeed<east> = 0 [m/s];
+    export const course = atan2(east, north);
+    export const ok = abs(course - 0.0 deg) < 1e-06 deg;
+}

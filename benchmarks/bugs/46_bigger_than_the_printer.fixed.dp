@@ -1,0 +1,12 @@
+module bug {
+    @cad module p {
+        import std.cad as cad;
+        import std.material as mat;
+        export const cover = mat.assign(cad.box([200 mm, 80 mm, 4 mm]), mat.named("petg"));
+    }
+    @fabricate(process: print3d) module f {
+        import std.print3d as p3;
+        const printer = p3.printer(name: "bench", bed: [220 mm, 220 mm, 250 mm]);
+        export const job = p3.job(part: p.cover, printer: printer, settings: p3.settings(material: "PETG"));
+    }
+}

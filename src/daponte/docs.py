@@ -150,7 +150,7 @@ def index(result, pages: list[tuple[str, str]]) -> str:
         lines += ["## Targets", "", "| Target | Kind | Export |", "|---|---|---|"]
         lines += [f"| `{n}` | {t['kind']} | `{t['export']}` |" for n, t in sorted(pkg.targets.items())] + [""]
     lines += ["## Modules", ""] + [f"- [{title}]({fname})" for fname, title in pages] + [""]
-    lines += ["## Generated with", "", f"- Da Ponte {__version__} (spec revision 0.5)"] + [f"- {b}" for b in _backends()]
+    lines += ["## Generated with", "", f"- Da Ponte {__version__} (spec revision 1.0)"] + [f"- {b}" for b in _backends()]
     return "\n".join(lines) + "\n"
 
 

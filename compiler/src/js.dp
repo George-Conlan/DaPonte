@@ -63,7 +63,9 @@ module js {
     record JE { code: Text; j: J; }
     record JS { lines: Array<Text>; j: J; }
 
-    fn jname(q: Text) -> Text = join(split(q, "."), "__");
+    fn jname(q: Text) -> Text = device.cname(q);
+
+    fn safe(name: Text) -> Text = device.safe(name);
 
     fn params(l: device.Low, q: Text) -> Array<types.FieldType> = match get(l.fn_params, q) { some(x) => x, none => [] };
 
@@ -105,7 +107,7 @@ module js {
         device.Ir.lit_msg(n) => JE(code: text(n), j: j),
         device.Ir.lit_int(n) => JE(code: text(n) + "n", j: j),
         device.Ir.lit_num(t, x: v) => JE(code: if device.is_int(t) { text(round(v)) + "n" } else { number(v) }, j: j),
-        device.Ir.local(name) => JE(code: name, j: j),
+        device.Ir.local(name) => JE(code: safe(name), j: j),
         device.Ir.global(q) => JE(code: jname(q), j: j),
         device.Ir.call(q, args) => wrap(args_as(l, j, args, if has(l.fn_params, q) { [p.t for p in params(l, q)] } else { [] }), jname(q) + "(", ")"),
         device.Ir.builtin(t, name, args) => builtin_code(l, j, t, name, args),
@@ -113,10 +115,10 @@ module js {
         device.Ir.unop(t, op, operand) => wrap(ex(l, j, operand), if op == "-" && device.is_int(t) { "ineg(" } else { "(" + op }, ")"),
         device.Ir.cond(t, c, then, otherwise) => cond_code(l, j, t, c, then, otherwise),
         device.Ir.make_record(t, names, values) => record_code(l, j, t, names, values),
-        device.Ir.get_field(obj, field) => wrap(ex(l, j, obj), "", "." + field),
+        device.Ir.get_field(obj, field) => wrap(ex(l, j, obj), "", "." + safe(field)),
         device.Ir.make_array(t, items) => wrap(args_as(l, j, items, same(device.list_elem(t), len(items))), "[", "]"),
         device.Ir.get_index(obj, index) => wrap(args_as(l, j, [obj, index], []), "at(", ")"),
-        device.Ir.variant(t, name) => JE(code: jname(device.enum_q(t)) + "." + name, j: j),
+        device.Ir.variant(t, name) => JE(code: jname(device.enum_q(t)) + "." + safe(name), j: j),
         device.Ir.make_option(t, values) => if len(values) == 0 { JE(code: "{ has: false, value: undefined }", j: j) }
             else { wrap(to(l, j, values[0], option_elem(t)), "{ has: true, value: ", " }") },
         device.Ir.make_result(t, ok, value) => if ok { wrap(to(l, j, value, result_part(t, true)), "{ ok: true, value: ", ", error: undefined }") }
@@ -128,8 +130,8 @@ module js {
     fn wrap(r: JE, before: Text, after: Text) -> JE = JE(code: before + r.code + after, j: r.j);
 
     fn builtin_code(l: device.Low, j: J, t: types.Type, name: Text, args: Array<device.Ir>) -> JE {
-        const nums = ["sqrt", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "round", "floor", "ceil"];
-        const js_names = ["fsqrt", "Math.sin", "Math.cos", "fpow", "ftan", "fasin", "facos", "Math.atan", "Math.atan2", "fexp", "fln", "iround", "ifloor", "iceil"];
+        const nums = ["sqrt", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "round", "floor", "ceil", "log", "log10", "cbrt"];
+        const js_names = ["fsqrt", "Math.sin", "Math.cos", "fpow", "ftan", "fasin", "facos", "Math.atan", "Math.atan2", "fexp", "fln", "iround", "ifloor", "iceil", "fln", "Math.log10", "Math.cbrt"];
         const found = first([js_names[i] for i in 0..len(nums) if nums[i] == name]);
         const plain = args_as(l, j, args, []);
         return if name == "bit_and" || name == "bit_or" || name == "bit_xor" { bits_code(l, j, name, args) }
@@ -185,7 +187,7 @@ module js {
             const want = first([f.t for f in decl if f.name == names[i]]);
             const r = to(l, j, values[i], match want { some(w) => w, none => types.Type.error });
             j = r.j;
-            parts = parts + [names[i] + ": " + r.code];
+            parts = parts + [safe(names[i]) + ": " + r.code];
         }
         return JE(code: "{ " + join(parts, ", ") + " }", j: j);
     }
@@ -199,7 +201,7 @@ module js {
         var done = false;
         for i in 0..len(kinds) {
             if !done {
-                const bound = if binds[i] != "" { "const " + binds[i] + " = " + m + "." + (if kinds[i] == "err" { "error" } else { "value" }) + "; " } else { "" };
+                const bound = if binds[i] != "" { "const " + safe(binds[i]) + " = " + m + "." + (if kinds[i] == "err" { "error" } else { "value" }) + "; " } else { "" };
                 const body = to(l, j, bodies[i], t);
                 j = body.j;
                 const ret = bound + "return " + body.code + ";";
@@ -208,7 +210,7 @@ module js {
                     done = true;
                 } else {
                     const c = if kinds[i] == "some" { m + ".has" } else if kinds[i] == "none" { "!" + m + ".has" } else if kinds[i] == "ok" { m + ".ok" }
-                        else if kinds[i] == "err" { "!" + m + ".ok" } else { m + " === " + jname(device.enum_q(device.ir_type(subject))) + "." + variants[i] };
+                        else if kinds[i] == "err" { "!" + m + ".ok" } else { m + " === " + jname(device.enum_q(device.ir_type(subject))) + "." + safe(variants[i]) };
                     parts = parts + ["if (" + c + ") { " + ret + " }"];
                 }
             }
@@ -231,11 +233,15 @@ module js {
     fn local_type(j: J, name: Text) -> types.Type = match get(j.locals, name) { some(t) => t, none => types.Type.error };
 
     fn statement(l: device.Low, j: J, s: device.St, ind: Text) -> JS = match s {
-        device.St.define(name, t, value, mutable) => line(to(l, J(j, locals: put(j.locals, name, t)), value, t), ind + (if mutable { "let " } else { "const " }) + name + " = "),
-        device.St.assign(name, value) => line(to(l, j, value, local_type(j, name)), ind + name + " = "),
-        device.St.range_loop(var_name, low, high, body) => ranged(l, J(j, tmp: j.tmp + 1), var_name, low, high, body, ind),
-        device.St.each_loop(var_name, items, body) => each(l, ex(l, j, items), "for (const " + var_name + " of ", body, ind),
+        device.St.define(name, t, value, mutable) => line(to(l, J(j, locals: put(j.locals, name, t)), value, t), ind + (if mutable { "let " } else { "const " }) + safe(name) + " = "),
+        device.St.assign(name, value) => line(to(l, j, value, local_type(j, name)), ind + safe(name) + " = "),
+        device.St.range_loop(var_name, low, high, body) => ranged(l, J(j, tmp: j.tmp + 1), safe(var_name), low, high, body, ind),
+        device.St.each_loop(var_name, items, body) => each(l, ex(l, j, items), "for (const " + safe(var_name) + " of ", body, ind),
         device.St.branch(cond, then, otherwise, has_else) => branched(l, ex(l, j, cond), then, otherwise, has_else, ind),
+        device.St.while_loop(cond, body) => each(l, ex(l, j, cond), "while (", body, ind),
+        device.St.returned(value, t) => line(to(l, j, value, t), ind + "return "),
+        device.St.break_loop => JS(lines: [ind + "break;"], j: j),
+        device.St.continue_loop => JS(lines: [ind + "continue;"], j: j),
     };
 
     fn line(r: JE, head: Text) -> JS = JS(lines: [head + r.code + ";"], j: r.j);
@@ -278,7 +284,7 @@ module js {
         var j = J(tmp: 0, locals: no_locals, defer: false);
         for q in l.enums {
             const vs = device.variants_of(l.ck, q);
-            out = out + ["export const " + jname(q) + " = Object.freeze({ " + join([vs[i].name + ": " + text(i) for i in 0..len(vs)], ", ") + " });"];
+            out = out + ["export const " + jname(q) + " = Object.freeze({ " + join([safe(vs[i].name) + ": " + text(i) for i in 0..len(vs)], ", ") + " });"];
         }
         if len(l.enums) > 0 { out = out + [""]; }
         for q in l.funcs {
@@ -287,11 +293,11 @@ module js {
             for p in ps { locals = put(locals, p.name, p.t); }
             const doc = match device.sym(l.ck, q).decl { ast.Decl.function(doc) => match doc { some(d) => d, none => "" }, _ => "" };
             const body = statements(l, J(j, locals: locals), match get(l.fn_bodies, q) { some(x) => x, none => [] }, "    ");
-            const result = to(l, body.j, match get(l.fn_results, q) { some(x) => x, none => device.Ir.nothing }, device.ret_of(l, q));
+            const result = match get(l.fn_results, q) { some(x) => to(l, body.j, x, device.ret_of(l, q)), none => JE(code: "", j: body.j) };
             j = J(result.j, locals: no_locals);
             out = out + (if doc == "" { [] } else { ["/** " + split(doc, "\n")[0] + " */"] })
-                + ["export function " + jname(q) + "(" + join([p.name for p in ps], ", ") + ") {"]
-                + body.lines + ["    return " + result.code + ";", "}", ""];
+                + ["export function " + jname(q) + "(" + join([safe(p.name) for p in ps], ", ") + ") {"]
+                + body.lines + (if has(l.fn_results, q) { ["    return " + result.code + ";"] } else { [] }) + ["}", ""];
         }
         for q in l.consts {
             const t = match get(l.const_types, q) { some(x) => x, none => types.Type.error };

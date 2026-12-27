@@ -1,0 +1,9 @@
+// bug: Hyatt Regency walkways (1981): one long hanger rod was changed to two, so the upper beam's connection carried both floors, and nobody worked the load out again
+// source: NBS Building Science Series 143, Investigation of the Kansas City Hyatt Regency Walkways Collapse (May 1982) (https://nvlpubs.nist.gov/nistpubs/Legacy/BSS/nbsbuildingscience143.pdf)
+// expect: missed
+// why: the load path was left out of the sum; the units of what is there are right
+module bug {
+    const floor_load = 20300 lbf;
+    const on_upper_connection = floor_load;   // true for one continuous rod, not for two
+    export const ok = on_upper_connection > 40000 lbf;
+}

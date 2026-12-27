@@ -1,0 +1,11 @@
+// bug: when reversing, the speed already carried its sign and was multiplied by it again, so the robot turned the wrong way
+// source: https://github.com/ros-navigation/navigation2/pull/3088
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const sign = -1;
+    const speed = -0.3 [m/s];                  // reversing: the sign is already in it
+    const curvature = 0.5 [1/m];
+    export const turn = sign * speed * curvature;
+    export const ok = abs(turn + 0.15 [1/s]) < 1e-06 [1/s];
+}

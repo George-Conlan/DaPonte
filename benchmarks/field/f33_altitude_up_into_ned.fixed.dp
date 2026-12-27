@@ -1,0 +1,7 @@
+// the fix: -target_alt
+module bug {
+    fn input_pos_ned(z: Length<down>) -> Length<down> = z;
+    const target_alt: Length<up> = 30 m;
+    export const commanded = input_pos_ned(-target_alt);
+    export const ok = abs(commanded + 30.0 m) < 1e-06 m;
+}

@@ -1,0 +1,6 @@
+// bug: a load given as a weight in newtons used as a mass in kilograms
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    fn hold_force(load: Mass) -> Force = load * 9.81 [m/s^2];
+    export const grip = hold_force(20 N);
+}

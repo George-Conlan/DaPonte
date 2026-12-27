@@ -1,0 +1,9 @@
+@control(rate: 500 Hz, max_input_age: 20 ms) module c {
+    import std.control as control;
+    export record State { last: Scalar; }
+    export record Input { stick: Scalar; age: Time; }
+    export record Step { state: State; motor: Scalar; }
+    export const initial = State(last: 0);
+    export fn tick(state: State, input: Input) -> Step = Step(state: State(last: input.stick), motor: input.stick);
+    export fn on_stale(state: State) -> Step = Step(state: state, motor: 0);
+}

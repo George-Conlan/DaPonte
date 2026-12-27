@@ -7,9 +7,11 @@
 /// - 4-space indentation from braces and brackets. A line that opens several brackets indents once, and a line
 ///   that continues an unfinished expression gets one extra level.
 /// - The author's line breaks stay. Runs of blank lines become one, with none just inside an opening brace.
-/// - One space around binary operators, `=`, `=>`, `->` and `±`, and after `,` and `:`. No space inside `( )` and
-///   `[ ]`, around `.`, after unary `-` and `!`, inside unit brackets like `[m/s^2]` or type arguments like
-///   `Array<Length>`, or around `..` between plain numbers and names (`0..n`).
+/// - One space around binary operators (except a simple power like `cm^2` or `(a + b)^2`), `=`, `=>`, `->` and
+///   `±`, and after `,` and `:`. No space inside `( )` and `[ ]`, around `.`, after unary `-` and `!`, inside
+///   unit brackets like `[m/s^2]` or type arguments like `Array<Length>`, or around `..` between plain numbers,
+///   names and parentheses (`0..n`, `(i + 1)..n`). The words the parser reads by place (`in`, `subject to`,
+///   `minimizing`) are spaced like keywords, so `for x in [1, 2]` keeps its space.
 /// - Comments keep their text; a comment after code gets two spaces before it. A block comment (`/* */`, nesting)
 ///   keeps its lines as written after its first, which is indented like the code it sits in.
 /// - LF line endings, no trailing whitespace, exactly one newline at the end.
@@ -228,25 +230,55 @@ module fmt {
         const in_generic = match top { some(o) => o.generic, none => false };
         const left = if b == ".." { prev } else { prev - 1 };
         const right = if a == ".." { i } else { i + 1 };
-        const tight = left >= 0 && plain(kind_at(toks, left)) && !(left >= 1 && kind_at(toks, left - 1) == "NUMBER")
-            && right < len(toks) && plain(kind_at(toks, right)) && !(kind_at(toks, right) == "NUMBER" && kind_at(toks, right + 1) == "IDENT");
+        const tight = left >= 0 && (plain(kind_at(toks, left)) || raw[left] == ")" || index_end(toks, raw, left))
+            && !(left >= 1 && kind_at(toks, left) == "IDENT" && kind_at(toks, left - 1) == "NUMBER")
+            && right < len(toks) && (plain(kind_at(toks, right)) || raw[right] == "(")
+            && !(kind_at(toks, right) == "NUMBER" && kind_at(toks, right + 1) == "IDENT");
+        const p_left = if b == "^" { prev } else { prev - 1 };
+        const p_right = if b == "^" { i + 1 } else { i };
+        const tight_power = p_left >= 0 && (plain(kind_at(toks, p_left)) || raw[p_left] == ")") && p_right < len(toks) && plain(kind_at(toks, p_right));
+        const name_before = toks[prev].kind == "IDENT" && !word(toks, raw, prev);
         return if in_unit { "" }
             else if a == "@" || b == "," || b == ";" || b == ":" || a == "(" || a == "[" || b == ")" || b == "]" || a == "." || b == "." { "" }
             else if b == "°" { "" }
             else if b == "<" && generic_open(toks, raw, i) { "" }
             else if in_generic && (a == "<" || b == ">") { "" }
-            else if b == "(" { if toks[prev].kind == "IDENT" || a == ")" || a == "]" || a == ">" { "" } else { " " } }
-            else if b == "[" { if toks[prev].kind == "IDENT" || a == ")" || a == "]" { "" } else { " " } }
-            else if (a == "-" || a == "!") && unary(toks, raw, prev) { "" }
             else if a == ".." || b == ".." { if tight { "" } else { " " } }
+            else if a == "^" || b == "^" { if tight_power { "" } else { " " } }
+            else if b == "(" { if name_before || a == ")" || a == "]" || a == ">" || a == "fn" { "" } else { " " } }
+            else if b == "[" { if name_before || a == ")" || a == "]" { "" } else { " " } }
+            else if (a == "-" || a == "!") && unary(toks, raw, prev) { "" }
             else { " " };
+    }
+
+    /// Whether the `]` at j ends an index like `xs[0]` (not a list, and not a unit like `[m/s^2]`).
+    fn index_end(toks: Array<lexer.Token>, raw: Array<Text>, j: Int) -> Bool {
+        var depth = 0;
+        var opened = -1;
+        for step in 0..j + 1 {
+            const k = j - step;
+            if opened < 0 {
+                if raw[k] == "]" { depth = depth + 1; } else if raw[k] == "[" { depth = depth - 1; }
+                if depth == 0 { opened = k; }
+            }
+        }
+        return raw[j] == "]" && opened >= 1 && (kind_at(toks, opened - 1) == "IDENT" || raw[opened - 1] == ")" || raw[opened - 1] == "]");
+    }
+
+    /// Whether the name at j is a word the parser reads by its place, like a keyword: `in` after `for x` or
+    /// `choose`, `to` after `subject`, `minimizing` and `maximizing`.
+    fn word(toks: Array<lexer.Token>, raw: Array<Text>, j: Int) -> Bool {
+        const t = if j >= 0 && kind_at(toks, j) == "IDENT" && !(j >= 1 && raw[j - 1] == ".") { raw[j] } else { "" };
+        return if t == "in" { (j >= 2 && raw[j - 2] == "for") || (j >= 1 && raw[j - 1] == "choose") }
+            else if t == "to" { j >= 1 && raw[j - 1] == "subject" }
+            else { t == "minimizing" || t == "maximizing" };
     }
 
     /// Whether the `-` or `!` at j is a unary operator.
     fn unary(toks: Array<lexer.Token>, raw: Array<Text>, j: Int) -> Bool {
         const pk = kind_at(toks, j - 1);
         const pt = if j > 0 { raw[j - 1] } else { "" };
-        return raw[j] == "!" || j == 0
+        return raw[j] == "!" || j == 0 || word(toks, raw, j - 1)
             || !(pk == "NUMBER" || pk == "IDENT" || pk == "STRING" || pt == ")" || pt == "]"
                  || (pk == "KEYWORD" && (pt == "true" || pt == "false" || pt == "none")));
     }

@@ -177,6 +177,9 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
     for k, (d, eg) in checks.items():
         if k in bound and getattr(bound[k][1], "dim", None) != d:
             return bad(k, f"{k} is like {eg}")
+        if k in bound and d == ENERGY and bound[k][1].kind == units.TORQUE:
+            ck.diags.error("TYPE_KIND_MISMATCH", f"{k} is an energy, e.g. {eg}, not a torque", bound[k][0].span)
+            return T.ERROR
     for k in ("rating", "ambient"):
         if k in bound:
             t = bound[k][1]

@@ -1,0 +1,10 @@
+// bug: an ESC sends hundreds of electrical turns per minute; the code multiplied by the number of poles instead of times 100, times 2, divided by the poles
+// source: https://github.com/ArduPilot/ardupilot/pull/12681
+// expect: missed
+// why: the count from the ESC and the number of poles are plain numbers, so the wrong formula still gives a speed; the scale is known only from the ESC's protocol
+module bug {
+    const count = 84;
+    const poles = 28;
+    export const speed = count * poles * 1 rpm;
+    export const ok = abs(speed - 600.0 rpm) < 1e-06 rpm;
+}

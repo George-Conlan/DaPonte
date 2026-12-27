@@ -1,0 +1,5 @@
+module bug {
+    const tick = 0.1 s;
+    const ticks = 3600000;                 // 100 hours
+    export const ok = abs(ticks * tick - 100 h) < 0.1 s;
+}

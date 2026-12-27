@@ -1,0 +1,186 @@
+/// Data compressed with DEFLATE (RFC 1951) in a zlib stream (RFC 1950), and base64 (RFC 4648), read back: what
+/// Python's zlib.decompress and base64.b64decode give, for the queries Onshape writes compressed (osquery.dp). The
+/// decoder follows Mark Adler's puff.c: a code is read a bit at a time against the count of codes of each length.
+module inflate {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn sextet(c: Text) -> Int = match find(alphabet, c) { some(k) => k, none => -1 };
+
+    /// The bytes base64 text stands for: characters outside the alphabet are passed over, as b64decode does
+    /// without validate, and the last group may be short (its padding left off).
+    export fn base64(t: Text) -> Array<Int> {
+        const vs = [sextet(t[i]) for i in 0..len(t) if sextet(t[i]) >= 0];
+        var out: Array<Int> = [];
+        for g in 0..floor((len(vs) + 3) / 4) {
+            const n = min(4, len(vs) - 4 * g);
+            const v = shift_left(vs[4 * g], 18) + shift_left(if n > 1 { vs[4 * g + 1] } else { 0 }, 12)
+                      + shift_left(if n > 2 { vs[4 * g + 2] } else { 0 }, 6) + (if n > 3 { vs[4 * g + 3] } else { 0 });
+            if n > 1 { out = out + [bit_and(shift_right(v, 16), 255)]; }
+            if n > 2 { out = out + [bit_and(shift_right(v, 8), 255)]; }
+            if n > 3 { out = out + [bit_and(v, 255)]; }
+        }
+        return out;
+    }
+
+    /// A Huffman code: how many codes there are of each length (0 to 15), and the symbols in code order.
+    record Huff { count: Array<Int>; symbol: Array<Int>; }
+
+    fn huff(lengths: Array<Int>) -> Huff {
+        var count: Array<Int> = [];
+        for l in 0..16 { count = count + [len([x for x in lengths if x == l])]; }
+        var symbol: Array<Int> = [];
+        for l in 1..16 { for s in 0..len(lengths) { if lengths[s] == l { symbol = symbol + [s]; } } }
+        return Huff(count: count, symbol: symbol);
+    }
+
+    fn bit(d: Array<Int>, p: Int) -> Int = if shift_right(p, 3) < len(d) { bit_and(shift_right(d[shift_right(p, 3)], bit_and(p, 7)), 1) } else { 0 };
+
+    /// n bits from bit position p, the first the lowest.
+    fn bits(d: Array<Int>, p: Int, n: Int) -> Int {
+        var v = 0;
+        for i in 0..n { v = v + shift_left(bit(d, p + i), i); }
+        return v;
+    }
+
+    /// A symbol read with a code, and the bit position after it (-1 for a code that is not one).
+    record Sym { sym: Int; pos: Int; }
+
+    fn decode(d: Array<Int>, pos: Int, h: Huff) -> Sym {
+        var code = 0;
+        var first = 0;
+        var index = 0;
+        var p = pos;
+        var found = -1;
+        for l in 1..16 {
+            if found < 0 {
+                code = bit_or(code, bit(d, p));
+                p = p + 1;
+                const c = h.count[l];
+                if code - c < first { found = if index + (code - first) < len(h.symbol) { h.symbol[index + (code - first)] } else { -2 }; }
+                else { index = index + c; first = shift_left(first + c, 1); code = shift_left(code, 1); }
+            }
+        }
+        return Sym(sym: found, pos: p);
+    }
+
+    const lbase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const lext = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    const dbase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    const dext = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+    /// What inflating gave: the bytes, and whether the data was whole and well formed.
+    export record Inflated { bytes: Array<Int>; ok: Bool; }
+
+    /// A zlib stream (its two header bytes, the DEFLATE data, a checksum not checked) inflated.
+    export fn zlib(d: Array<Int>) -> Inflated = if len(d) < 2 { Inflated(bytes: [], ok: false) } else { raw(d, 16) };
+
+    /// Raw DEFLATE data from bit position `start`.
+    export fn raw(d: Array<Int>, start: Int) -> Inflated {
+        const fixed_len = huff([if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 } for s in 0..288]);
+        const fixed_dist = huff([5 for s in 0..30]);
+        var out: Array<Int> = [];
+        var pos = start;
+        var phase = 0;  // 0: a block's header next, 1: inside a block, 2: done, 3: broken
+        var last = false;
+        var lencode = fixed_len;
+        var distcode = fixed_dist;
+        for step in 0..8 * len(d) + 64 {
+            if phase == 0 {
+                if last { phase = 2; }
+                else {
+                    last = bit(d, pos) == 1;
+                    const kind = bits(d, pos + 1, 2);
+                    pos = pos + 3;
+                    if kind == 0 {
+                        const at = shift_right(pos + 7, 3);
+                        const n = if at + 4 <= len(d) { d[at] + 256 * d[at + 1] } else { -1 };
+                        if n < 0 || at + 4 + n > len(d) { phase = 3; }
+                        else { out = out + [d[at + 4 + k] for k in 0..n]; pos = 8 * (at + 4 + n); }
+                    } else if kind == 1 { lencode = fixed_len; distcode = fixed_dist; phase = 1; }
+                    else if kind == 2 {
+                        const nlen = bits(d, pos, 5) + 257;
+                        const ndist = bits(d, pos + 5, 5) + 1;
+                        const ncode = bits(d, pos + 10, 4) + 4;
+                        pos = pos + 14;
+                        var cl: Array<Int> = [0 for k in 0..19];
+                        for i in 0..ncode {
+                            const v = bits(d, pos, 3);
+                            pos = pos + 3;
+                            cl = [if k == order[i] { v } else { cl[k] } for k in 0..19];
+                        }
+                        const clcode = huff(cl);
+                        var lengths: Array<Int> = [];
+                        var bad = false;
+                        for i in 0..nlen + ndist {
+                            if !bad && len(lengths) < nlen + ndist {
+                                const s = decode(d, pos, clcode);
+                                pos = s.pos;
+                                if s.sym < 0 { bad = true; }
+                                else if s.sym < 16 { lengths = lengths + [s.sym]; }
+                                else {
+                                    const prev = if len(lengths) > 0 { lengths[len(lengths) - 1] } else { -1 };
+                                    const rep = if s.sym == 16 { 3 + bits(d, pos, 2) } else if s.sym == 17 { 3 + bits(d, pos, 3) } else { 11 + bits(d, pos, 7) };
+                                    pos = pos + (if s.sym == 16 { 2 } else if s.sym == 17 { 3 } else { 7 });
+                                    if (s.sym == 16 && prev < 0) || len(lengths) + rep > nlen + ndist { bad = true; }
+                                    else { lengths = lengths + [if s.sym == 16 { prev } else { 0 } for k in 0..rep]; }
+                                }
+                            }
+                        }
+                        if bad || len(lengths) != nlen + ndist { phase = 3; }
+                        else {
+                            lencode = huff([lengths[k] for k in 0..nlen]);
+                            distcode = huff([lengths[k] for k in nlen..nlen + ndist]);
+                            phase = 1;
+                        }
+                    } else { phase = 3; }
+                }
+            } else if phase == 1 {
+                const s = decode(d, pos, lencode);
+                pos = s.pos;
+                if s.sym < 0 || shift_right(pos, 3) > len(d) { phase = 3; }
+                else if s.sym < 256 { out = out + [s.sym]; }
+                else if s.sym == 256 { phase = 0; }
+                else if s.sym - 257 >= 29 { phase = 3; }
+                else {
+                    const li = s.sym - 257;
+                    const n = lbase[li] + bits(d, pos, lext[li]);
+                    pos = pos + lext[li];
+                    const ds = decode(d, pos, distcode);
+                    pos = ds.pos;
+                    if ds.sym < 0 || ds.sym >= 30 { phase = 3; }
+                    else {
+                        const back = dbase[ds.sym] + bits(d, pos, dext[ds.sym]);
+                        pos = pos + dext[ds.sym];
+                        if back > len(out) { phase = 3; }
+                        else { for k in 0..n { out = out + [out[len(out) - back]]; } }
+                    }
+                }
+            }
+        }
+        return Inflated(bytes: out, ok: phase == 2 || (phase == 0 && last));
+    }
+
+    /// UTF-8 bytes as text (a malformed sequence is read a byte a character).
+    export fn utf8(bs: Array<Int>) -> Text {
+        var pieces: Array<Text> = [];
+        var skip = 0;
+        for i in 0..len(bs) {
+            if skip > 0 { skip = skip - 1; }
+            else {
+                const b = bs[i];
+                const n = if b >= 240 { 3 } else if b >= 224 { 2 } else if b >= 192 { 1 } else { 0 };
+                const whole = i + n < len(bs) && all([bit_and(bs[i + k], 192) == 128 for k in 1..n + 1]);
+                if n == 0 || !whole { pieces = pieces + [char(b)]; }
+                else {
+                    const head = if n == 1 { bit_and(b, 31) } else if n == 2 { bit_and(b, 15) } else { bit_and(b, 7) };
+                    var cp = head;
+                    for k in 1..n + 1 { cp = shift_left(cp, 6) + bit_and(bs[i + k], 63); }
+                    pieces = pieces + [char(cp)];
+                    skip = n;
+                }
+            }
+        }
+        return join(pieces, "");
+    }
+}

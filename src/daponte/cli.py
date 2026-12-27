@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from . import annotations as ann
 from .diagnostics import Severity, DaPonteError
+from .source import named, source_files
 from .driver import CheckResult, check_file, check_text, evaluate, is_public
 from .evaluator import OptVal, Q, RecordVal, ResVal, Vec3, fmt_value, tolerance_lines
 
@@ -326,7 +327,7 @@ def cmd_extension(args) -> int:
     if pkg.extension is not None:
         found[pkg.name] = pkg.extension
     for alias, root in pkg.deps.items():
-        if (root / "daponte.toml").is_file():
+        if (root / named(root, "daponte.toml")).is_file():
             dep = loader.read_manifest(root)
             if dep.extension is not None:
                 found[dep.name] = dep.extension
@@ -522,7 +523,7 @@ def cmd_impact(args) -> int:
         _print_diags(result)
         return 1
     try:
-        report = impact(result, args.name, args.to)
+        report = impact(result, args.name, args.to, target_only=args.format != "json")
     except DaPonteError as err:
         print(err.diagnostic.render(), file=sys.stderr)
         return 1
@@ -636,7 +637,7 @@ def cmd_lock(args) -> int:
         print(d.render(), file=sys.stderr)
     if any(d.severity.name == "ERROR" for d in problems):
         return 1
-    path = pkg.root / deps.LOCK_FILE
+    path = pkg.root / named(pkg.root, deps.LOCK_FILE)
     if args.check:
         if not path.is_file():
             print(f"{path} does not exist; run `daponte lock`", file=sys.stderr)
@@ -676,7 +677,7 @@ def cmd_explain(args) -> int:
         print("\n".join(lines))
         return 0
     p = Path(what)
-    if p.is_file() and not p.suffix == ".dp":
+    if p.is_file() and p.suffix not in (".dp", ".vey"):
         if _native_eval_wanted(args):  # the compiler written in Da Ponte works out its inputs again (item 178m)
             from . import native
             try:
@@ -759,7 +760,7 @@ def cmd_docs(args) -> int:
     from . import __version__, docs, native
 
     if _native_eval_wanted(args):
-        generated = [f"Da Ponte {__version__} (spec revision 0.5)"] + docs._backends()
+        generated = [f"Da Ponte {__version__} (spec revision 1.0)"] + docs._backends()
         try:
             got = native.command(["--docs", str(Path(args.path).resolve()), str(native.STDLIB), str(Path(args.out)) if args.out else "",
                                   args.format, "--name", str(Path(args.path))] + [x for g in generated for x in ("--generated", g)],
@@ -777,7 +778,7 @@ def cmd_docs(args) -> int:
     if Path(args.path).is_dir():  # a package: every source file gets a page, imported or not
         from . import targets as tg
         pkg, _ = tg.find_package(Path(args.path))
-        files = sorted({entry.resolve(), *(f.resolve() for f in pkg.source_root.rglob("*.dp"))})
+        files = sorted({entry.resolve(), *(f.resolve() for f in source_files(pkg.source_root))})
     results = []
     for f in files:
         result = check_file(f)
@@ -998,7 +999,7 @@ def cmd_fmt(args) -> int:
 
     files: list[Path] = []
     for p in map(Path, args.paths):
-        files += sorted(p.rglob("*.dp")) if p.is_dir() else [p]
+        files += sorted(source_files(p)) if p.is_dir() else [p]
     changed = 0
     for f in files:
         text = f.read_text(encoding="utf-8")
@@ -1058,26 +1059,39 @@ def cmd_test(args) -> int:
     if p.is_dir():
         pkg, diags = tg.find_package(p)
         roots = [pkg.source_root, pkg.root / "tests"]
-        files = sorted({f for r in roots if r.is_dir() for f in r.rglob("*.dp")})
+        files = sorted({f for r in roots if r.is_dir() for f in source_files(r)})
     else:
         files = [p]
     counts = {"pass": 0, "fail": 0, "unknown": 0}
     broken = 0
+    empty = []  # files whose @test modules declare constants but hold no test
     for f in files:
-        outcomes = _native_tests(f) if _native_eval_wanted(args) else None
-        if outcomes == "broken":  # the native checker wrote its diagnostics
+        native_got = _native_tests(f) if _native_eval_wanted(args) else None
+        if native_got == "broken":  # the native checker wrote its diagnostics
             broken += 1
             continue
-        result = check_file(f) if outcomes is None else None
+        result = check_file(f) if native_got is None else None
         if result is not None and not result.ok:
             _print_diags(result)
             broken += 1
             continue
-        for o in outcomes if outcomes is not None else testing.run(result):
+        if native_got is not None:
+            outcomes, skipped, has_consts = native_got
+        else:
+            outcomes, skipped, has_consts = testing.run(result), testing.not_tests(result), \
+                testing.has_test_constants(result)
+        if skipped:
+            print(testing.not_tests_note(skipped))
+        for o in outcomes:
             counts[o.status] += 1
             if args.verbose or o.status != "pass":
-                print(f"{o.status.upper():<8}{o.name}: {o.message}")
+                print(testing.shown(o))
+        if not outcomes and has_consts:
+            empty.append(str(f))
     total = sum(counts.values())
+    no_tests = total == 0 and bool(empty)  # a check that is not counted must not read as a pass
+    if no_tests:
+        print("error: " + testing.NO_TESTS.format(files=", ".join(empty)))
     summary = f"{total} test{'s' if total != 1 else ''}: {counts['pass']} passed, {counts['fail']} failed, " \
               f"{counts['unknown']} unknown"
     if broken:
@@ -1085,11 +1099,12 @@ def cmd_test(args) -> int:
     print(summary)
     if counts["unknown"] and not counts["fail"]:
         print("unknown is not a pass: those checks could not be decided either way")
-    return 0 if not counts["fail"] and not counts["unknown"] and not broken else 1
+    return 0 if not counts["fail"] and not counts["unknown"] and not broken and not no_tests else 1
 
 
 def _native_tests(path):
-    """The outcomes of a file's tests from the evaluator written in Da Ponte; "broken" when the file does not check (its
+    """The outcomes of a file's tests from the evaluator written in Da Ponte, the exported constants that are not tests
+    and whether its @test modules declare constants; "broken" when the file does not check (its
     diagnostics written on stderr); or None to leave them to Python (the native compiler is not available here, or
     the file uses something it does not work out yet)."""
     from . import native
@@ -1104,7 +1119,7 @@ def _native_tests(path):
         return "broken"
     if got.code != 0:
         return None
-    out, lines = [], got.out.split("\n")
+    out, skipped, has_consts, lines = [], [], False, got.out.split("\n")
     k = 0
     while k < len(lines):
         if lines[k].startswith("@@test "):
@@ -1112,8 +1127,13 @@ def _native_tests(path):
             end = lines.index("@@end", k + 1)
             out.append(Outcome(name, status, "\n".join(lines[k + 1:end])))
             k = end
+        elif lines[k].startswith("@@skip "):
+            _, name, type_name = lines[k].split(" ", 2)
+            skipped.append((name, type_name))
+        elif lines[k] == "@@consts":
+            has_consts = True
         k += 1
-    return out
+    return out, skipped, has_consts
 
 
 def cmd_init(args) -> int:
@@ -1905,9 +1925,9 @@ def _build_dir(entry):
     from pathlib import Path
 
     root = Path(entry).resolve().parent
-    while root.parent != root and not (root / "daponte.toml").exists():
+    while root.parent != root and not (root / named(root, "daponte.toml")).exists():
         root = root.parent
-    return (root if (root / "daponte.toml").exists() else Path(entry).resolve().parent) / "build"
+    return (root if (root / named(root, "daponte.toml")).exists() else Path(entry).resolve().parent) / "build"
 
 
 def cmd_view(args) -> int:
@@ -2573,7 +2593,7 @@ def cmd_annotations(args) -> int:
     code = _native_command(args, ["--annotations", ",".join(backends)])
     if code is not None:
         return code
-    print("Revision 0.5 annotation catalog (spec Section 4)\n")
+    print("Annotation catalog (spec Section 4, revision 1.0)\n")
     for cat in ("domain", "role"):
         print(f"{cat} annotations")
         for spec in ann.CATALOG.values():
@@ -2620,7 +2640,7 @@ def _main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
         sys.stderr.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     p = argparse.ArgumentParser(prog="daponte", description="Da Ponte unified robotics language")
-    p.add_argument("--version", action="version", version=f"daponte {__version__} (spec revision 0.5)")
+    p.add_argument("--version", action="version", version=f"daponte {__version__} (spec revision 1.0)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("check", help="parse and check a file without evaluating it")
@@ -2914,7 +2934,7 @@ def _unreadable_source(args) -> str:
     if f.is_dir():
         one_file = args.cmd in _ONE_FILE and not (args.cmd == "run" and getattr(args, "target", None))
         return f"{path} is a folder; give a .dp file" if one_file else ""
-    if f.suffix == ".dp":
+    if f.suffix in (".dp", ".vey"):
         try:
             f.read_bytes().decode("utf-8")
         except UnicodeDecodeError as err:

@@ -1,0 +1,9 @@
+// bug: a GPS receiver's speed accuracy in cm/s was stored in a field in m/s
+// source: https://github.com/PX4/PX4-Autopilot/pull/1029
+// expect: correct
+module bug {
+    fn accuracy_field(v: LinearSpeed) -> Scalar = v / 1 [m/s];
+    const s_acc = 45 [cm/s];
+    export const stored = accuracy_field(s_acc);
+    export const ok = abs(stored - 0.45) < 1e-06;
+}

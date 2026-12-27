@@ -1,0 +1,8 @@
+// the fix: x - offset
+module bug {
+    const x = 30;
+    const offset = 5;
+    const length = 50;
+    export const slope = -(x - offset) / length;
+    export const ok = abs(slope + 0.5) < 1e-06;
+}

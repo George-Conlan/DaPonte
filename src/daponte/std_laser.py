@@ -130,18 +130,9 @@ def _offset(w, off: float):
     already placed, with the same parameters and direction, and that is offset. Where the sharp corners do not
     close the outline up again (Open CASCADE's intersection join along a spline can give back a single open edge),
     the wire is offset with arc joins instead, as the beam's own round end rounds a corner."""
-    import cadquery as cq
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire
+    from .cad_shapes import fresh_circle
 
-    edges = w.Edges()
-    if len(edges) == 1 and edges[0].geomType() == "CIRCLE" and not edges[0].wrapped.Location().IsIdentity():
-        e = edges[0].wrapped
-        first, last = BRep_Tool.Range_s(e)
-        curve = BRep_Tool.Curve_s(e, first, last)  # the curve with the edge's placement applied
-        fresh = BRepBuilderAPI_MakeEdge(curve, first, last).Edge()
-        fresh.Orientation(e.Orientation())
-        w = cq.Wire(BRepBuilderAPI_MakeWire(fresh).Wire())
+    w = fresh_circle(w)
     out = w.offset2D(off, "intersection")
     if len(out) == 1 and out[0].IsClosed():
         return out[0]

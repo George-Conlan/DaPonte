@@ -22,7 +22,7 @@
 //       file cannot be read or the STL cannot be written; a path "@LIST" writes an assembly, LIST a file with a
 //       line "M00 M01 M02 M03 M10 M11 M12 M13 M20 M21 M22 M23 PATH" for each instance, its part placed by the
 //       transform (rows, mm)
-//   vy_occt_write_step(path, out)   the shape written as STEP as CadQuery's exportStep writes it (pcurves on,
+//   vy_occt_write_step(path, out, name)   the shape written as STEP as CadQuery's exportStep writes it (pcurves on,
 //       precision mode 0, millimetres); 0 when written, -1 when not
 //   vy_occt_laser(path, kerf, &xy, &counts)   the cut paths of the flat part in the BREP file as std_laser.outlines
 //       gives them: each top face's outer wire offset out by half the kerf and its inner wires in by half (Open
@@ -77,6 +77,16 @@
 //       profile kept where it is, corrected Frenet), each sharp corner mitred, else carried round as it is, else
 //       rounded, the first valid solid kept and handed to Gmsh's current model; its value is the solid's tag, or -1
 //       when it cannot be made
+//   vy_occt_sweep_law(scale, t_in, t_out)   vy_occt_sweep with scale: (the profile scaled evenly along the path's one
+//       edge to `scale` at its end, none when 0) and, when t_in or t_out is more than 0, a thin wall that thick inside
+//       and outside the swept outline (cad_shapes.sweep_wall: each swept face offset both ways and carried on to meet
+//       the others, the wall the regions they close that lie near enough to the swept faces); as vy_occt_sweep returns
+//   vy_occt_hollow_faces(volume, cx, cy, cz, th, axis, sign, &tags)   cad_shapes.hollow_by_faces, the shell when the
+//       part can be offset neither by its walls nor whole: each face but the open ones offset inward on its own and
+//       carried on to meet the others, the regions inside the part further than th from its walls cut out; as
+//       vy_occt_hollow returns
+//   vy_occt_os_step(path, &tags)   Onshape's STEP read as onshape_features.offset_faces_read reads it (see the function)
+//   vy_occt_import_gap(a, b, &nums)   how far apart two BREP files' faces lie (onshape_features.boundary_gap each way)
 //   vy_occt_hollow(volume, cx, cy, cz, th, axis, sign, &tags)   CadQuery's shell when Open CASCADE's thick solid gives up
 //       (cad_shapes._hollow): the solid of Gmsh's current model with that volume and centre, less its inward offset
 //       by th (BRepOffsetAPI_MakeOffsetShape's simple offset, made a solid), the offset first carried out through
@@ -94,7 +104,8 @@
 //       a circle, 3 for any other curve, then its points at 0 and 1 of its length (positionAt), a circle's centre and
 //       its point at half its length, another curve's points at k / n of its length for k = 0 to n, n = max(4,
 //       ceil(length / 1 mm)) (x y each); the numbers in turn and how many each edge has; its value is the number of
-//       edges, or -1 when it cannot be made
+//       edges, -1 when it cannot be made, or for an outline moved inward -2 when it falls into more than one piece
+//       and -3 when nothing of it is left
 //   vy_occt_root_fillet(r, solids, nbase, &tags)   cad.root_fillet as cad_shapes.root_fillet builds it: the solids of
 //       Gmsh's current model named by volume and centre (4 numbers each; the first nbase the base, the rest the walls
 //       in turn), each wall's root filleted on both sides by a swept rolling-ball section (BRepFill_PipeShell's sweep,
@@ -175,11 +186,15 @@ extern "C" {
 #include <TopoDS_Face.hxx>
 #include <Interface_Static.hxx>
 #include <STEPControl_Writer.hxx>
+#include <StepBasic_Product.hxx>
+#include <StepData_StepModel.hxx>
+#include <TCollection_HAsciiString.hxx>
 #include <array>
 #include <map>
 #include <algorithm>
 #include <gp_Pnt2d.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <gp_Circ.hxx>
 #include <BRepGProp.hxx>
 #include <ShapeUpgrade_ShapeDivideContinuity.hxx>
 #include <GeomAbs_Shape.hxx>
@@ -191,6 +206,9 @@ extern "C" {
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepOffsetAPI_MakeOffsetShape.hxx>
+#include <BRepOffset_MakeOffset.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepBuilderAPI_NurbsConvert.hxx>
 #include <ShapeFix_Solid.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
@@ -231,6 +249,9 @@ extern "C" {
 #include <gp_Cylinder.hxx>
 #include <gp_Cone.hxx>
 #include <gp_Torus.hxx>
+#include <chrono>
+#include <filesystem>
+#include <tuple>
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -245,8 +266,9 @@ extern "C" {
 #include <gp_Vec.hxx>
 #include <gp.hxx>
 
+struct vy_occt_tie;
 static inline void vy_occt_ties_settled(const std::vector<gp_Pnt>& xyz, const std::vector<gp_Pnt2d>& uv,
-                                        std::vector<std::array<int, 3>>& tris);
+                                        std::vector<std::array<int, 3>>& tris, const std::vector<vy_occt_tie>* known);
 static inline int64_t vy_occt_tessellate_as(const char* path, double tolerance, double angular, bool absolute, double** xyz,
                                             size_t* nxyz, int64_t** tris, size_t* ntris) {
     std::vector<double> nodes;
@@ -286,7 +308,7 @@ static inline int64_t vy_occt_tessellate_as(const char* path, double tolerance, 
                 std::vector<gp_Pnt> xyz(poly->NbNodes() + 1);
                 std::vector<gp_Pnt2d> uv(poly->NbNodes() + 1);
                 for (int i = 1; i <= poly->NbNodes(); ++i) { xyz[i] = poly->Node(i).Transformed(trsf); uv[i] = poly->UVNode(i); }
-                vy_occt_ties_settled(xyz, uv, tris);
+                vy_occt_ties_settled(xyz, uv, tris, nullptr);
             }
             for (const auto& tri : tris) for (int n : tri) corners.push_back(n + offset - 1);
             offset += poly->NbNodes();
@@ -330,11 +352,11 @@ static inline double vy_occt_uv_angle(const gp_Pnt2d& p, const gp_Pnt2d& q, cons
     return std::min(std::min(at(p, q, r), at(q, r, p)), at(r, p, q));
 }
 
-static inline void vy_occt_ties_settled(const std::vector<gp_Pnt>& xyz, const std::vector<gp_Pnt2d>& uv,
-                                        std::vector<std::array<int, 3>>& tris) {
-    auto key = [&](int i) {
-        return std::array<double, 3>{std::nearbyint(xyz[i].X() * 1e6), std::nearbyint(xyz[i].Y() * 1e6), std::nearbyint(xyz[i].Z() * 1e6)};
-    };
+/* The shared edges of a face's triangles whose two diagonals tie in (u, v), in the order first met
+   (std_cad._tie_candidates): they depend on the parameters alone, so a part placed many times finds them once. */
+struct vy_occt_tie { int a, b, k1, k2, c, d; };
+
+static inline std::vector<vy_occt_tie> vy_occt_tie_candidates(const std::vector<gp_Pnt2d>& uv, const std::vector<std::array<int, 3>>& tris) {
     std::map<std::pair<int, int>, std::vector<int>> edges;
     std::vector<std::pair<int, int>> seen;  // in the order first met, as a Python dict keeps them
     for (size_t k = 0; k < tris.size(); ++k) {
@@ -345,44 +367,62 @@ static inline void vy_occt_ties_settled(const std::vector<gp_Pnt>& xyz, const st
             if (it == edges.end()) { edges[ab] = {(int)k}; seen.push_back(ab); } else { it->second.push_back((int)k); }
         }
     }
-    auto edge_key = [&](const std::pair<int, int>& ab) {
-        std::array<double, 3> ka = key(ab.first), kb = key(ab.second);
-        return std::make_pair(std::min(ka, kb), std::max(ka, kb));
-    };
-    std::vector<std::pair<std::pair<std::array<double, 3>, std::array<double, 3>>, size_t>> order;
-    for (size_t s = 0; s < seen.size(); ++s) order.push_back({edge_key(seen[s]), s});
-    std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-    std::vector<bool> turned(tris.size(), false);
-    for (const auto& o : order) {
-        int a = seen[o.second].first, b = seen[o.second].second;
-        const std::vector<int>& ks = edges[seen[o.second]];
-        if (ks.size() != 2 || turned[ks[0]] || turned[ks[1]]) continue;
-        int k1 = ks[0], k2 = ks[1];
+    std::vector<vy_occt_tie> out;
+    for (const auto& ab : seen) {
+        const std::vector<int>& ks = edges[ab];
+        if (ks.size() != 2) continue;
+        int a = ab.first, b = ab.second, k1 = ks[0], k2 = ks[1];
         int c = -1, d = -1;
         for (int x : tris[k1]) if (x != a && x != b) { c = x; break; }
         for (int x : tris[k2]) if (x != a && x != b) { d = x; break; }
         if (c < 0 || d < 0 || c == d) continue;
         double now = std::min(vy_occt_uv_angle(uv[a], uv[b], uv[c]), vy_occt_uv_angle(uv[a], uv[b], uv[d]));
         double other = std::min(vy_occt_uv_angle(uv[c], uv[d], uv[a]), vy_occt_uv_angle(uv[c], uv[d], uv[b]));
-        if (std::fabs(other - now) > 1e-9 || !(std::min(key(c), key(d)) < std::min(key(a), key(b)))) continue;
-        std::array<int, 3> t1 = tris[k1];
-        int i = t1[0] == c ? 0 : (t1[1] == c ? 1 : 2);
+        if (std::fabs(other - now) <= 1e-9) out.push_back({a, b, k1, k2, c, d});
+    }
+    return out;
+}
+
+static inline void vy_occt_ties_settled(const std::vector<gp_Pnt>& xyz, const std::vector<gp_Pnt2d>& uv,
+                                        std::vector<std::array<int, 3>>& tris, const std::vector<vy_occt_tie>* known) {
+    auto key = [&](int i) {
+        return std::array<double, 3>{std::nearbyint(xyz[i].X() * 1e6), std::nearbyint(xyz[i].Y() * 1e6), std::nearbyint(xyz[i].Z() * 1e6)};
+    };
+    std::vector<vy_occt_tie> found;
+    if (known == nullptr) { found = vy_occt_tie_candidates(uv, tris); known = &found; }
+    // only a tied edge can be turned, and which are turned depends only on the tied edges before it in this order
+    std::vector<std::pair<std::pair<std::array<double, 3>, std::array<double, 3>>, size_t>> order;
+    for (size_t s = 0; s < known->size(); ++s) {
+        std::array<double, 3> ka = key((*known)[s].a), kb = key((*known)[s].b);
+        order.push_back({std::make_pair(std::min(ka, kb), std::max(ka, kb)), s});
+    }
+    std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    std::vector<bool> turned(tris.size(), false);
+    for (const auto& o : order) {
+        const vy_occt_tie& e = (*known)[o.second];
+        if (turned[e.k1] || turned[e.k2] || !(std::min(key(e.c), key(e.d)) < std::min(key(e.a), key(e.b)))) continue;
+        std::array<int, 3> t1 = tris[e.k1];
+        int i = t1[0] == e.c ? 0 : (t1[1] == e.c ? 1 : 2);
         int x = t1[(i + 1) % 3], y = t1[(i + 2) % 3];  // t1 reads c, x, y: (x, y) the edge it shares with the other
-        tris[k1] = {c, x, d};
-        tris[k2] = {d, y, c};
-        turned[k1] = true;
-        turned[k2] = true;
+        tris[e.k1] = {e.c, x, e.d};
+        tris[e.k2] = {e.d, y, e.c};
+        turned[e.k1] = true;
+        turned[e.k2] = true;
     }
 }
 
 static inline int64_t vy_occt_write_stl(const char* path, const char* out, double tolerance, double angular) {
     BRep_Builder builder;
     std::vector<TopoDS_Shape> shapes;
+    std::vector<bool> first;  // whether a shape is the first placed of its part's file (the one meshed)
     if (path[0] == '@') {
         // an assembly: a line "M00 M01 M02 M03 M10 ... M23 PATH" for each instance, its part's solids placed by the
         // 3x4 transform (rows, mm) and meshed where they stand, as CadQuery meshes the compound of placed parts
         std::ifstream in(path + 1);
         if (!in.good()) return -1;
+        // each part's file read once: its instances share its shape, so it is meshed once and its faces worked out
+        // once however many copies stand in the assembly (as std_assembly.place shares a definition's shape)
+        std::map<std::string, TopoDS_Shape> read;
         std::string line;
         while (std::getline(in, line)) {
             std::istringstream words(line);
@@ -393,8 +433,14 @@ static inline int64_t vy_occt_write_stl(const char* path, const char* out, doubl
             std::string file;
             std::getline(words >> std::ws, file);
             if (!file.empty() && file.back() == '\r') file.pop_back();
-            TopoDS_Shape one;
-            if (!BRepTools::Read(one, file.c_str(), builder)) return -1;
+            auto known = read.find(file);
+            first.push_back(known == read.end());
+            if (known == read.end()) {
+                TopoDS_Shape fresh;
+                if (!BRepTools::Read(fresh, file.c_str(), builder)) return -1;
+                known = read.emplace(file, fresh).first;
+            }
+            TopoDS_Shape one = known->second;
             // the placement as an axis system (SetValues would find a scale a rounding off 1, which Moved refuses)
             gp_Ax3 ax(gp_Pnt(m[3], m[7], m[11]), gp_Dir(m[2], m[6], m[10]), gp_Dir(m[0], m[4], m[8]));
             if (ax.YDirection().XYZ().Dot(gp_XYZ(m[1], m[5], m[9])) < 0) ax.YReverse();  // a mirror image
@@ -406,10 +452,15 @@ static inline int64_t vy_occt_write_stl(const char* path, const char* out, doubl
         TopoDS_Shape shape;
         if (!BRepTools::Read(shape, path, builder)) return -1;
         shapes.push_back(shape);
+        first.push_back(true);
     }
     std::vector<gp_Pnt> corners;  // three per triangle, as StlAPI_Writer orders them
-    for (TopoDS_Shape& shape : shapes) {
-    BRepMesh_IncrementalMesh(shape, tolerance, Standard_True, angular, Standard_True);
+    std::map<std::pair<const void*, bool>, std::vector<vy_occt_tie>> ties;  // each face's tied edges, by its mesh
+    for (size_t at_shape = 0; at_shape < shapes.size(); ++at_shape) {
+    const TopoDS_Shape& shape = shapes[at_shape];
+    // meshed where the first copy stands, once: the copies after it share its faces, as CadQuery meshes the
+    // compound of the placed parts (meshing a copy again could make the face a new mesh)
+    if (first[at_shape]) BRepMesh_IncrementalMesh(shape, tolerance, Standard_True, angular, Standard_True);
     for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next()) {
         const TopoDS_Face& face = TopoDS::Face(ex.Current());
         TopLoc_Location loc;
@@ -430,7 +481,12 @@ static inline int64_t vy_occt_write_stl(const char* path, const char* out, doubl
             if (reverse) std::swap(n2, n3);
             tris.push_back({n1, n2, n3});
         }
-        if (poly->HasUVNodes()) vy_occt_ties_settled(xyz, uv, tris);  // the same file as std_cad.write_stl
+        if (poly->HasUVNodes()) {  // the same file as std_cad.write_stl
+            std::pair<const void*, bool> at((const void*)poly.get(), reverse);
+            auto tied = ties.find(at);
+            if (tied == ties.end()) tied = ties.emplace(at, vy_occt_tie_candidates(uv, tris)).first;
+            vy_occt_ties_settled(xyz, uv, tris, &tied->second);
+        }
         for (const auto& tri : tris) for (int n : tri) corners.push_back(xyz[n]);
     }
     }
@@ -480,7 +536,23 @@ static inline int64_t vy_occt_write_stl(const char* path, const char* out, doubl
     return ok ? (int64_t)count : -1;
 }
 
-static inline int64_t vy_occt_write_step(const char* path, const char* out) {
+/* What a product Open CASCADE named "Open CASCADE STEP translator 7.8 1.2" is called in a part's STEP, as
+   std_cad.step_product_name names it: the part's name for the part ("... 1"), NAME_body2 for its body "1.2", and
+   NAME_body2_3 for "1.2.3". */
+static inline std::string vy_occt_product_name(const std::string& was, const std::string& name) {
+    size_t sp = was.rfind(' ');
+    std::string tail = sp == std::string::npos ? was : was.substr(sp + 1);
+    size_t dot = tail.find('.');
+    if (dot == std::string::npos) return name;
+    std::string rest = tail.substr(dot + 1);
+    for (char& c : rest)
+        if (c == '.') c = '_';
+    return name + "_body" + rest;
+}
+
+/* vy_occt_write_step(path, out, name): see the top of this header; with a name, every product named after the part
+   (vy_occt_product_name), so two parts' files opened together do not share part names. */
+static inline int64_t vy_occt_write_step(const char* path, const char* out, const char* name) {
     TopoDS_Shape shape;
     BRep_Builder builder;
     if (!BRepTools::Read(shape, path, builder)) return -1;
@@ -490,6 +562,19 @@ static inline int64_t vy_occt_write_step(const char* path, const char* out) {
     Interface_Static::SetCVal("xstep.cascade.unit", "MM");
     Interface_Static::SetCVal("write.step.unit", "MM");
     if (writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone) return -1;
+    if (name != nullptr && name[0] != 0) {
+        Handle(StepData_StepModel) model = writer.Model();
+        const std::string prefix = "Open CASCADE STEP translator";
+        for (Standard_Integer i = 1; i <= model->NbEntities(); ++i) {
+            Handle(StepBasic_Product) p = Handle(StepBasic_Product)::DownCast(model->Value(i));
+            if (p.IsNull() || p->Name().IsNull()) continue;
+            std::string was = p->Name()->ToCString();
+            if (was.compare(0, prefix.size(), prefix) != 0) continue;
+            Handle(TCollection_HAsciiString) n = new TCollection_HAsciiString(vy_occt_product_name(was, name).c_str());
+            p->SetName(n);
+            p->SetId(n);
+        }
+    }
     return writer.Write(out) == IFSelect_RetDone ? 0 : -1;
 }
 
@@ -515,6 +600,86 @@ static inline void vy_occt_import(const TopoDS_Shape& shape, int** dim_tags, siz
 #else
     gmshModelOccImportShapesNativePointer(&shape, dim_tags, n, 1, ierr);
 #endif
+}
+
+// vy_occt_clock(): milliseconds on a steady clock, to tell which shapes took long to make
+static inline double vy_occt_clock() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// vy_occt_shelf_put(path): Gmsh's current model written to path as BREP, whole or not at all (written beside it under
+// this process's own name and moved into place). Before the first one a process writes, the oldest files of the folder
+// are removed when it holds more than 400 MB, until it holds 300.
+static inline int64_t vy_occt_shelf_put(const char* path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path at = fs::u8path(path);
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        std::vector<std::tuple<fs::file_time_type, std::uintmax_t, fs::path>> files;
+        std::uintmax_t total = 0;
+        for (fs::directory_iterator it(at.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            std::uintmax_t size = it->file_size(e2);
+            fs::file_time_type when = it->last_write_time(e2);
+            if (e2) continue;
+            total += size;
+            files.emplace_back(when, size, it->path());
+        }
+        if (total > 400000000u) {
+            std::sort(files.begin(), files.end());
+            for (const auto& f : files) {
+                if (total <= 300000000u) break;
+                std::error_code e2;
+                if (fs::remove(std::get<2>(f), e2)) total -= std::get<1>(f);
+            }
+        }
+    }
+    fs::path own = at.parent_path() / (at.stem().string() + "." + std::to_string((long long)VY_OCCT_PID) + ".brep");
+    int ierr = 0;
+    gmshWrite(own.u8string().c_str(), &ierr);
+    if (ierr == 0) {
+        fs::rename(own, at, ec);
+        if (!ec) return 0;
+    }
+    std::error_code e2;
+    fs::remove(own, e2);
+    return -1;
+}
+
+// vy_occt_shelf_get(path, &tags): the shape kept there handed to Gmsh's current model; how many solids, and their
+// tags (0 when the file is not there or cannot be read, and the shape is made again). Its time is set to now, so the
+// ones in use are the last to be removed.
+static inline int64_t vy_occt_shelf_get(const char* path, int64_t** tags, size_t* ntags) {
+    *ntags = 0;
+    *tags = (int64_t*)std::malloc(sizeof(int64_t));
+    TopoDS_Shape shape;
+    try {
+        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+        if (!in) return 0;
+        BRep_Builder builder;
+        BRepTools::Read(shape, in, builder);
+    } catch (...) {
+        return 0;
+    }
+    if (shape.IsNull()) return 0;
+    int ierr = 0;
+    int* dim_tags = nullptr;
+    size_t n = 0;
+    vy_occt_import(shape, &dim_tags, &n, &ierr);
+    std::vector<int64_t> made;
+    for (size_t k = 0; k + 1 < n; k += 2)
+        if (dim_tags[k] == 3) made.push_back(dim_tags[k + 1]);
+    if (dim_tags != nullptr) gmshFree(dim_tags);
+    if (ierr != 0 || made.empty()) return 0;
+    std::error_code ec;
+    std::filesystem::last_write_time(std::filesystem::u8path(path), std::filesystem::file_time_type::clock::now(), ec);
+    std::free(*tags);
+    *tags = (int64_t*)std::malloc(made.size() * sizeof(int64_t));
+    std::copy(made.begin(), made.end(), *tags);
+    *ntags = made.size();
+    return (int64_t)made.size();
 }
 
 static inline int64_t vy_occt_curved_bounds(double** box, size_t* nbox) {
@@ -596,6 +761,20 @@ static inline int64_t vy_occt_offset_join(const char* back, double d, int64_t ok
                         }
                         BRepBuilderAPI_MakeFace* mf = new BRepBuilderAPI_MakeFace(TopoDS::Wire(s), Standard_True);
                         if (mf->IsDone()) made = mf->Face();
+                        if (!made.IsNull() && d < 0) {
+                            // an inset that closes the outline up turns it inside out: what is left must lie at least
+                            // -d inside the outline's box (cad_shapes._inset_fits)
+                            Bnd_Box was, got;
+                            BRepBndLib::AddOptimal(outer, was, Standard_False, Standard_False);
+                            BRepBndLib::AddOptimal(made, got, Standard_False, Standard_False);
+                            double a0, a1, a2, a3, a4, a5, b0, b1, b2, b3, b4, b5;
+                            was.Get(a0, a1, a2, a3, a4, a5);
+                            got.Get(b0, b1, b2, b3, b4, b5);
+                            double tol = 1e-6 * std::max(1.0, std::max(a3 - a0, a4 - a1));
+                            if (b0 < a0 - d - tol || b3 > a3 + d + tol || b1 < a1 - d - tol || b4 > a4 + d + tol
+                                || b3 - b0 <= tol || b4 - b1 <= tol)
+                                made = TopoDS_Shape();
+                        }
                     }
                 }
             } catch (...) {
@@ -871,6 +1050,7 @@ static inline int64_t vy_occt_outline(double offset, double** nums, size_t* nnum
             }
         }
         TopoDS_Wire wire;
+        int pieces = 1;
         if (lowest > 0) {
             // a positive offset grows the outline, as CadQuery's does: Gmsh may keep the bottom face's wire turned the
             // other way, which turns Open CASCADE's offset inward, so the side is checked by the outline's box
@@ -885,23 +1065,34 @@ static inline int64_t vy_occt_outline(double offset, double** nums, size_t* nnum
                     mo->AddWire(base);
                     mo->Perform(pass == 0 ? offset : -offset);
                     if (mo->IsDone()) {
-                        TopoDS_Shape s = mo->Shape();
-                        if (!s.IsNull() && s.ShapeType() == TopAbs_COMPOUND) {
-                            TopoDS_Iterator it(s);
-                            s = it.More() ? it.Value() : TopoDS_Shape();
+                        // the widest of the wires it gives: a notch the tool cannot enter leaves its own loop too
+                        TopoDS_Shape s = mo->Shape(), best;
+                        double size1 = 0.0;
+                        int count = 0;
+                        if (!s.IsNull()) {
+                            for (TopExp_Explorer wx(s, TopAbs_WIRE); wx.More(); wx.Next()) {
+                                Bnd_Box b1;
+                                BRepBndLib::Add(wx.Current(), b1);
+                                double size = b1.IsVoid() ? 0.0 : std::sqrt(b1.SquareExtent());
+                                ++count;
+                                if (best.IsNull() || size > size1) {
+                                    best = wx.Current();
+                                    size1 = size;
+                                }
+                            }
                         }
-                        if (!s.IsNull() && s.ShapeType() == TopAbs_WIRE) {
-                            Bnd_Box b1;
-                            BRepBndLib::Add(s, b1);
-                            double size1 = b1.IsVoid() ? 0.0 : std::sqrt(b1.SquareExtent());
-                            if (offset == 0 || (size1 > size0) == (offset > 0) || pass == 1) wire = TopoDS::Wire(s);
+                        if (!best.IsNull() && (offset == 0 || (size1 > size0) == (offset > 0) || (pass == 1 && offset > 0))) {
+                            if (offset < 0 && count > 1) pieces = count;
+                            wire = TopoDS::Wire(best);
                         }
                     }
                 } catch (...) {
                 }
             }
         }
-        if (!wire.IsNull()) {
+        if (offset < 0 && lowest > 0 && (wire.IsNull() || pieces > 1)) {
+            edges = wire.IsNull() ? -3 : -2;
+        } else if (!wire.IsNull()) {
             TopTools_IndexedMapOfShape es;
             TopExp::MapShapes(wire, TopAbs_EDGE, es);
             edges = es.Extent();
@@ -1702,6 +1893,7 @@ static inline int64_t vy_occt_view(const char* path, const char* threads_path, c
 #include <BRepLib_FindSurface.hxx>
 #include <TopTools_HArray1OfShape.hxx>
 #include <BRepFill_Sweep.hxx>
+#include <Law_Linear.hxx>
 #include <BRepFill_ShapeLaw.hxx>
 #include <BRepFill_Edge3DLaw.hxx>
 #include <BRepFill_SectionPlacement.hxx>
@@ -1913,7 +2105,10 @@ static inline bool vy_occt_same_oriented(const TopoDS_Shape& face, const TopoDS_
 // edges (joined) the location law is first transformed for the corners as the class's Prepare does it (made
 // continuous for a transformed corner, made compatible to 0.01 rad for a mitred or round one); the root fillet's
 // single-edge paths leave it out
-static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wire& path, BRepFill_TransitionStyle mode, bool joined = false) {
+// With `scale` the profile is scaled by that law along the path (BRepOffsetAPI_MakePipeShell's SetLaw); with capped
+// false the swept faces come back as they are, a shell open at its ends.
+static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wire& path, BRepFill_TransitionStyle mode, bool joined = false,
+                                        const Handle(Law_Function)& scale = Handle(Law_Function)(), bool capped = true) {
     Handle(GeomFill_TrihedronLaw) frenet = new GeomFill_CorrectedFrenet();
     Handle(GeomFill_CurveAndTrihedron) law = new GeomFill_CurveAndTrihedron(frenet);
     Handle(BRepFill_LocationLaw) loc = new BRepFill_Edge3DLaw(path, law);
@@ -1924,7 +2119,7 @@ static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wi
     }
     BRepFill_SectionPlacement* place = new BRepFill_SectionPlacement(loc, ring, Standard_False, Standard_False);
     TopoDS_Wire placed = TopoDS::Wire((new BRepBuilderAPI_Transform(ring, place->Transformation(), Standard_True))->Shape());
-    Handle(BRepFill_SectionLaw) section = new BRepFill_ShapeLaw(placed, Standard_True);
+    Handle(BRepFill_SectionLaw) section = scale.IsNull() ? new BRepFill_ShapeLaw(placed, Standard_True) : new BRepFill_ShapeLaw(placed, scale, Standard_True);
     BRepFill_Sweep* sweep = new BRepFill_Sweep(section, loc, Standard_True);
     sweep->SetTolerance(1.0e-4, 1.0e-4, 1.0e-5, 1.0e-2);
     sweep->SetAngularControl(1.0e-2, 6.0);
@@ -1935,6 +2130,7 @@ static inline TopoDS_Shape vy_occt_pipe(const TopoDS_Wire& ring, const TopoDS_Wi
     sweep->Build(*reversed, *tapes, *rails, mode, GeomAbs_C2, GeomFill_Location, 11, 100);
     if (!sweep->IsDone() || loc->GetStatus() != GeomFill_PipeOk) return TopoDS_Shape();
     TopoDS_Shape swept = sweep->Shape();
+    if (!capped) return swept;
     TopExp_Explorer sx(swept, TopAbs_SHELL);
     if (!sx.More()) return TopoDS_Shape();
     TopoDS_Shell shell = TopoDS::Shell(sx.Current());
@@ -2054,6 +2250,487 @@ static inline TopoDS_Shape vy_occt_fuse_all(const std::vector<TopoDS_Shape>& sha
         }
     }
     return TopoDS_Shape();
+}
+// ---- thin and scaled sweeps (cad_shapes.sweep_wall) and shells face by face (cad_shapes.hollow_by_faces)
+#include <BOPAlgo_BuilderSolid.hxx>
+#include <BRepAlgoAPI_BuilderAlgo.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <GeomAdaptor_Surface.hxx>
+#include <GeomConvert.hxx>
+#include <GeomConvert_ApproxSurface.hxx>
+#include <GeomToStep_MakeBSplineSurfaceWithKnots.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <Geom_OffsetSurface.hxx>
+#include <Interface_InterfaceModel.hxx>
+#include <STEPControl_Reader.hxx>
+#include <StepData_Factors.hxx>
+#include <StepGeom_OffsetSurface.hxx>
+#include <StepGeom_BSplineSurfaceWithKnots.hxx>
+#include <StepShape_AdvancedFace.hxx>
+#include <StepToGeom.hxx>
+#include <TColStd_Array1OfInteger.hxx>
+#include <TColStd_Array1OfReal.hxx>
+#include <TColStd_Array2OfReal.hxx>
+#include <TColgp_Array2OfPnt.hxx>
+#include <XSControl_WorkSession.hxx>
+// the first polygon of de Casteljau's construction at t (past the patch when t > 1), in homogeneous coordinates
+static inline std::vector<std::array<double, 4>> vy_occt_casteljau(std::vector<std::array<double, 4>> cur, double t) {
+    std::vector<std::array<double, 4>> out{cur[0]};
+    while (cur.size() > 1) {
+        for (size_t k = 0; k + 1 < cur.size(); ++k)
+            for (int c = 0; c < 4; ++c) cur[k][c] += t * (cur[k + 1][c] - cur[k][c]);
+        cur.pop_back();
+        out.push_back(cur[0]);
+    }
+    return out;
+}
+// cad_shapes.continued_bspline: the B-spline surface carried on past its v ends (u ends when along_u) by d0 and d1,
+// each end span continued as the same patch, so the surface is unchanged where it was and a seam stays closed
+static inline Handle(Geom_BSplineSurface) vy_occt_continued(const Handle(Geom_BSplineSurface)& s, double d0, double d1, bool along_u) {
+    Handle(Geom_BSplineSurface) w = Handle(Geom_BSplineSurface)::DownCast(s->Copy());
+    if (along_u) w->ExchangeUV();
+    int q = w->VDegree(), nk = w->NbVKnots();
+    std::vector<int> keep;
+    for (int j = 1; j <= nk; ++j) keep.push_back(w->VMultiplicity(j));
+    if (nk > 2) {
+        w->IncreaseVMultiplicity(2, q);
+        w->IncreaseVMultiplicity(w->NbVKnots() - 1, q);
+    }
+    int nu = w->NbUPoles(), nv = w->NbVPoles();
+    std::vector<double> vk;
+    std::vector<int> vm;
+    for (int j = 1; j <= w->NbVKnots(); ++j) {
+        vk.push_back(w->VKnot(j));
+        vm.push_back(w->VMultiplicity(j));
+    }
+    size_t L = vk.size();
+    TColgp_Array2OfPnt poles(1, nu, 1, nv);
+    TColStd_Array2OfReal wts(1, nu, 1, nv);
+    for (int i = 1; i <= nu; ++i) {
+        std::vector<std::array<double, 4>> h;
+        for (int j = 1; j <= nv; ++j) {
+            gp_Pnt p = w->Pole(i, j);
+            double wt = w->Weight(i, j);
+            h.push_back({p.X() * wt, p.Y() * wt, p.Z() * wt, wt});
+        }
+        if (d1 > 0) {
+            std::vector<std::array<double, 4>> tail(h.begin() + (nv - q - 1), h.end());
+            tail = vy_occt_casteljau(tail, (vk[L - 1] + d1 - vk[L - 2]) / (vk[L - 1] - vk[L - 2]));
+            std::copy(tail.begin(), tail.end(), h.begin() + (nv - q - 1));
+        }
+        if (d0 > 0) {
+            std::vector<std::array<double, 4>> head(h.begin(), h.begin() + q + 1);
+            std::reverse(head.begin(), head.end());
+            double span = vk[1] - vk[0] + (L == 2 ? d1 : 0.0);  // one span only: it already runs on by d1
+            head = vy_occt_casteljau(head, (span + d0) / span);
+            std::reverse(head.begin(), head.end());
+            std::copy(head.begin(), head.end(), h.begin());
+        }
+        for (int j = 1; j <= nv; ++j) {
+            const std::array<double, 4>& x = h[j - 1];
+            poles.SetValue(i, j, gp_Pnt(x[0] / x[3], x[1] / x[3], x[2] / x[3]));
+            wts.SetValue(i, j, x[3]);
+        }
+    }
+    vk[0] -= d0;
+    vk[L - 1] += d1;
+    TColStd_Array1OfReal uk(1, w->NbUKnots()), vka(1, (int)L);
+    TColStd_Array1OfInteger um(1, w->NbUKnots()), vma(1, (int)L);
+    for (int i = 1; i <= w->NbUKnots(); ++i) {
+        uk.SetValue(i, w->UKnot(i));
+        um.SetValue(i, w->UMultiplicity(i));
+    }
+    for (size_t j = 0; j < L; ++j) {
+        vka.SetValue((int)j + 1, vk[j]);
+        vma.SetValue((int)j + 1, vm[j]);
+    }
+    Handle(Geom_BSplineSurface) out = new Geom_BSplineSurface(poles, wts, uk, vka, um, vma, w->UDegree(), q, w->IsUPeriodic(), Standard_False);
+    if (nk > 2) {
+        out->RemoveVKnot(out->NbVKnots() - 1, keep[nk - 2], 1.0e-9);
+        out->RemoveVKnot(2, keep[1], 1.0e-9);
+    }
+    if (along_u) out->ExchangeUV();
+    return out;
+}
+// cad_shapes._carried_face: the face's surface as a face carried on past its edges by a tenth of each parameter's
+// range (not round a closed direction); a flat face as a bigger plane face, a cylinder or cone as itself
+static inline TopoDS_Face vy_occt_carried(const TopoDS_Face& f) {
+    const double extend = 0.1;
+    Handle(Geom_Surface) surf = BRep_Tool::Surface(f);
+    double u0, u1, v0, v1;
+    BRepTools::UVBounds(f, u0, u1, v0, v1);
+    GeomAbs_SurfaceType kind = (new BRepAdaptor_Surface(f))->GetType();
+    TopoDS_Face face;
+    if (kind == GeomAbs_Plane) {
+        double d = (u1 - u0) * extend + (v1 - v0) * extend;
+        face = (new BRepBuilderAPI_MakeFace(surf, u0 - d, u1 + d, v0 - d, v1 + d, 1.0e-7))->Face();
+    } else if (kind == GeomAbs_Cylinder || kind == GeomAbs_Cone) {  // round the axis whole when it nearly goes round
+        double du = (u1 - u0) * extend, dv = (v1 - v0) * extend;
+        bool whole = (u1 - u0) * (1 + 2 * extend) >= 2 * M_PI - 1.0e-9;
+        face = (new BRepBuilderAPI_MakeFace(surf, whole ? u0 : u0 - du, whole ? u0 + 2 * M_PI : u1 + du, v0 - dv, v1 + dv, 1.0e-7))->Face();
+    } else {
+        Handle(Geom_BSplineSurface) bs = GeomConvert::SurfaceToBSplineSurface(surf);
+        if (!bs->IsUPeriodic() && !bs->IsUClosed()) {
+            double r = bs->UKnot(bs->NbUKnots()) - bs->UKnot(1);
+            bs = vy_occt_continued(bs, r * extend, r * extend, true);
+        }
+        if (!bs->IsVPeriodic() && !bs->IsVClosed()) {
+            double r = bs->VKnot(bs->NbVKnots()) - bs->VKnot(1);
+            bs = vy_occt_continued(bs, r * extend, r * extend, false);
+        }
+        face = (new BRepBuilderAPI_MakeFace(bs, 1.0e-7))->Face();
+    }
+    if (f.Orientation() != face.Orientation()) face.Reverse();
+    return face;
+}
+// cad_shapes._offset_carried: the carried face offset by d along its outward normal
+static inline TopoDS_Face vy_occt_offset_carried(const TopoDS_Face& f, double d) {
+    TopoDS_Face face = vy_occt_carried(f);
+    if (d == 0) return face;
+    BRepOffsetAPI_MakeOffsetShape* mk = new BRepOffsetAPI_MakeOffsetShape();
+    mk->PerformBySimple(face, d);
+    if (!mk->IsDone()) throw Standard_Failure("a face could not be offset");
+    TopExp_Explorer ex(mk->Shape(), TopAbs_FACE);
+    return TopoDS::Face(ex.Current());
+}
+// cad_shapes._cells: the closed regions the faces divide space into, as solids of positive volume
+static inline std::vector<TopoDS_Shape> vy_occt_cells(const std::vector<TopoDS_Face>& faces) {
+    std::vector<TopoDS_Shape> out;
+    TopTools_ListOfShape args;
+    for (const TopoDS_Face& f : faces) args.Append(f);
+    BRepAlgoAPI_BuilderAlgo* gf = new BRepAlgoAPI_BuilderAlgo();
+    gf->SetArguments(args);
+    gf->Build();
+    if (!gf->IsDone()) return out;
+    TopTools_ListOfShape pieces;
+    for (TopExp_Explorer ex(gf->Shape(), TopAbs_FACE); ex.More(); ex.Next()) {
+        pieces.Append(ex.Current().Oriented(TopAbs_FORWARD));
+        pieces.Append(ex.Current().Oriented(TopAbs_REVERSED));
+    }
+    BOPAlgo_BuilderSolid* bs = new BOPAlgo_BuilderSolid();
+    bs->SetShapes(pieces);
+    bs->Perform();
+    for (TopTools_ListIteratorOfListOfShape it(bs->Areas()); it.More(); it.Next())
+        if (vy_occt_volume(it.Value(), nullptr) > 0) out.push_back(it.Value());
+    return out;
+}
+// cad_shapes._point_in: a point a little way in from the middle of one of the solid's faces
+static inline bool vy_occt_point_in(const TopoDS_Shape& solid, gp_Pnt* q) {
+    BRepClass3d_SolidClassifier* cl = new BRepClass3d_SolidClassifier(solid);
+    for (TopExp_Explorer ex(solid, TopAbs_FACE); ex.More(); ex.Next()) {
+        TopoDS_Face f = TopoDS::Face(ex.Current());
+        double u0, u1, v0, v1;
+        BRepTools::UVBounds(f, u0, u1, v0, v1);
+        gp_Pnt p;
+        gp_Vec du, dv;
+        (new BRepAdaptor_Surface(f))->D1(0.5 * (u0 + u1), 0.5 * (v0 + v1), p, du, dv);
+        gp_Vec n = du.Crossed(dv);
+        if (f.Orientation() == TopAbs_REVERSED) n.Reverse();
+        if (n.Magnitude() <= 0) continue;
+        n.Normalize();
+        for (double step : {1.0e-2, 1.0e-3, 1.0e-4}) {
+            gp_Pnt at(p.X() - n.X() * step, p.Y() - n.Y() * step, p.Z() - n.Z() * step);
+            cl->Perform(at, 1.0e-9);
+            if (cl->State() == TopAbs_IN) {
+                *q = at;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+static inline double vy_occt_distance(const gp_Pnt& p, const TopoDS_Shape& shape) {
+    BRep_Builder b;
+    TopoDS_Vertex v;
+    b.MakeVertex(v, p, 1e-7);
+    BRepExtrema_DistShapeShape* d = new BRepExtrema_DistShapeShape(v, shape);
+    return d->IsDone() ? d->Value() : 1.0e300;
+}
+// cad_shapes._fused: the solids fused one at a time; its one solid, or nothing
+static inline TopoDS_Shape vy_occt_fused(const std::vector<TopoDS_Shape>& solids) {
+    TopoDS_Shape out = solids[0];
+    for (size_t k = 1; k < solids.size(); ++k) out = vy_occt_fuse_two(out, solids[k]);
+    std::vector<TopoDS_Shape> one = vy_occt_all(out, TopAbs_SOLID);
+    return one.size() == 1 ? one[0] : out;
+}
+// cad_shapes.sweep_wall: a thin sweep as Onshape makes one; each swept face offset by t_out outward and t_in inward
+// and carried on to meet the others, cut off on the planes of the sweep's ends; the wall is the regions those faces
+// close whose points lie no further from the swept faces than their side allows
+static inline TopoDS_Shape vy_occt_sweep_wall(const TopoDS_Wire& ring, const TopoDS_Wire& path, BRepFill_TransitionStyle mode,
+                                              const Handle(Law_Function)& scale, double t_in, double t_out) {
+    TopoDS_Shape mid = vy_occt_pipe(ring, path, mode, true, scale, false);
+    TopoDS_Shape full = vy_occt_pipe(ring, path, mode, true, scale, true);
+    if (mid.IsNull() || full.IsNull()) return TopoDS_Shape();
+    BRepClass3d_SolidClassifier* inside = new BRepClass3d_SolidClassifier(full);
+    Bnd_Box box;
+    BRepBndLib::AddOptimal(full, box, Standard_True, Standard_False);
+    double size = std::sqrt(box.SquareExtent());
+    std::vector<TopoDS_Face> faces;
+    for (TopExp_Explorer ex(mid, TopAbs_FACE); ex.More(); ex.Next()) {
+        TopoDS_Face f = TopoDS::Face(ex.Current());
+        double u0, u1, v0, v1;
+        BRepTools::UVBounds(f, u0, u1, v0, v1);
+        gp_Pnt p;
+        gp_Vec du, dv;
+        (new BRepAdaptor_Surface(f))->D1(0.5 * (u0 + u1), 0.5 * (v0 + v1), p, du, dv);
+        gp_Vec n = du.Crossed(dv);
+        if (f.Orientation() == TopAbs_REVERSED) n.Reverse();
+        n.Normalize();
+        double step = 1.0e-3 * size;
+        inside->Perform(gp_Pnt(p.X() + n.X() * step, p.Y() + n.Y() * step, p.Z() + n.Z() * step), 1.0e-9);
+        bool out = inside->State() != TopAbs_IN;
+        double a = out ? t_out : t_in, b = -(out ? t_in : t_out);
+        std::vector<double> ds{std::min(a, b)};
+        if (a != b) ds.push_back(std::max(a, b));
+        for (double d : ds) faces.push_back(vy_occt_offset_carried(f, d));
+    }
+    ShapeAnalysis_FreeBounds* bounds = new ShapeAnalysis_FreeBounds(mid, Standard_False, Standard_True, Standard_False);
+    for (TopExp_Explorer wx(bounds->GetClosedWires(), TopAbs_WIRE); wx.More(); wx.Next()) {
+        BRepBuilderAPI_MakeFace* mk = new BRepBuilderAPI_MakeFace(TopoDS::Wire(wx.Current()), Standard_True);
+        if (!mk->IsDone()) return TopoDS_Shape();
+        Handle(Geom_Surface) pl = BRep_Tool::Surface(mk->Face());
+        faces.push_back((new BRepBuilderAPI_MakeFace(pl, -2 * size, 2 * size, -2 * size, 2 * size, 1.0e-7))->Face());
+    }
+    std::vector<TopoDS_Shape> wall;
+    for (const TopoDS_Shape& c : vy_occt_cells(faces)) {
+        gp_Pnt q;
+        if (!vy_occt_point_in(c, &q)) continue;
+        inside->Perform(q, 1.0e-9);
+        if (vy_occt_distance(q, mid) <= (inside->State() == TopAbs_IN ? t_in : t_out)) wall.push_back(c);
+    }
+    if (wall.empty()) return TopoDS_Shape();
+    return vy_occt_fused(wall);
+}
+// vy_occt_sweep_law(scale, t_in, t_out): as vy_occt_sweep, the profile scaled evenly along the path's one edge to
+// `scale` at its end (none when 0), and a thin wall (vy_occt_sweep_wall) when t_in or t_out is more than 0
+static inline int64_t vy_occt_sweep_law(double scale, double t_in, double t_out) {
+    TopoDS_Shape read[2];
+    for (int k = 0; k < 2; ++k) {
+        std::string path = vy_occt_scratch(("section" + std::to_string((long long)k)).c_str());
+        BRep_Builder builder;
+        bool ok = BRepTools::Read(read[k], path.c_str(), builder);
+        std::remove(path.c_str());
+        if (!ok) return -1;
+    }
+    TopExp_Explorer fx(read[0], TopAbs_FACE);
+    if (!fx.More()) return -1;
+    TopoDS_Wire ring = BRepTools::OuterWire(TopoDS::Face(fx.Current()));
+    TopoDS_Wire path;
+    std::vector<TopoDS_Shape> edges;
+    try {
+        BRepBuilderAPI_MakeWire* mk = new BRepBuilderAPI_MakeWire();
+        for (TopExp_Explorer ex(read[1], TopAbs_EDGE); ex.More(); ex.Next()) mk->Add(TopoDS::Edge(ex.Current()));
+        if (!mk->IsDone()) return -1;
+        path = mk->Wire();
+        edges = vy_occt_all(path, TopAbs_EDGE);
+    } catch (...) {
+        return -1;
+    }
+    Handle(Law_Function) law;
+    if (scale > 0) {
+        if (edges.size() != 1) return -1;
+        double f0, f1;
+        BRep_Tool::Range(TopoDS::Edge(edges[0]), f0, f1);
+        Handle(Law_Linear) lin = new Law_Linear();
+        lin->Set(f0, 1.0, f1, scale);
+        law = lin;
+    }
+    bool thin = t_in > 0 || t_out > 0;
+    TopoDS_Shape made;
+    for (BRepFill_TransitionStyle mode : {BRepFill_Right, BRepFill_Round, BRepFill_Modified}) {
+        try {
+            made = thin ? vy_occt_sweep_wall(ring, path, mode, law, t_in, t_out) : vy_occt_pipe(ring, path, mode, true, law, true);
+        } catch (...) {
+            made = TopoDS_Shape();
+        }
+        if (!made.IsNull() && vy_occt_valid(made) && vy_occt_volume(made, nullptr) > 0) break;
+        made = TopoDS_Shape();
+    }
+    if (made.IsNull()) return -1;
+    int ierr = 0;
+    int* dim_tags = nullptr;
+    size_t n = 0;
+    vy_occt_import(made, &dim_tags, &n, &ierr);
+    int64_t tag = -1;
+    for (size_t k = 0; k + 1 < n; k += 2)
+        if (dim_tags[k] == 3 && tag < 0) tag = dim_tags[k + 1];
+    if (dim_tags != nullptr) gmshFree(dim_tags);
+    return ierr == 0 ? tag : -1;
+}
+// vy_occt_hollow_faces(volume, cx, cy, cz, th, axis, sign, &tags): cad_shapes.hollow_by_faces, the shell when Open
+// CASCADE can offset neither the part's walls nor the part whole: each face but the open ones (those furthest
+// along the axis, as CadQuery's faces(">Z") picks them) offset inward by th and carried on to meet the others, the
+// open faces carried on as they are; of the regions those faces close, the inside is each whose points lie inside
+// the part and further than th from every face but the open ones, and it is cut out. As vy_occt_hollow returns.
+static inline int64_t vy_occt_hollow_faces(double volume, double cx, double cy, double cz, double th, int64_t axis, int64_t sign,
+                                           int64_t** tags, size_t* ntags) {
+    *ntags = 0;
+    *tags = (int64_t*)std::malloc(sizeof(int64_t));
+    int ierr = 0;
+    std::string path = vy_occt_scratch("hollow");
+    gmshWrite(path.c_str(), &ierr);
+    TopoDS_Shape model;
+    BRep_Builder builder;
+    bool read = ierr == 0 && BRepTools::Read(model, path.c_str(), builder);
+    std::remove(path.c_str());
+    if (!read) return -1;
+    TopoDS_Shape solid;
+    for (TopExp_Explorer ex(model, TopAbs_SOLID); ex.More() && solid.IsNull(); ex.Next()) {
+        gp_Pnt c;
+        double v = vy_occt_volume(ex.Current(), &c);
+        double scale = std::max(1.0, std::fabs(volume));
+        if (std::fabs(v - volume) <= 1e-6 * scale && c.Distance(gp_Pnt(cx, cy, cz)) <= 1e-6 * std::max(1.0, std::cbrt(scale))) solid = ex.Current();
+    }
+    if (solid.IsNull()) return -1;
+    TopoDS_Shape out;
+    double taken = 0;
+    try {
+        std::vector<TopoDS_Shape> all = vy_occt_all(solid, TopAbs_FACE);
+        std::vector<double> along;
+        for (const TopoDS_Shape& f : all) {
+            GProp_GProps props;
+            BRepGProp::SurfaceProperties(f, props);
+            gp_Pnt c = props.CentreOfMass();
+            along.push_back(axis < 0 ? 0.0 : sign * (axis == 0 ? c.X() : axis == 1 ? c.Y() : c.Z()));
+        }
+        double top = along.empty() ? 0.0 : *std::max_element(along.begin(), along.end());
+        std::vector<TopoDS_Face> faces;
+        std::vector<TopoDS_Face> walls;  // a compound would name TopoDS_TCompound's vtable, which Gmsh's library keeps
+        std::vector<TopoDS_Face> open;
+        for (size_t k = 0; k < all.size(); ++k) {
+            TopoDS_Face f = TopoDS::Face(all[k]);
+            if (axis >= 0 && along[k] >= top - 1.0e-4) open.push_back(f);
+            else {
+                faces.push_back(vy_occt_offset_carried(f, -th));
+                walls.push_back(f);
+            }
+        }
+        for (const TopoDS_Face& f : open) faces.push_back(vy_occt_carried(f));
+        BRepClass3d_SolidClassifier* part = new BRepClass3d_SolidClassifier(solid);
+        std::vector<TopoDS_Shape> hollow;
+        for (const TopoDS_Shape& c : vy_occt_cells(faces)) {
+            gp_Pnt q;
+            if (!vy_occt_point_in(c, &q)) continue;
+            part->Perform(q, 1.0e-9);
+            double d = 1.0e300;
+            for (const TopoDS_Face& w : walls) d = std::min(d, vy_occt_distance(q, w));
+            if (part->State() == TopAbs_IN && d > th) hollow.push_back(c);
+        }
+        if (hollow.empty()) return -1;
+        for (const TopoDS_Shape& c : hollow) taken += vy_occt_volume(c, nullptr);
+        TopoDS_Shape inner = vy_occt_fused(hollow);
+        BRepAlgoAPI_Cut* cut = new BRepAlgoAPI_Cut(solid, inner);
+        out = cut->Shape();
+    } catch (...) {
+        return -1;
+    }
+    if (out.IsNull()) return -1;
+    int pieces = 0;
+    for (TopExp_Explorer ex(out, TopAbs_SOLID); ex.More(); ex.Next()) ++pieces;
+    double whole = vy_occt_volume(solid, nullptr), left = vy_occt_volume(out, nullptr);
+    if (!vy_occt_valid(out) || pieces != 1 || left <= 0 || left > whole - taken + 1e-6 * whole) return -1;
+    int* dim_tags = nullptr;
+    size_t n = 0;
+    vy_occt_import(out, &dim_tags, &n, &ierr);
+    std::vector<int64_t> solids;
+    for (size_t k = 0; k + 1 < n; k += 2)
+        if (dim_tags[k] == 3) solids.push_back(dim_tags[k + 1]);
+    if (dim_tags != nullptr) gmshFree(dim_tags);
+    if (ierr != 0 || solids.empty()) return -1;
+    std::free(*tags);
+    *tags = (int64_t*)std::malloc(solids.size() * sizeof(int64_t));
+    for (size_t k = 0; k < solids.size(); ++k) (*tags)[k] = solids[k];
+    *ntags = solids.size();
+    return (int64_t)solids.size();
+}
+// vy_occt_os_step(path, &tags): onshape_features.offset_faces_read, Onshape's STEP read with each face on an offset
+// of a surface that is only continuous across a knot first given that offset as a B-spline within 1e-7 mm (Open
+// CASCADE's reader would drop the face), the solids handed to Gmsh's current model: their number and tags, -2
+// when no face needs it (read the file as usual), or -1 when it cannot be read
+static inline int64_t vy_occt_os_step(const char* file, int64_t** tags, size_t* ntags) {
+    *ntags = 0;
+    *tags = (int64_t*)std::malloc(sizeof(int64_t));
+    std::vector<TopoDS_Shape> shapes;
+    try {
+        STEPControl_Reader* r = new STEPControl_Reader();
+        if (r->ReadFile(file) != IFSelect_RetDone) return -1;
+        Handle(Interface_InterfaceModel) model = r->WS()->Model();
+        StepData_Factors factors;
+        int fixed = 0;
+        for (int i = 1; i <= model->NbEntities(); ++i) {
+            Handle(StepShape_AdvancedFace) e = Handle(StepShape_AdvancedFace)::DownCast(model->Value(i));
+            if (e.IsNull()) continue;
+            Handle(StepGeom_OffsetSurface) g = Handle(StepGeom_OffsetSurface)::DownCast(e->FaceGeometry());
+            if (g.IsNull()) continue;
+            Handle(Geom_Surface) base = StepToGeom::MakeSurface(g->BasisSurface(), factors);
+            if (base.IsNull() || base->Continuity() != GeomAbs_C0) continue;
+            GeomConvert_ApproxSurface* approx = new GeomConvert_ApproxSurface(new Geom_OffsetSurface(base, g->Distance(), Standard_True), 1.0e-7,
+                                                                              GeomAbs_C1, GeomAbs_C1, 9, 9, 200, 0);
+            if (!approx->HasResult()) return -1;
+            GeomToStep_MakeBSplineSurfaceWithKnots* mk = new GeomToStep_MakeBSplineSurfaceWithKnots(approx->Surface(), factors);
+            e->SetFaceGeometry(mk->Value());
+            ++fixed;
+        }
+        if (fixed == 0) return -2;
+        r->TransferRoots();
+        for (int k = 1; k <= r->NbShapes(); ++k)
+            if (!r->Shape(k).IsNull()) shapes.push_back(r->Shape(k));
+    } catch (...) {
+        return -1;
+    }
+    std::vector<int64_t> solids;
+    for (const TopoDS_Shape& shape : shapes) {  // each root on its own: a compound would name TopoDS_TCompound's vtable
+        int ierr = 0;
+        int* dim_tags = nullptr;
+        size_t n = 0;
+        vy_occt_import(shape, &dim_tags, &n, &ierr);
+        for (size_t k = 0; k + 1 < n; k += 2)
+            if (dim_tags[k] == 3) solids.push_back(dim_tags[k + 1]);
+        if (dim_tags != nullptr) gmshFree(dim_tags);
+        if (ierr != 0) return -1;
+    }
+    if (solids.empty()) return -1;
+    std::free(*tags);
+    *tags = (int64_t*)std::malloc(solids.size() * sizeof(int64_t));
+    for (size_t k = 0; k < solids.size(); ++k) (*tags)[k] = solids[k];
+    *ntags = solids.size();
+    return (int64_t)solids.size();
+}
+// onshape_features.boundary_gap: how far from b's faces the farthest of a's sample points lies (n by n points
+// across each face's parameters, those on the face)
+static inline double vy_occt_boundary_gap(const TopoDS_Shape& a, const TopoDS_Shape& b, int n = 8) {
+    double worst = 0.0;
+    for (TopExp_Explorer ex(a, TopAbs_FACE); ex.More(); ex.Next()) {
+        TopoDS_Face f = TopoDS::Face(ex.Current());
+        Handle(Geom_Surface) surf = BRep_Tool::Surface(f);
+        double u0, u1, v0, v1;
+        BRepTools::UVBounds(f, u0, u1, v0, v1);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                double u = u0 + (u1 - u0) * (i + 0.5) / n, v = v0 + (v1 - v0) * (j + 0.5) / n;
+                if ((new BRepClass_FaceClassifier(f, gp_Pnt2d(u, v), 1.0e-9))->State() != TopAbs_IN) continue;
+                worst = std::max(worst, vy_occt_distance(surf->Value(u, v), b));
+            }
+    }
+    return worst;
+}
+// vy_occt_import_gap(a, b, &nums): two BREP files' shapes as onshape_features._with_gap measures them, the larger
+// of boundary_gap each way; 0, or -1 when a file cannot be read
+static inline int64_t vy_occt_import_gap(const char* pa, const char* pb, double** nums, size_t* nnums) {
+    *nnums = 0;
+    *nums = (double*)std::malloc(sizeof(double));
+    TopoDS_Shape sa, sb;
+    BRep_Builder builder;
+    if (!BRepTools::Read(sa, pa, builder) || !BRepTools::Read(sb, pb, builder)) return -1;
+    double gap;
+    try {
+        gap = std::max(vy_occt_boundary_gap(sa, sb), vy_occt_boundary_gap(sb, sa));
+    } catch (...) {
+        return -1;
+    }
+    (*nums)[0] = gap;
+    *nnums = 1;
+    return 0;
 }
 // the solid of `model` with this volume and centre
 static inline TopoDS_Shape vy_occt_matching(const TopoDS_Shape& model, const double* q) {
@@ -2496,7 +3173,7 @@ static inline int vy_occt_inside_by_rays(const std::vector<IntCurvesFace_Interse
 // sides are, and, when the volumes and boxes agree but the booleans say a large part is not shared, how many of
 // 20,000 points spread over a's box one holds and the other not (-1 when not counted). The value is 0, or -1 when a
 // file cannot be read or holds no solid.
-static inline int64_t vy_occt_import_differ(const char* pa, const char* pb, double** nums, size_t* nnums) {
+static inline int64_t vy_occt_import_differ_as(const char* pa, const char* pb, int64_t nurbs, double** nums, size_t* nnums) {
     *nnums = 0;
     *nums = (double*)std::malloc(sizeof(double) * 6);
     TopoDS_Shape sa, sb;
@@ -2505,6 +3182,14 @@ static inline int64_t vy_occt_import_differ(const char* pa, const char* pb, doub
     TopExp_Explorer ea(sa, TopAbs_SOLID), eb(sb, TopAbs_SOLID);
     if (!ea.More() || !eb.More()) return -1;
     TopoDS_Shape a = ea.Current(), b = eb.Current();
+    if (nurbs) {  // onshape_features._nurbs: B-spline faces, which Open CASCADE measures well (offset faces it does not)
+        try {
+            a = (new BRepBuilderAPI_NurbsConvert(a, Standard_True))->Shape();
+            b = (new BRepBuilderAPI_NurbsConvert(b, Standard_True))->Shape();
+        } catch (...) {
+            return -1;
+        }
+    }
     double va = vy_occt_fine_volume(a), vb = vy_occt_fine_volume(b);
     double extra = vy_occt_cut_volume(b, a), missing = vy_occt_cut_volume(a, b);
     Bnd_Box ba, bb;
@@ -2549,6 +3234,9 @@ static inline int64_t vy_occt_import_differ(const char* pa, const char* pb, doub
     for (int k = 0; k < 6; ++k) (*nums)[k] = r[k];
     *nnums = 6;
     return 0;
+}
+static inline int64_t vy_occt_import_differ(const char* pa, const char* pb, double** nums, size_t* nnums) {
+    return vy_occt_import_differ_as(pa, pb, 0, nums, nnums);
 }
 
 
@@ -3167,6 +3855,427 @@ static inline int64_t vy_occt_chamfer(const double* solid, size_t nsolid, double
     for (size_t k = 0; k < solids.size(); ++k) (*tags)[k] = solids[k];
     *ntags = solids.size();
     return (int64_t)solids.size();
+}
+
+/* The Onshape feature translator in the native compiler (osfeatures.dp, onshape_features.py, item 191i): what a
+   feature asks of the part so far, the parts written as BREP files (one a line in `paths`). */
+
+static inline std::vector<TopoDS_Shape> vy_os_shapes(const char* paths) {
+    std::vector<TopoDS_Shape> out;
+    std::string all(paths ? paths : "");
+    size_t at = 0;
+    while (at <= all.size()) {
+        size_t end = all.find('\n', at);
+        if (end == std::string::npos) end = all.size();
+        std::string path = all.substr(at, end - at);
+        if (!path.empty()) {
+            TopoDS_Shape shape;
+            BRep_Builder builder;
+            if (!BRepTools::Read(shape, path.c_str(), builder)) return std::vector<TopoDS_Shape>();
+            out.push_back(shape);
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+// A point a fraction s of an edge's length from its first parameter (CadQuery's positionAt(s)).
+static inline gp_Pnt vy_os_at(const TopoDS_Edge& e, double s) {
+    BRepAdaptor_Curve* c = new BRepAdaptor_Curve(e);
+    double len = GCPnts_AbscissaPoint::Length(*c);
+    GCPnts_AbscissaPoint* ap = new GCPnts_AbscissaPoint(*c, len * s, c->FirstParameter());
+    return c->Value(ap->IsDone() ? ap->Parameter() : c->FirstParameter() + s * (c->LastParameter() - c->FirstParameter()));
+}
+
+// The point a feature names an edge by, which does not depend on where the kernel starts the edge: the middle of
+// its length, or on a whole circle the point straight out from the centre along X (along Y when X is its axis).
+static inline gp_Pnt vy_os_edge_point(const TopoDS_Edge& e) {
+    BRepAdaptor_Curve* c = new BRepAdaptor_Curve(e);
+    gp_Pnt a = c->Value(c->FirstParameter()), b = c->Value(c->LastParameter());
+    if (c->GetType() == GeomAbs_Circle && a.Distance(b) < 1e-7) {
+        gp_Circ ci = c->Circle();
+        gp_Dir n = ci.Axis().Direction();
+        double d[3] = {1.0, 0.0, 0.0};
+        if (std::fabs(n.X()) > 1 - 1e-9) { d[0] = 0.0; d[1] = 1.0; }
+        double dn = d[0] * n.X() + d[1] * n.Y() + d[2] * n.Z();
+        double v[3] = {d[0] - dn * n.X(), d[1] - dn * n.Y(), d[2] - dn * n.Z()};
+        double m = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        gp_Pnt o = ci.Location();
+        double r = ci.Radius();
+        return gp_Pnt(o.X() + r * v[0] / m, o.Y() + r * v[1] / m, o.Z() + r * v[2] / m);
+    }
+    return vy_os_at(e, 0.5);
+}
+
+static inline bool vy_os_before(const gp_Pnt& p, const gp_Pnt& q) {
+    long long a[3] = {std::llround(p.X() * 1e6), std::llround(p.Y() * 1e6), std::llround(p.Z() * 1e6)};
+    long long b[3] = {std::llround(q.X() * 1e6), std::llround(q.Y() * 1e6), std::llround(q.Z() * 1e6)};
+    return a[0] != b[0] ? a[0] < b[0] : a[1] != b[1] ? a[1] < b[1] : a[2] < b[2];
+}
+
+// A face's normal at the middle of its parameters, turned with the face (CadQuery's normalAt()).
+static inline gp_Vec vy_os_normal(const TopoDS_Face& f) {
+    double u0, u1, v0, v1;
+    BRepTools::UVBounds(f, u0, u1, v0, v1);
+    Handle(Geom_Surface) surface = BRep_Tool::Surface(f);
+    if (surface.IsNull()) return gp_Vec(0, 0, 0);
+    gp_Pnt p;
+    gp_Vec du, dv;
+    surface->D1(0.5 * (u0 + u1), 0.5 * (v0 + v1), p, du, dv);
+    gp_Vec nv = du.Crossed(dv);
+    if (f.Orientation() == TopAbs_REVERSED) nv.Reverse();
+    if (nv.Magnitude() > 0) nv.Normalize();
+    return nv;
+}
+
+static inline gp_Pnt vy_os_centre(const TopoDS_Shape& f) {
+    GProp_GProps props;
+    BRepGProp::SurfaceProperties(f, props);
+    return props.CentreOfMass();
+}
+
+static inline double vy_os_distance(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    BRepExtrema_DistShapeShape* d = new BRepExtrema_DistShapeShape();
+    d->LoadS1(a);
+    d->LoadS2(b);
+    d->Perform();
+    return d->IsDone() ? d->Value() : 1e300;
+}
+
+static inline double vy_os_c(const gp_Pnt& p, int k) { return k == 0 ? p.X() : k == 1 ? p.Y() : p.Z(); }
+
+// The edges `sel` names on a part (std_cad._select_edges): their indexes in the part's map of edges.
+static inline std::vector<int> vy_os_selected(const TopTools_IndexedMapOfShape& em, const double* box, int sel) {
+    std::vector<int> out;
+    for (int k = 1; k <= em.Extent(); ++k) {
+        const TopoDS_Edge& e = TopoDS::Edge(em(k));
+        BRepAdaptor_Curve* c = new BRepAdaptor_Curve(e);
+        gp_Pnt pts[3] = {c->Value(c->FirstParameter()), c->Value(c->LastParameter()), vy_os_at(e, 0.5)};
+        bool line = c->GetType() == GeomAbs_Line, circle = c->GetType() == GeomAbs_Circle;
+        bool take = false;
+        if (sel <= 5) {  // top, bottom, +x, -x, +y, -y
+            int axis = sel <= 1 ? 2 : (sel - 2) / 2;
+            bool high = sel == 0 || (sel >= 2 && sel % 2 == 0);
+            double lim = high ? box[3 + axis] : box[axis];
+            take = true;
+            for (const gp_Pnt& p : pts) if (!(std::fabs(vy_os_c(p, axis) - lim) < 1e-6)) take = false;
+        } else if (sel <= 8) {  // vertical, |x, |y
+            int axis = sel == 6 ? 2 : sel - 7;
+            double d[3] = {pts[1].X() - pts[0].X(), pts[1].Y() - pts[0].Y(), pts[1].Z() - pts[0].Z()};
+            take = line && std::fabs(d[axis]) > 1e-6;
+            for (int i = 0; i < 3; ++i) if (i != axis && !(std::fabs(d[i]) < 1e-6)) take = false;
+        } else if (sel == 9) {
+            take = circle;
+        } else {
+            take = true;
+        }
+        if (take) out.push_back(k);
+    }
+    return out;
+}
+
+// A vertex at p (made by BRep_Builder: the MakeShape classes' vtables are not in Gmsh's library).
+static inline TopoDS_Shape vy_os_vertex(const gp_Pnt& p) {
+    BRep_Builder b;
+    TopoDS_Vertex v;
+    b.MakeVertex(v, p, 1e-7);
+    return v;
+}
+
+// vy_occt_os_geo(kind, nums, paths, &out): 1 touch: whether the first part meets each other one (1 or 0); 2 box:
+// the first part's box as CadQuery's BoundingBox gives it; 3 rays (DX DY DZ, then points): for each point whether
+// the line from it along the direction meets a face, and the first such distance; 4, 5, 6 cap (K LEVEL N, then N
+// points): how many flat faces square to axis K lie at LEVEL with every point on them, and the first one's normal
+// along K, then for 5 its edges (how many, then a point on each, sorted) and for 6 whether it is the part's outermost
+// face that way (as CadQuery's faces(">Z") picks); 7 edges: how many, then for each (sorted by its point) its points
+// at 0.15, 0.5 and 0.85 of its length and its point; 8 edge points (N, then for each curve its count and points):
+// 1 and a point on each edge some curve lies along with the named edge set that is exactly those (-1 for none), or 0
+// when a curve lies along no edge; 9 a cap face (as 4) and its wires, the outer first: each a circle (-1, centre,
+// radius) or its edges in order (how many, then for each 1 line, 2 arc or 0 other, its start, end and middle). Its
+// value is 0, or -1 when a file cannot be read.
+static inline int64_t vy_occt_os_geo(int64_t kind, const double* in, size_t nin, const char* paths, double** nums, size_t* nnums) {
+    *nnums = 0;
+    *nums = (double*)std::malloc(sizeof(double));
+    std::vector<TopoDS_Shape> shapes = vy_os_shapes(paths);
+    if (shapes.empty()) return -1;
+    const TopoDS_Shape& s = shapes[0];
+    std::vector<double> out;
+    if (kind == 1) {
+        for (size_t k = 1; k < shapes.size(); ++k) out.push_back(vy_os_distance(s, shapes[k]) <= 1e-6 ? 1.0 : 0.0);
+    } else if (kind == 2) {
+        Bnd_Box box;
+        BRepBndLib::AddOptimal(s, box, Standard_True, Standard_False);
+        double b[6];
+        box.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
+        out.insert(out.end(), b, b + 6);
+    } else if (kind == 3) {
+        std::vector<IntCurvesFace_Intersector*> faces;
+        TopTools_IndexedMapOfShape fs;
+        TopExp::MapShapes(s, TopAbs_FACE, fs);
+        for (int k = 1; k <= fs.Extent(); ++k) faces.push_back(new IntCurvesFace_Intersector(TopoDS::Face(fs(k)), 1e-7, Standard_True, Standard_True));
+        gp_Dir d(in[0], in[1], in[2]);
+        for (size_t k = 3; k + 2 < nin; k += 3) {
+            gp_Lin l(gp_Pnt(in[k], in[k + 1], in[k + 2]), d);
+            double best = 0.0;
+            bool found = false;
+            for (IntCurvesFace_Intersector* f : faces) {
+                f->Perform(l, 1e-6, 1e9);
+                if (!f->IsDone()) continue;
+                for (int i = 1; i <= f->NbPnt(); ++i) {
+                    double w = f->WParameter(i);
+                    if (!found || w < best) { best = w; found = true; }
+                }
+            }
+            out.push_back(found ? 1.0 : 0.0);
+            out.push_back(best);
+        }
+    } else if ((kind >= 4 && kind <= 6 || kind == 9) && nin >= 3) {
+        int axis = (int)std::llround(in[0]);
+        double level = in[1];
+        size_t np = (size_t)std::llround(in[2]);
+        std::vector<TopoDS_Shape> points;
+        for (size_t k = 0; k < np && 5 + 3 * k < nin; ++k) points.push_back(vy_os_vertex(gp_Pnt(in[3 + 3 * k], in[4 + 3 * k], in[5 + 3 * k])));
+        TopTools_IndexedMapOfShape fs;
+        TopExp::MapShapes(s, TopAbs_FACE, fs);
+        std::vector<int> found;
+        std::vector<double> sign;
+        std::vector<std::array<double, 3>> most;  // (points on it, its index, its sign) for each face at the level
+        for (int k = 1; k <= fs.Extent(); ++k) {
+            const TopoDS_Face& f = TopoDS::Face(fs(k));
+            if ((new BRepAdaptor_Surface(f))->GetType() != GeomAbs_Plane) continue;
+            gp_Vec n = vy_os_normal(f);
+            double nk = axis == 0 ? n.X() : axis == 1 ? n.Y() : n.Z();
+            if (std::fabs(std::fabs(nk) - 1) > 1e-9) continue;
+            if (std::fabs(vy_os_c(vy_os_centre(f), axis) - level) > 1e-6) continue;
+            size_t on = 0;
+            for (const TopoDS_Shape& v : points) if (vy_os_distance(f, v) < 1e-4) ++on;
+            if (on == points.size()) { found.push_back(k); sign.push_back(nk > 0 ? 1.0 : -1.0); }
+            most.push_back({(double)on, (double)k, nk > 0 ? 1.0 : -1.0});
+        }
+        if (found.empty() && !most.empty()) {
+            // a later fillet or chamfer took the cap's edges back: the face that keeps most of its curves' points,
+            // when one face keeps more than half of them and the others keep fewer
+            std::stable_sort(most.begin(), most.end(), [](const std::array<double, 3>& a, const std::array<double, 3>& b) { return a[0] > b[0]; });
+            if (2 * most[0][0] > (double)points.size() && (most.size() == 1 || most[1][0] < most[0][0])) {
+                found.push_back((int)most[0][1]);
+                sign.push_back(most[0][2]);
+            }
+        }
+        out.push_back((double)found.size());
+        out.push_back(found.empty() ? 1.0 : sign[0]);
+        if (kind == 5) {
+            std::vector<gp_Pnt> pts;
+            if (!found.empty()) {
+                TopTools_IndexedMapOfShape em;
+                TopExp::MapShapes(fs(found[0]), TopAbs_EDGE, em);
+                for (int k = 1; k <= em.Extent(); ++k) pts.push_back(vy_os_edge_point(TopoDS::Edge(em(k))));
+            }
+            std::stable_sort(pts.begin(), pts.end(), vy_os_before);
+            out.push_back((double)pts.size());
+            for (const gp_Pnt& p : pts) { out.push_back(p.X()); out.push_back(p.Y()); out.push_back(p.Z()); }
+        }
+        if (kind == 9) {  // the face's wires, its outer one first (cad_import._loop)
+            std::vector<TopoDS_Wire> wires;
+            if (!found.empty()) {
+                const TopoDS_Face& f = TopoDS::Face(fs(found[0]));
+                TopoDS_Wire outer = BRepTools::OuterWire(f);
+                wires.push_back(outer);
+                TopTools_IndexedMapOfShape ws;
+                TopExp::MapShapes(f, TopAbs_WIRE, ws);
+                for (int k = 1; k <= ws.Extent(); ++k) if (!ws(k).IsSame(outer)) wires.push_back(TopoDS::Wire(ws(k)));
+            }
+            out.push_back((double)wires.size());
+            for (const TopoDS_Wire& w : wires) {
+                std::vector<std::pair<TopoDS_Edge, bool>> edges;
+                for (BRepTools_WireExplorer* ex = new BRepTools_WireExplorer(w); ex->More(); ex->Next()) edges.push_back({ex->Current(), ex->Orientation() == TopAbs_REVERSED});
+                if (edges.size() == 1) {
+                    BRepAdaptor_Curve* c = new BRepAdaptor_Curve(edges[0].first);
+                    if (c->GetType() == GeomAbs_Circle && std::fabs(c->LastParameter() - c->FirstParameter() - 2 * M_PI) < 1e-9) {
+                        gp_Circ ci = c->Circle();
+                        out.push_back(-1.0);
+                        out.push_back(ci.Location().X()); out.push_back(ci.Location().Y()); out.push_back(ci.Location().Z());
+                        out.push_back(ci.Radius());
+                        continue;
+                    }
+                }
+                out.push_back((double)edges.size());
+                for (const auto& er : edges) {
+                    BRepAdaptor_Curve* c = new BRepAdaptor_Curve(er.first);
+                    double a = c->FirstParameter(), b = c->LastParameter();
+                    gp_Pnt p0 = c->Value(er.second ? b : a), p1 = c->Value(er.second ? a : b), m = c->Value((a + b) / 2);
+                    out.push_back(c->GetType() == GeomAbs_Line ? 1.0 : c->GetType() == GeomAbs_Circle ? 2.0 : 0.0);
+                    for (const gp_Pnt& q : {p0, p1, m}) { out.push_back(q.X()); out.push_back(q.Y()); out.push_back(q.Z()); }
+                }
+            }
+        }
+        if (kind == 6) {
+            bool top = !found.empty() && sign[0] > 0;
+            std::vector<std::pair<double, int>> keyed;
+            for (int k = 1; k <= fs.Extent(); ++k) keyed.push_back({vy_os_c(vy_os_centre(fs(k)), axis), k});
+            std::stable_sort(keyed.begin(), keyed.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first < b.first; });
+            std::vector<std::vector<int>> clusters;
+            double start = 0.0;
+            for (size_t i = 0; i < keyed.size(); ++i) {
+                if (i == 0 || std::fabs(keyed[i].first - start) > 1e-4) { clusters.push_back({}); start = keyed[i].first; }
+                clusters.back().push_back(keyed[i].second);
+            }
+            bool outermost = false;
+            if (!found.empty() && !clusters.empty()) {
+                const std::vector<int>& c = top ? clusters.back() : clusters.front();
+                outermost = c.size() == 1 && fs(c[0]).IsSame(fs(found[0]));
+            }
+            out.push_back(outermost ? 1.0 : 0.0);
+        }
+    } else if (kind == 7) {
+        TopTools_IndexedMapOfShape em;
+        TopExp::MapShapes(s, TopAbs_EDGE, em);
+        std::vector<std::pair<gp_Pnt, int>> order;
+        for (int k = 1; k <= em.Extent(); ++k) order.push_back({vy_os_edge_point(TopoDS::Edge(em(k))), k});
+        std::stable_sort(order.begin(), order.end(), [](const std::pair<gp_Pnt, int>& a, const std::pair<gp_Pnt, int>& b) { return vy_os_before(a.first, b.first); });
+        out.push_back((double)order.size());
+        for (const auto& o : order) {
+            const TopoDS_Edge& e = TopoDS::Edge(em(o.second));
+            gp_Pnt ps[4] = {vy_os_at(e, 0.15), vy_os_at(e, 0.5), vy_os_at(e, 0.85), o.first};
+            for (const gp_Pnt& p : ps) { out.push_back(p.X()); out.push_back(p.Y()); out.push_back(p.Z()); }
+        }
+    } else if (kind == 8 && nin >= 1) {
+        TopTools_IndexedMapOfShape em;
+        TopExp::MapShapes(s, TopAbs_EDGE, em);
+        size_t at = 1, ncurves = (size_t)std::llround(in[0]);
+        std::vector<int> chosen;
+        std::vector<double> pts;
+        bool ok = true;
+        for (size_t c = 0; c < ncurves && ok && at < nin; ++c) {
+            size_t n = (size_t)std::llround(in[at++]);
+            bool hit = false;
+            for (size_t j = 0; j < n && at + 2 < nin; ++j, at += 3) {
+                TopoDS_Shape v = vy_os_vertex(gp_Pnt(in[at], in[at + 1], in[at + 2]));
+                std::vector<int> on;
+                for (int k = 1; k <= em.Extent(); ++k) if (vy_os_distance(em(k), v) < 1e-4) on.push_back(k);
+                if (on.size() != 1) continue;
+                hit = true;
+                if (std::find(chosen.begin(), chosen.end(), on[0]) == chosen.end()) {
+                    chosen.push_back(on[0]);
+                    pts.push_back(in[at]); pts.push_back(in[at + 1]); pts.push_back(in[at + 2]);
+                }
+            }
+            if (!hit) ok = false;
+        }
+        if (!ok) out.push_back(0.0);
+        else {
+            out.push_back(1.0);
+            out.push_back((double)chosen.size());
+            out.insert(out.end(), pts.begin(), pts.end());
+            Bnd_Box box;
+            BRepBndLib::AddOptimal(s, box, Standard_False, Standard_False);
+            double b[6];
+            box.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
+            int named = -1;
+            std::vector<int> sorted_chosen(chosen);
+            std::sort(sorted_chosen.begin(), sorted_chosen.end());
+            for (int sel = 0; sel <= 10 && named < 0; ++sel) {
+                std::vector<int> got = vy_os_selected(em, b, sel);
+                if (!got.empty() && got == sorted_chosen) named = sel;
+            }
+            out.push_back((double)named);
+        }
+    }
+    std::free(*nums);
+    *nums = (double*)std::malloc((out.empty() ? 1 : out.size()) * sizeof(double));
+    for (size_t k = 0; k < out.size(); ++k) (*nums)[k] = out[k];
+    *nnums = out.size();
+    return 0;
+}
+
+// vy_occt_wall(h, n, start, left, right): cad.extrude(path, height:, left:, right:) as cad_shapes.thin_wall makes it:
+// the path's edges (section 1, kept with vy_occt_keep) swept up the plane's normal n by h into a surface, the surface
+// moved `right` towards the path's right (seen from the side n points to) and thickened by left + right towards its
+// left, its faces offset exactly. The path's direction is read at its start. The value is the solid's tag, -1 when
+// the offset fails, -2 when it does not give one valid solid, -3 when the path cannot be read.
+static inline int64_t vy_occt_wall(double h, double nx, double ny, double nz, double sx, double sy, double sz, double left, double right) {
+    TopoDS_Shape read;
+    {
+        std::string path = vy_occt_scratch("section1");
+        BRep_Builder builder;
+        bool ok = BRepTools::Read(read, path.c_str(), builder);
+        std::remove(path.c_str());
+        if (!ok) return -3;
+    }
+    TopoDS_Wire wire;
+    try {
+        BRepBuilderAPI_MakeWire* mk = new BRepBuilderAPI_MakeWire();
+        for (TopExp_Explorer ex(read, TopAbs_EDGE); ex.More(); ex.Next()) mk->Add(TopoDS::Edge(ex.Current()));
+        if (!mk->IsDone()) return -3;
+        wire = mk->Wire();
+    } catch (...) {
+        return -3;
+    }
+    gp_Vec n(nx, ny, nz);
+    gp_Pnt start(sx, sy, sz);
+    // the path's direction at its start: along the edge that starts there, away from it
+    gp_Vec tangent;
+    gp_Pnt at;
+    bool found = false;
+    for (TopExp_Explorer ex(wire, TopAbs_EDGE); ex.More() && !found; ex.Next()) {
+        BRepAdaptor_Curve* c = new BRepAdaptor_Curve(TopoDS::Edge(ex.Current()));
+        double u0 = c->FirstParameter(), u1 = c->LastParameter();
+        gp_Pnt p;
+        gp_Vec d;
+        if (c->Value(u0).Distance(start) < 1e-6) { c->D1(u0, p, d); tangent = d; at = p; found = true; }
+        else if (c->Value(u1).Distance(start) < 1e-6) { c->D1(u1, p, d); tangent = -d; at = p; found = true; }
+    }
+    if (!found || tangent.Magnitude() == 0) return -3;
+    tangent.Normalize();
+    TopoDS_Shape sheet;
+    double sign = 1.0;
+    try {
+        sheet = (new BRepPrimAPI_MakePrism(wire, gp_Vec(n.X() * h, n.Y() * h, n.Z() * h), Standard_False, Standard_True))->Shape();
+        gp_Pnt probe = at.Translated(n * (h / 2));
+        TopoDS_Shape v = vy_os_vertex(probe);
+        TopoDS_Face face;
+        double best = 0;
+        for (TopExp_Explorer ex(sheet, TopAbs_FACE); ex.More(); ex.Next()) {
+            double d = vy_os_distance(ex.Current(), v);
+            if (face.IsNull() || d < best) { face = TopoDS::Face(ex.Current()); best = d; }
+        }
+        if (face.IsNull()) return -1;
+        Handle(Geom_Surface) surface = BRep_Tool::Surface(face);
+        GeomAPI_ProjectPointOnSurf* proj = new GeomAPI_ProjectPointOnSurf(probe, surface);
+        double u, w;
+        proj->LowerDistanceParameters(u, w);
+        gp_Pnt p;
+        gp_Vec du, dv;
+        (new BRepAdaptor_Surface(face))->D1(u, w, p, du, dv);
+        gp_Vec fn = du.Crossed(dv);
+        if (face.Orientation() == TopAbs_REVERSED) fn.Reverse();
+        // +1 when the surface's faces face the path's left (n x the path's direction), else -1
+        sign = fn.Dot(n.Crossed(tangent)) > 0 ? 1.0 : -1.0;
+        if (right > 0) {
+            BRepOffsetAPI_MakeOffsetShape* moved = new BRepOffsetAPI_MakeOffsetShape();
+            moved->PerformByJoin(sheet, -sign * right, 1.0e-7, BRepOffset_Skin, Standard_False, Standard_False, GeomAbs_Intersection);
+            if (!moved->IsDone()) return -1;
+            sheet = moved->Shape();
+        }
+        BRepOffset_MakeOffset* mk = new BRepOffset_MakeOffset();
+        mk->Initialize(sheet, sign * (left + right), 1.0e-7, BRepOffset_Skin, Standard_False, Standard_False, GeomAbs_Intersection, Standard_True);
+        mk->MakeOffsetShape();
+        if (!mk->IsDone()) return -1;
+        sheet = mk->Shape();
+    } catch (...) {
+        return -1;
+    }
+    std::vector<TopoDS_Shape> solids;
+    for (TopExp_Explorer ex(sheet, TopAbs_SOLID); ex.More(); ex.Next()) solids.push_back(ex.Current());
+    if (solids.size() != 1 || !vy_occt_valid(solids[0]) || vy_occt_volume(solids[0], nullptr) <= 0) return -2;
+    int ierr = 0;
+    int* dim_tags = nullptr;
+    size_t nt = 0;
+    vy_occt_import(solids[0], &dim_tags, &nt, &ierr);
+    int64_t tag = -1;
+    for (size_t k = 0; k + 1 < nt; k += 2)
+        if (dim_tags[k] == 3 && tag < 0) tag = dim_tags[k + 1];
+    if (dim_tags != nullptr) gmshFree(dim_tags);
+    return ierr == 0 ? tag : -1;
 }
 
 }  // extern "C++"

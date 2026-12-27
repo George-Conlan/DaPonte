@@ -1,0 +1,10 @@
+// bug: the height above ground was the terrain's height, up-positive, minus the position, down-positive
+// source: https://github.com/ArduPilot/ardupilot/pull/34360
+// expect: TYPE_KIND_MISMATCH
+// how: the pull request and the corrected comment say which way each is measured
+module bug {
+    const terrain_alt: Length<up> = -160 m;
+    const pd: Length<down> = -50 m;            // 50 m above the origin
+    export const above_ground = terrain_alt - pd;
+    export const ok = abs(above_ground - 210.0 m) < 1e-06 m;
+}

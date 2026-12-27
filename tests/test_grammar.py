@@ -119,6 +119,12 @@ EXAMPLES = {
     "call_stmt": ("stmt", "io.print(\"x\");\nf(1, 2);"),
     "if_stmt": ("stmt", "if a { } else if b { } else { }"),
     "for_stmt": ("stmt", "for i in 0..3 { }\nfor x in xs { }"),
+    "while_stmt": ("stmt", "while a < 3 { }\nwhile true { break; }"),
+    "return_stmt": ("stmt", "if a { return 1; }"),
+    "loop_control": ("stmt", "for i in 0..3 { if i == 1 { continue; } if i == 2 { break; } }"),
+    "fn_type": ("module", "fn twice(f: fn(Length) -> Length, x: Length) -> Length = f(f(x));\n"
+                          "record R { pick: fn() -> Int; both: fn(Int, Text) -> Bool; }"),
+    "comp_for": ("expr", ["[x for row in grid for x in row if x > 0]", "[i for i in 0..3]"]),
     "expression": ("expr", ["a || b && c"]),
     "or_expr": ("expr", ["a || b || c"]),
     "and_expr": ("expr", ["a && b"]),
@@ -134,7 +140,7 @@ EXAMPLES = {
     "argument": ("expr", ["f(x: 1)"]),
     "named_args": ("file", "@control(rate: 500 Hz, profile: rt,) module c { }"),
     "primary": ("expr", ["(a)", "[1, 2,]", "[]", "none", "true"]),
-    "list_literal": ("expr", ["[1 mm, 2 mm]", "[]"]),
+    "list_literal": ("expr", ["[1 mm, 2 mm]", "[]", "[[i * j for j in 0..3] for i in 0..3]"]),
     "number": ("expr", ["180 mm", "50 [mm/s]", "3"]),
     "unit": ("expr", ["90 deg", "9.81 [m/s^2]", "0.5 [N*m]"]),
     "unit_factor": ("expr", ["1 [m*s^-2]"]),
@@ -162,8 +168,8 @@ REJECTED = [
     ("expr", "1e400"),                              # does not fit a double
     ("expr", "1e-400"),                             # nonzero, but would be 0
     ("module", "var a = 1;"),                       # var only in function bodies
-    ("module", "fn f() -> Int { return 1; const a = 2; }"),
-    ("module", "fn f() -> Int { const a = 2; }"),   # no return
+    ("stmt", "while a { break }"),                 # break needs its semicolon
+    ("module", "fn f(g: fn(Int) Int) -> Int = 1;"),  # a function type needs its ->
     ("module", "fn f<>() -> Int = 1;"),
     ("module", "fn f<T: number>(x: T) -> T = x;"),
     ("module", "enum E { }"),

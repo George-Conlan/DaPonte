@@ -1,0 +1,11 @@
+// bug: the craft's offset from where it was armed was asked for from the craft to the arming point, so east and north had the wrong sign
+// source: https://github.com/betaflight/betaflight/pull/15321
+// expect: missed
+// why: both arguments are positions of one kind, so the wrong order has the right types
+module bug {
+    fn distance_east(from: Length<east>, to: Length<east>) -> Length<east> = to - from;
+    const craft: Length<east> = 30 m;
+    const armed_at: Length<east> = 10 m;
+    export const offset = distance_east(craft, armed_at);
+    export const ok = abs(offset - 20.0 m) < 1e-06 m;
+}

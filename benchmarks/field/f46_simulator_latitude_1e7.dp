@@ -1,0 +1,9 @@
+// bug: the simulator's latitude in ten-millionths of a degree was published in a field in degrees
+// source: https://github.com/PX4/PX4-Autopilot/pull/7039
+// expect: correct
+module bug {
+    fn lat_field(lat: Angle) -> Scalar = lat / 1 deg;
+    const hil_lat = -353632620 * 0.0000001 deg;
+    export const published = lat_field(hil_lat);
+    export const ok = abs(published + 35.363262) < 1e-06;
+}

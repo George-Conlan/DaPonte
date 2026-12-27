@@ -1,0 +1,7 @@
+// the fix: abs(rate)
+module bug {
+    const rate = -40 [deg/s];
+    const limit = 5 [deg/s];
+    export const level = abs(rate) <= limit;
+    export const ok = !level;
+}

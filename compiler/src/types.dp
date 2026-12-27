@@ -53,6 +53,15 @@ module types {
     const no_types: Array<Type> = [];
     const no_texts: Array<Text> = [];
 
+    /// fn(A, B) -> R: a function passed as a value. `elems` holds the parameters, then the result.
+    export fn fn_type(ts: Array<Type>) -> Type =
+        Type.dom(cls: "Fn", kind: "", detail: "", frame: "", elems: ts, names: no_texts, tags: no_texts, count: -1, flag: false);
+
+    /// The parameters and the result of a function type.
+    export fn fn_params(t: Type) -> Array<Type> = match t { Type.dom(elems) => [elems[k] for k in 0..len(elems) - 1], _ => no_types };
+
+    export fn fn_result(t: Type) -> Type = match t { Type.dom(elems) => if len(elems) > 0 { elems[len(elems) - 1] } else { Type.error }, _ => Type.error };
+
     /// An opaque domain value (a Motor, a Sketch), and its detail.
     export fn opaque(kind: Text, detail: Text) -> Type =
         Type.dom(cls: "Opaque", kind: kind, detail: detail, frame: "", elems: no_types, names: no_texts, tags: no_texts, count: -1, flag: false);
@@ -78,6 +87,7 @@ module types {
         const e = if len(elems) > 0 { name(elems[0]) } else { "?" };
         const f = short(frame);
         return if cls == "Opaque" { kind }
+            else if cls == "Fn" { "fn(" + join([name(elems[k]) for k in 0..len(elems) - 1], ", ") + ") -> " + name(elems[len(elems) - 1]) }
             else if cls == "Part" { "Part" }
             else if cls == "Material" { "Material(" + kind + ")" }
             else if cls == "View" { upper_first(kind) + "View" }

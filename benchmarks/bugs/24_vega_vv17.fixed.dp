@@ -1,0 +1,8 @@
+module bug {
+    record Nozzle { pitch: Angle; yaw: Angle; }
+    fn steer(pitch: Angle, yaw: Angle) -> Nozzle = Nozzle(pitch: pitch, yaw: yaw);
+    const pitch_command = 2 deg;
+    const yaw_command = -1 deg;
+    const nozzle = steer(pitch: pitch_command, yaw: yaw_command);
+    export const ok = nozzle.pitch > 0 deg;
+}

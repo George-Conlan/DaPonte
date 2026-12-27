@@ -1,0 +1,9 @@
+// bug: the slowest probing speed, given in mm/min, was stored as mm/s
+// source: https://github.com/MarlinFirmware/Marlin/pull/28390
+// expect: correct
+module bug {
+    const slowest = 60 [mm/min];
+    const asked = 1500 [mm/min];
+    export const used = max(asked, slowest);
+    export const ok = abs(used - 25.0 [mm/s]) < 1e-06 [mm/s];
+}

@@ -54,6 +54,7 @@ static class DaPonteSolidWorks
     /// A method with arguments passed by reference (their places in `byRef`): the arguments hold what came back.
     static object Call(object obj, string name, object[] args, params int[] byRef)
     {
+        if (args.Length == 0) return obj.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, obj, args);
         var mod = new ParameterModifier(args.Length);
         foreach (int k in byRef) mod[k] = true;
         return obj.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, obj, args, new[] { mod }, null, null);
@@ -172,6 +173,20 @@ static class DaPonteSolidWorks
         return dash >= 0 ? componentName.Substring(0, dash) : componentName;
     }
 
+    /// The document's standard views set for a model whose Z is up (solidworks.py's z_up): what SolidWorks calls the
+    /// bottom view looks along +Y with Z up, and that becomes the front.
+    static void ZUp(object model)
+    {
+        try
+        {
+            Call(model, "ShowNamedView2", new object[] { "*Bottom", 6 });
+            Call(Get(model, "Extension"), "UpdateStandardViews", new object[] { "*Front", 1 });
+            Call(model, "ShowNamedView2", new object[] { "*Isometric", 7 });
+            Call(model, "ViewZoomtofit2", new object[0]);
+        }
+        catch (Exception) { }  // a view SolidWorks would not set leaves the document as it imported it
+    }
+
     static void ConvertStep(object sw, string step, string outDir, List<string[]> plan, List<string> ours)
     {
         object imp = Get(sw, "GetImportFileData", step);
@@ -200,11 +215,13 @@ static class DaPonteSolidWorks
                 if (saved.Add(name))
                 {
                     string t = Path.Combine(outDir, name + ".SLDPRT");
+                    ZUp(doc);
                     Save(doc, t);
                     Say("wrote " + t);
                 }
             }
-            target = Path.Combine(outDir, stem + ".SLDASM");
+            var named = plan.FirstOrDefault(l => l[0] == "document" && l.Length > 1);  // its package's name before its own
+            target = Path.Combine(outDir, (named != null ? named[1] : stem) + ".SLDASM");
             foreach (object comp in (Get(model, "GetComponents", true) as object[]) ?? new object[0])
             {
                 var data = (Array)Get(Get(comp, "Transform2"), "ArrayData");
@@ -212,6 +229,7 @@ static class DaPonteSolidWorks
             }
         }
         else target = Path.Combine(outDir, stem + ".SLDPRT");
+        ZUp(model);
         Save(model, target);
         Is(model, target);
         if (Tag(model, plan))  // SolidWorks takes global variables only once the imported document is saved

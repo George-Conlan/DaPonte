@@ -1,0 +1,9 @@
+// bug: the stall speed in m/s was given to a function that takes cm/s
+// source: https://github.com/ArduPilot/ardupilot/pull/18141
+// expect: correct
+module bug {
+    fn set_stall_speed(v: LinearSpeed) -> Scalar = v / 1 [cm/s];    // the ADS-B message's field
+    const airspeed_min = 12 [m/s];
+    export const sent = set_stall_speed(airspeed_min);
+    export const ok = abs(sent - 1200.0) < 1e-06;
+}

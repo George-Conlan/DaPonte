@@ -1,0 +1,5 @@
+module bug {
+    const shaft = 10 mm + 0 mm - 0.02 mm tol;
+    const bore = 10 mm + 0.01 mm - 0 mm tol;
+    export const ok = upper(shaft) < 10.005 mm;
+}

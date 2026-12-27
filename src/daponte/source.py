@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class SourceFile:
@@ -49,3 +50,15 @@ class Span:
     def location(self) -> str:
         line, col = self.source.line_col(self.start)
         return f"{self.source.name}:{line}:{col}"
+
+
+def named(root: Path, name: str) -> str:
+    """The name a package's file has in its folder: `name` ("daponte.toml"), or the name from when the language was
+    called Veyra ("veyra.toml") where only that one is there."""
+    old = "veyra" + name.removeprefix("daponte")
+    return old if not (root / name).is_file() and (root / old).is_file() else name
+
+
+def source_files(folder: Path) -> list[Path]:
+    """Every source under a folder: .dp, and .vey from when the language was called Veyra."""
+    return [*folder.rglob("*.dp"), *folder.rglob("*.vey")]

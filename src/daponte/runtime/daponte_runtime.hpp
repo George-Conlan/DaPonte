@@ -182,5 +182,12 @@ inline double fln(double x) {
     }
     return log(x);
 }
+inline double flog10(double x) {
+    if (x <= 0.0) {
+        fault("log10: the argument must be positive");
+        return 0.0;
+    }
+    return log10(x);
+}
 
 }  // namespace daponte

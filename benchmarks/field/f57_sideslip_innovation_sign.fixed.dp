@@ -1,0 +1,7 @@
+// the fix: predicted - measured
+module bug {
+    const predicted = 4 deg;
+    const measured = 0 deg;
+    export const innovation = predicted - measured;
+    export const ok = abs(innovation - 4.0 deg) < 1e-06 deg;
+}

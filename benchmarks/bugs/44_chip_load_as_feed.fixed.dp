@@ -1,0 +1,15 @@
+module bug {
+    @cad module parts {
+        import std.cad as cad;
+        const bar = cad.box(size: [80 mm, 30 mm, 6 mm]);
+        export const plate = cad.hole(bar, x: 20 mm, y: 0 mm, diameter: 8 mm, name: "bore");
+    }
+    @fabricate(process: cnc) module mill {
+        import std.cnc as cnc;
+        const router = cnc.machine(name: "router", travel: [300 mm, 300 mm, 60 mm], max_spindle: 24000 rpm, max_feed: 3000 [mm/min]);
+        const stock = cnc.stock(size: [90 mm, 40 mm, 6 mm], material: "aluminium");
+        const em6 = cnc.end_mill(number: 1, diameter: 6 mm, flutes: 2);
+        const dr8 = cnc.drill_bit(number: 2, diameter: 8 mm);
+        export const job = cnc.job(part: parts.plate, stock: stock, machine: router, steps: [cnc.drill(hole: parts.plate.features.bore, tool: dr8, spindle: 3000 rpm, feed: 100 [mm/min], peck: 2 mm)]);
+    }
+}

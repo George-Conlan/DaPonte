@@ -70,15 +70,25 @@ def _show(x: float, like) -> str:
     return fmt_quantity(Q(x, like.dim, like.kind, like.unit))
 
 
+def _like(q, other):
+    """q shown in other's unit when it has none of its own: a limit worked out reads in the value's unit."""
+    from .evaluator import Q
+
+    if q.unit is None and other.unit is not None and other.unit.dim == q.dim and other.unit.offset == 0.0:
+        return Q(q.n, q.dim, q.kind, other.unit)
+    return q
+
+
 def judge(fn: str, a: dict) -> TestVal:
     method = a.get("method")
     try:
         if fn == "expect":
-            return TestVal("pass" if a["condition"] else "fail", a["why"])
+            # why says what the check guards against: written when it fails, not when it passes
+            return TestVal("pass", "") if a["condition"] else TestVal("fail", a["why"])
         if fn == "pending":
             return TestVal("unknown", "not measured yet: " + a["why"])
         if fn in ("at_most", "at_least"):
-            v, lim = a["value"], a["limit"]
+            v, lim = a["value"], _like(a["limit"], a["value"])
             lo, hi = band(v, method)
             ok_all = hi <= lim.n if fn == "at_most" else lo >= lim.n
             bad_all = lo > lim.n if fn == "at_most" else hi < lim.n
@@ -90,7 +100,8 @@ def judge(fn: str, a: dict) -> TestVal:
                 return TestVal("fail", f"{shown} is not {word} {_show(lim.n, lim)}")
             return TestVal("unknown", f"{shown} straddles the limit {_show(lim.n, lim)}")
         if fn == "near":
-            act, exp, w = a["actual"], a["expected"], a["within"]
+            act = a["actual"]
+            exp, w = _like(a["expected"], act), _like(a["within"], act)
             lo, hi = band(act, method)
             shown = _show(act.n, act) if lo == hi else f"{_show(lo, act)} to {_show(hi, act)} ({method})"
             target = f"{_show(exp.n, exp)} ± {_show(w.n, w)}"
@@ -119,8 +130,16 @@ def judge(fn: str, a: dict) -> TestVal:
 
 # ------------------------------------------------------------------ checker and evaluator hooks
 
-from . import typesys as T  # noqa: E402
+from . import typesys as T, units  # noqa: E402
 from .syntax import TextLit  # noqa: E402
+
+
+def other_kind(a, b) -> bool:
+    """Whether two quantities of one dimension measure different things: a torque and an energy, a frequency and an
+    angular velocity, a temperature and a difference of temperatures."""
+    if a.dim == units.dim(Th=1):
+        return (a.kind == units.TEMP_DIFF) != (b.kind == units.TEMP_DIFF)
+    return bool(a.kind and b.kind and a.kind != b.kind)
 
 
 def ret_type(ck, fn: str, bound: dict, e):
@@ -133,6 +152,10 @@ def ret_type(ck, fn: str, bound: dict, e):
         if t.dim != first.dim:  # type: ignore[attr-defined]
             ck.diags.error("TYPE_UNIT_MISMATCH", f"{fn}(): '{n}' is {t.with_tol(False)} but '{names[0]}' is "  # type: ignore[attr-defined]
                            f"{first.with_tol(False)}", arg.span)  # type: ignore[attr-defined]
+            return T.ERROR
+        if n != "within" and other_kind(t, first):
+            ck.diags.error("TYPE_KIND_MISMATCH", f"{fn}(): '{n}' is {t.with_tol(False)} but '{names[0]}' is "
+                           f"{first.with_tol(False)}: the same units, but not the same thing", arg.span)
             return T.ERROR
     for n in ("expected", "within", "limit"):
         if n in bound and bound[n][1].tol:  # type: ignore[attr-defined]

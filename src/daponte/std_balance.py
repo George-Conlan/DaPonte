@@ -316,6 +316,10 @@ def ret_type(ck, fn: str, bound: dict, e) -> T.Type:
                                    ("tilt_rate", units.dim(T=-1), "60 [deg/s]")):
             if name in bound and not ck._want_q(bound[name], T.QType(dim), example, name):
                 return T.ERROR
+        if "tilt_rate" in bound and bound["tilt_rate"][1].kind == units.FREQUENCY:
+            ck.diags.error("TYPE_KIND_MISMATCH", "tilt_rate is a rate of turning, e.g. 60 [deg/s], not a frequency",
+                           bound["tilt_rate"][0].span)
+            return T.ERROR
         return T.OpaqueType("BalanceGain")
     arg, t = bound["gain"]
     if not (isinstance(t, T.OpaqueType) and t.kind == "BalanceGain"):

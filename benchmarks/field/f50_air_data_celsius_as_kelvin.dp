@@ -1,0 +1,9 @@
+// bug: a sensor's temperature in degrees Celsius was published in a field defined in kelvin
+// source: https://github.com/PX4/PX4-Autopilot/pull/14613
+// expect: correct
+module bug {
+    fn kelvin_field(t: Temperature) -> Scalar = t / 1 K;
+    const sensor = 22 degC;
+    export const sent = kelvin_field(sensor);
+    export const ok = abs(sent - 295.15) < 1e-06;
+}

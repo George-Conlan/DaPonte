@@ -88,14 +88,18 @@ module space {
 
     export record Sunlight { flux: Irradiance; temperature: Temperature; report: Text; }
 
-    /// Sunlight at `distance` from the Sun (or a star of `luminosity`), and the temperature a body there settles at:
-    /// geometry "plate" (radiating from its sunlit face), "plate_two_sided" or "sphere".
+    /// Sunlight at `distance` from the Sun's centre (or a star of `luminosity` and `star_radius`), and the
+    /// temperature a body there settles at: geometry "plate" (radiating from its sunlit face), "plate_two_sided" or
+    /// "sphere". The distance must be outside the star.
     export fn sunlight(distance: Length, absorptivity: Scalar, emissivity: Scalar, geometry: Text = "sphere",
-                       luminosity: Power = 3.828e26 W) -> Sunlight {
+                       luminosity: Power = 3.828e26 W, star_radius: Length = 695700 km) -> Sunlight {
         require(geometry == "plate" || geometry == "plate_two_sided" || geometry == "sphere",
                 "geometry is one of plate, plate_two_sided, sphere", code: "SPACE_INVALID");
         require(distance > 0 m && absorptivity > 0 && absorptivity <= 1 && emissivity > 0 && emissivity <= 1,
                 "positive distance; absorptivity and emissivity in (0, 1]", code: "SPACE_INVALID");
+        require(distance > star_radius, "a distance of " + text(distance, unit: "km", significant: 4) + " is inside the star ("
+                + text(star_radius, unit: "km", significant: 6) + " in radius); distance is measured from its centre",
+                code: "SPACE_INVALID");
         const k = if geometry == "plate" { 1.0 } else { if geometry == "plate_two_sided" { 2.0 } else { 4.0 } };
         const s = flux(luminosity, distance);
         const t = settles(s, absorptivity, emissivity, k);

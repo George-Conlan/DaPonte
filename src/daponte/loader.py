@@ -24,7 +24,7 @@ from pathlib import Path
 
 from .diagnostics import DiagnosticBag, DaPonteError
 from .parser import parse_source
-from .source import SourceFile, Span
+from .source import SourceFile, Span, named
 from .syntax import Import, Module
 
 MANIFEST = "daponte.toml"
@@ -135,7 +135,7 @@ class Loader:
 
     def find_package(self, start: Path) -> Package:
         for d in [start, *start.parents]:
-            if (d / MANIFEST).is_file():
+            if (d / named(d, MANIFEST)).is_file():
                 return self.read_manifest(d)
         return Package(start.name or "main", start, start, None, implicit=True)
 
@@ -143,7 +143,7 @@ class Loader:
         root = root.resolve()
         if root in self.packages:
             return self.packages[root]
-        path = root / MANIFEST
+        path = root / named(root, MANIFEST)
         text = path.read_text(encoding="utf-8")
         src = SourceFile(str(path), text)
         try:
@@ -444,7 +444,9 @@ class Loader:
                                  node.span)
                 return
             path = pkg.source_root.joinpath(*rest[:-1], rest[-1] + ".dp")
-            if not path.is_file() or not _exact_case(pkg.source_root, [*rest[:-1], rest[-1] + ".dp"]):
+            if not path.is_file() and path.with_name(rest[-1] + ".vey").is_file():
+                path = path.with_name(rest[-1] + ".vey")  # a source from when the language was called Veyra
+            if not path.is_file() or not _exact_case(pkg.source_root, [*rest[:-1], path.name]):
                 self.diags.error(
                     "MODULE_NOT_FOUND", f"no file for 'self.{'.'.join(rest)}'", node.span,
                     notes=[f"looked for {path}"],
@@ -474,7 +476,7 @@ class Loader:
     def _dependency(self, root: Path, node: Import, alias: str, req: str | None = None) -> Package | None:
         from . import deps as dep_mod
 
-        if not (root / MANIFEST).is_file():
+        if not (root / named(root, MANIFEST)).is_file():
             self.diags.error("PACKAGE_NOT_FOUND", f"dependency '{alias}' has no {MANIFEST} at {root}", node.span)
             return None
         dep = self.read_manifest(root)

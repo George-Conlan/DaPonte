@@ -489,10 +489,18 @@ def call(ev, fn: str, e, env, owner):
             return failed(err)
     if fn == "exists":
         return os.path.exists(path)
-    if fn == "make_dir":  # the folder and any missing parents; one already there is fine
+    if fn == "make_dir":  # the folder and any missing parents; 1 when this call made it, 0 when it was there
         try:
-            os.makedirs(path, exist_ok=True)
-            return ResVal(True, Q(0, units.DIMLESS))
+            parent = os.path.dirname(os.path.abspath(path))
+            os.makedirs(parent, exist_ok=True)
+            try:
+                os.mkdir(path)
+                made = 1
+            except FileExistsError:
+                if not os.path.isdir(path):
+                    raise
+                made = 0
+            return ResVal(True, Q(made, units.DIMLESS))
         except OSError as err:
             return failed(err)
     if fn == "run_attached":

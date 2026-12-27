@@ -1,0 +1,6 @@
+// the fix: no minus sign
+module bug {
+    const wz = 20 [deg/s];
+    export const gyro_z = wz;
+    export const ok = abs(gyro_z - 20.0 [deg/s]) < 1e-06 [deg/s];
+}

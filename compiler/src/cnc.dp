@@ -1,7 +1,7 @@
 /// std.cnc worked out by the evaluator in Da Ponte (roadmap item 178k), as src/daponte/std_cnc.py works it out: machines,
-/// stock, tools and steps, and a job planned into G-code blocks (drilling with pecks, helical bores, pockets and
-/// slots, facing, turning the part over), with its run time. Outside profiles follow the part's outline offset
-/// by the tool radius, which needs the CAD kernel's 2-D offset: a job with one is not worked out here yet.
+/// stock, tools and steps, and a job planned into G-code blocks (drilling with pecks, helical bores and counterbores,
+/// pockets of any outline, facing, outside profiles, turning the part over), with its run time. Outlines are offset by
+/// the tool's radius by the CAD worker (Open CASCADE's 2-D offset).
 module cnc {
     import self.values as val;
     import self.mechanics as mech;
@@ -13,6 +13,9 @@ module cnc {
     const breakthrough = 0.5;
     const safe_z = 5.0;
     const tight = 0.05;
+    const min_tab = 0.5;
+    const ring_step = 0.40;
+    const ring_pitch = 0.50;
 
     record Machine { name: Text; travel: Array<Scalar>; max_rpm: Scalar; max_feed: Scalar; tool_table: Bool; dialect: Text; }
 
@@ -26,7 +29,18 @@ module cnc {
     /// The planner's state: where the tool is, the block being written, what is in the spindle and how the part lies.
     record St { x: Scalar; y: Scalar; z: Scalar; lines: Map<Int, Text>; nl: Int; cut: Scalar; rapid: Scalar; loaded: Int; loaded_rpm: Int; spinning: Bool;
                 z_tool: Int; thickness: Scalar; setup_thickness: Scalar; top_extra: Scalar; bottom_extra: Scalar; sx: Int; sy: Int; setup: Int;
-                notes: Array<Text>; code: Text; message: Text; part: cad.Part; worker: Text; }
+                notes: Array<Text>; code: Text; message: Text; part: cad.Part; worker: Text; cx: Scalar; cy: Scalar; cuts: Array<Cut>; own_heads: Array<Text>;
+                held: Array<Held>; }
+
+    /// What a feature's cut volume says of how to machine it (std_cnc.Cut): the side it is cut from (1 the top, -1 the
+    /// bottom, 0 a side), its extent in z, a pocket's outline ("rect", "circle" or "slot" when it is exactly that,
+    /// else "any"), whether it goes through, and a hole's full-diameter bottom and counterbore. `mids` is the middle
+    /// of each edge of a pocket's outline.
+    record Cut { name: Text; side: Int; low: Scalar; high: Scalar; outline: Text; through: Bool; known: Bool; bottom: Scalar; head: Text; head_d: Scalar; head_z: Scalar;
+                 island: Bool; mids: Array<Array<Scalar>>; }
+
+    /// The tabs that hold the part: from and to (mm above the bottom as it lies now), the height asked for, the step.
+    record Held { low: Scalar; high: Scalar; asked: Scalar; step: Int; }
 
     record Block { title: Text; lines: Array<Text>; cut: Scalar; rapid: Scalar; feed: Scalar; }
 
@@ -50,7 +64,7 @@ module cnc {
 
     /// A length as the G-code writes it: three decimals, trailing zeros dropped, never "-0".
     export fn f3(x: Scalar) -> Text {
-        const s = trim_point(trim_zeros(val.fixed_text(x, 3)));
+        const s = trim_point(trim_zeros(val.fixed_text(x + (if x < 0.0 { -1.0e-9 } else { 1.0e-9 }), 3)));  // a tie goes away from zero, as in std_cnc._f
         return if s == "-0" || s == "" { "0" } else { s };
     }
 
@@ -152,8 +166,8 @@ module cnc {
 
     fn step_with(op: Text, a: Map<Text, val.Value>, t: Tool, rpm: Scalar, feed: Scalar) -> mech.Out {
         const s = bare(op, [t], rpm, feed);
-        return if op == "holes" { mech.gave(step_value(s)) }
-            else if op == "drill" || op == "helical_bore" { hole_step(op, a, s, t) }
+        return if op == "holes" { mech.gave(step_value(Step(s, about: if mech.given(a, "named") { val.text_value(mech.arg(a, "named")) } else { "" }))) }
+            else if op == "drill" || op == "helical_bore" || op == "counterbore" { hole_step(op, a, s, t) }
             else if op == "pocket" { pocket_step(a, s, t) }
             else if t.kind != "end mill" { mech.fail("MACHINING_TOOL_INVALID", "cnc." + op + " needs an end mill") }
             else if op == "profile" { profile_step(a, s, t) }
@@ -166,7 +180,7 @@ module cnc {
         return if abs(abs(ax) - 1.0) > 1.0e-6 { bad("hole '" + f.name + "' is drilled into a side of the part, and a three-axis program cuts down from the top" + mech.help_mark + "drill it by hand or on a fourth axis, or make it from the top face") }
             else if op == "drill" && t.kind != "drill" { mech.fail("MACHINING_TOOL_INVALID", "cnc.drill needs a drill bit, but " + label(t) + " is an end mill" + mech.help_mark + "use cnc.helical_bore with an end mill, or give a cnc.drill_bit") }
             else if op == "drill" { mech.gave(step_value(Step(s, feature: [f], peck: length_or(a, "peck", t, 1.0), defaults: default_note(a, "peck", t, 1.0, "peck")))) }
-            else if t.kind != "end mill" { mech.fail("MACHINING_TOOL_INVALID", "cnc.helical_bore needs an end mill" + mech.help_mark + "a drill bit cannot cut sideways; use cnc.drill with a bit of the hole's size") }
+            else if t.kind != "end mill" { mech.fail("MACHINING_TOOL_INVALID", "cnc." + op + " needs an end mill" + mech.help_mark + "a drill bit cannot cut sideways; use cnc.drill with a bit of the hole's size") }
             else { mech.gave(step_value(Step(s, feature: [f], pitch: length_or(a, "pitch", t, 0.10), defaults: default_note(a, "pitch", t, 0.10, "pitch")))) };
     }
 
@@ -275,9 +289,35 @@ module cnc {
 
     fn depth(s: St) -> Scalar = s.setup_thickness + breakthrough;
 
-    fn fx(s: St, f: cad.Feat) -> Scalar = (0.0 + s.sx) * mm(f.x);
+    fn fx(s: St, f: cad.Feat) -> Scalar = (0.0 + s.sx) * (mm(f.x) - s.cx);
 
-    fn fy(s: St, f: cad.Feat) -> Scalar = (0.0 + s.sy) * mm(f.y);
+    fn fy(s: St, f: cad.Feat) -> Scalar = (0.0 + s.sy) * (mm(f.y) - s.cy);
+
+    fn cut_named(s: St, name: Text) -> Cut = [c for c in s.cuts if c.name == name][0];
+
+    /// Which side of the design faces up in this setup: 1 the top, -1 the bottom.
+    fn side_up(s: St) -> Int = s.sx * s.sy;
+
+    /// A depth in the design as the program's Z in this setup (Z0 is the top of the stock).
+    fn reach(s: St, z: Scalar) -> Scalar = 0.0 - s.top_extra - (if side_up(s) == 1 { s.part.high[2] - z } else { z - s.part.low[2] });
+
+    fn face_word(side: Int) -> Text = if side == 1 { "top" } else { "bottom" };
+
+    fn flip_word(side: Int) -> Text = if side == 1 { "before" } else { "after" };
+
+    /// Why a feature cannot be cut in this setup ("" when it can): one that does not go through is cut from the side
+    /// it opens on.
+    fn side_problem(s: St, f: cad.Feat) -> Text {
+        const c = cut_named(s, f.name);
+        const what = if f.kind == "bore" { "hole" } else { f.kind };
+        return if c.side == 0 { what + " '" + f.name + "' is cut into a side of the part, and a three-axis program cuts down from the top" + mech.help_mark + "make it by hand or on a fourth axis, or make it from the top face" }
+            else if !c.known { "hole '" + f.name + "' does not go all the way through the part and has no depth recorded, so the program cannot tell where to stop" + mech.help_mark + "give the hole a depth: in cad.hole" }
+            else if !c.through && c.side != side_up(s) { what + " '" + f.name + "' is cut into the " + face_word(c.side) + " face of the design; machine it " + flip_word(c.side) + " cnc.flip()" }
+            else { "" };
+    }
+
+    /// Python's math.ceil(x - 1e-9), at least 0 for the counts here.
+    fn ceil_near(x: Scalar) -> Int = nav.ceil_int(x - 1.0e-9);
 
     fn tol_text(q: val.Q) -> Text {
         const r = val.analyze(q.c);
@@ -296,12 +336,14 @@ module cnc {
         const hole_d = mm(f.diameter[0]);
         return if abs(t.diameter - hole_d) > 0.01 { failed(s0, "MACHINING_TOOL_INVALID", "hole '" + f.name + "' is ⌀" + f3(hole_d) + " mm but the drill bit is ⌀" + f3(t.diameter) + " mm" + mech.help_mark + "use a drill bit of the hole's diameter, or cnc.helical_bore with a smaller end mill") }
             else if st.peck <= 0.0 { failed(s0, "MACHINING_SETUP_INVALID", "peck depth must be positive") }
+            else if side_problem(s0, f) != "" { failed(s0, "MACHINING_SETUP_INVALID", side_problem(s0, f)) }
             else { drill_moves(m, s0, st, f, t) };
     }
 
     fn drill_moves(m: Machine, s0: St, st: Step, f: cad.Feat, t: Tool) -> St {
         var s = rapid_xy(tool_change(m, s0, t, st.rpm), fx(s0, f), fy(s0, f), "over hole '" + f.name + "'");
-        const dp = depth(s0);
+        const c = cut_named(s0, f.name);
+        const dp = if c.through { depth(s0) } else { 0.0 - reach(s0, if c.side == 1 { c.low } else { c.high }) };
         var z = 0.0;
         var k = 0;
         for _ in 0..(nav.ceil_int(dp / st.peck) + 2) {
@@ -316,36 +358,71 @@ module cnc {
         return rapid_z(s, safe_z, "safe height");
     }
 
+    /// The circles that clear a hole, from the inside out (std_cnc._rings): the wall's, and inside it as many as it takes
+    /// to leave no core standing, or none wider than the hole `open_r` already there.
+    fn rings(path_r: Scalar, tool_r: Scalar, open_r: Scalar) -> Array<Scalar> {
+        const inner = max(0.9 * tool_r, open_r + 0.9 * tool_r);
+        const count = ceil_near((path_r - inner) / (ring_step * 2.0 * tool_r));
+        return if path_r - tool_r <= open_r + 1.0e-9 || path_r <= inner { [path_r] }
+            else { [inner + (path_r - inner) * (0.0 + k) / (0.0 + count) for k in 0..count + 1] };
+    }
+
+    /// Spiral down each ring to `dp`, the innermost first.
+    fn helices(s0: St, st: Step, t: Tool, x: Scalar, y: Scalar, rs: Array<Scalar>, dp: Scalar, what: Text) -> St {
+        var s = s0;
+        for i in 0..len(rs) {
+            const path_r = rs[i];
+            const pitch = if i > 0 && i < len(rs) - 1 { max(st.pitch, ring_pitch * t.diameter) } else { st.pitch };
+            s = rapid_xy(s, x + path_r, y, "start of circle around " + what + ", radius " + f3(path_r) + " mm");
+            s = rapid_z(s, 0.5, "just above the stock");
+            const turns = ceil_near((dp + 0.5) / pitch);
+            var z = 0.5;
+            var cut = s.cut;
+            for k in 0..turns {
+                z = max(z - pitch, 0.0 - dp);
+                s = line(s, "G2 X" + f3(x + path_r) + " Y" + f3(y) + " Z" + f3(z) + " I" + f3(0.0 - path_r) + " J0 F" + f3(st.feed) + "  (helix turn " + text(k + 1) + "/"
+                         + text(turns) + ", down to " + f3(0.0 - z) + " mm)");
+                cut = cut + nav.py_hypot(2.0 * pi * path_r, pitch);
+            }
+            s = line(s, "G2 X" + f3(x + path_r) + " Y" + f3(y) + " I" + f3(0.0 - path_r) + " J0 F" + f3(st.feed) + "  (one flat circle at full depth)");
+            cut = cut + 2.0 * pi * path_r;
+            s = St(s, cut: cut, x: x + path_r, y: y, z: z);
+            s = go(s, true, x, true, y, false, 0.0, st.feed, "move to the hole centre before lifting");
+            s = rapid_z(s, safe_z, "safe height");
+        }
+        return s;
+    }
+
+    fn too_big(t: Tool, hole_d: Scalar, what: Text) -> Text =
+        "the ⌀" + f3(t.diameter) + " mm end mill is too big to helically bore ⌀" + f3(hole_d) + " mm " + what + mech.help_mark + "use a smaller end mill (roughly 50-70% of the hole diameter)";
+
+    /// The counterbore: rings down to its floor, clearing it out to the hole already there.
+    fn bore_head(s0: St, st: Step, f: cad.Feat, t: Tool, open_r: Scalar) -> St {
+        const c = cut_named(s0, f.name);
+        const dp = 0.0 - reach(s0, c.head_z);
+        const s = line(s0, "(counterbore ⌀" + f3(c.head_d) + " mm, floor at Z" + f3(0.0 - dp) + ")");
+        return helices(s, st, t, fx(s0, f), fy(s0, f), rings(c.head_d / 2.0 - t.diameter / 2.0, t.diameter / 2.0, open_r), dp, "the counterbore of '" + f.name + "'");
+    }
+
     fn plan_helix(m: Machine, s0: St, st: Step) -> St {
         const f = st.feature[0];
         const t = tool0(st);
         const path_r = mm(f.diameter[0]) / 2.0 - t.diameter / 2.0;
-        return if path_r <= 0.05 { failed(s0, "MACHINING_TOOL_INVALID", "the ⌀" + f3(t.diameter) + " mm end mill is too big to helically bore ⌀"
-                                          + f3(2.0 * (mm(f.diameter[0]) / 2.0)) + " mm hole '" + f.name + "'" + mech.help_mark + "use a smaller end mill (roughly 50-70% of the hole diameter)") }
+        return if path_r <= 0.05 { failed(s0, "MACHINING_TOOL_INVALID", too_big(t, 2.0 * (mm(f.diameter[0]) / 2.0), "hole '" + f.name + "'")) }
             else if st.pitch <= 0.0 { failed(s0, "MACHINING_SETUP_INVALID", "helix pitch must be positive") }
+            else if side_problem(s0, f) != "" { failed(s0, "MACHINING_SETUP_INVALID", side_problem(s0, f)) }
             else { helix_moves(m, s0, st, f, t, path_r) };
     }
 
     fn helix_moves(m: Machine, s0: St, st: Step, f: cad.Feat, t: Tool, path_r: Scalar) -> St {
-        const x = fx(s0, f);
-        const y = fy(s0, f);
-        var s = rapid_xy(tool_change(m, s0, t, st.rpm), x + path_r, y, "start of circle around '" + f.name + "', radius " + f3(path_r) + " mm");
-        s = rapid_z(s, 0.5, "just above the stock");
-        const dp = depth(s0);
-        const turns = nav.ceil_int((dp + 0.5) / st.pitch);
-        var z = 0.5;
-        var cut = s.cut;
-        for k in 0..turns {
-            z = max(z - st.pitch, 0.0 - dp);
-            s = line(s, "G2 X" + f3(x + path_r) + " Y" + f3(y) + " Z" + f3(z) + " I" + f3(0.0 - path_r) + " J0 F" + f3(st.feed) + "  (helix turn " + text(k + 1) + "/"
-                     + text(turns) + ", down to " + f3(0.0 - z) + " mm)");
-            cut = cut + nav.py_hypot(2.0 * pi * path_r, st.pitch);
-        }
-        s = line(s, "G2 X" + f3(x + path_r) + " Y" + f3(y) + " I" + f3(0.0 - path_r) + " J0 F" + f3(st.feed) + "  (one flat circle at full depth)");
-        cut = cut + 2.0 * pi * path_r;
-        s = St(s, cut: cut, x: x + path_r, y: y, z: z);
-        s = go(s, true, x, true, y, false, 0.0, st.feed, "move to the hole centre before lifting");
-        s = rapid_z(s, safe_z, "safe height");
+        const c = cut_named(s0, f.name);
+        const tool_r = t.diameter / 2.0;
+        const rs = rings(path_r, tool_r, 0.0);
+        var s = tool_change(m, s0, t, st.rpm);
+        if len(rs) > 1 { s = line(s, "(the hole is wider than twice the tool: its middle is cleared first, so no ⌀" + f3(2.0 * (path_r - tool_r)) + " mm core is left)"); }
+        s = helices(s, st, t, fx(s0, f), fy(s0, f), rs, if c.through { depth(s0) } else { 0.0 - reach(s0, c.bottom) }, "'" + f.name + "'");
+        // a through hole can be bored from either side, its counterbore only from the side it opens on
+        if c.head == "counterbore" && !any([o == f.name for o in s0.own_heads]) && c.side == side_up(s0) { s = bore_head(s, st, f, t, mm(f.diameter[0]) / 2.0); }
         const r = val.analyze(f.diameter[0].c);
         const band = (r.wc_upper - r.wc_lower) * 1000.0;
         return if len(f.diameter[0].c) > 0 && band < tight {
@@ -354,11 +431,23 @@ module cnc {
             else { s };
     }
 
+    fn plan_counterbore(m: Machine, s0: St, st: Step) -> St {
+        const f = st.feature[0];
+        const t = tool0(st);
+        const c = cut_named(s0, f.name);
+        return if c.head != "counterbore" { failed(s0, "MACHINING_SETUP_INVALID", "hole '" + f.name + "' has no counterbore" + mech.help_mark + "give it one in cad.hole: counterbore: 6.5 mm, counterbore_depth: 3.4 mm") }
+            else if c.head_d / 2.0 - t.diameter / 2.0 <= 0.05 { failed(s0, "MACHINING_TOOL_INVALID", too_big(t, c.head_d, "counterbore of hole '" + f.name + "'")) }
+            else if st.pitch <= 0.0 { failed(s0, "MACHINING_SETUP_INVALID", "helix pitch must be positive") }
+            else if c.side != side_up(s0) { failed(s0, "MACHINING_SETUP_INVALID", "the counterbore of hole '" + f.name + "' opens on the " + face_word(c.side) + " face of the design; machine it "
+                                                                                 + flip_word(c.side) + " cnc.flip()") }
+            else { bore_head(tool_change(m, s0, t, st.rpm), st, f, t, 0.0) };
+    }
+
     record Loop { kind: Text; a: Scalar; b: Scalar; }
 
     record Pk { cx: Scalar; cy: Scalar; ux: Scalar; uy: Scalar; half: Scalar; feed: Scalar; }
 
-    fn loops(f: cad.Feat, w: Scalar, ln: Scalar, r: Scalar, so: Scalar, extra: Scalar) -> Array<Loop> {
+    fn loops(kind: Text, w: Scalar, ln: Scalar, r: Scalar, so: Scalar, extra: Scalar) -> Array<Loop> {
         var out: Array<Loop> = [];
         const hx = w / 2.0 - r - extra;
         const hy = ln / 2.0 - r - extra;
@@ -366,9 +455,12 @@ module cnc {
         const most = nav.ceil_int(max(max(hx, hy), 0.0) / so) + 2;
         for k in 0..most {
             const back = (0.0 + k) * so;
-            if f.outline == "rect" && hx - back > -1.0e-9 && hy - back > -1.0e-9 { out = [Loop(kind: "rect", a: max(hx - back, 0.0), b: max(hy - back, 0.0))] + out; }
-            if f.outline != "rect" && h - back > -1.0e-9 { out = [Loop(kind: f.outline, a: max(h - back, 0.0), b: 0.0)] + out; }
+            if kind == "rect" && hx - back > -1.0e-9 && hy - back > -1.0e-9 { out = [Loop(kind: "rect", a: max(hx - back, 0.0), b: max(hy - back, 0.0))] + out; }
+            if kind != "rect" && h - back > -1.0e-9 { out = [Loop(kind: kind, a: max(h - back, 0.0), b: 0.0)] + out; }
         }
+        // a wide stepover would leave a strip standing in the middle
+        const inside = if len(out) == 0 { 0.0 } else if kind == "rect" { min(out[0].a, out[0].b) } else { out[0].a };
+        if inside > r { out = [if kind == "rect" { Loop(kind: "rect", a: out[0].a - inside, b: out[0].b - inside) } else { Loop(kind: kind, a: 0.0, b: 0.0) }] + out; }
         return out;
     }
 
@@ -422,9 +514,9 @@ module cnc {
         const t = tool0(st);
         const w = first_q(f.width);
         const ln = first_q(f.length);
-        const smallest = if f.outline != "slot" { min(w, ln) } else { w };
-        return if s0.sx != 1 || s0.sy != 1 { failed(s0, "MACHINING_SETUP_INVALID", f.kind + " '" + f.name + "' is cut into the top face of the design; machine it before cnc.flip()") }
-            else if f.outline == "polygon" { failed(s0, "MACHINING_SETUP_INVALID", "pocket '" + f.name + "' has a polygon outline, which cnc.pocket cannot clear in this version" + mech.help_mark + "use a rectangle or circle sketch for machined pockets") }
+        const c = cut_named(s0, f.name);
+        const smallest = if c.outline != "slot" { min(w, ln) } else { w };
+        return if side_problem(s0, f) != "" { failed(s0, "MACHINING_SETUP_INVALID", side_problem(s0, f)) }
             else if t.diameter > smallest + 1.0e-9 { failed(s0, "MACHINING_TOOL_INVALID", "the ⌀" + f3(t.diameter) + " mm end mill is wider than " + f.kind + " '" + f.name + "' ("
                                                             + f3(smallest) + " mm)" + mech.help_mark + "use a smaller end mill") }
             else { pocket_moves(m, s0, st, f, t, w, ln) };
@@ -432,10 +524,11 @@ module cnc {
 
     fn pocket_moves(m: Machine, s0: St, st: Step, f: cad.Feat, t: Tool, w: Scalar, ln: Scalar) -> St {
         const r = t.diameter / 2.0;
-        const dp = first_q(f.depth);
+        const c = cut_named(s0, f.name);
         const top = 0.0 - s0.top_extra;
-        const part_t = s0.thickness - s0.top_extra - s0.bottom_extra;
-        const floor_z = if dp >= part_t - 1.0e-6 { 0.0 - depth(s0) } else { top - dp };
+        const floor_z = if c.through { 0.0 - depth(s0) } else { reach(s0, if c.side == 1 { c.low } else { c.high }) };
+        // square loops further apart than this leave points standing between their corners
+        const so = if c.outline == "rect" { min(st.stepover, 1.4 * r) } else { st.stepover };
         const fa = st.finish;
         var s = tool_change(m, s0, t, st.rpm);
         var zs: Array<Scalar> = [];
@@ -444,11 +537,12 @@ module cnc {
             if z - st.dpp > floor_z + 1.0e-9 { z = z - st.dpp; zs = zs + [z]; }
         }
         zs = zs + [floor_z];
-        s = line(s, "(" + text(len(zs)) + " depth passes to Z" + f3(floor_z) + "; stepover " + f3(st.stepover) + " mm"
+        s = line(s, "(" + text(len(zs)) + " depth passes to Z" + f3(floor_z) + "; stepover " + f3(so) + " mm"
                     + (if fa != 0.0 { "; " + f3(fa) + " mm left for a finishing lap)" } else { ")" }));
+        if c.outline == "any" { return clear_any(s, st, f, t, c, zs, top); }
         const p = Pk(cx: fx(s0, f), cy: fy(s0, f), ux: mech.r_cos(f.angle) * (0.0 + s0.sx), uy: mech.r_sin(f.angle) * (0.0 + s0.sy), half: max((ln - w) / 2.0, 0.0),
                      feed: st.feed);
-        const rough = loops(f, w, ln, r, st.stepover, fa);
+        const rough = loops(c.outline, w, ln, r, so, fa);
         for zz in zs {
             s = rapid_xy(s, start_x(p, rough[0]), start_y(p, rough[0]), "");
             s = rapid_z(s, top + 1.0, "");
@@ -459,32 +553,224 @@ module cnc {
             }
         }
         if fa > 0.0 {
-            const fin = loops(f, w, ln, r, st.stepover, 0.0);
+            const fin = loops(c.outline, w, ln, r, so, 0.0);
             const last = fin[len(fin) - 1];
             s = line(s, "(finishing lap: the last " + f3(fa) + " mm of the walls)");
             s = feed_xy(s, start_x(p, last), start_y(p, last), st.feed);
             s = cut_loop(s, p, last);
         }
-        return rapid_z(s, safe_z, "safe height");
+        s = rapid_z(s, safe_z, "safe height");
+        return if c.outline == "rect" { St(s, notes: s.notes + ["The inside corners of " + f.kind + " '" + f.name + "' come out with the tool's radius, " + f3(r) + " mm."]) } else { s };
     }
+
+    // ------------------------------------------------------------------ clearing a pocket of any outline
+
+    /// The outline as pieces that only rise or only fall (std_cnc._monotone): its ends, and an arc's centre and the
+    /// side of it the piece is on.
+    record Mono { a: Array<Scalar>; e: Array<Scalar>; arc: Bool; c: Array<Scalar>; side: Scalar; }
+
+    fn monotone(o: Outline) -> Array<Mono> {
+        var out: Array<Mono> = [];
+        var a = o.start;
+        for g in o.segs {
+            if !g.arc { out = out + [Mono(a: a, e: g.e, arc: false, c: [0.0, 0.0], side: 0.0)]; }
+            else {
+                const r = dist2(a, g.c);
+                const whole = if r > 0.0 { arc_len(a, g) / r } else { 0.0 };
+                const a0 = atan2(a[1] - g.c[1], a[0] - g.c[0]) / (1 rad);
+                const t1 = if g.cw { turn_mod(a0 - pi / 2.0) } else { turn_mod(pi / 2.0 - a0) };
+                const t2 = if g.cw { turn_mod(a0 + pi / 2.0) } else { turn_mod(-pi / 2.0 - a0) };
+                const turns = [t for t in [min(t1, t2), max(t1, t2)] if 1.0e-9 < t && t < whole - 1.0e-9] + [whole];
+                var p = a;
+                var t0 = 0.0;
+                for k in 0..len(turns) {
+                    const t = turns[k];
+                    const ang = if g.cw { a0 - t } else { a0 + t };
+                    const q = if k == len(turns) - 1 { g.e } else { [g.c[0] + r * mech.r_cos(ang), g.c[1] + r * mech.r_sin(ang)] };
+                    const mid = if g.cw { a0 - (t0 + t) / 2.0 } else { a0 + (t0 + t) / 2.0 };
+                    out = out + [Mono(a: p, e: q, arc: true, c: g.c, side: if mech.r_cos(mid) > 0.0 { 1.0 } else { -1.0 })];
+                    p = q;
+                    t0 = t;
+                }
+            }
+            a = g.e;
+        }
+        return out;
+    }
+
+    fn x_at(p: Mono, y: Scalar) -> Scalar {
+        const r = if p.arc { dist2(p.a, p.c) } else { 0.0 };
+        return if p.arc { p.c[0] + p.side * sqrt(max(r * r - (y - p.c[1]) * (y - p.c[1]), 0.0)) } else { p.a[0] + (p.e[0] - p.a[0]) * (y - p.a[1]) / (p.e[1] - p.a[1]) };
+    }
+
+    fn ordered(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in xs { out = [y for y in out if y <= x] + [x] + [y for y in out if y > x]; }
+        return out;
+    }
+
+    fn crossings(ps: Array<Mono>, y: Scalar) -> Array<Scalar> = ordered([x_at(p, y) for p in ps if (p.a[1] <= y) != (p.e[1] <= y)]);
+
+    /// Where along p -> q (0 to 1) the straight move meets a piece of the outline.
+    fn meets(m: Mono, p: Array<Scalar>, dx: Scalar, dy: Scalar, length: Scalar) -> Array<Scalar> {
+        const ex = m.e[0] - m.a[0];
+        const ey = m.e[1] - m.a[1];
+        const det = dx * ey - dy * ex;
+        const flat = m.arc || abs(det) <= 1.0e-12;
+        const t = if flat { 0.0 } else { ((m.a[0] - p[0]) * ey - (m.a[1] - p[1]) * ex) / det };
+        const u = if flat { -1.0 } else { ((m.a[0] - p[0]) * dy - (m.a[1] - p[1]) * dx) / det };
+        const r = if m.arc { dist2(m.a, m.c) } else { 0.0 };
+        const gx = p[0] - m.c[0];
+        const gy = p[1] - m.c[1];
+        const half = (gx * dx + gy * dy) / (length * length);
+        const rest = half * half - (gx * gx + gy * gy - r * r) / (length * length);
+        const ts = if m.arc && rest > 0.0 { [-half - sqrt(rest), -half + sqrt(rest)] } else { [] };
+        const low = min(m.a[1], m.e[1]) - 1.0e-9;
+        const high = max(m.a[1], m.e[1]) + 1.0e-9;
+        return if !m.arc { if -1.0e-9 <= u && u <= 1.0 + 1.0e-9 { [t] } else { [] } }
+            else { [k for k in ts if low <= p[1] + k * dy && p[1] + k * dy <= high && (p[0] + k * dx - m.c[0]) * m.side >= -1.0e-9] };
+    }
+
+    /// Whether the straight move from p to q stays inside the outline (both ends are on it or inside).
+    fn clear_between(ps: Array<Mono>, p: Array<Scalar>, q: Array<Scalar>) -> Bool {
+        const dx = q[0] - p[0];
+        const dy = q[1] - p[1];
+        const length = nav.py_hypot(dx, dy);
+        const eps = if length > 0.0 { 1.0e-3 / length } else { 0.0 };
+        var ok = true;
+        if length >= 1.0e-6 {
+            for m in ps { if ok { ok = !any([eps < t && t < 1.0 - eps for t in meets(m, p, dx, dy, length)]); } }
+        }
+        const mx = (p[0] + q[0]) / 2.0 + 1.0e-6;
+        return length < 1.0e-6 || (ok && len([x for x in crossings(ps, (p[1] + q[1]) / 2.0) if x < mx]) % 2 == 1);
+    }
+
+    record Row { a: Array<Scalar>; e: Array<Scalar>; }
+
+    /// Straight cuts across the inside of the outline, `so` apart, each way in turn.
+    fn rows_of(ps: Array<Mono>, so: Scalar) -> Array<Row> {
+        const ys = [p.a[1] for p in ps] + [p.e[1] for p in ps];
+        const low = min_of(ys);
+        const high = max_of(ys);
+        const count = ceil_near((high - low) / so);
+        var out: Array<Row> = [];
+        for k in 0..count {
+            const y = low + (high - low) * (0.0 + k + 0.5) / (0.0 + count);
+            const xs = crossings(ps, y);
+            var row: Array<Row> = [];
+            for i in 0..floor(len(xs) / 2) {
+                const x0 = xs[2 * i];
+                const x1 = xs[2 * i + 1];
+                if x1 - x0 > 1.0e-6 { row = if k % 2 == 0 { row + [Row(a: [x0, y], e: [x1, y])] } else { [Row(a: [x1, y], e: [x0, y])] + row }; }
+            }
+            out = out + row;
+        }
+        return out;
+    }
+
+    /// Cut straight there when that stays inside the pocket, or lift over.
+    fn cut_to(s0: St, ps: Array<Mono>, x: Scalar, y: Scalar, z: Scalar, top: Scalar, feed: Scalar) -> St =
+        if s0.z == z && clear_between(ps, [s0.x, s0.y], [x, y]) { feed_xy(s0, x, y, feed) }
+        else { feed_z(rapid_xy(rapid_z(s0, top + 1.0, ""), x, y, ""), z, feed / 3.0, "plunge") };
+
+    /// Clear a pocket of any outline: rows across it at each depth, then once round its wall.
+    fn clear_any(s0: St, st: Step, f: cad.Feat, t: Tool, c: Cut, zs: Array<Scalar>, top: Scalar) -> St {
+        const r = t.diameter / 2.0;
+        const what = f.kind + " '" + f.name + "'";
+        if c.island { return failed(s0, "MACHINING_SETUP_INVALID", what + " leaves an island standing inside it, which cnc.pocket cannot clear around" + mech.help_mark + "mill it as a 3-D shape with std.mill3d"); }
+        const path = outline(f.tool, -r, what, s0.worker);
+        const final = mirrored(s0, path);
+        const rough = if st.finish > 0.0 && path.fail == "" { mirrored(s0, outline(f.tool, -(r + st.finish), what, s0.worker)) } else { final };
+        const fail = if path.fail != "" { path.fail } else { rough.fail };
+        if fail != "" { return failed_as(s0, fail); }
+        const ps = monotone(rough);
+        const rows = rows_of(ps, st.stepover);
+        const first = if len(rows) > 0 { rows[0].a } else { rough.start };
+        var s = rapid_xy(s0, first[0], first[1], "");
+        for z in zs {
+            for w in rows {
+                s = cut_to(s, ps, w.a[0], w.a[1], z, top, st.feed);
+                s = feed_xy(s, w.e[0], w.e[1], st.feed);
+            }
+            s = cut_to(s, ps, rough.start[0], rough.start[1], z, top, st.feed);
+            s = lap(s, rough, st.feed, no_spans(), 0.0);
+        }
+        if st.finish > 0.0 {
+            s = line(s, "(finishing lap: the last " + f3(st.finish) + " mm of the walls)");
+            s = feed_xy(s, final.start[0], final.start[1], st.feed);
+            s = lap(s, final, st.feed, no_spans(), 0.0);
+        }
+        const missed = missed_of(c.mids, path, r);
+        const note = (if f.kind == "slot" { "Slot" } else { "Pocket" }) + " '" + f.name + "': the tool cannot reach " + text(missed) + " edge" + (if missed != 1 { "s" } else { "" })
+            + " of its outline, which " + (if missed != 1 { "are" } else { "is" }) + " in a corner or gap narrower than the ⌀" + f3(t.diameter) + " mm tool. Use a smaller end mill, or finish it by hand.";
+        return rapid_z(if missed > 0 { St(s, notes: s.notes + [note]) } else { s }, safe_z, "safe height");
+    }
+
+    /// A failure as "CODE message".
+    fn failed_as(s: St, fail: Text) -> St {
+        const at = len(split(fail, " ")[0]);
+        return failed(s, slice(fail, 0, at), slice(fail, at + 1, len(fail)));
+    }
+
+    /// How far a point is from the nearest point of the tool's path (std_cnc._from_path).
+    fn from_path(o: Outline, p: Array<Scalar>) -> Scalar {
+        var best = 1.0e300;
+        var a = o.start;
+        for g in o.segs {
+            var near = min(dist2(p, a), dist2(p, g.e));
+            if !g.arc {
+                const ux = g.e[0] - a[0];
+                const uy = g.e[1] - a[1];
+                const l2 = ux * ux + uy * uy;
+                const t = if l2 > 0.0 { ((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / l2 } else { -1.0 };
+                if 0.0 <= t && t <= 1.0 { near = dist2(p, [a[0] + t * ux, a[1] + t * uy]); }
+            } else {
+                const d = dist2(p, g.c);
+                if d > 1.0e-9 {
+                    const r = dist2(a, g.c);
+                    const q = [g.c[0] + (p[0] - g.c[0]) * r / d, g.c[1] + (p[1] - g.c[1]) * r / d];
+                    if arc_len(a, Seg(g, e: q)) <= arc_len(a, g) { near = dist2(p, q); }
+                }
+            }
+            best = min(best, near);
+            a = g.e;
+        }
+        return best;
+    }
+
+    /// How many of the outline's edges the tool never touches: a gap or an inside corner narrower than the tool.
+    fn missed_of(mids: Array<Array<Scalar>>, o: Outline, r: Scalar) -> Int = len([1 for m in mids if from_path(o, m) > r + 0.02]);
 
     fn plan_flip(s0: St, st: Step) -> St {
         var s = line(s0, "M5  (spindle off)");
         s = rapid_z(s, safe_z, "safe height");
         s = line(s, "M0  (PAUSE: turn the part over about the " + (if st.about == "y" { "Y" } else { "X" }) + " axis, " + (if st.about == "y" { "left and right edges swap" } else { "front and back edges swap" })
                     + ". Clamp it, set X0 Y0 at the part centre and Z0 on the new top, then press cycle start)");
-        s = if st.about == "y" { St(line(s, "(from here on X is mirrored: a feature at X10 in the design is cut at X-10)"), sx: 0 - s.sx) }
-            else { St(line(s, "(from here on Y is mirrored: a feature at Y10 in the design is cut at Y-10)"), sy: 0 - s.sy) };
-        s = St(s, top_extra: s.bottom_extra, bottom_extra: s.top_extra, setup_thickness: s.thickness);
+        s = if st.about == "y" { St(line(s, "(from here on X is mirrored: a feature 10 mm right of the part's centre is cut at X-10)"), sx: 0 - s.sx) }
+            else { St(line(s, "(from here on Y is mirrored: a feature 10 mm behind the part's centre is cut at Y-10)"), sy: 0 - s.sy) };
+        s = St(s, top_extra: s.bottom_extra, bottom_extra: s.top_extra, setup_thickness: s.thickness,
+               held: [Held(h, low: s.thickness - h.high, high: s.thickness - h.low) for h in s.held]);
         return if s.loaded >= 0 { St(s, spinning: false, z_tool: s.loaded) } else { s };
     }
 
-    fn plan_face(m: Machine, stock: Stock, s0: St, st: Step) -> St {
+    /// Whether what is left of the tabs no longer holds the part.
+    fn let_go(hs: Array<Held>) -> Bool = any([h.high - h.low < min(min_tab, h.asked) - 1.0e-9 for h in hs]);
+
+    fn plan_face(m: Machine, n: Int, stock: Stock, s0: St, st: Step) -> St {
         const t = tool0(st);
         const remove = s0.top_extra;
+        const thick = s0.thickness - remove;
+        const held = [Held(h, high: min(h.high, thick)) for h in s0.held];
         return if remove <= 1.0e-6 { line(s0, "(nothing to face: this side is already at the part's surface)") }
             else if st.stepover <= 0.0 || st.stepover > t.diameter { failed(s0, "MACHINING_SETUP_INVALID", "stepover must be between 0 and the tool diameter (" + f3(t.diameter) + " mm)") }
-            else { face_moves(m, stock, St(s0, thickness: s0.thickness - remove, top_extra: 0.0), st, t, remove) };
+            else if let_go(held) {
+                failed(s0, "MACHINING_SETUP_INVALID", "facing this side cuts away the tabs that hold the part: step " + text(held[0].step) + " left them in the " + f3(remove)
+                       + " mm this step removes: it would come loose while the tool is cutting" + mech.help_mark + "cut the outline last (put cnc.profile after cnc.flip() and this cnc.face), or make the tabs taller: tab_height: "
+                       + f3(remove + held[0].asked) + " mm") }
+            else {
+                face_moves(m, stock, St(s0, thickness: thick, top_extra: 0.0, held: held,
+                                        notes: s0.notes + ["Step " + text(n) + " faces the tabs from step " + text(h.step) + " down to " + f3(min(h.high, thick) - h.low) + " mm thick."
+                                                           for h in s0.held if min(h.high, thick) < h.high - 1.0e-9]), st, t, remove) };
     }
 
     fn face_moves(m: Machine, stock: Stock, s0: St, st: Step, t: Tool, remove: Scalar) -> St {
@@ -493,9 +779,9 @@ module cnc {
         const x1 = stock.size[0] / 2.0 + r;
         const y0 = (0.0 - stock.size[1]) / 2.0;
         const y1 = stock.size[1] / 2.0;
-        const rows = max(1, nav.ceil_int((y1 - y0) / st.stepover)) + 1;
+        const rows = max(1, ceil_near((y1 - y0) / st.stepover)) + 1;
         const max_depth = 0.50 * t.diameter;
-        const layers = max(1, nav.ceil_int(remove / max_depth));
+        const layers = max(1, ceil_near(remove / max_depth));
         var s = tool_change(m, s0, t, st.rpm);
         s = line(s, "(rows " + f3(st.stepover) + " mm apart, " + text(layers) + " layer" + (if layers != 1 { "s" } else { "" }) + " of up to " + f3(max_depth) + " mm)");
         for layer in 1..(layers + 1) {
@@ -518,6 +804,7 @@ module cnc {
         return "STEP " + text(n) + ": "
             + (if st.op == "drill" { "drill hole '" + f[0].name + "' ⌀" + tol_text(f[0].diameter[0]) + " with " + t }
                else if st.op == "helical_bore" { "helical bore hole '" + f[0].name + "' ⌀" + tol_text(f[0].diameter[0]) + " with " + t }
+               else if st.op == "counterbore" { "counterbore hole '" + f[0].name + "' with " + t }
                else if st.op == "pocket" { "clear " + f[0].kind + " '" + f[0].name + "' with " + t }
                else if st.op == "profile" { "cut the outside profile with " + t }
                else if st.op == "flip" { "turn the part over for setup " + text(s.setup + 1) }
@@ -545,46 +832,119 @@ module cnc {
 
     fn dist2(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = nav.py_norm([a[0] - b[0], a[1] - b[1]]);
 
-    /// The loops of the face with the lowest centre (CadQuery's <Z) in the worker's answer to "flat": each loop's
-    /// edges as pieces (a line, or an arc through its middle), in the kernel's order and direction.
-    record Bottom { loops: Array<Array<cad.Piece>>; ok: Bool; }
+    /// A face in the worker's answer to "flat": its kind, its normal's and its centre's z, its area, and when it is
+    /// square to z the loops of its edges as pieces (a line, or an arc through its middle), with how many of the first
+    /// loop's are neither.
+    record Flat { kind: Text; nz: Scalar; cz: Scalar; area: Scalar; loops: Array<Array<cad.Piece>>; curves: Array<Int>; }
 
-    fn bottom_of(answer: Text) -> Bottom {
+    fn flats_of(answer: Text) -> Array<Flat> {
         const w = cad.words(answer);
         const count = floor(cad.num(w[7]));
         var k = 8;
-        var best = 1.0e300;
-        var loops: Array<Array<cad.Piece>> = [];
-        var ok = true;
-        var best_ok = true;
+        var out: Array<Flat> = [];
         for f in 0..count {
-            const cz = cad.num(w[k + 2]);
             const nloops = floor(cad.num(w[k + 4]));
+            const face = Flat(kind: w[k], nz: cad.num(w[k + 1]), cz: cad.num(w[k + 2]), area: cad.num(w[k + 3]), loops: [], curves: []);
             k = k + 5;
             var these: Array<Array<cad.Piece>> = [];
-            ok = true;
+            var others: Array<Int> = [];
             for l in 0..nloops {
                 const edges = floor(cad.num(w[k]));
                 k = k + 1;
                 var ps: Array<cad.Piece> = [];
+                var other = 0;
                 for e in 0..edges {
-                    const kind = w[k];
                     const v = [cad.num(w[k + j]) for j in 1..7];
-                    if kind != "Line" && kind != "Circle" { ok = false; }
-                    ps = ps + [cad.Piece(arc: kind == "Circle", s: [v[0], v[1]], m: [v[2], v[3]], e: [v[4], v[5]])];
+                    if w[k] != "Line" && w[k] != "Circle" { other = other + 1; }
+                    ps = ps + [cad.Piece(arc: w[k] != "Line", s: [v[0], v[1]], m: [v[2], v[3]], e: [v[4], v[5]])];
                     k = k + 7;
                 }
                 these = these + [ps];
+                others = others + [other];
             }
-            if cz < best { best = cz; loops = these; best_ok = ok; }
+            out = out + [Flat(face, loops: these, curves: others)];
         }
-        return Bottom(loops: loops, ok: best_ok);
+        return out;
+    }
+
+    fn lowest_of(fs: Array<Flat>) -> Flat {
+        const low = min_of([f.cz for f in fs]);
+        return [f for f in fs if f.cz == low][0];
     }
 
     fn span_of(ps: Array<cad.Piece>) -> Scalar {
-        const xs = [p.s[0] for p in ps] + [p.e[0] for p in ps];
-        const ys = [p.s[1] for p in ps] + [p.e[1] for p in ps];
+        const xs = [p.s[0] for p in ps] + [p.m[0] for p in ps] + [p.e[0] for p in ps];
+        const ys = [p.s[1] for p in ps] + [p.m[1] for p in ps] + [p.e[1] for p in ps];
         return (max_of(xs) - min_of(xs)) + (max_of(ys) - min_of(ys));
+    }
+
+    /// The face's outer loop: which of its loops is the widest.
+    fn outer_of(f: Flat) -> Int {
+        const spans = [span_of(l) for l in f.loops];
+        return if len(spans) == 0 { -1 } else { [j for j in 0..len(spans) if spans[j] == max_of(spans)][0] };
+    }
+
+    fn mids_of(f: Flat) -> Array<Array<Scalar>> = if outer_of(f) < 0 { [] } else { [p.m for p in f.loops[outer_of(f)]] };
+
+    /// How each hole, pocket and slot is cut, read from its cut volume (std_cnc._cut_of).
+    record Cuts { list: Array<Cut>; fail: Text; }
+
+    fn upright(f: cad.Feat) -> Int {
+        const up = if len(f.axis) == 3 { f.axis[2] } else { 1.0 };
+        return if up > 1.0 - 1.0e-6 { 1 } else if up < -1.0 + 1.0e-6 { -1 } else { 0 };
+    }
+
+    fn cuts_of(p: cad.Part, worker: Text) -> Cuts {
+        const fs = [f for f in p.feats if (f.kind == "bore" || f.kind == "pocket" || f.kind == "slot") && f.tool != ""];
+        const zs = [p.low[2] + (p.high[2] - p.low[2]) * (0.0 + k + 0.5) / 40.0 for k in 0..40];
+        // a hole with no depth goes through: its axis is asked for material
+        const open = [f for f in fs if f.kind == "bore" && len(f.depth) == 0 && upright(f) != 0];
+        var asks = ["flat " + f.tool for f in fs];
+        for f in open { asks = asks + ["inside " + p.shape + " 40 " + join([text(mm(f.x), exact: true) + " " + text(mm(f.y), exact: true) + " " + text(z, exact: true) for z in zs], " ")]; }
+        const r = if len(asks) == 0 { cad.Asked(lines: [], code: "", message: "") } else { cad.ask(worker, asks) };
+        const bad_lines = [l for l in r.lines if starts_with(l, "fail ")];
+        var out: Array<Cut> = [];
+        if r.code == "" && len(bad_lines) == 0 {
+            var at = len(fs);
+            for k in 0..len(fs) {
+                const through = fs[k].kind == "bore" && len(fs[k].depth) == 0 && upright(fs[k]) != 0;
+                const marks = if through { [w for w in cad.words(r.lines[at]) if w == "1"] } else { [] };
+                if through { at = at + 1; }
+                out = out + [cut_of(p, fs[k], r.lines[k], len(marks) == 0)];
+            }
+        }
+        return Cuts(list: out, fail: if r.code != "" { r.code + " " + r.message } else if len(bad_lines) > 0 { slice(bad_lines[0], 5, len(bad_lines[0])) } else { "" });
+    }
+
+    fn cut_of(p: cad.Part, f: cad.Feat, answer: Text, known: Bool) -> Cut {
+        const w = cad.words(answer);
+        const z0 = cad.num(w[3]);
+        const z1 = cad.num(w[6]);
+        const side = upright(f);
+        const base = Cut(name: f.name, side: side, low: z0, high: z1, outline: "", through: true, known: known, bottom: 0.0, head: "", head_d: 0.0, head_z: 0.0, island: false, mids: []);
+        return if side == 0 { base } else if f.kind == "bore" { bore_cut(f, base, flats_of(answer)) } else { pocket_cut(p, f, base, lowest_of(flats_of(answer))) };
+    }
+
+    fn pocket_cut(p: cad.Part, f: cad.Feat, c: Cut, low: Flat) -> Cut {
+        const j = outer_of(low);
+        const ps = if j < 0 { [] } else { low.loops[j] };
+        const curves = if j < 0 { 0 } else { low.curves[j] };
+        const plain = (f.kind == "slot" && f.outline == "slot") || (f.outline == "rect" && len(ps) == 4 && !any([e.arc for e in ps]))
+            || (f.outline == "circle" && curves == 0 && len(ps) > 0 && all([e.arc for e in ps]));
+        return Cut(c, through: if c.side == 1 { c.low <= p.low[2] + 1.0e-4 } else { c.high >= p.high[2] - 1.0e-4 }, outline: if plain { f.outline } else { "any" },
+                   island: len(low.loops) > 1, mids: mids_of(low));
+    }
+
+    fn bore_cut(f: cad.Feat, c: Cut, fs: Array<Flat>) -> Cut {
+        const r = mm(f.diameter[0]) / 2.0;
+        const tip = r / tan(59.0 deg);
+        const square = [x for x in fs if x.kind == "Plane" && abs(abs(x.nz) - 1.0) <= 1.0e-6];
+        const rims = [x for x in square if len(x.loops) == 2];
+        const wide = [x for x in square if len(x.loops) != 2 && sqrt(x.area / pi) > r + 0.01];
+        const through = len(f.depth) == 0;
+        const base = Cut(c, through: through, bottom: if through { 0.0 } else if c.side == 1 { c.low + tip } else { c.high - tip });
+        return if len(rims) > 0 { Cut(base, head: "counterbore", head_d: 2.0 * sqrt(rims[0].area / pi + r * r), head_z: rims[0].cz) }
+            else if len(wide) > 0 { Cut(base, head: "countersink") } else { base };
     }
 
     fn max_of(xs: Array<Scalar>) -> Scalar {
@@ -595,55 +955,60 @@ module cnc {
 
     fn min_of(xs: Array<Scalar>) -> Scalar = -max_of([-x for x in xs]);
 
-    fn flipped(p: cad.Piece) -> cad.Piece = cad.Piece(arc: p.arc, s: p.e, m: p.m, e: p.s);
-
-    /// The loop's pieces end to end: the first as the kernel gives it, then each nearest the end so far.
-    fn chained(ps: Array<cad.Piece>) -> Array<cad.Piece> {
-        var out = [ps[0]];
-        var left = [ps[j] for j in 1..len(ps)];
-        for step in 1..len(ps) {
-            const cur = out[len(out) - 1].e;
-            const ds = [min(dist2(cur, p.s), dist2(cur, p.e)) for p in left];
-            const best = min_of(ds);
-            const pick = [j for j in 0..len(left) if ds[j] == best][0];
-            const p = left[pick];
-            out = out + [if dist2(cur, p.e) < dist2(cur, p.s) { flipped(p) } else { p }];
-            left = [left[j] for j in 0..len(left) if j != pick];
-        }
-        return out;
-    }
-
     fn outline_fail(why: Text) -> Outline = Outline(start: [0.0, 0.0], segs: [], ccw: true, fail: why);
 
-    /// The outer outline of the part's bottom face, moved out by `offset` (Python's _outline: Open CASCADE's
-    /// offset2D with arc joins, its first edge the move of the face's first, followed end to end).
-    fn outline(p: cad.Part, offset: Scalar, worker: Text) -> Outline {
-        const r = cad.ask(worker, ["flat " + p.shape]);
-        const failed_ask = r.code != "" || starts_with(r.lines[0], "fail ");
-        const b = if failed_ask { Bottom(loops: [], ok: false) } else { bottom_of(r.lines[0]) };
-        const spans = [span_of(l) for l in b.loops];
-        const outer = [b.loops[j] for j in 0..len(b.loops) if spans[j] == max_of(spans)];
-        const single = len(outer) > 0 && len(outer[0]) == 1;
-        const moved = if failed_ask || !b.ok || len(outer) == 0 || single { cad.Moved(ok: false, list: [], why: "") } else { cad.offset_list(chained(outer[0]), offset) };
-        return if r.code != "" { outline_fail(r.code + " " + r.message) }
-            else if failed_ask { outline_fail(slice(r.lines[0], 5, len(r.lines[0]))) }
-            else if !b.ok || len(outer) == 0 || single || !moved.ok { worker_outline(p, offset, worker) }
-            else { outline_of(moved.list) };
+    /// The solid whose lowest face gives the outside of the part, its outline moved out by `r`, and the middles of the
+    /// outline's edges (std_cnc._widest): the part, or when its bottom face is smaller than the part, the part above
+    /// the first height where the section is as wide as it.
+    record Widest { shape: Text; path: Outline; mids: Array<Array<Scalar>>; }
+
+    fn as_wide(o: Outline, p: cad.Part, r: Scalar) -> Bool {
+        var ps: Array<Mono> = if o.fail == "" { monotone(o) } else { [] };
+        const xs = [m.a[0] for m in ps] + [m.e[0] for m in ps] + [m.c[0] + m.side * dist2(m.a, m.c) for m in ps if m.arc && (m.a[1] - m.c[1]) * (m.e[1] - m.c[1]) <= 0.0];
+        const ys = [m.a[1] for m in ps] + [m.e[1] for m in ps];
+        return o.fail == "" && max(max(abs(min_of(xs) + r - p.low[0]), abs(min_of(ys) + r - p.low[1])), max(abs(max_of(xs) - r - p.high[0]), abs(max_of(ys) - r - p.high[1]))) < 0.05;
+    }
+
+    fn widest(p: cad.Part, r: Scalar, worker: Text) -> Widest {
+        const sx = p.high[0] - p.low[0] + 2.0;
+        const sy = p.high[1] - p.low[1] + 2.0;
+        const sz = p.high[2] - p.low[2];
+        const shares = [0.0, 0.5, 0.25, 0.75, 0.1, 0.9];
+        var shape = "";
+        var path = outline_fail("");
+        var fail = "";
+        for k in 0..len(shares) {
+            if shape == "" && fail == "" {
+                const z = p.low[2] + sz * shares[k];
+                const h = p.high[2] - z + 1.0;
+                const at = [(p.low[0] + p.high[0]) / 2.0, (p.low[1] + p.high[1]) / 2.0, z + h / 2.0];
+                const this = if k == 0 { p.shape } else { "common " + p.shape + " move " + join([text(v, exact: true) for v in at], " ") + " box " + join([text(v, exact: true) for v in [sx, sy, h]], " ") };
+                const o = outline(this, r, "", worker);
+                if k == 0 && o.fail != "" { fail = o.fail; }
+                if as_wide(o, p, r) { shape = this; path = o; }
+            }
+        }
+        const asked = if shape == "" { cad.Asked(lines: [], code: "", message: "") } else { cad.ask(worker, ["flat " + shape]) };
+        const mids = if asked.code == "" && len(asked.lines) > 0 && starts_with(asked.lines[0], "flat ") { mids_of(lowest_of(flats_of(asked.lines[0]))) } else { [] };
+        return if fail != "" { Widest(shape: "", path: outline_fail(fail), mids: []) }
+            else if shape == "" { Widest(shape: "", path: outline_fail("MACHINING_SETUP_INVALID no level of the part is as wide as the whole part, so cutting straight down round it would cut into it"
+                                                                       + mech.help_mark + "mill it as a 3-D shape with std.mill3d"), mids: []) }
+            else { Widest(shape: shape, path: path, mids: mids) };
     }
 
     /// An edge of the offset outline as the CAD worker reads it: its kind (1 a line, 2 a circle, 3 another curve),
     /// its ends, a circle's centre and middle, another curve's points along it.
     record Kept { kind: Int; p0: Array<Scalar>; p1: Array<Scalar>; c: Array<Scalar>; m: Array<Scalar>; pts: Array<Array<Scalar>>; }
 
-    /// The outline with curves other than lines and arcs (or one Da Ponte does not offset itself), offset by the CAD
-    /// worker through Open CASCADE and chained and chorded as std_cnc._outline does.
-    fn worker_outline(p: cad.Part, offset: Scalar, worker: Text) -> Outline {
-        const r = cad.ask(worker, ["outline " + text(offset, exact: true) + " " + p.shape]);
+    /// The outline of a solid's lowest face, moved out by `offset` (in when negative, for the pocket `what` names) by
+    /// the CAD worker through Open CASCADE, chained and chorded as std_cnc._outline does.
+    fn outline(shape: Text, offset: Scalar, what: Text, worker: Text) -> Outline {
+        const r = cad.ask(worker, ["outline " + text(offset, exact: true) + " " + shape]);
         const w = if r.code == "" && len(r.lines) > 0 { cad.words(r.lines[0]) } else { [] };
         const ok = len(w) > 1 && w[0] == "outline";
         var es: Array<Kept> = [];
         var at = 2;
-        for k in 0..(if ok { floor(cad.num(w[1])) } else { 0 }) {
+        for k in 0..(if ok { max(floor(cad.num(w[1])), 0) } else { 0 }) {
             const count = floor(cad.num(w[at]));
             const v = [cad.num(w[j]) for j in at + 1..at + 1 + count];
             const kind = floor(v[0]);
@@ -691,32 +1056,21 @@ module cnc {
         const area = nav.py_sum([pts[k][0] * pts[k + 1][1] - pts[k + 1][0] * pts[k][1] for k in 0..len(pts) - 1]);
         return if r.code != "" { outline_fail(r.code + " " + r.message) }
             else if len(r.lines) > 0 && starts_with(r.lines[0], "fail ") { outline_fail(slice(r.lines[0], 5, len(r.lines[0]))) }
+            else if ok && len(es) == 0 && offset < 0.0 {
+                outline_fail("MACHINING_TOOL_INVALID the tool is too wide for " + what + ": " + (if w[1] == "-2" { "it cannot get through its narrowest part" } else { "it does not fit inside" })
+                             + mech.help_mark + "use a smaller end mill") }
             else if !ok || len(es) == 0 { outline_fail("CAD_OPERATION_FAILED the CAD worker did not give the part's outline") }
             else { Outline(start: start, segs: segs, ccw: area > 0.0, fail: "") };
     }
 
-    fn seg_of(pc: cad.Piece) -> Seg {
-        const p0 = xy(pc.s);
-        const c = if pc.arc { xy(cad.centre_of(pc.s, pc.m, pc.e)) } else { [0.0, 0.0] };
-        const pm = if pc.arc { xy(pc.m) } else { [0.0, 0.0] };
-        const cross = (p0[0] - c[0]) * (pm[1] - c[1]) - (p0[1] - c[1]) * (pm[0] - c[0]);
-        return Seg(arc: pc.arc, e: xy(pc.e), c: c, cw: cross < 0.0);
-    }
-
-    fn outline_of(ps: Array<cad.Piece>) -> Outline {
-        const start = xy(ps[0].s);
-        const segs = [seg_of(pc) for pc in ps];
-        const pts = [start] + [sg.e for sg in segs];
-        const area = nav.py_sum([pts[k][0] * pts[k + 1][1] - pts[k + 1][0] * pts[k][1] for k in 0..len(pts) - 1]);
-        return Outline(start: start, segs: segs, ccw: area > 0.0, fail: "");
-    }
-
-    /// The outline as the current setup sees it: after a flip one axis is mirrored, reversing the way round.
+    /// The outline as the current setup sees it: from the part's centre, and after a flip with one axis mirrored,
+    /// reversing the way round.
     fn mirrored(s: St, o: Outline) -> Outline {
         const sx = 0.0 + s.sx;
         const sy = 0.0 + s.sy;
-        const m = [Seg(arc: g.arc, e: [sx * g.e[0], sy * g.e[1]], c: [sx * g.c[0], sy * g.c[1]], cw: if g.arc { !g.cw } else { g.cw }) for g in o.segs];
-        return if s.sx * s.sy == 1 || o.fail != "" { o } else { Outline(start: [sx * o.start[0], sy * o.start[1]], segs: m, ccw: !o.ccw, fail: "") };
+        const turned = s.sx * s.sy == -1;
+        const m = [Seg(arc: g.arc, e: [sx * (g.e[0] - s.cx), sy * (g.e[1] - s.cy)], c: [sx * (g.c[0] - s.cx), sy * (g.c[1] - s.cy)], cw: g.cw != turned) for g in o.segs];
+        return if o.fail != "" { o } else { Outline(start: [sx * (o.start[0] - s.cx), sy * (o.start[1] - s.cy)], segs: m, ccw: o.ccw != turned, fail: "") };
     }
 
     /// Python's x % (2 pi) for |x| at most 2 pi.
@@ -893,22 +1247,30 @@ module cnc {
     fn plan_profile(m: Machine, n: Int, s0: St, st: Step) -> St {
         const t = tool0(st);
         const r = t.diameter / 2.0;
-        const final = mirrored(s0, outline(s0.part, r, s0.worker));
-        const rough = if st.finish > 0.0 { mirrored(s0, outline(s0.part, r + st.finish, s0.worker)) } else { final };
+        const wide = widest(s0.part, r, s0.worker);
+        const final = mirrored(s0, wide.path);
+        const rough = if st.finish > 0.0 && final.fail == "" { mirrored(s0, outline(wide.shape, r + st.finish, "", s0.worker)) } else { final };
         const tab_top = if st.tabs > 0 { -(s0.setup_thickness - st.tab_h) } else { 0.0 };
         const span = if st.tabs > 0 { st.tab_w + t.diameter } else { 0.0 };
         const fail = if final.fail != "" { final.fail } else { rough.fail };
-        const words = cad.words(fail);
         const placed = if fail == "" && st.tabs > 0 && st.tab_h < s0.setup_thickness - 1.0e-9 { place_tabs(final, st.tabs, span, st.tab_w) } else { Tabs(centres: [], fail: "") };
         return if st.dpp <= 0.0 { failed(s0, "MACHINING_SETUP_INVALID", "depth per pass must be positive") }
-            else if fail != "" { failed(s0, words[0], join([words[k] for k in 1..len(words)], " ")) }
+            else if fail != "" { failed_as(s0, fail) }
             else if st.tabs > 0 && st.tab_h >= s0.setup_thickness - 1.0e-9 {
                 failed(s0, "MACHINING_SETUP_INVALID", "tabs " + f3(st.tab_h) + " mm high do not fit in " + f3(s0.setup_thickness) + " mm of stock" + mech.help_mark + "use a lower tab_height") }
             else if placed.fail != "" { failed(s0, "MACHINING_SETUP_INVALID", placed.fail) }
-            else { profile_moves(m, n, s0, st, t, final, rough, tab_top, span, placed.centres) };
+            else if st.tabs > 0 && let_go(kept_tabs(s0, st, n)) {
+                failed(s0, "MACHINING_SETUP_INVALID", "this second outside profile cuts away the tabs that hold the part (step " + text(n) + "): it would come loose while the tool is cutting" + mech.help_mark
+                       + "cut the outside profile once, in the last setup") }
+            else { profile_moves(m, n, St(s0, held: if st.tabs > 0 { kept_tabs(s0, st, n) } else { [] }), st, t, final, rough, tab_top, span, placed.centres, missed_of(wide.mids, wide.path, r)) };
     }
 
-    fn profile_moves(m: Machine, n: Int, s0: St, st: Step, t: Tool, final: Outline, rough: Outline, tab_top: Scalar, span: Scalar, centres: Array<Array<Scalar>>) -> St {
+    /// The tabs this outline leaves, where earlier ones left something for them to be made of.
+    fn kept_tabs(s: St, st: Step, n: Int) -> Array<Held> =
+        if len(s.held) > 0 { [Held(low: max(0.0, s.held[0].low), high: min(st.tab_h, s.held[0].high), asked: st.tab_h, step: n)] }
+        else { [Held(low: 0.0, high: st.tab_h, asked: st.tab_h, step: n)] };
+
+    fn profile_moves(m: Machine, n: Int, s0: St, st: Step, t: Tool, final: Outline, rough: Outline, tab_top: Scalar, span: Scalar, centres: Array<Array<Scalar>>, missed: Int) -> St {
         const r = t.diameter / 2.0;
         const dep = depth(s0);
         var s = tool_change(m, s0, t, st.rpm);
@@ -918,7 +1280,7 @@ module cnc {
         s = line(s, "(the tool centre runs " + f3(r) + " mm outside the part edge" + leave + ", " + direction + ")");
         if st.tabs > 0 { s = line(s, "(" + text(st.tabs) + " tabs, " + f3(st.tab_w) + " mm wide: below Z" + f3(tab_top) + " the tool lifts over them)"); }
         s = rapid_xy(s, rough.start[0], rough.start[1], "start of the outline");
-        const passes = nav.ceil_int(dep / st.dpp);
+        const passes = ceil_near(dep / st.dpp);
         const rough_spans = if st.tabs > 0 { tab_spans(rough, centres, span) } else { no_spans() };
         for k in 0..passes {
             const z = -min(dep, (0.0 + k + 1) * st.dpp);
@@ -937,34 +1299,106 @@ module cnc {
                                       + " mm high) holding the part in the stock: cut them after the program ends and file the edges flush." }
                      else { "Step " + text(n) + " cuts all the way through with no tabs: hold the part with double-sided tape or a spoilboard clamp layout, "
                             + "or add tabs: 4 to the cnc.profile step." };
-        return St(s, notes: s.notes + [note]);
+        const gap = if missed == 0 { [] } else { ["Step " + text(n) + " cannot reach " + text(missed) + " edge" + (if missed != 1 { "s" } else { "" })
+                                                  + " of the outline: a gap or inside corner there is narrower than the ⌀" + f3(t.diameter) + " mm tool. Use a smaller end mill, or finish it by hand."] };
+        return St(s, notes: s.notes + gap + [note]);
     }
 
     fn plan_step(m: Machine, stock: Stock, s: St, st: Step, n: Int) -> St =
         if st.op == "drill" { plan_drill(m, s, st) }
         else if st.op == "helical_bore" { plan_helix(m, s, st) }
+        else if st.op == "counterbore" { plan_counterbore(m, s, st) }
         else if st.op == "pocket" { plan_pocket(m, s, st) }
-        else if st.op == "face" { plan_face(m, stock, s, st) }
+        else if st.op == "face" { plan_face(m, n, stock, s, st) }
         else if st.op == "profile" { plan_profile(m, n, s, st) }
         else { St(plan_flip(s, st), setup: s.setup + 1) };
 
     // ------------------------------------------------------------------ the job
 
-    fn expand_holes(steps: Array<Step>, p: cad.Part) -> Array<Step> {
+    record Expanded { steps: Array<Step>; fail: Text; }
+
+    fn hole_fits(f: cad.Feat, t: Tool) -> Bool {
+        const d = mm(f.diameter[0]);
+        return if t.kind == "drill" { abs(d - t.diameter) <= 0.01 } else { (d - t.diameter) / 2.0 > 0.05 };
+    }
+
+    fn within(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    /// Whether a hole is one of those called `wanted`: the hole itself, or one of a pattern (bolts_1, bolts_2, ...).
+    fn of_name(name: Text, wanted: Text) -> Bool {
+        const rest = if starts_with(name, wanted + "_") { slice(name, len(wanted) + 1, len(name)) } else { "" };
+        return name == wanted || (rest != "" && all([any([slice(rest, k, k + 1) == d for d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]]) for k in 0..len(rest)]));
+    }
+
+    /// Each cnc.holes step as one step per hole its tool can make (std_cnc._expand_holes).
+    fn expand_holes(steps: Array<Step>, p: cad.Part, cuts: Array<Cut>) -> Expanded {
         var out: Array<Step> = [];
+        var fail = "";
         const bores = [f for f in p.feats if f.kind == "bore"];
+        const own = [s.feature[0].name for s in steps if s.op == "drill" || s.op == "helical_bore"];
+        var taken = own;
+        var side = 1;
         for s in steps {
+            if s.op == "flip" { side = -side; taken = own; }
             if s.op != "holes" { out = out + [s]; }
             else {
-                for f in bores {
-                    const t = tool0(s);
+                const t = tool0(s);
+                const up = side;
+                const here = [c.name for c in cuts if c.side != 0 && c.known && (c.through || c.side == up)];
+                const gone = taken;
+                const group = [f for f in bores if s.about == "" || of_name(f.name, s.about)];
+                const mine = [f for f in group if !within(gone, f.name) && hole_fits(f, t) && within(here, f.name)];
+                const left = ["'" + f.name + "' ⌀" + f3(mm(f.diameter[0])) + " mm" for f in group if !within(gone, f.name)];
+                if len(group) == 0 && len(bores) > 0 && fail == "" {
+                    fail = "FEATURE_REFERENCE_INVALID cnc.holes: the part has no holes named '" + s.about + "'" + mech.help_mark + "its holes: " + join([f.name for f in bores], ", ")
+                        + ". A pattern is named without its numbers: bolts for bolts_1, bolts_2, ...";
+                }
+                if len(mine) == 0 && fail == "" {
+                    fail = "MACHINING_TOOL_INVALID cnc.holes with " + label(t) + " has no hole to make here: " + (if len(left) > 0 { "none of the holes left suits it from this side (" + join(left, ", ") + ")" } else { "every hole already has a step" })
+                        + mech.help_mark + "a drill makes holes of its own diameter; an end mill makes holes wider than itself";
+                }
+                for f in mine {
+                    taken = taken + [f.name];
                     out = out + [if t.kind == "drill" {
                             Step(s, op: "drill", feature: [f], peck: 1.0 * t.diameter, defaults: ["peck " + f3(1.0 * t.diameter) + " mm (default: " + pct(1.0) + "% of tool ⌀)"]) }
                         else { Step(s, op: "helical_bore", feature: [f], pitch: 0.10 * t.diameter, defaults: ["pitch " + f3(0.10 * t.diameter) + " mm (default: " + pct(0.10) + "% of tool ⌀)"]) }];
                 }
             }
         }
-        return out;
+        return Expanded(steps: out, fail: fail);
+    }
+
+    /// What the plan leaves (std_cnc._left_uncut): features no step cuts, counterbores and countersinks, threads.
+    fn left_uncut(steps: Array<Step>, p: cad.Part, cuts: Array<Cut>) -> Array<Text> {
+        var made: Array<Text> = [];
+        var heads: Array<Text> = [];
+        var side = 1;
+        for s in steps {
+            if s.op == "flip" { side = -side; }
+            if len(s.feature) > 0 {
+                const name = s.feature[0].name;
+                const c = [x for x in cuts if x.name == name];
+                made = made + [name];
+                if s.op == "counterbore" || (s.op == "helical_bore" && len(c) > 0 && c[0].side == side) { heads = heads + [name]; }
+            }
+        }
+        var whole: Array<Text> = [];
+        var notes: Array<Text> = [];
+        for f in p.feats {
+            const cs = [x for x in cuts if x.name == f.name];
+            if len(cs) > 0 && !within(made, f.name) {
+                whole = whole + [(if f.kind == "bore" { "hole" } else { f.kind }) + " '" + f.name + "'" + (if f.kind == "bore" { " ⌀" + f3(mm(f.diameter[0])) + " mm" } else { "" })
+                                 + (if cs[0].side == 0 { " (in a side of the part)" } else { "" })];
+            }
+            if len(cs) > 0 && within(made, f.name) && f.kind == "bore" {
+                if cs[0].head == "counterbore" && !within(heads, f.name) {
+                    notes = notes + ["No step cuts the ⌀" + f3(cs[0].head_d) + " mm counterbore of hole '" + f.name + "'. Add cnc.counterbore for it, in the setup where it faces up."];
+                }
+                if cs[0].head == "countersink" { notes = notes + ["Hole '" + f.name + "' has a countersink, which this program does not cut: cut it with a countersink bit."]; }
+                if f.thread != "" { notes = notes + ["Hole '" + f.name + "' is tapped " + split(f.thread, "|")[0] + ": this program only makes the hole. Tap it afterwards."]; }
+            }
+        }
+        return (if len(whole) > 0 { ["No step cuts " + join(whole, ", ") + ". Add a step for each, or make them another way."] } else { [] }) + notes;
     }
 
     record Problem { code: Text; message: Text; }
@@ -1002,11 +1436,15 @@ module cnc {
         const m = machine_of(mech.arg(a, "machine"));
         const given = [step_of(v) for v in val.items_of(mech.arg(a, "steps"))];
         const bores = [f for f in p.feats if f.kind == "bore"];
-        const steps = expand_holes(given, p);
+        const cuts = cuts_of(p, worker);
+        const wider = if cuts.fail == "" { expand_holes(given, p, cuts.list) } else { Expanded(steps: given, fail: "") };
+        const steps = wider.steps;
         const sz = part_size(p);
         const over = [k for k in 0..3 if stock.size[k] > m.travel[k] + 1.0e-6];
         const problem = step_problem(m, steps);
         return if any([s.op == "holes" for s in given]) && len(bores) == 0 { bad("cnc.holes found no holes on the part") }
+            else if cuts.fail != "" { mech.fail(split(cuts.fail, " ")[0], slice(cuts.fail, len(split(cuts.fail, " ")[0]) + 1, len(cuts.fail))) }
+            else if wider.fail != "" { mech.fail(split(wider.fail, " ")[0], slice(wider.fail, len(split(wider.fail, " ")[0]) + 1, len(wider.fail))) }
             else if sz[0] > stock.size[0] + 1.0e-6 || sz[1] > stock.size[1] + 1.0e-6 || sz[2] > stock.size[2] + 1.0e-6 {
                 bad("the part (" + f3(sz[0]) + " × " + f3(sz[1]) + " × " + f3(sz[2]) + " mm) does not fit in the stock (" + f3(stock.size[0]) + " × " + f3(stock.size[1]) + " × "
                     + f3(stock.size[2]) + " mm)" + mech.help_mark + "use cnc.stock_for(part, margin: 5 mm, material: ...) to size the stock automatically") }
@@ -1016,15 +1454,30 @@ module cnc {
                                         + f3(m.travel[over[0]]) + " mm)") }
             else if problem.code != "" { mech.fail(problem.code, problem.message) }
             else if len(steps) > 0 && steps[0].op == "flip" { bad("the plan starts with cnc.flip(): there is nothing to turn over yet" + mech.help_mark + "clamp the stock the way the first setup needs it and remove the first cnc.flip()") }
-            else { run_job(p, stock, m, steps, sz, worker) };
+            else { run_job(p, stock, m, steps, sz, cuts.list, worker) };
     }
 
-    fn run_job(p: cad.Part, stock: Stock, m: Machine, steps: Array<Step>, sz: Array<Scalar>, worker: Text) -> mech.Out {
+    /// The middle of the part's bounding box, which the program calls X0 Y0.
+    fn middle(p: cad.Part, k: Int) -> Scalar {
+        // to a ten-thousandth, as std_cnc has it: the kernels' boxes differ further along
+        const c = round4((p.low[k] + p.high[k]) / 2.0 + 1.0e-9);
+        return if c == 0.0 { 0.0 } else { c };
+    }
+
+    /// Where the design's own origin is, when it is not at the part's centre.
+    fn design_origin(p: cad.Part) -> Array<Text> {
+        const cx = middle(p, 0);
+        const cy = middle(p, 1);
+        return if cx == 0.0 && cy == 0.0 { [] }
+            else { ["The design's own X0 Y0 is at X" + f3(-cx) + " Y" + f3(-cy) + " from there: every position in this program is measured from the part's centre"] };
+    }
+
+    fn run_job(p: cad.Part, stock: Stock, m: Machine, steps: Array<Step>, sz: Array<Scalar>, cuts: Array<Cut>, worker: Text) -> mech.Out {
         const first = [s.tool[0].number for s in steps if len(s.tool) > 0];
         var s = St(x: 0.0, y: 0.0, z: safe_z, lines: [:], nl: 0, cut: 0.0, rapid: 0.0, loaded: -1, loaded_rpm: -1, spinning: false,
                    z_tool: if len(first) > 0 { first[0] } else { -1 }, thickness: stock.size[2], setup_thickness: stock.size[2],
                    top_extra: stock.size[2] - sz[2] - stock.extra_bottom, bottom_extra: stock.extra_bottom, sx: 1, sy: 1, setup: 1, notes: [], code: "", message: "",
-                   part: p, worker: worker);
+                   part: p, worker: worker, cx: middle(p, 0), cy: middle(p, 1), cuts: cuts, own_heads: [st.feature[0].name for st in steps if st.op == "counterbore"], held: []);
         var blocks: Array<Block> = [];
         for k in 0..len(steps) {
             if s.code == "" {
@@ -1040,7 +1493,7 @@ module cnc {
         const fix = if s.top_extra > 1.0e-6 { "add a cnc.face step" }
             else { "the extra " + f3(s.bottom_extra) + " mm is on the side facing the table: add cnc.flip() and then a cnc.face step, or face that side before the last flip" };
         const notes = s.notes + (if left > 1.0e-6 { ["The stock is still " + f3(left) + " mm thicker than the part at the end of the plan: the part will come out thicker than designed ("
-                                                     + fix + ")."] } else { [] });
+                                                     + fix + ")."] } else { [] }) + left_uncut(steps, p, cuts);
         const rapid = nav.py_sum([b.rapid for b in blocks]);
         const cut_min = nav.py_sum([b.cut / b.feed for b in blocks if b.feed > 0.0]);
         const tools = [st.tool[0].number for st in steps if len(st.tool) > 0];
@@ -1048,13 +1501,13 @@ module cnc {
         const flips = len([st for st in steps if st.op == "flip"]);
         const minutes = cut_min + rapid / 5000.0 + 0.5 * (0.0 + changes) + 5.0 * (0.0 + flips);
         const head_lines = if m.dialect == "linuxcnc" { 16 } else { 14 };
-        var lines = head_lines + 6;
+        var lines = head_lines + 6 + len(design_origin(p));
         for b in blocks { lines = lines + 2 + len(b.lines); }
         return if s.code != "" { mech.fail(s.code, s.message) }
             else { mech.gave(val.Value.thing(cls: "Job", shown: "CNC job: " + text(len(steps)) + " steps, about " + text(nav.ceil_int(minutes)) + " min, "
                                                               + text(lines) + " lines of G-code",
                                              names: ["@minutes", "@steps", "@program", "@sheet"],
-                                             fields: [num(minutes), int_v(len(steps)), words(program(p, stock, m, steps, blocks)), words(sheet(stock, m, steps, blocks, s.setup, minutes, notes))])) };
+                                             fields: [num(minutes), int_v(len(steps)), words(program(p, stock, m, steps, blocks)), words(sheet(p, stock, m, steps, blocks, s.setup, minutes, notes))])) };
     }
 
     /// What the program and the sheet say of tool lengths (std_cnc._tool_length_text).
@@ -1071,7 +1524,7 @@ module cnc {
         const linux = m.dialect == "linuxcnc";
         var lines = ["(Stock: " + f3(stock.size[0]) + " x " + f3(stock.size[1]) + " x " + f3(stock.size[2]) + " mm " + stock.material + ")",
                      "(Part features: " + (if len(names) > 0 { join(names, ", ") } else { "none" }) + ")",
-                     "(Machine: " + m.name + ")", "(Origin: X0 Y0 = centre of the part, Z0 = top of the stock)", "(" + tool_lengths(m, steps) + ")",
+                     "(Machine: " + m.name + ")", "(Origin: X0 Y0 = centre of the part, Z0 = top of the stock)"] + ["(" + o + ")" for o in design_origin(p)] + ["(" + tool_lengths(m, steps) + ")",
                      "(Units: millimetres. Generated from Da Ponte source; edit the .dp file, not this file.)", "", "G21  (units: millimetres)"]
             + (if linux { ["G40  (cutter radius compensation off)"] } else { [] })
             + ["G90  (absolute positioning)", "G17  (XY plane for arcs)", "G54  (work offset 1)"]
@@ -1085,10 +1538,10 @@ module cnc {
     export fn gcode(job: val.Value, name: Text) -> Text = "%\n(Da Ponte machining program: " + name + ")\n" + t_of(job, "@program");
 
     /// The setup sheet after its title line (std_cnc.setup_sheet).
-    fn sheet(stock: Stock, m: Machine, steps: Array<Step>, blocks: Array<Block>, setups: Int, minutes: Scalar, notes: Array<Text>) -> Text {
+    fn sheet(p: cad.Part, stock: Stock, m: Machine, steps: Array<Step>, blocks: Array<Block>, setups: Int, minutes: Scalar, notes: Array<Text>) -> Text {
         var lines = ["", "Generated by Da Ponte from the source plan. Check every item before running the machine.", "", "## Stock and origin",
                      "- Stock: " + f3(stock.size[0]) + " × " + f3(stock.size[1]) + " × " + f3(stock.size[2]) + " mm, " + stock.material,
-                     "- Work origin (G54): X0 Y0 at the **centre of the part**, Z0 on the **top of the stock**",
+                     "- Work origin (G54): X0 Y0 at the **centre of the part**, Z0 on the **top of the stock**"] + ["- " + o for o in design_origin(p)] + [
                      "- Through-cuts go " + f3(breakthrough) + " mm below the stock: use a spoilboard",
                      "- Machine: " + m.name + " (travel " + f3(m.travel[0]) + " × " + f3(m.travel[1]) + " × " + f3(m.travel[2]) + " mm)",
                      "- " + tool_lengths(m, steps)];
@@ -1147,6 +1600,6 @@ module cnc {
         else if op == "program" { made_program(a) }
         else if op == "estimated_time" {
             mech.gave(val.number(val.Q(val.scalar(hid(mech.arg(a, "job"), "@minutes") * 60.0), dim: val.dm(0, 0, 1, 0, 0), unit: units.parse("min")))) }
-        else if any([op == x for x in ["holes", "drill", "helical_bore", "pocket", "profile", "face"]]) { made_step(op, a) }
+        else if any([op == x for x in ["holes", "drill", "helical_bore", "counterbore", "pocket", "profile", "face"]]) { made_step(op, a) }
         else { mech.fail("NOT_EVALUATED", "the standard operation std.cnc." + op + " is not worked out by the evaluator in Da Ponte yet") };
 }

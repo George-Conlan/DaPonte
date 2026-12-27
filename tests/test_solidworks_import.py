@@ -95,6 +95,7 @@ class ThroughSolidWorks(unittest.TestCase):
                 exe = native.compiler()
             except (native.NativeUnavailable, native.NotCompiled):
                 return
+            env["DAPONTE_BACKENDS"] = os.environ.get("DAPONTE_BACKENDS", "cad")  # native.py sets it as it is imported
             out2 = Path(d) / "native" / "block.dp"
             out2.parent.mkdir(); (Path(d) / "work").mkdir()
             n = subprocess.run([str(exe), "--import", str(part), str(native.STDLIB), "--out", str(out2), "--cad", str(native.cad_worker()),

@@ -1,0 +1,9 @@
+// bug: a simulated differential pressure in hectopascals was used as pascals to work out the airspeed
+// source: https://github.com/PX4/PX4-Autopilot/pull/482
+// expect: correct
+module bug {
+    fn indicated_airspeed(q: Pressure) -> LinearSpeed = sqrt(2 * q / 1.225 [kg/m^3]);
+    const diff_pressure = 2.45 * 100 Pa;          // 2.45 hPa
+    export const ias = indicated_airspeed(diff_pressure);
+    export const ok = abs(ias - 20.0 [m/s]) < 1e-06 [m/s];
+}

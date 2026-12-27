@@ -32,8 +32,11 @@ from .diagnostics import DiagnosticBag
 from .source import Span
 from .syntax import (
     Assign, Binary, Block, BoolLit, Call, Const, Expr, Fn, ForStmt, IfExpr, IfStmt, Index, LocalConst, Member,
+    WhileStmt, ReturnStmt, BreakStmt, ContinueStmt,
     Match, Name, NoneLit, NumberLit, QuantityLit, TextLit, Toleranced, Unary, ArrayLit,
 )
+
+from .reserved import RESERVED, safe_name  # noqa: E402,F401  (the names every backend writes)
 
 # ------------------------------------------------------------------ types
 
@@ -226,12 +229,35 @@ class IfThen:
 
 
 @dataclass
+class While:
+    cond: IRExpr
+    body: list
+
+
+@dataclass
+class Return:
+    """`return e;` before the end of a function's body."""
+
+    value: IRExpr
+
+
+@dataclass
+class Break:
+    pass
+
+
+@dataclass
+class Continue:
+    pass
+
+
+@dataclass
 class Function:
     qualified: str
     params: list  # [(name, IRType)]
     ret: IRType
     body: list
-    result: IRExpr
+    result: IRExpr | None  # None: the body returns on every path before its end
     doc: str = ""
     tparams: list = field(default_factory=list)  # names of a generic function's type parameters
 
@@ -404,8 +430,12 @@ class Lowerer:
         local_names = {n for n, _ in params}
         self.local_ir = dict(params)
         if isinstance(node.body, Block):
-            body = self.stmts(node.body.stmts, local_names)
-            result = self.expr(node.body.result, local_names, ret)
+            saved_ret, self.ret_ir = getattr(self, "ret_ir", None), ret
+            try:
+                body = self.stmts(node.body.stmts, local_names)
+            finally:
+                self.ret_ir = saved_ret
+            result = self.expr(node.body.result, local_names, ret) if node.body.result is not None else None
         else:
             body, result = [], self.expr(node.body, local_names, ret)
         tps = s.tparams or []
@@ -445,6 +475,14 @@ class Lowerer:
             elif isinstance(st, IfStmt):
                 out.append(IfThen(self.expr(st.cond, local_names), self.stmts(st.then, local_names),
                                   self.stmts(st.otherwise, local_names) if st.otherwise is not None else None))
+            elif isinstance(st, WhileStmt):
+                out.append(While(self.expr(st.cond, local_names), self.stmts(st.body, local_names)))
+            elif isinstance(st, ReturnStmt):
+                out.append(Return(self.expr(st.value, local_names, self.ret_ir)))
+            elif isinstance(st, BreakStmt):
+                out.append(Break())
+            elif isinstance(st, ContinueStmt):
+                out.append(Continue())
         return out
 
     # ---- expressions
@@ -512,7 +550,11 @@ class Lowerer:
                 if t.kind == "int":
                     return Builtin(t, "ipow", [base, Lit(INT, n)])
                 return Builtin(t, "pow", [base, Lit(NUMBER, n)])
-            return BinOp(t, e.op, self.expr(e.left, local_names), self.expr(e.right, local_names))
+            left, right = self.expr(e.left, local_names), self.expr(e.right, local_names)
+            if e.op in ("==", "!=") and left.type.kind == "record":  # records compare field by field
+                same = _fields_equal(left, right)
+                return same if e.op == "==" else UnOp(BOOL, "!", same)
+            return BinOp(t, e.op, left, right)
         if isinstance(e, IfExpr):
             return Cond(t, self.expr(e.cond, local_names), self.expr(e.then, local_names, t),
                         self.expr(e.otherwise, local_names, t))
@@ -698,6 +740,16 @@ def show_expr(e: IRExpr) -> str:
     return "?"
 
 
+def _fields_equal(a: IRExpr, b: IRExpr) -> IRExpr:
+    """a == b for two records: each field equal, a record field compared the same way."""
+    out: IRExpr | None = None
+    for name, ft in a.type.fields:
+        fa, fb = GetField(ft, a, name), GetField(ft, b, name)
+        one = _fields_equal(fa, fb) if ft.kind == "record" else BinOp(BOOL, "==", fa, fb)
+        out = one if out is None else BinOp(BOOL, "&&", out, one)
+    return out if out is not None else Lit(BOOL, True)
+
+
 def show_stmts(stmts: list, indent: str) -> list[str]:
     out = []
     for s in stmts:
@@ -717,6 +769,15 @@ def show_stmts(stmts: list, indent: str) -> list[str]:
             if s.otherwise is not None:
                 out.append(f"{indent}else:")
                 out += show_stmts(s.otherwise, indent + "    ")
+        elif isinstance(s, While):
+            out.append(f"{indent}while {show_expr(s.cond)}:")
+            out += show_stmts(s.body, indent + "    ")
+        elif isinstance(s, Return):
+            out.append(f"{indent}return {show_expr(s.value)}")
+        elif isinstance(s, Break):
+            out.append(f"{indent}break")
+        elif isinstance(s, Continue):
+            out.append(f"{indent}continue")
     return out
 
 
@@ -740,7 +801,8 @@ def dump(prog: Program) -> str:
         out += [f"; {line}" for line in f.doc.splitlines()]
         out.append(f"fn @{name}{generic}({params}) -> {f.ret.describe()}:")
         out += show_stmts(f.body, "    ")
-        out.append(f"    return {show_expr(f.result)}")
+        if f.result is not None:
+            out.append(f"    return {show_expr(f.result)}")
         out.append("")
     for name, (reason, span) in prog.skipped.items():
         out.append(f"; host only (not lowered): @{name}: {reason}  [{span.location()}]")

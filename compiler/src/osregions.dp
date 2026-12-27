@@ -1,0 +1,834 @@
+/// The regions a sketch's curves divide its plane into (sketch_regions.py, roadmap item 191i), for the Onshape
+/// feature translator (osfeatures.dp).
+///
+/// Onshape extrudes a sketch by its regions: the pieces of the plane its curves bound. Curves may cross or touch, so a
+/// line across a circle makes two half discs and two overlapping circles make three pieces. Each line, arc, circle and
+/// spline is split where it meets another, the pieces are joined into the boundaries of the regions, and the regions
+/// lying inside others are found. A region is an outline with the outlines of its holes. The pieces keep the id of the
+/// sketch curve they came from, so an Onshape query that names a region by its curves can be matched to it.
+module osregions {
+    import self.values as val;
+
+    const eps = 1.0e-6;  // mm: points closer than this are one point
+    const pi = 3.141592653589793;
+    const tau = 6.283185307179586;
+
+    /// One sketch curve in the sketch's own 2D coordinates (mm), as osfeatures reads it: a line from a to b, an arc
+    /// from a to b through `through` about `centre`, a circle about a, or a spline through `pts` (its ends
+    /// included) leaving and arriving with the derivatives `dirs`, or a B-spline whose poles are `pts` with `bs` its
+    /// degree, whole knot vector (from 0 to 1) and weights (none unless rational), one after the other. Any other
+    /// kind is named by Onshape's type.
+    export record Curve { kind: Text; id: Text; a: Array<Scalar>; b: Array<Scalar>; through: Array<Scalar>; r: Scalar; centre: Array<Scalar>;
+                          construction: Bool; pts: Array<Array<Scalar>>; dirs: Array<Array<Scalar>>; bs: Array<Scalar>; }
+
+    fn atan2r(y: Scalar, x: Scalar) -> Scalar = val.r_atan2(y, x);
+
+    fn cosr(x: Scalar) -> Scalar = val.r_cos(x);
+
+    fn sinr(x: Scalar) -> Scalar = val.r_sin(x);
+
+    fn dist(p: Array<Scalar>, q: Array<Scalar>) -> Scalar = sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]));
+
+    fn hyp(x: Scalar, y: Scalar) -> Scalar = sqrt(x * x + y * y);
+
+    /// An arc's start angle and its signed sweep (through its middle point): [a0, sweep].
+    export fn angles(c: Curve) -> Array<Scalar> {
+        const a0 = atan2r(c.a[1] - c.centre[1], c.a[0] - c.centre[0]);
+        const am = atan2r(c.through[1] - c.centre[1], c.through[0] - c.centre[0]);
+        const a1 = atan2r(c.b[1] - c.centre[1], c.b[0] - c.centre[0]);
+        const ccw = (am - a0) % tau;
+        const full = (a1 - a0) % tau;
+        return if ccw < full { [a0, full] } else { [a0, full - tau] };
+    }
+
+    /// Points spread along the inside of the curve (not its ends): n of them.
+    export fn samples(c: Curve, n: Int) -> Array<Array<Scalar>> {
+        const poly = if c.kind == "spline" { spline_points(c.pts, c.dirs, c.bs) } else { [] };
+        const an = if c.kind == "arc" { angles(c) } else { [0.0, 0.0] };
+        return if c.kind == "spline" { [along(poly, 1.0 * (k + 1) / (n + 1)) for k in 0..n] }
+            else if c.kind == "line" { [[c.a[0] + (c.b[0] - c.a[0]) * (1.0 * (k + 1) / (n + 1)), c.a[1] + (c.b[1] - c.a[1]) * (1.0 * (k + 1) / (n + 1))] for k in 0..n] }
+            else if c.kind == "circle" { [[c.a[0] + c.r * cosr(2.0 * pi * k / n + 0.3), c.a[1] + c.r * sinr(2.0 * pi * k / n + 0.3)] for k in 0..n] }
+            else { [[c.centre[0] + c.r * cosr(an[0] + an[1] * (k + 1) / (n + 1)), c.centre[1] + c.r * sinr(an[0] + an[1] * (k + 1) / (n + 1))] for k in 0..n] };
+    }
+
+    /// The centripetal parameters of a spline's points, from 0 to 1: each step the square root of its length.
+    fn centripetal(pts: Array<Array<Scalar>>) -> Array<Scalar> {
+        var u: Array<Scalar> = [0.0];
+        for i in 0..len(pts) - 1 { u = u + [u[len(u) - 1] + sqrt(dist(pts[i], pts[i + 1]))]; }
+        const last = u[len(u) - 1];
+        return [x / last for x in u];
+    }
+
+    /// The cubic B-spline through the points p whose derivatives at its ends are d0 and d1, along the centripetal
+    /// parameter (CadQuery's spline with those parameters and its tangents unscaled): its full knot vector, then its
+    /// poles (as cadwork.dp's `interpolated` works them out for the worker).
+    record Bspline { t: Array<Scalar>; poles: Array<Array<Scalar>>; }
+
+    fn interpolated(p: Array<Array<Scalar>>, d0: Array<Scalar>, d1: Array<Scalar>) -> Bspline {
+        const n = len(p) - 1;
+        const u = centripetal(p);
+        const t = [0.0, 0.0, 0.0, 0.0] + [u[i] for i in 1..n] + [1.0, 1.0, 1.0, 1.0];
+        const q1 = [p[0][c] + u[1] / 3.0 * d0[c] for c in 0..2];
+        const qn = [p[n][c] - (1.0 - u[n - 1]) / 3.0 * d1[c] for c in 0..2];
+        var lo: Array<Scalar> = [];
+        var di: Array<Scalar> = [];
+        var up: Array<Scalar> = [];
+        var rx: Array<Scalar> = [];
+        var ry: Array<Scalar> = [];
+        for k in 1..n {
+            const a = (t[k + 4] - t[k + 3]) * (t[k + 4] - t[k + 3]) / ((t[k + 4] - t[k + 1]) * (t[k + 4] - t[k + 2]));
+            const c = (t[k + 3] - t[k + 2]) * (t[k + 3] - t[k + 2]) / ((t[k + 5] - t[k + 2]) * (t[k + 4] - t[k + 2]));
+            const fa = if k == 1 { a } else { 0.0 };
+            const fc = if k == n - 1 { c } else { 0.0 };
+            lo = lo + [a - fa];
+            di = di + [1.0 - a - c];
+            up = up + [c - fc];
+            rx = rx + [p[k][0] - fa * q1[0] - fc * qn[0]];
+            ry = ry + [p[k][1] - fa * q1[1] - fc * qn[1]];
+        }
+        const m = n - 1;
+        var dd: Array<Scalar> = [];
+        var bx: Array<Scalar> = [];
+        var by: Array<Scalar> = [];
+        for i in 0..m {
+            const w = if i > 0 { lo[i] / dd[i - 1] } else { 0.0 };
+            dd = dd + [di[i] - (if i > 0 { w * up[i - 1] } else { 0.0 })];
+            bx = bx + [rx[i] - (if i > 0 { w * bx[i - 1] } else { 0.0 })];
+            by = by + [ry[i] - (if i > 0 { w * by[i - 1] } else { 0.0 })];
+        }
+        var inner: Array<Array<Scalar>> = [];
+        for j in 0..m {
+            const i = m - 1 - j;
+            const after = if j == 0 { [0.0, 0.0] } else { inner[0] };
+            inner = [[(bx[i] - up[i] * after[0]) / dd[i], (by[i] - up[i] * after[1]) / dd[i]]] + inner;
+        }
+        return Bspline(t: t, poles: [p[0], q1] + inner + [qn, p[n]]);
+    }
+
+    /// The point of a cubic B-spline at parameter x (de Boor's algorithm).
+    fn bspline_at(b: Bspline, x: Scalar) -> Array<Scalar> {
+        const npoles = len(b.poles);
+        // the span: the last knot interval that starts at or before x
+        var s = 3;
+        for i in 3..npoles { if b.t[i] <= x && b.t[i] < b.t[i + 1] { s = i; } }
+        var d = [b.poles[j + s - 3] for j in 0..4];
+        for r in 1..4 {
+            var nd = d;
+            for jj in 0..4 - r {
+                const j = 3 - jj;
+                const i = j + s - 3;
+                const den = b.t[i + 4 - r] - b.t[i];
+                const al = if den == 0.0 { 0.0 } else { (x - b.t[i]) / den };
+                nd = [if q == j { [(1.0 - al) * d[j - 1][0] + al * d[j][0], (1.0 - al) * d[j - 1][1] + al * d[j][1]] } else { nd[q] } for q in 0..4];
+            }
+            d = nd;
+        }
+        return d[3];
+    }
+
+    /// Points along the spline through `pts` (with `dirs` its end derivatives in mm, as Onshape gives them), as Da
+    /// Ponte's cad.spline draws it: n + 1 points at evenly spread parameters, its ends exactly its first and last
+    /// points.
+    export fn spline_points(pts: Array<Array<Scalar>>, dirs: Array<Array<Scalar>>, bs: Array<Scalar>) -> Array<Array<Scalar>> {
+        const n = 96;
+        const p = if len(bs) > 0 { floor(bs[0]) } else { 3 };
+        const lo = if len(bs) > 0 { bs[1 + p] } else { 0.0 };
+        const hi = if len(bs) > 0 { bs[1 + len(pts)] } else { 1.0 };
+        const b = if len(bs) > 0 { Bspline(t: [], poles: []) } else { interpolated(pts, dirs[0], dirs[1]) };
+        const out = if len(bs) > 0 { [bs_at(pts, bs, lo + (hi - lo) * k / n) for k in 0..n + 1] } else { [bspline_at(b, 1.0 * k / n) for k in 0..n + 1] };
+        return [pts[0]] + [out[k] for k in 1..n] + [pts[len(pts) - 1]];
+    }
+
+    // ------------------------------------------------------------------------------- B-splines (sketch_regions)
+
+    /// A B-spline's degree, knots and weights out of `bs` for n poles.
+    fn bs_degree(bs: Array<Scalar>) -> Int = floor(bs[0]);
+
+    fn bs_knots(bs: Array<Scalar>, n: Int) -> Array<Scalar> = [bs[1 + i] for i in 0..n + bs_degree(bs) + 1];
+
+    fn bs_weights(bs: Array<Scalar>, n: Int) -> Array<Scalar> = [bs[i] for i in n + bs_degree(bs) + 2..len(bs)];
+
+    /// The point of the B-spline with poles `pts` at parameter t (de Boor's algorithm, on the poles times their
+    /// weights when it is rational).
+    export fn bs_at(pts: Array<Array<Scalar>>, bs: Array<Scalar>, t: Scalar) -> Array<Scalar> {
+        const n = len(pts);
+        const p = bs_degree(bs);
+        const ks = bs_knots(bs, n);
+        const ws0 = bs_weights(bs, n);
+        const w = if len(ws0) > 0 { ws0 } else { [1.0 for i in 0..n] };
+        var k = p;
+        while k < n - 1 && ks[k + 1] <= t { k = k + 1; }
+        var d = [[pts[j + k - p][0] * w[j + k - p], pts[j + k - p][1] * w[j + k - p], w[j + k - p]] for j in 0..p + 1];
+        for r in 1..p + 1 {
+            for jj in 0..p + 1 - r {
+                const j = p - jj;
+                const lo = ks[j + k - p];
+                const hi = ks[j + 1 + k - r];
+                const a = (t - lo) / (hi - lo);
+                const v = [(1.0 - a) * d[j - 1][c] + a * d[j][c] for c in 0..3];
+                d = [if q == j { v } else { d[q] } for q in 0..p + 1];
+            }
+        }
+        return [d[p][0] / d[p][2], d[p][1] / d[p][2]];
+    }
+
+    /// A B-spline's poles and its degree, knots and weights (as `bs`).
+    export record Bs { pts: Array<Array<Scalar>>; bs: Array<Scalar>; }
+
+    /// The part of a B-spline from parameter t0 to t1 as a B-spline of its own, exactly: each end's knot inserted
+    /// until it is repeated degree + 1 times (Boehm's algorithm), the poles between kept, and the knots then scaled to
+    /// run from 0 to 1 (sketch_regions.bspline_piece).
+    export fn bs_piece(pts: Array<Array<Scalar>>, bs: Array<Scalar>, t0: Scalar, t1: Scalar) -> Bs {
+        const n0 = len(pts);
+        const p = bs_degree(bs);
+        const ws = bs_weights(bs, n0);
+        const rational = len(ws) > 0;
+        var hs = [[pts[i][0] * (if rational { ws[i] } else { 1.0 }), pts[i][1] * (if rational { ws[i] } else { 1.0 }), if rational { ws[i] } else { 1.0 }] for i in 0..n0];
+        var ks = bs_knots(bs, n0);
+        var ends: Array<Scalar> = [];
+        for u0 in [t0, t1] {
+            var u = u0;
+            const tol = 1.0e-12 * max(1.0, abs(ks[len(ks) - 1] - ks[0]));
+            for kv in ks { if abs(kv - u) <= tol { u = kv; } }
+            var times = 0;
+            for kv in ks { if kv == u { times = times + 1; } }
+            while times < p + 1 {
+                const n = len(hs);
+                var k = p;
+                while k < n - 1 && ks[k + 1] <= u { k = k + 1; }
+                var nw: Array<Array<Scalar>> = [];
+                for i in 0..n + 1 {
+                    if i <= k - p { nw = nw + [hs[i]]; }
+                    else if i <= k {
+                        const a = (u - ks[i]) / (ks[i + p] - ks[i]);
+                        nw = nw + [[(1.0 - a) * hs[i - 1][c] + a * hs[i][c] for c in 0..3]];
+                    } else { nw = nw + [hs[i - 1]]; }
+                }
+                hs = nw;
+                ks = [ks[i] for i in 0..k + 1] + [u] + [ks[i] for i in k + 1..len(ks)];
+                times = times + 1;
+            }
+            ends = ends + [u];
+        }
+        var first = -1;
+        var last = -1;
+        for i in 0..len(ks) {
+            if first < 0 && ks[i] == ends[0] { first = i; }
+            if ks[i] == ends[1] { last = i; }
+        }
+        const sub = [ks[i] for i in first..last + 1];
+        const poles = [hs[i] for i in first..first + len(sub) - p - 1];
+        const span = sub[len(sub) - 1] - sub[0];
+        return Bs(pts: [[h[0] / h[2], h[1] / h[2]] for h in poles],
+                  bs: [1.0 * p] + [(kv - sub[0]) / span for kv in sub] + (if rational { [h[2] for h in poles] } else { [] }));
+    }
+
+    /// The same B-spline run the other way.
+    export fn bs_reversed(pts: Array<Array<Scalar>>, bs: Array<Scalar>) -> Bs {
+        const n = len(pts);
+        const ks = bs_knots(bs, n);
+        const ws = bs_weights(bs, n);
+        const a = ks[0];
+        const b = ks[len(ks) - 1];
+        return Bs(pts: [pts[n - 1 - i] for i in 0..n],
+                  bs: [bs[0]] + [a + b - ks[len(ks) - 1 - i] for i in 0..len(ks)] + [ws[len(ws) - 1 - i] for i in 0..len(ws)]);
+    }
+
+    /// The point a fraction s of the way along a polyline (by its points, which the spline spreads evenly).
+    export fn along(poly: Array<Array<Scalar>>, s: Scalar) -> Array<Scalar> {
+        const x = s * (len(poly) - 1);
+        const k = if s <= 0.0 || s >= 1.0 { 0 } else { floor(x) };
+        const f = x - k;
+        return if s <= 0.0 { poly[0] } else if s >= 1.0 { poly[len(poly) - 1] }
+            else { [poly[k][0] + (poly[k + 1][0] - poly[k][0]) * f, poly[k][1] + (poly[k + 1][1] - poly[k][1]) * f] };
+    }
+
+    // ------------------------------------------------------------------------------------------------ the curves
+
+    /// A curve as the arrangement works with it: a line, arc, circle or spline (its points along it in `poly`).
+    record Cv { kind: Text; id: Text; a: Array<Scalar>; b: Array<Scalar>; centre: Array<Scalar>; r: Scalar; t0: Scalar; sweep: Scalar;
+                poly: Array<Array<Scalar>>; spts: Array<Array<Scalar>>; sdirs: Array<Array<Scalar>>; sbs: Array<Scalar>; }
+
+    fn cv_line(id: Text, a: Array<Scalar>, b: Array<Scalar>) -> Cv =
+        Cv(kind: "line", id: id, a: a, b: b, centre: [0.0, 0.0], r: 0.0, t0: 0.0, sweep: tau, poly: [], spts: [], sdirs: [], sbs: []);
+
+    fn point(c: Cv, s: Scalar) -> Array<Scalar> {
+        const t = c.t0 + c.sweep * s;
+        return if c.kind == "spline" { along(c.poly, s) }
+            else if c.kind == "line" { [c.a[0] + (c.b[0] - c.a[0]) * s, c.a[1] + (c.b[1] - c.a[1]) * s] }
+            else { [c.centre[0] + c.r * cosr(t), c.centre[1] + c.r * sinr(t)] };
+    }
+
+    /// Whether angle t lies on the arc from t0 through the signed sweep (its ends included).
+    fn on_sweep(t: Scalar, t0: Scalar, sweep: Scalar, tol: Scalar) -> Bool {
+        const d0 = if sweep >= 0.0 { (t - t0) % tau } else { (t0 - t) % tau };
+        const d = if d0 > tau - tol { 0.0 } else { d0 };
+        return d <= abs(sweep) + tol;
+    }
+
+    /// How far along an arc (0 to 1) the angle t lies.
+    fn frac(t: Scalar, t0: Scalar, sweep: Scalar) -> Scalar {
+        const d0 = if sweep >= 0.0 { (t - t0) % tau } else { (t0 - t) % tau };
+        const d = if d0 > tau - 1.0e-9 { 0.0 } else { d0 };
+        return d / abs(sweep);
+    }
+
+    /// Where p lies along the curve (0 to 1), or -1 when it is not on it.
+    fn param(c: Cv, p: Array<Scalar>) -> Scalar {
+        return if c.kind == "spline" { if dist(p, c.a) < 10.0 * eps { 0.0 } else if dist(p, c.b) < 10.0 * eps { 1.0 } else { -1.0 } }
+            else if c.kind == "line" { line_param(c, p) }
+            else { round_param(c, p) };
+    }
+
+    fn line_param(c: Cv, p: Array<Scalar>) -> Scalar {
+        const dx = c.b[0] - c.a[0];
+        const dy = c.b[1] - c.a[1];
+        const l2 = dx * dx + dy * dy;
+        const s = ((p[0] - c.a[0]) * dx + (p[1] - c.a[1]) * dy) / l2;
+        const l = sqrt(l2);
+        const q = point(c, s);
+        return if s < -eps / l || s > 1.0 + eps / l { -1.0 }
+            else if hyp(p[0] - q[0], p[1] - q[1]) < 10.0 * eps { min(max(s, 0.0), 1.0) } else { -1.0 };
+    }
+
+    fn round_param(c: Cv, p: Array<Scalar>) -> Scalar {
+        const off = abs(hyp(p[0] - c.centre[0], p[1] - c.centre[1]) - c.r) > 10.0 * eps;
+        const t = atan2r(p[1] - c.centre[1], p[0] - c.centre[0]);
+        const tol = eps / max(c.r, eps);
+        return if off { -1.0 }
+            else if c.kind == "circle" { ((t - c.t0) % tau) / tau }
+            else if !on_sweep(t, c.t0, c.sweep, tol) { -1.0 }
+            else { min(1.0, frac(t, c.t0, c.sweep)) };
+    }
+
+    fn on(c: Cv, p: Array<Scalar>) -> Bool = param(c, p) >= 0.0;
+
+    /// A spline as the short lines of its polyline (any other curve as itself).
+    fn segments(c: Cv) -> Array<Cv> =
+        if c.kind != "spline" { [c] } else { [cv_line(c.id, c.poly[i], c.poly[i + 1]) for i in 0..len(c.poly) - 1 if dist(c.poly[i], c.poly[i + 1]) > eps] };
+
+    /// Points where two curves meet, or why this version cannot work them out.
+    record Hits { pts: Array<Array<Scalar>>; why: Text; }
+
+    fn hits(pts: Array<Array<Scalar>>) -> Hits = Hits(pts: pts, why: "");
+
+    fn unique_points(pts: Array<Array<Scalar>>) -> Array<Array<Scalar>> {
+        var out: Array<Array<Scalar>> = [];
+        for p in pts { if !any([hyp(p[0] - q[0], p[1] - q[1]) < 10.0 * eps for q in out]) { out = out + [p]; } }
+        return out;
+    }
+
+    /// The points where two curves meet (crossing or touching).
+    fn meet(c: Cv, d: Cv) -> Hits =
+        if c.kind == "spline" || d.kind == "spline" { meet_spline(c, d) }
+        else if c.kind == "line" && d.kind == "line" { hits(meet_lines(c, d)) }
+        else if c.kind == "line" { meet(d, c) }
+        else if d.kind == "line" { hits(meet_round_line(c, d)) }
+        else { meet_rounds(c, d) };
+
+    fn meet_spline(c: Cv, d: Cv) -> Hits {
+        var all_hits: Array<Array<Scalar>> = [];
+        for a in segments(c) { for b in segments(d) { all_hits = all_hits + meet_lines(a, b); } }
+        const found = unique_points(all_hits);
+        const ends = (if c.kind == "spline" { [c.a, c.b] } else { [] }) + (if d.kind == "spline" { [d.a, d.b] } else { [] });
+        var out: Array<Array<Scalar>> = [];
+        var why = "";
+        for p in found {
+            const near = [q for q in ends if dist(p, q) < 1.0e-3];
+            if len(near) == 0 { if why == "" { why = "a spline that crosses another curve of the sketch isn't translated yet"; } }
+            else if on(c, near[0]) && on(d, near[0]) { out = out + [near[0]]; }
+        }
+        return Hits(pts: unique_points(out), why: why);
+    }
+
+    fn meet_lines(c: Cv, d: Cv) -> Array<Array<Scalar>> {
+        const x1 = c.a[0];
+        const y1 = c.a[1];
+        const x2 = c.b[0];
+        const y2 = c.b[1];
+        const x3 = d.a[0];
+        const y3 = d.a[1];
+        const x4 = d.b[0];
+        const y4 = d.b[1];
+        const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+        const l = hyp(x2 - x1, y2 - y1) * hyp(x4 - x3, y4 - y3);
+        const parallel = abs(den) <= 1.0e-12 * l;
+        const t = if parallel { 0.0 } else { ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den };
+        const p = [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+        // lines along each other meet at the ends of their overlap: both are split there, and the pieces they
+        // share are kept once (see arrange)
+        const ons = [q for q in [d.a, d.b] if on(c, q)] + [q for q in [c.a, c.b] if on(d, q)];
+        return if parallel { unique_points([q for q in ons if on(c, q) && on(d, q)]) }
+            else if on(c, p) && on(d, p) { [p] } else { [] };
+    }
+
+    fn meet_round_line(c: Cv, d: Cv) -> Array<Array<Scalar>> {
+        const x1 = d.a[0];
+        const y1 = d.a[1];
+        const dx = d.b[0] - x1;
+        const dy = d.b[1] - y1;
+        const fx = x1 - c.centre[0];
+        const fy = y1 - c.centre[1];
+        const qa = dx * dx + dy * dy;
+        const qb = 2.0 * (fx * dx + fy * dy);
+        const qc = fx * fx + fy * fy - c.r * c.r;
+        const disc = qb * qb - 4.0 * qa * qc;
+        const l = sqrt(qa);
+        // the line's distance from the centre against the radius, to tell a touch from a miss
+        const off = abs(fx * dy - fy * dx) / l;
+        const s0 = -qb / (2.0 * qa);
+        const q = sqrt(max(disc, 0.0));
+        const cand = if abs(off - c.r) <= 10.0 * eps { [[x1 + s0 * dx, y1 + s0 * dy]] }
+            else { [[x1 + s * dx, y1 + s * dy] for s in [(-qb - q) / (2.0 * qa), (-qb + q) / (2.0 * qa)]] };
+        return if off > c.r + 10.0 * eps { [] } else { [p for p in cand if on(c, p) && on(d, p)] };
+    }
+
+    fn arcs_overlap(c: Cv, d: Cv) -> Bool = any([on(d, point(c, s)) || on(c, point(d, s)) for s in [0.25, 0.5, 0.75]]);
+
+    fn meet_rounds(c: Cv, d: Cv) -> Hits {
+        const ax = c.centre[0];
+        const ay = c.centre[1];
+        const bx = d.centre[0];
+        const by = d.centre[1];
+        const dd = hyp(bx - ax, by - ay);
+        const same_centre = dd < eps;
+        const a = if same_centre { 0.0 } else { (c.r * c.r - d.r * d.r + dd * dd) / (2.0 * dd) };
+        const h2 = c.r * c.r - a * a;
+        const ux = if same_centre { 0.0 } else { (bx - ax) / dd };
+        const uy = if same_centre { 0.0 } else { (by - ay) / dd };
+        const mx = ax + a * ux;
+        const my = ay + a * uy;
+        const h = sqrt(max(h2, 0.0));
+        const cand = if h2 <= (10.0 * eps) * (10.0 * eps) * 4.0 { [[mx, my]] } else { [[mx - h * uy, my + h * ux], [mx + h * uy, my - h * ux]] };
+        return if same_centre {
+                if abs(c.r - d.r) < eps {
+                    if c.kind == "circle" || d.kind == "circle" || arcs_overlap(c, d) { Hits(pts: [], why: "two arcs of the sketch lie along each other") }
+                    else { hits(unique_points([p for p in [c.a, c.b, d.a, d.b] if on(c, p) && on(d, p)])) }
+                } else { hits([]) }
+            }
+            else if dd > c.r + d.r + 10.0 * eps || dd < abs(c.r - d.r) - 10.0 * eps { hits([]) }
+            else { hits([p for p in cand if on(c, p) && on(d, p)]) };
+    }
+
+    /// The sketch's curves as the arrangement's.
+    fn curves_of(curves: Array<Curve>) -> Array<Cv> {
+        var out: Array<Cv> = [];
+        for c in curves {
+            if c.kind == "line" { out = out + [cv_line(c.id, c.a, c.b)]; }
+            else if c.kind == "circle" { out = out + [Cv(cv_line(c.id, [0.0, 0.0], [0.0, 0.0]), kind: "circle", centre: c.a, r: c.r, t0: 0.0, sweep: tau)]; }
+            else if c.kind == "arc" {
+                const an = angles(c);
+                out = out + [Cv(kind: "arc", id: c.id, a: c.a, b: c.b, centre: c.centre, r: c.r, t0: an[0], sweep: an[1], poly: [], spts: [], sdirs: [], sbs: [])];
+            } else if c.kind == "spline" {
+                out = out + [Cv(kind: "spline", id: c.id, a: c.a, b: c.b, centre: [0.0, 0.0], r: 0.0, t0: 0.0, sweep: tau, poly: spline_points(c.pts, c.dirs, c.bs), spts: c.pts, sdirs: c.dirs, sbs: c.bs)];
+            }
+        }
+        return out;
+    }
+
+    // --------------------------------------------------------------------------------------------- the arrangement
+
+    /// A part of one sketch curve between two points where it meets others: a line, an arc or a spline. `also`: the
+    /// ids of other curves lying along this same piece (lines drawn over each other).
+    export record Piece { kind: Text; a: Array<Scalar>; b: Array<Scalar>; src: Text; centre: Array<Scalar>; r: Scalar; t0: Scalar; sweep: Scalar;
+                          va: Int; vb: Int; poly: Array<Array<Scalar>>; spts: Array<Array<Scalar>>; sdirs: Array<Array<Scalar>>; sbs: Array<Scalar>; also: Array<Text>; }
+
+    /// A piece run one way: from its a to its b (fwd), or back.
+    export record Edge { p: Int; fwd: Bool; }
+
+    /// A region: its outline and the outlines of its holes, each a ring of edges end to end, and which joined set
+    /// of pieces its outline belongs to.
+    export record Face { outer: Array<Edge>; holes: Array<Array<Edge>>; component: Int; }
+
+    /// Every bounded region of a sketch; whether any two curves meet anywhere but at the ends they share; each
+    /// region's component's nesting depth (0: not inside another component's region); or why the regions cannot be
+    /// worked out ("" when they can).
+    export record Arrangement { pieces: Array<Piece>; faces: Array<Face>; crossing: Bool; depth: Array<Int>; why: Text; }
+
+    /// The point a fraction s of the way along a piece (0 at a, 1 at b).
+    export fn piece_at(pc: Piece, s: Scalar) -> Array<Scalar> {
+        const t = pc.t0 + pc.sweep * s;
+        return if pc.kind == "spline" { along(pc.poly, s) }
+            else if pc.kind == "line" { [pc.a[0] + (pc.b[0] - pc.a[0]) * s, pc.a[1] + (pc.b[1] - pc.a[1]) * s] }
+            else { [pc.centre[0] + pc.r * cosr(t), pc.centre[1] + pc.r * sinr(t)] };
+    }
+
+    fn piece_length(pc: Piece) -> Scalar {
+        var total = 0.0;
+        for i in 0..len(pc.poly) - 1 { total = total + dist(pc.poly[i], pc.poly[i + 1]); }
+        return if pc.kind == "spline" { total } else if pc.kind == "line" { hyp(pc.b[0] - pc.a[0], pc.b[1] - pc.a[1]) } else { abs(pc.sweep) * pc.r };
+    }
+
+    export fn edge_at(ps: Array<Piece>, e: Edge, s: Scalar) -> Array<Scalar> = piece_at(ps[e.p], if e.fwd { s } else { 1.0 - s });
+
+    export fn edge_start(ps: Array<Piece>, e: Edge) -> Array<Scalar> = if e.fwd { ps[e.p].a } else { ps[e.p].b };
+
+    export fn edge_end(ps: Array<Piece>, e: Edge) -> Array<Scalar> = if e.fwd { ps[e.p].b } else { ps[e.p].a };
+
+    fn start_vertex(ps: Array<Piece>, e: Edge) -> Int = if e.fwd { ps[e.p].va } else { ps[e.p].vb };
+
+    fn end_vertex(ps: Array<Piece>, e: Edge) -> Int = if e.fwd { ps[e.p].vb } else { ps[e.p].va };
+
+    /// A ring's points, each arc in pieces of at most n_arc to a half turn.
+    fn ring_points(ps: Array<Piece>, ring: Array<Edge>, n_arc: Int) -> Array<Array<Scalar>> {
+        var pts: Array<Array<Scalar>> = [];
+        for e in ring {
+            const pc = ps[e.p];
+            const k = if pc.kind == "line" { 1 } else if pc.kind == "spline" { 24 } else { max(2, floor(n_arc * abs(pc.sweep) / pi) + 1) };
+            pts = pts + [edge_at(ps, e, 1.0 * j / k) for j in 0..k];
+        }
+        return pts;
+    }
+
+    export fn ring_area(ps: Array<Piece>, ring: Array<Edge>) -> Scalar {
+        const p = ring_points(ps, ring, 16);
+        var total = 0.0;
+        for i in 0..len(p) { total = total + (p[i][0] * p[(i + 1) % len(p)][1] - p[(i + 1) % len(p)][0] * p[i][1]); }
+        return total / 2.0;
+    }
+
+    /// The ids of the curves round a ring (each once, with the curves lying along its pieces).
+    export fn ring_ids(ps: Array<Piece>, ring: Array<Edge>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for e in ring { for x in [ps[e.p].src] + ps[e.p].also { if !any([y == x for y in out]) { out = out + [x]; } } }
+        return out;
+    }
+
+    export fn face_ids(ps: Array<Piece>, f: Face) -> Array<Text> {
+        var out = ring_ids(ps, f.outer);
+        for h in f.holes { for x in ring_ids(ps, h) { if !any([y == x for y in out]) { out = out + [x]; } } }
+        return out;
+    }
+
+    fn inside_poly(pt: Array<Scalar>, poly: Array<Array<Scalar>>) -> Bool {
+        const x = pt[0];
+        const y = pt[1];
+        var ins = false;
+        for i in 0..len(poly) {
+            const p1 = poly[i];
+            const p2 = poly[(i + 1) % len(poly)];
+            if (p1[1] > y) != (p2[1] > y) && x < p1[0] + (y - p1[1]) * (p2[0] - p1[0]) / (p2[1] - p1[1]) { ins = !ins; }
+        }
+        return ins;
+    }
+
+    fn ring_inside(ps: Array<Piece>, ring: Array<Edge>, pt: Array<Scalar>) -> Bool = inside_poly(pt, ring_points(ps, ring, 48));
+
+    /// Indexes 0..len(keys) in the order of their keys, ties kept in order (Python's stable sort).
+    fn order_by(keys: Array<Scalar>) -> Array<Int> {
+        var out: Array<Int> = [];
+        for i in 0..len(keys) {
+            const at = len([j for j in out if !(keys[i] < keys[j])]);
+            out = [out[k] for k in 0..at] + [i] + [out[k] for k in at..len(out)];
+        }
+        return out;
+    }
+
+    fn sorted_unique(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for i in order_by(xs) { if len(out) == 0 || out[len(out) - 1] != xs[i] { out = out + [xs[i]]; } }
+        return out;
+    }
+
+    fn round12(x: Scalar) -> Scalar = match parse_number(val.py_fixed(x, 12)) { some(v) => v, none => x };
+
+    fn vertex_of(verts: Array<Array<Scalar>>, p: Array<Scalar>) -> Int {
+        var k = -1;
+        for i in 0..len(verts) { if k < 0 && hyp(p[0] - verts[i][0], p[1] - verts[i][1]) < 10.0 * eps { k = i; } }
+        return k;
+    }
+
+    fn root(parent: Array<Int>, k: Int) -> Int {
+        var r = k;
+        for step in 0..len(parent) + 1 { r = parent[r]; }
+        return r;
+    }
+
+    /// The bounded regions of the curves (none construction).
+    export fn arrange(curves: Array<Curve>) -> Arrangement {
+        const cs = curves_of(curves);
+        const no_s: Array<Scalar> = [];
+        var splits: Array<Array<Scalar>> = [no_s for c in cs];
+        var crossing = false;
+        var why = "";
+        for i in 0..len(cs) {
+            for j in i + 1..len(cs) {
+                const h = meet(cs[i], cs[j]);
+                if h.why != "" && why == "" { why = h.why; }
+                for p in h.pts {
+                    const si = param(cs[i], p);
+                    const sj = param(cs[j], p);
+                    splits = [if k == i { splits[k] + [si] } else if k == j { splits[k] + [sj] } else { splits[k] } for k in 0..len(splits)];
+                    const ends_i = cs[i].kind != "circle" && (si < 1.0e-9 || si > 1.0 - 1.0e-9);
+                    const ends_j = cs[j].kind != "circle" && (sj < 1.0e-9 || sj > 1.0 - 1.0e-9);
+                    if !(ends_i && ends_j) { crossing = true; }
+                }
+            }
+        }
+        // the pieces
+        var verts: Array<Array<Scalar>> = [];
+        var pieces: Array<Piece> = [];
+        for ci in 0..len(cs) {
+            const c = cs[ci];
+            const ss = splits[ci];
+            const round_ts = sorted_unique([round12(s) for s in ss]);
+            const base = if len(round_ts) > 0 { round_ts[0] } else { 0.0 };
+            const two = sorted_unique([base, (base + 0.5) % 1.0]);
+            const circle_ts = if len(round_ts) < 2 { two } else { round_ts };
+            const ts = if c.kind == "circle" { circle_ts + [circle_ts[0] + 1.0] } else { sorted_unique([0.0, 1.0] + [min(max(s, 0.0), 1.0) for s in ss]) };
+            for k in 0..len(ts) - 1 {
+                const s0 = ts[k];
+                const s1 = ts[k + 1];
+                if !(s1 - s0 < 1.0e-12) {
+                    const a = point(c, s0);
+                    const b = point(c, s1);
+                    const pc = Piece(kind: if c.kind == "spline" { "spline" } else if c.kind == "line" { "line" } else { "arc" }, a: a, b: b, src: c.id,
+                                     centre: c.centre, r: c.r, t0: if c.kind == "spline" || c.kind == "line" { 0.0 } else { c.t0 + c.sweep * s0 },
+                                     sweep: if c.kind == "spline" || c.kind == "line" { 0.0 } else { c.sweep * (s1 - s0) },
+                                     va: -1, vb: -1, poly: c.poly, spts: c.spts, sdirs: c.sdirs, sbs: c.sbs, also: []);
+                    if !(piece_length(pc) < 10.0 * eps) {
+                        if vertex_of(verts, a) < 0 { verts = verts + [a]; }
+                        const va = vertex_of(verts, a);
+                        if vertex_of(verts, b) < 0 { verts = verts + [b]; }
+                        const vb = vertex_of(verts, b);
+                        pieces = pieces + [Piece(pc, va: va, vb: vb, a: verts[va], b: verts[vb])];
+                    }
+                }
+            }
+        }
+        // a line piece drawn twice (lines along each other) is one piece, which keeps both ids
+        var kept: Array<Piece> = [];
+        for pc in pieces {
+            const same = [k for k in 0..len(kept) if pc.kind == "line" && kept[k].kind == "line"
+                          && ((kept[k].va == pc.va && kept[k].vb == pc.vb) || (kept[k].va == pc.vb && kept[k].vb == pc.va))];
+            if len(same) > 0 {
+                const f = kept[same[0]];
+                if pc.src != f.src && !any([x == pc.src for x in f.also]) {
+                    kept = [if k == same[0] { Piece(f, also: f.also + [pc.src]) } else { kept[k] } for k in 0..len(kept)];
+                }
+            } else { kept = kept + [pc]; }
+        }
+        // pieces with an end that meets nothing bound no region
+        var live = kept;
+        for pass_k in 0..len(kept) + 1 {
+            var deg: Array<Int> = [0 for v in verts];
+            for pc in live {
+                deg = [if v == pc.va || v == pc.vb { deg[v] + (if pc.va == pc.vb { 2 } else { 1 }) } else { deg[v] } for v in 0..len(deg)];
+            }
+            live = [pc for pc in live if deg[pc.va] > 1 && deg[pc.vb] > 1];
+        }
+        const ps = live;
+        // half edges (2k forward, 2k + 1 back), sorted round each point by the direction they leave it
+        const halves = [Edge(p: floor(h / 2), fwd: h % 2 == 0) for h in 0..2 * len(ps)];
+        const leaving = [leaving_angle(ps, e) for e in halves];
+        const no_h: Array<Int> = [];
+        var out_of: Array<Array<Int>> = [no_h for v in verts];
+        for h in 0..len(halves) {
+            const v = start_vertex(ps, halves[h]);
+            out_of = [if w == v { out_of[w] + [h] } else { out_of[w] } for w in 0..len(out_of)];
+        }
+        const sorted_out = [sorted_halves(xs, leaving) for xs in out_of];
+        var seen: Array<Bool> = [false for h in halves];
+        var rings: Array<Array<Edge>> = [];
+        for h0 in 0..len(halves) {
+            if !seen[h0] {
+                var ring: Array<Edge> = [];
+                var g = h0;
+                var going = true;
+                for step in 0..len(halves) + 1 {
+                    if going && !seen[g] {
+                        seen = [if q == g { true } else { seen[q] } for q in 0..len(seen)];
+                        ring = ring + [halves[g]];
+                        g = next_half(ps, halves, sorted_out, g);
+                    } else { going = false; }
+                }
+                rings = rings + [ring];
+            }
+        }
+        // components: pieces joined through their points
+        var parent = [v for v in 0..len(verts)];
+        for pc in ps {
+            const ra = root(parent, pc.va);
+            const rb = root(parent, pc.vb);
+            parent = [if v == ra { rb } else { parent[v] } for v in 0..len(parent)];
+        }
+        const areas = [ring_area(ps, r) for r in rings];
+        const outers = [k for k in 0..len(rings) if areas[k] > 0.0];
+        const bounds = [k for k in 0..len(rings) if !(areas[k] > 0.0)];
+        const comps = [root(parent, ps[r[0].p].va) for r in rings];
+        const no_rings: Array<Array<Edge>> = [];
+        var holes: Array<Array<Array<Edge>>> = [no_rings for k in outers];
+        var contained_by: Map<Int, Int> = [:];
+        for b in bounds {
+            const p = edge_at(ps, rings[b][0], 0.5);
+            var best = -1;
+            for fi in 0..len(outers) {
+                const r = outers[fi];
+                if comps[r] != comps[b] && ring_inside(ps, rings[r], p) && (best < 0 || areas[r] < areas[outers[best]]) { best = fi; }
+            }
+            if best >= 0 {
+                holes = [if fi == best { holes[fi] + [rings[b]] } else { holes[fi] } for fi in 0..len(holes)];
+                contained_by = put(contained_by, comps[b], comps[outers[best]]);
+            }
+        }
+        const faces = [Face(outer: rings[outers[fi]], holes: holes[fi], component: comps[outers[fi]]) for fi in 0..len(outers)];
+        const depth = [nesting(contained_by, f.component) for f in faces];
+        return Arrangement(pieces: ps, faces: faces, crossing: crossing, depth: depth, why: why);
+    }
+
+    fn nesting(contained_by: Map<Int, Int>, c0: Int) -> Int {
+        var d = 0;
+        var c = c0;
+        for step in 0..100 {
+            const up = match get(contained_by, c) { some(u) => u, none => -1 };
+            if up >= 0 { c = up; d = d + 1; }
+        }
+        return d;
+    }
+
+    /// A point a little way along: curves that leave in one direction (a line touching a circle) still part.
+    fn leaving_angle(ps: Array<Piece>, e: Edge) -> Scalar {
+        const p0 = edge_start(ps, e);
+        const l = piece_length(ps[e.p]);
+        const q = edge_at(ps, e, min(1.0e-3, 0.01 * l) / l);
+        return atan2r(q[1] - p0[1], q[0] - p0[0]);
+    }
+
+    fn sorted_halves(xs: Array<Int>, keys: Array<Scalar>) -> Array<Int> {
+        const order = order_by([keys[h] for h in xs]);
+        return [xs[k] for k in order];
+    }
+
+    /// The next one clockwise from the way back: the face stays on the left.
+    fn next_half(ps: Array<Piece>, halves: Array<Edge>, out_of: Array<Array<Int>>, h: Int) -> Int {
+        const es = out_of[end_vertex(ps, halves[h])];
+        const twin = if h % 2 == 0 { h + 1 } else { h - 1 };
+        const at = [k for k in 0..len(es) if es[k] == twin];
+        const k = if len(at) > 0 { at[0] } else { 0 };
+        return es[(k - 1) % len(es)];
+    }
+
+    /// The outlines of several regions taken together: the regions that share a boundary joined into one, each as a
+    /// Face (its outline and holes), or why they cannot be.
+    export record Merged { faces: Array<Face>; why: Text; }
+
+    fn half_key(e: Edge) -> Int = 2 * e.p + (if e.fwd { 0 } else { 1 });
+
+    export fn merged(ps: Array<Piece>, faces: Array<Face>) -> Merged {
+        // a half edge whose way back is also chosen lies between two chosen regions: it goes
+        var all_edges: Array<Edge> = [];
+        for f in faces { for r in [f.outer] + f.holes { all_edges = all_edges + r; } }
+        const keep = [e for e in all_edges if !any([g.p == e.p && g.fwd != e.fwd for g in all_edges])];
+        var used: Array<Int> = [];
+        var rings: Array<Array<Edge>> = [];
+        for e in keep {
+            if !any([u == half_key(e) for u in used]) {
+                var ring: Array<Edge> = [];
+                var g = e;
+                var going = true;
+                for step in 0..len(keep) + 1 {
+                    if going && !any([u == half_key(g) for u in used]) {
+                        used = used + [half_key(g)];
+                        ring = ring + [g];
+                        const v = end_vertex(ps, g);
+                        const cands = [h for h in keep if start_vertex(ps, h) == v && !any([u == half_key(h) for u in used])];
+                        if len(cands) == 0 { going = false; }
+                        else {
+                            // regions that touch at a point: keep turning the same way as the faces did
+                            const gb = edge_at(ps, g, 1.0 - 1.0e-4);
+                            const ge = edge_end(ps, g);
+                            const back = atan2r(gb[1] - ge[1], gb[0] - ge[0]);
+                            const turns = [turn_of(ps, h, back) for h in cands];
+                            const order = if len(cands) > 1 { order_by(turns) } else { [0] };
+                            g = cands[order[0]];
+                        }
+                    } else { going = false; }
+                }
+                rings = rings + [ring];
+            }
+        }
+        const areas = [ring_area(ps, r) for r in rings];
+        const outs = [k for k in 0..len(rings) if areas[k] > 0.0];
+        const inner = [k for k in 0..len(rings) if !(areas[k] > 0.0)];
+        const no_rings: Array<Array<Edge>> = [];
+        var holes: Array<Array<Array<Edge>>> = [no_rings for k in outs];
+        var why = if len(keep) == 0 { "the chosen regions have no boundary" } else { "" };
+        for hk in inner {
+            const p = edge_at(ps, rings[hk][0], 0.5);
+            var best = -1;
+            for fi in 0..len(outs) {
+                if ring_inside(ps, rings[outs[fi]], p) && (best < 0 || areas[outs[fi]] < areas[outs[best]]) { best = fi; }
+            }
+            if best < 0 { if why == "" { why = "a hole outside every chosen region"; } }
+            else { holes = [if fi == best { holes[fi] + [rings[hk]] } else { holes[fi] } for fi in 0..len(holes)]; }
+        }
+        return Merged(faces: [Face(outer: rings[outs[fi]], holes: holes[fi], component: 0) for fi in 0..len(outs)], why: why);
+    }
+
+    fn turn_of(ps: Array<Piece>, h: Edge, back: Scalar) -> Scalar {
+        const q = edge_at(ps, h, 1.0e-4);
+        const s = edge_start(ps, h);
+        const a = atan2r(q[1] - s[1], q[0] - s[0]);
+        return (back - a) % tau;
+    }
+
+    /// One run of a ring's edges along one curve: a line, an arc (through its middle point `mid`), a whole circle
+    /// (`centre`, `r`) or a spline (its inner points and end derivatives run its way).
+    export record Run { kind: Text; start: Array<Scalar>; end: Array<Scalar>; mid: Array<Scalar>; src: Text; full: Bool; centre: Array<Scalar>; r: Scalar;
+                        through: Array<Array<Scalar>>; dirs: Array<Array<Scalar>>; bs: Array<Scalar>; }
+
+    /// A ring's edges with neighbouring pieces of one curve joined.
+    export fn simplified(ps: Array<Piece>, ring: Array<Edge>) -> Array<Run> {
+        const n = len(ring);
+        const srcs = [ps[e.p].src for e in ring];
+        const differ = any([s != srcs[0] for s in srcs]);
+        const starts = [i for i in 0..n if srcs[i] != srcs[(i - 1) % n]];
+        const k0 = if differ && len(starts) > 0 { starts[0] } else { 0 };
+        const es = [ring[(k0 + i) % n] for i in 0..n];
+        var runs: Array<Array<Edge>> = [];
+        for e in es {
+            const m = len(runs);
+            const last = if m > 0 { runs[m - 1][len(runs[m - 1]) - 1] } else { e };
+            if m > 0 && ps[last.p].src == ps[e.p].src && ps[last.p].kind == ps[e.p].kind {
+                runs = [if q == m - 1 { runs[q] + [e] } else { runs[q] } for q in 0..m];
+            } else { runs = runs + [[e]]; }
+        }
+        var out: Array<Run> = [];
+        for run in runs {
+            const pc = ps[run[0].p];
+            const none_pts: Array<Array<Scalar>> = [];
+            const plain = Run(kind: pc.kind, start: edge_start(ps, run[0]), end: edge_end(ps, run[len(run) - 1]), mid: [], src: pc.src, full: false,
+                              centre: [], r: 0.0, through: none_pts, dirs: none_pts, bs: []);
+            if pc.kind == "spline" {
+                // each piece a whole spline, run its way: its points and directions that way too
+                for e in run {
+                    const sp = ps[e.p].spts;
+                    const sd = ps[e.p].sdirs;
+                    const sb = ps[e.p].sbs;
+                    const back = if len(sb) > 0 && !e.fwd { bs_reversed(sp, sb) } else { Bs(pts: sp, bs: sb) };
+                    const pts = if e.fwd || len(sb) > 0 { back.pts } else { [sp[len(sp) - 1 - i] for i in 0..len(sp)] };
+                    const dirs = if e.fwd || len(sb) > 0 { sd } else { [[-sd[len(sd) - 1 - i][0], -sd[len(sd) - 1 - i][1]] for i in 0..len(sd)] };
+                    out = out + [Run(plain, start: edge_start(ps, e), end: edge_end(ps, e), through: [pts[i] for i in 1..len(pts) - 1], dirs: dirs, bs: back.bs)];
+                }
+            } else if pc.kind == "line" { out = out + [plain]; }
+            else {
+                var sweep = 0.0;
+                for e in run { sweep = sweep + abs(ps[e.p].sweep); }
+                if len(runs) == 1 && abs(sweep - 2.0 * pi) < 1.0e-6 { out = out + [Run(plain, kind: "circle", full: true, centre: pc.centre, r: pc.r)]; }
+                else {
+                    // the middle of the run, along the arc
+                    var half = sweep / 2.0;
+                    var mid: Array<Scalar> = [];
+                    for e in run {
+                        const s = abs(ps[e.p].sweep);
+                        if len(mid) == 0 {
+                            if half <= s + 1.0e-12 { mid = edge_at(ps, e, half / s); } else { half = half - s; }
+                        }
+                    }
+                    out = out + [Run(plain, kind: "arc", mid: mid)];
+                }
+            }
+        }
+        return out;
+    }
+}

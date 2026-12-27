@@ -1,0 +1,7 @@
+// the fix: corner - reference
+module bug {
+    const reference = 0.10 mm;
+    const corner = 0.25 mm;
+    export const deviation = corner - reference;
+    export const ok = abs(deviation - 0.15 mm) < 1e-06 mm;
+}

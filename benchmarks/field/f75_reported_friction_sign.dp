@@ -1,0 +1,9 @@
+// bug: the friction force on body B in the contact report had the sign of the force on body A
+// source: https://github.com/RobotLocomotion/drake/pull/9256
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const on_a = 5 N;                         // friction the solver works out, on body A
+    export const reported_on_b = on_a;
+    export const ok = abs(reported_on_b + 5.0 N) < 1e-06 N;
+}

@@ -27,6 +27,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .source import named
+
 
 class SolidWorksError(Exception):
     pass
@@ -231,6 +233,35 @@ class Report:
         return out
 
 
+def document_name(stem: str, source: Path | None) -> str:
+    """An assembly's SolidWorks file name (eval.dp's document_name): its own, with its package's before it unless it
+    starts with that already. SolidWorks can't have two open documents of one name, and many projects have a `model`."""
+    import tomllib
+
+    for folder in Path(source).resolve().parents if source is not None else ():
+        manifest = folder / named(folder, "daponte.toml")
+        if manifest.is_file():
+            try:
+                name = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {}).get("name", "")
+            except (OSError, ValueError):
+                name = ""
+            return stem if not name or stem.startswith(name) else f"{name}_{stem}"
+    return stem
+
+
+def z_up(model) -> None:
+    """The document's standard views set for a model whose Z is up, as Da Ponte's are: SolidWorks takes Y as up, so the
+    model opened lying on its side. What SolidWorks calls the bottom view looks along +Y with Z up: that becomes the
+    front, and the others follow it. The geometry isn't touched."""
+    try:
+        model.ShowNamedView2("*Bottom", 6)
+        model.Extension.UpdateStandardViews("*Front", 1)
+        model.ShowNamedView2("*Isometric", 7)
+        model.ViewZoomtofit2()
+    except Exception:  # noqa: BLE001 — a view SolidWorks would not set leaves the document as it imported it
+        pass
+
+
 def convert(step: Path, out_dir: Path, assembly=None, source: Path | None = None) -> Report:
     """Import a STEP into a new, hidden SolidWorks and save it natively in out_dir: the assembly (or part) and,
     for an assembly, each part it uses. With `source`, the file built: its dimensions become the document's global
@@ -261,16 +292,22 @@ def convert(step: Path, out_dir: Path, assembly=None, source: Path | None = None
                 if doc is None:
                     continue
                 name = Path(doc.GetPathName).stem or comp.Name2.rsplit("-", 1)[0]
+                if name.startswith("Open CASCADE STEP translator"):  # a STEP written elsewhere: its bodies named
+                    from .std_cad import step_product_name  # by the file, so two files' parts never share a name
+
+                    name = step_product_name(name, step.stem)
                 rep.parts[name] = rep.parts.get(name, 0) + 1
                 if name not in saved:
+                    z_up(doc)
                     target = out_dir / f"{name}.SLDPRT"
                     _save(doc, target, VARIANT, pythoncom)
                     saved[name] = target
                     rep.written.append(target)
-            target = out_dir / f"{step.stem}.SLDASM"
+            target = out_dir / f"{document_name(step.stem, source)}.SLDASM"
         else:
             target = out_dir / f"{step.stem}.SLDPRT"
         comps = [(c.Name2, list(c.Transform2.ArrayData)) for c in (model.GetComponents(True) or [])] if is_asm else []
+        z_up(model)
         _save(model, target, VARIANT, pythoncom)
         _is(model, target)
         if source is not None:  # SolidWorks takes global variables only once the imported document is saved
@@ -282,7 +319,9 @@ def convert(step: Path, out_dir: Path, assembly=None, source: Path | None = None
         rep.written.append(target)
         if is_asm and assembly is not None and getattr(assembly, "joints", None):
             close_ours(sw, True, ours, last=False)  # only Da Ponte's own documents, before the mates reopen the assembly
-            _mate(sw, target, out_dir, assembly, comps, rep, VARIANT, pythoncom)
+            from . import std_assembly
+
+            _mate(sw, target, out_dir, std_assembly.exported(assembly), comps, rep, VARIANT, pythoncom)
         return rep
     finally:
         close_ours(sw, shared, ours)

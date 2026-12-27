@@ -23,7 +23,7 @@ from .checker import GEOM_BUILTINS, KIND_CONSTRUCTORS, SPATIAL_BUILTINS, Checker
 from .diagnostics import Diagnostic, Severity, DaPonteError
 from .source import Span
 from .syntax import (
-    ArrayLit, Assign, Binary, Block, BoolLit, Call, Choose, Const, Expr, Fn, ForStmt, IfExpr, IfStmt, Index, LocalConst, Match, Member, Name, NoneLit, NumberLit,
+    ArrayLit, Assign, Binary, Block, BoolLit, Call, Choose, Const, Expr, Fn, ForStmt, WhileStmt, ReturnStmt, BreakStmt, ContinueStmt, IfExpr, IfStmt, Index, LocalConst, Match, Member, Name, NoneLit, NumberLit,
     QuantityLit, TextLit, Toleranced, Unary,
 )
 from .typesys import INT_MAX, INT_MIN, QType
@@ -103,6 +103,15 @@ class MapVal:
         if not self.entries:
             return "[:]"
         return "[" + ", ".join(f"{fmt_value(k)}: {fmt_value(v)}" for k, v in self.entries.values()) + "]"
+
+
+def _equal(a, b) -> bool:
+    """`==`: quantities by value (a tolerance does not count), records field by field."""
+    if isinstance(a, Q):
+        return a.n == b.n  # type: ignore[union-attr]
+    if isinstance(a, RecordVal):
+        return all(_equal(v, b.fields[k]) for k, v in a.fields.items())  # type: ignore[union-attr]
+    return a == b
 
 
 def _map_key(k):
@@ -255,8 +264,17 @@ def qmul(a: Q, b: Q) -> Q:
     if units.ANGULAR_VELOCITY in (a.kind, b.kind) and units.dim(T=1) in (a.dim, b.dim):
         kind = units.ANGLE  # angular velocity × time = angle
     unit = b.unit if _plain(a) else a.unit if _plain(b) else None
+    d = units.dim_mul(a.dim, b.dim)
+    if unit is None and kind is None and d == units.ENERGY_DIM and not _force_by_length(a, b):
+        unit = units.JOULE  # m c^2, P t, V I t: an energy, shown in J; a force times a length stays N·m
     c = tol.add(tol.scale(a.c, b.n), tol.scale(b.c, a.n))
-    return Q(a.n * b.n, units.dim_mul(a.dim, b.dim), kind, unit, c, _iv(tol.iv_mul, a, b))
+    return Q(a.n * b.n, d, kind, unit, c, _iv(tol.iv_mul, a, b))
+
+
+def _force_by_length(a: Q, b: Q) -> bool:
+    """A force times a length (or a torque scaled): a torque or work, shown in N·m as before."""
+    force, length = units.dim(M=1, L=1, T=-2), units.dim(L=1)
+    return {a.dim, b.dim} == {force, length} or units.TORQUE in (a.kind, b.kind)
 
 
 def qdiv(a: Q, b: Q, span: Span) -> Q:
@@ -293,6 +311,16 @@ def qsqrt(a: Q, span: Span) -> Q:
     return Q(r, half, None, None, tol.scale(a.c, 0.5 / r) if a.c else {}, _iv(tol.iv_sqrt, a))
 
 
+def qcbrt(a: Q, span: Span) -> Q:
+    """The cube root: of a volume, a length. Negative values have one (cbrt(-8) is -2)."""
+    if a.n == 0 and a.c:
+        raise _fail("TOLERANCE_PROPAGATION_UNSUPPORTED", "cbrt() is not differentiable at 0", span)
+    r = math.cbrt(a.n)
+    third = units.dim_third(a.dim)
+    assert third is not None
+    return Q(r, third, None, None, tol.scale(a.c, 1 / (3 * r * r)) if a.c else {}, _mono(math.cbrt, a))
+
+
 def qsin(a: Q) -> Q:
     return Q(math.sin(a.n), units.DIMLESS, None, None, tol.scale(a.c, math.cos(a.n)), _iv(tol.iv_sin, a))
 
@@ -308,12 +336,13 @@ def _mono(f, a):
 
 
 def qmath(name: str, a: Q, span=None) -> Q:
-    """tan, asin, acos, atan, exp and ln, propagating tolerances through the derivative."""
+    """tan, asin, acos, atan, exp, ln (log is ln) and log10, propagating tolerances through the derivative."""
+    name = "ln" if name == "log" else name
     x = a.n
     if name in ("asin", "acos") and abs(x) > 1:
         raise _fail("NUMERIC_DOMAIN", f"{name}({x:g}): the argument must be between -1 and 1", span)
-    if name == "ln" and x <= 0:
-        raise _fail("NUMERIC_DOMAIN", f"ln({x:g}): the argument must be positive", span)
+    if name in ("ln", "log10") and x <= 0:
+        raise _fail("NUMERIC_DOMAIN", f"{name}({x:g}): the argument must be positive", span)
     if name == "tan" and abs(math.cos(x)) < 1e-12:
         raise _fail("NUMERIC_DOMAIN", f"tan of {math.degrees(x):g} deg is infinite", span)
     f, d = {"tan": (math.tan, lambda v: 1 / math.cos(v) ** 2),
@@ -321,7 +350,8 @@ def qmath(name: str, a: Q, span=None) -> Q:
             "acos": (math.acos, lambda v: -1 / math.sqrt(1 - v * v) if abs(v) < 1 else -math.inf),
             "atan": (math.atan, lambda v: 1 / (1 + v * v)),
             "exp": (math.exp, math.exp),
-            "ln": (math.log, lambda v: 1 / v)}[name]
+            "ln": (math.log, lambda v: 1 / v),
+            "log10": (math.log10, lambda v: 1 / (v * math.log(10.0)))}[name]
     kind = units.ANGLE if name in ("asin", "acos", "atan") else None
     unit = units.lookup("deg") if kind else None
     try:
@@ -330,8 +360,8 @@ def qmath(name: str, a: Q, span=None) -> Q:
                      else (math.tan(i[0]), math.tan(i[1])), a)
         elif name in ("asin", "acos"):
             iv = _mono(lambda v: f(max(-1.0, min(1.0, v))), a)
-        elif name == "ln":
-            iv = _iv(lambda i: None if i is None or i[0] <= 0 else (math.log(i[0]), math.log(i[1])), a)
+        elif name in ("ln", "log10"):
+            iv = _iv(lambda i: None if i is None or i[0] <= 0 else (f(i[0]), f(i[1])), a)
         else:
             iv = _mono(f, a)
         n = f(x)
@@ -445,6 +475,22 @@ class DependencyFailed(Exception):
     def __init__(self, sym: Symbol) -> None:
         super().__init__(sym.qualified)
         self.sym = sym
+
+
+class _Return(BaseException):
+    """`return e;` before a function body's end: carries the value out to the call."""
+
+    def __init__(self, value) -> None:
+        super().__init__()
+        self.value = value
+
+
+class _Break(BaseException):
+    """`break;`: leaves the innermost loop."""
+
+
+class _Continue(BaseException):
+    """`continue;`: goes on to the innermost loop's next step."""
 
 
 def _fail(code: str, msg: str, span: Span, **kw) -> DaPonteError:
@@ -638,7 +684,10 @@ class Evaluator:
                 env[e.var] = v
                 if e.cond is not None and not self.eval(e.cond, env, owner):
                     continue
-                out.append(self.eval(e.elem, env, owner))
+                if e.flat:  # a `for` inside: its list joins the others
+                    out.extend(self.eval(e.elem, env, owner))  # type: ignore[arg-type]
+                else:
+                    out.append(self.eval(e.elem, env, owner))
         finally:
             if old is missing:
                 env.pop(e.var, None)
@@ -971,9 +1020,9 @@ class Evaluator:
             if isinstance(a, Vec3) or isinstance(b, Vec3):
                 return self._geom_binary(e, a, b)
         if e.op == "==":
-            return a.n == b.n if isinstance(a, Q) else a == b  # type: ignore[union-attr]
+            return _equal(a, b)
         if e.op == "!=":
-            return a.n != b.n if isinstance(a, Q) else a != b  # type: ignore[union-attr]
+            return not _equal(a, b)
         if isinstance(a, str):
             return a + b  # type: ignore[operator]  # joining Text (checked statically)
         if isinstance(a, list):
@@ -1192,11 +1241,7 @@ class Evaluator:
                         help="if the recursion is intended, raise call_depth under [limits] in daponte.toml")
         t0 = _PROF_CLOCK() if _PROF is not None else 0.0
         try:
-            if isinstance(node.body, Block):
-                self._exec(node.body.stmts, call_env, fn_sym, keep=True)
-                result = self.eval(node.body.result, call_env, fn_sym)
-            else:
-                result = self.eval(node.body, call_env, fn_sym)
+            result = self.run_body(node, call_env, fn_sym)
         finally:
             self._depth -= 1
             self._calls.pop()
@@ -1205,6 +1250,27 @@ class Evaluator:
         if isinstance(result, Q) and isinstance(fn_sym.ret, QType) and fn_sym.ret.kind:
             result = replace(result, kind=fn_sym.ret.kind)
         return result
+
+    def run_body(self, node: Fn, env: dict, fn_sym: Symbol) -> Value:
+        """What a function's body gives: its expression, or its block's statements run until a `return`."""
+        if not isinstance(node.body, Block):
+            return self.eval(node.body, env, fn_sym)
+        try:
+            self._exec(node.body.stmts, env, fn_sym, keep=True)
+        except _Return as r:
+            return r.value
+        assert node.body.result is not None  # the checker makes sure every other path returns
+        return self.eval(node.body.result, env, fn_sym)
+
+    def _loop_body(self, body: list, env: dict, owner: Symbol) -> bool:
+        """One step of a loop; False when a `break` leaves it."""
+        try:
+            self._exec(body, env, owner)
+        except _Continue:
+            pass
+        except _Break:
+            return False
+        return True
 
     def _c_call(self, fn_sym: Symbol, call_env: dict, e) -> Value:
         """A C function of an @native module, called through the library built from the module (native_ffi)."""
@@ -1374,7 +1440,15 @@ class Evaluator:
 
     def _exec(self, stmts: list, env: dict, owner: Symbol, keep: bool = False) -> None:
         """Run function-body statements. Names declared in a nested block disappear when it ends."""
-        declared = []
+        declared: list = []
+        try:
+            self._run_stmts(stmts, env, owner, declared)
+        finally:
+            if not keep:
+                for name in declared:
+                    env.pop(name, None)
+
+    def _run_stmts(self, stmts: list, env: dict, owner: Symbol, declared: list) -> None:
         for st in stmts:
             if type(st).__name__ == "Fn":
                 continue  # a local function: lifted to the module by the checker, run as its own function
@@ -1414,8 +1488,29 @@ class Evaluator:
                                 help="check the loop bounds, or raise loop_steps under [limits] in daponte.toml")
                 for v in values:
                     env[st.var] = v
-                    self._exec(st.body, env, owner)
+                    if not self._loop_body(st.body, env, owner):
+                        break
                 env.pop(st.var, None)
+            elif isinstance(st, WhileStmt):
+                limit = self.ck.limits.get("loop_steps", MAX_LOOP_STEPS)
+                counted = not self._in_library(st.span)
+                while self.eval(st.cond, env, owner):
+                    if counted:
+                        self._loop_steps += 1
+                    if self._loop_steps > limit:
+                        raise _fail("EVAL_BUDGET_EXCEEDED", f"loops ran more than {limit:,} iterations", st.span,
+                                    notes=["the result is incomplete, not wrong: evaluation stopped at the budget "
+                                           "(spec 20.4)"],
+                                    help="check the loop's condition, or raise loop_steps under [limits] in "
+                                         "daponte.toml")
+                    if not self._loop_body(st.body, env, owner):
+                        break
+            elif isinstance(st, ReturnStmt):
+                raise _Return(self.eval(st.value, env, owner))
+            elif isinstance(st, BreakStmt):
+                raise _Break()
+            elif isinstance(st, ContinueStmt):
+                raise _Continue()
             elif type(st).__name__ == "Require":
                 if not self.eval(st.cond, env, owner):
                     why = self.eval(st.why, env, owner)
@@ -1425,9 +1520,6 @@ class Evaluator:
                     self._exec(st.then, env, owner)
                 elif st.otherwise is not None:
                     self._exec(st.otherwise, env, owner)
-        if not keep:
-            for name in declared:
-                env.pop(name, None)
 
     def _builtin(self, name: str, a: Value, e: Call) -> Value:
         assert isinstance(a, Q)
@@ -1456,8 +1548,10 @@ class Evaluator:
             return qsin(a)
         if name == "cos":
             return qcos(a)
-        if name in ("tan", "asin", "acos", "atan", "exp", "ln"):
+        if name in ("tan", "asin", "acos", "atan", "exp", "ln", "log", "log10"):
             return self._finite(qmath(name, a, e.span), e)
+        if name == "cbrt":
+            return self._finite(qcbrt(a, e.span), e)
         if name == "radians":
             return Q(a.n, units.DIMLESS, None, None, dict(a.c), a.iv)
         if name in KIND_CONSTRUCTORS:
@@ -1481,7 +1575,8 @@ def fmt_num(x: float, sig: int = 6) -> str:
 
 
 def unit_for(q: Q) -> units.Unit:
-    if q.unit is not None and q.unit.dim == q.dim and (q.unit.offset == 0 or q.kind == units.TEMPERATURE):
+    if q.unit is not None and q.unit.dim == q.dim and (q.unit.offset == 0 or q.kind == units.TEMPERATURE) \
+            and not (q.kind == units.TORQUE and q.unit.kind == units.ENERGY):  # a torque is never shown in J
         return q.unit
     return units.display_unit(q.dim, q.kind)
 
@@ -1749,7 +1844,7 @@ def fmt_value(v: Value) -> str:
         return "Rotation"
     from . import std_test as _st
     if isinstance(v, _st.TestVal):
-        return f"{v.status}: {v.message}"
+        return f"{v.status}: {v.message}" if v.message else v.status
     from . import timing as _tm
     if isinstance(v, _tm.TimeVal):
         return f"Timestamp<{v.clock.name}>({fmt_quantity(v.t)})"  # type: ignore[attr-defined]

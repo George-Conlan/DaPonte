@@ -1,0 +1,6 @@
+module bug {
+    const true_rate = 2 [deg/s];
+    const sensor = true_rate;
+    const correction = -0.5 * sensor;        // meant to slow the turn
+    export const ok = true_rate + correction < true_rate;
+}

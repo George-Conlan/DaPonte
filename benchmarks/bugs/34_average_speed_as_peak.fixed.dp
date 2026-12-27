@@ -1,0 +1,16 @@
+module bug {
+    frame base;
+    @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("shoulder", axis: "y", offset: [0 mm, 0 mm, 120 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("elbow", axis: "y", offset: [180 mm, 0 mm, 0 mm], lower: -120 deg, upper: 120 deg)],
+            tool: [140 mm, 0 mm, 0 mm]);
+        
+    }
+    @motion module mo {
+        import std.motion as motion;
+        export const swing = motion.joint_path(m.arm, start: [0 deg, 0 deg], goal: [60 deg, 0 deg], duration: 3 s, max_speed: 50 [deg/s]);
+    }
+    export const ok = 1.875 * 60 deg / 3 s < 50 [deg/s];   // the peak of a smooth start and stop
+}

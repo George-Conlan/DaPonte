@@ -1,0 +1,4 @@
+module bug {
+    fn breaker(load: Power) -> Current = load / 230 V;
+    export const amps = breaker(12 kWh / 24 h);
+}

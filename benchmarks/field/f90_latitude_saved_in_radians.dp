@@ -1,0 +1,9 @@
+// bug: the latitude of a flight was saved in radians in a column labelled degrees
+// source: https://github.com/openrocket/openrocket/pull/2793
+// expect: correct
+module bug {
+    fn latitude_column(lat: Angle) -> Scalar = lat / 1 deg;
+    const latitude = 0.5 rad;
+    export const saved = latitude_column(latitude);
+    export const ok = abs(saved - 28.6478898) < 1e-06;
+}

@@ -7,9 +7,11 @@ space between tokens is rewritten:
 - 4-space indentation from braces and brackets. A line that opens several brackets indents once,
   and a line that continues an unfinished expression gets one extra level.
 - The author's line breaks stay. Runs of blank lines become one, with none just inside an opening brace.
-- One space around binary operators, `=`, `=>`, `->` and `±`, and after `,` and `:`. No space inside
-  `( )` and `[ ]`, around `.`, after unary `-` and `!`, inside unit brackets like `[m/s^2]` or type
-  arguments like `Array<Length>`, or around `..` between plain numbers and names (`0..n`).
+- One space around binary operators (except a simple power like `cm^2` or `(a + b)^2`), `=`, `=>`, `->` and
+  `±`, and after `,` and `:`. No space inside `( )` and `[ ]`, around `.`, after unary `-` and `!`, inside
+  unit brackets like `[m/s^2]` or type arguments like `Array<Length>`, or around `..` between plain numbers,
+  names and parentheses (`0..n`, `(i + 1)..n`). The words the parser reads by place (`in`, `subject to`,
+  `minimizing`) are spaced like keywords, so `for x in [1, 2]` keeps its space.
 - Comments keep their text; a comment after code gets two spaces before it. A block comment (`/* */`,
   nesting) keeps its lines as written after its first, which is indented like the code it sits in.
 - LF line endings, no trailing whitespace, exactly one newline at the end.
@@ -29,7 +31,7 @@ INDENT = "    "
 OPENERS = ("{", "(", "[")
 CLOSERS = ("}", ")", "]")
 COMMENT = ("//", "#", "/*")
-KEYWORDS_BEFORE_UNARY = {"return", "if", "else", "in", "match", "choose", "minimizing", "maximizing", "to"}
+
 
 
 @dataclass(eq=False)
@@ -198,26 +200,57 @@ def _space(toks, raw, prev: int, i: int, stack: list[_Open]) -> str:
         return ""
     if stack and stack[-1].generic and (a == "<" or b == ">"):
         return ""
-    if b == "(":
-        return "" if toks[prev].kind == "IDENT" or a in (")", "]", ">") else " "
-    if b == "[":
-        return "" if toks[prev].kind == "IDENT" or a in (")", "]") else " "
-    if a in ("-", "!") and _unary(toks, raw, prev):
-        return ""
     if ".." in (a, b):
         left = prev if b == ".." else prev - 1  # last token of the left operand
         right = i if a == ".." else i + 1  # first token of the right operand
-        tight = (0 <= left and toks[left].kind in ("NUMBER", "IDENT")
-                 and not (left >= 1 and toks[left - 1].kind == "NUMBER")  # not a unit after a number
-                 and right < len(toks) and toks[right].kind in ("NUMBER", "IDENT")
+        tight = (0 <= left and (toks[left].kind in ("NUMBER", "IDENT") or raw[left] == ")" or _index_end(toks, raw, left))
+                 and not (left >= 1 and toks[left].kind == "IDENT" and toks[left - 1].kind == "NUMBER")  # a unit
+                 and right < len(toks) and (toks[right].kind in ("NUMBER", "IDENT") or raw[right] == "(")
                  and not (toks[right].kind == "NUMBER" and right + 1 < len(toks) and toks[right + 1].kind == "IDENT"))
         return "" if tight else " "
+    if "^" in (a, b):  # a power of a name or number is written tight, as in cm^2 and r^3
+        left, right = (prev, i + 1) if b == "^" else (prev - 1, i)
+        tight = (0 <= left and (toks[left].kind in ("NUMBER", "IDENT") or raw[left] == ")")
+                 and right < len(toks) and toks[right].kind in ("NUMBER", "IDENT"))
+        return "" if tight else " "
+    word = _word(toks, raw, prev)
+    if b == "(":
+        return "" if (toks[prev].kind == "IDENT" and not word) or a in (")", "]", ">", "fn") else " "
+    if b == "[":
+        return "" if (toks[prev].kind == "IDENT" and not word) or a in (")", "]") else " "
+    if a in ("-", "!") and _unary(toks, raw, prev):
+        return ""
     return " "
+
+
+def _index_end(toks, raw, j: int) -> bool:
+    """Is the `]` at index j the end of an index like `xs[0]` (not a list or a unit like `[m/s^2]`)?"""
+    if raw[j] != "]":
+        return False
+    depth = 0
+    for k in range(j, -1, -1):
+        depth += {"]": 1, "[": -1}.get(raw[k], 0)
+        if depth == 0:
+            return k >= 1 and (toks[k - 1].kind == "IDENT" or raw[k - 1] in (")", "]"))
+    return False
+
+
+def _word(toks, raw, j: int) -> bool:
+    """Is the name at index j a word the parser reads by its place, like a keyword: `in` after `for x` or `choose`,
+    `to` after `subject`, `minimizing` and `maximizing`?"""
+    if j < 0 or toks[j].kind != "IDENT" or (j >= 1 and raw[j - 1] == "."):
+        return False
+    t = raw[j]
+    if t == "in":
+        return (j >= 2 and raw[j - 2] == "for") or (j >= 1 and raw[j - 1] == "choose")
+    if t == "to":
+        return j >= 1 and raw[j - 1] == "subject"
+    return t in ("minimizing", "maximizing")
 
 
 def _unary(toks, raw, j: int) -> bool:
     """Is the `-` or `!` at index j a unary operator?"""
-    if raw[j] == "!" or j == 0:
+    if raw[j] == "!" or j == 0 or _word(toks, raw, j - 1):
         return True
     p, pt = toks[j - 1], raw[j - 1]
     if p.kind in ("NUMBER", "IDENT", "STRING") or pt in (")", "]"):

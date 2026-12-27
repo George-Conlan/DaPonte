@@ -10,6 +10,7 @@ dependency graph used by `daponte impact`.
 from __future__ import annotations
 
 import difflib
+import re
 import math
 from dataclasses import dataclass, field
 
@@ -23,7 +24,7 @@ from .loader import Program
 from .source import Span
 from .syntax import (
     Annotation, Arg, ArrayLit, Assign, Binary, Block, BoolLit, Call, Choose, Const, EnumDecl, Expr, Fn,
-    ForStmt, FrameDecl, IfExpr, IfStmt, LocalConst, Import, Index, Match, Member, Module, Name, NoneLit, NumberLit,
+    ForStmt, WhileStmt, ReturnStmt, BreakStmt, ContinueStmt, FrameDecl, IfExpr, IfStmt, LocalConst, Import, Index, Match, Member, Module, Name, NoneLit, NumberLit,
     QuantityLit, RecordDecl, TextLit, Toleranced, TypeExpr, Unary,
 )
 
@@ -230,6 +231,13 @@ PROVENANCE_MARKERS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
 }
 FITTED_FROM = ("sim", "bench", "hardware")
 PROV_WRAPPERS = ("Authored", "Synthetic", "Catalog", "Measured", "Fitted", "Inferred")
+def _kelvin_literal(e) -> bool:
+    """A temperature written as a number in K (1 K): a plain number times it is a temperature in kelvin."""
+    return isinstance(e, QuantityLit) and e.unit.offset == 0.0
+
+
+TEMPERATURE_SCALE_HELP = ("scale a temperature difference instead, such as (t - 0 degC) * 2, or the number of "
+                          "kelvin: t / 1 K * 2")
 TEMPERATURE_HELP = ("an absolute temperature (K, degC, degF) minus another gives a difference (delta_K, delta_degC); "
                     "add differences to temperatures. To average two temperatures write a + (b - a) / 2")
 EULER_HELP = ('name the convention, e.g. euler(convention: "zyx-intrinsic", angles: [yaw, pitch, roll]); '
@@ -238,7 +246,7 @@ EULER_HELP = ('name the convention, e.g. euler(convention: "zyx-intrinsic", angl
 
 BUILTINS = {
     "nominal", "upper", "lower", "sqrt", "abs", "sin", "cos", "radians", "round", "floor", "ceil",
-    "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "verdict", "len",
+    "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "log", "log10", "cbrt", "verdict", "len",
     "torque", "energy", "frequency", "angular_velocity", *GEOM_BUILTINS,
     "synthetic", "catalog", "measured", "fitted", "inferred", "unwrap_provenance",
     "some", "ok", "err", "text", *SPATIAL_BUILTINS,
@@ -295,6 +303,7 @@ class Ctx:
     locals: dict[str, T.Type] = field(default_factory=dict)
     user_fn: bool = False
     local_fns: dict = field(default_factory=dict)  # name -> Symbol of a function declared in this body
+    loops: int = 0  # how many loops the statement being checked is inside (break and continue need one)
 
 
 # ------------------------------------------------------------------ pattern coverage (roadmap item 170)
@@ -444,6 +453,55 @@ def _show(tree, t) -> str:
         return c
     inner = t.elem if c == "some" else (t.ok if c == "ok" else t.err) if isinstance(t, (T.OptionType, T.ResultType)) else None
     return f"{c}({_show(subs[0], inner)})"
+
+
+def _not_comparable(a: T.Type, b: T.Type, path: str = "") -> "tuple | None":
+    """Why two records of one type cannot be compared with == field by field: (code, reason, help), or None when
+    they can. Quantities, Int, Bool, Text, enums without data and records of those compare; a field with a
+    tolerance has no single answer."""
+    for (name, ft), (_, gt) in zip(a.fields, b.fields):  # type: ignore[attr-defined]
+        where = path + name
+        if isinstance(ft, T.QType) and isinstance(gt, T.QType):
+            if ft.tol or gt.tol:
+                return ("TOLERANCE_DROPPED", f"field '{where}' carries a tolerance, so the comparison has no single "
+                        "answer", f"compare the nominal values yourself: nominal(a.{where}) == nominal(b.{where})")
+            continue
+        if isinstance(ft, (T.BoolType, T.TextType)) or (isinstance(ft, T.EnumType) and not has_data(ft)):
+            continue
+        if isinstance(ft, T.RecordType) and isinstance(gt, T.RecordType):
+            inner = _not_comparable(ft, gt, where + ".")
+            if inner is not None:
+                return inner
+            continue
+        if T.is_error(ft) or T.is_error(gt):
+            continue
+        return ("TYPE_MISMATCH", f"field '{where}' is {ft}, which == does not compare",
+                f"compare the other fields one by one, and look inside '{where}' yourself")
+    return None
+
+
+def falls_through(stmts: list) -> bool:
+    """Whether running the statements can reach their end: not when one of them always returns, breaks or continues
+    (an `if` whose two branches both do, or a `while true` that no `break` leaves)."""
+    for st in stmts:
+        if isinstance(st, (ReturnStmt, BreakStmt, ContinueStmt)):
+            return False
+        if isinstance(st, IfStmt) and st.otherwise is not None and not falls_through(st.then) \
+                and not falls_through(st.otherwise):
+            return False
+        if isinstance(st, WhileStmt) and isinstance(st.cond, BoolLit) and st.cond.value and not _breaks(st.body):
+            return False
+    return True
+
+
+def _breaks(stmts: list) -> bool:
+    """Whether a `break` in these statements leaves the loop they are the body of (one in an inner loop does not)."""
+    for st in stmts:
+        if isinstance(st, BreakStmt):
+            return True
+        if isinstance(st, IfStmt) and (_breaks(st.then) or (st.otherwise is not None and _breaks(st.otherwise))):
+            return True
+    return False
 
 
 def _names_in(node) -> set:
@@ -904,6 +962,11 @@ class Checker:
             self.diags.error("TYPE_INVALID", f"{name}<…> declares where a module constant's value comes from; use it "
                              "on constants (here, write the plain type)", te.span)
             return T.ERROR
+        if name == "fn" and te.args:  # fn(A, B) -> R: the parameters, then the result
+            parts = [self.resolve_type(a, ctx) for a in te.args]
+            if any(T.is_error(p) for p in parts):
+                return T.ERROR
+            return T.FnType(tuple(parts[:-1]), parts[-1])
         tp = self._tparam(name, ctx)
         if tp is not None:
             if isinstance(tp, T.FrameParam):
@@ -1047,6 +1110,8 @@ class Checker:
             return T.PartType()
         if name == "Assembly" and not te.args:
             return T.AssemblyType()  # any assembly; its instances are known when the program runs
+        if name == "PartInstance" and not te.args:
+            return T.InstanceType(T.PartType(), "")  # a placed part (asm.place); its id is known when the program runs
         if name == "Robot":  # Robot<base>: a serial robot on that base frame, its joints unknown until a value comes
             if len(te.args) != 1 or not isinstance(te.args[0], TypeExpr):
                 self.diags.error("TYPE_INVALID", "Robot takes its base frame, e.g. Robot<base> (or Robot<F> in a "
@@ -1337,6 +1402,8 @@ class Checker:
             self.diags.error("MODULE_NOT_A_VALUE", f"'{t.name()}' is an operation, not a value: a constant cannot hold it",
                              span, help=f"call it where it is used: {t.name()}(...)")
             return T.ERROR
+        if isinstance(t, FnRef):  # a named function held as a value: fn(A, B) -> R
+            return self._fn_value(t, span)
         return t
 
     def _provenance_wrapper(self, sym: Symbol, te: TypeExpr, ctx: Ctx) -> TypeExpr | None:
@@ -1378,8 +1445,37 @@ class Checker:
                              help=None if wrapper == "Authored" else
                              f"mark the data where it is written, e.g. {PROVENANCE_MARKERS.get(want, ('', '', ''))[2] or 'fitted(…)'}")
 
+    def _fn_value(self, value_t: T.Type, span: Span) -> T.Type:
+        """The type of a named function used as a value, fn(A, B) -> R, or ERROR (reported) when it cannot be one."""
+        if not isinstance(value_t, FnRef):
+            return value_t
+        sym = value_t.sym
+        self._ensure_signature(sym)
+        why = None
+        if self._tparams(sym):
+            why = f"{sym.name} is generic; pass a function with definite types"
+        elif sym.captures:
+            why = f"{sym.name} reads values of the function around it, which a value cannot carry"
+        elif getattr(sym.node, "body", 0) is None:
+            why = f"{sym.name} is a C function of an @native module"
+        if why is not None:
+            self.diags.error("FUNCTION_VALUE_UNSUPPORTED", f"{sym.name} cannot be passed as a value: {why}", span,
+                             help="wrap the call in a top-level function that takes and returns definite types")
+            return T.ERROR
+        if sym.ret is None or any(T.is_error(pt) for _, pt, _ in sym.params) or T.is_error(sym.ret):
+            return T.ERROR
+        return T.FnType(tuple(pt for _, pt, _ in sym.params), sym.ret)
+
     def _check_declared(self, declared: T.Type, value_t: T.Type, span: Span,
                         allow_tol_transparent: bool) -> T.Type:
+        if isinstance(declared, T.FnType):
+            got = self._fn_value(value_t, span)
+            if T.is_error(got):
+                return T.ERROR
+            if not same_type(declared, got):
+                self.diags.error("TYPE_MISMATCH", f"expected {declared}, found {got}", span)
+                return T.ERROR
+            return declared
         if isinstance(declared, T.QType) and isinstance(value_t, T.QType):
             problem = T.assignable(value_t, declared)
             if problem:
@@ -1645,13 +1741,30 @@ class Checker:
         ctx = Ctx(sym.scope, sym, dict(params), user_fn=True, local_fns=dict(sym.local_fns or {}))
         mutable: set[str] = set()
         self._check_stmts(node.body.stmts, ctx, mutable, var_tol, keep=True)
-        self._expect(node.body.result, sym.ret)
-        body_t = self.infer(node.body.result, ctx)
-        if not T.is_error(body_t) and not T.is_error(sym.ret):
-            self._check_declared(sym.ret, body_t, node.body.result.span, allow_tol_transparent=True)
-            self._note_part_body(sym, body_t)
+        if node.body.result is not None:
+            stmts = node.body.stmts
+            if stmts and not falls_through(stmts) and falls_through(stmts[:-1]):  # else reported with the statements
+                self.diags.error("STATEMENT_UNREACHABLE", "this statement never runs: the code before it always "
+                                 "returns, breaks or continues", node.body.result.span,
+                                 help="remove it, or move it before the return, break or continue")
+            self._check_returned(node.body.result, ctx)
+        elif falls_through(node.body.stmts):
+            end = node.body.span
+            self.diags.error("RETURN_MISSING", f"{sym.name} can reach its end without returning a value",
+                             Span(end.source, end.end - 1, end.end), notes=[f"{sym.name} returns {sym.ret}"],
+                             help="end the body with `return ...;`, or give the last `if` an `else` that returns")
         for inner in sym.lifted:  # the functions declared in this body, each checked once it is complete
             self._check_fn_body(inner)
+
+    def _check_returned(self, value: Expr, ctx: Ctx) -> None:
+        """A value the function returns, at its end or earlier: it must be of the declared result type."""
+        sym = ctx.owner
+        assert sym is not None and sym.ret is not None
+        self._expect(value, sym.ret)
+        body_t = self.infer(value, ctx)
+        if not T.is_error(body_t) and not T.is_error(sym.ret):
+            self._check_declared(sym.ret, body_t, value.span, allow_tol_transparent=True)
+            self._note_part_body(sym, body_t)
 
     def _local_fn(self, node: Fn, ctx: Ctx, mutable: set[str]) -> None:
         """`fn name(...) -> T { ... }` inside a function body. It is lifted to the module as its own function: the
@@ -1709,7 +1822,15 @@ class Checker:
         (the function's top-level block, whose names the final `return` can use)."""
         declared: list[str] = []
         declared_fns: list[str] = []
+        ended = None  # the statement after which nothing in this list runs
         for st in stmts:
+            if ended is not None and ended is not stmts:
+                self.diags.error("STATEMENT_UNREACHABLE", "this statement never runs: the code before it always "
+                                 "returns, breaks or continues", st.span,
+                                 help="remove it, or move it before the return, break or continue")
+                ended = stmts  # reported once per block
+            elif ended is None and not falls_through([st]):
+                ended = st
             if isinstance(st, Fn):
                 self._local_fn(st, ctx, mutable)
                 declared_fns.append(st.name)
@@ -1780,8 +1901,24 @@ class Checker:
                     self.diags.error("DUPLICATE_DECLARATION", f"'{st.var}' is already defined in this function",
                                      st.var_span)
                 ctx.locals[st.var] = loop_t
+                ctx.loops += 1
                 self._check_stmts(st.body, ctx, mutable, var_tol)
+                ctx.loops -= 1
                 ctx.locals.pop(st.var, None)
+            elif isinstance(st, WhileStmt):
+                ct = self.infer(st.cond, ctx)
+                if not T.is_error(ct) and not isinstance(ct, T.BoolType):
+                    self.diags.error("TYPE_MISMATCH", f"a `while` condition must be Bool, found {ct}", st.cond.span)
+                ctx.loops += 1
+                self._check_stmts(st.body, ctx, mutable, var_tol)
+                ctx.loops -= 1
+            elif isinstance(st, ReturnStmt):
+                self._check_returned(st.value, ctx)
+            elif isinstance(st, (BreakStmt, ContinueStmt)):
+                if ctx.loops == 0:
+                    word = "break" if isinstance(st, BreakStmt) else "continue"
+                    self.diags.error("LOOP_CONTROL_OUTSIDE_LOOP", f"`{word}` is only meaningful inside a loop",
+                                     st.span, help="use it inside `for` or `while`; to leave the function, return")
             elif type(st).__name__ == "Require":
                 ct = self.infer(st.cond, ctx)
                 if not T.is_error(ct) and not isinstance(ct, T.BoolType):
@@ -1898,6 +2035,11 @@ class Checker:
                 e.span,
                 help=f"to multiply by the name, write `{number} * {sym}`",
             )
+        big = "M" in sym and [s for s in _SHIFTED if re.search(rf"(?<![A-Za-z]){s}(?![A-Za-z])", sym)]
+        if big and _writes_unit(e.span.source.text, _SHIFTED[big[0]][0]):
+            small, much = _SHIFTED[big[0]]
+            self.diags.warning("UNIT_LETTER_CASE", f"`{e.span.text}` uses {big[0]}, {much}; this file also uses {small}", e.span,
+                               help=f"if {small} was meant, write it with a small m")
         k = _near_pi(e.value) if e.unit.kind == units.ANGLE and e.unit.scale == 1.0 else 0
         if k:
             name = {1: "pi/2", 2: "pi", 3: "3*pi/2", 4: "2*pi"}.get(k, f"{k}*pi/2")
@@ -1935,7 +2077,9 @@ class Checker:
         guess = difflib.get_close_matches(e.ident, self._all_visible_names(ctx), n=1)
         self.diags.error(
             "NAME_UNDEFINED", f"'{e.ident}' is not defined", e.span,
-            help=f"did you mean '{guess[0]}'?" if guess else None,
+            help=("a power is written with ^: x ^ 3, and sqrt(x) is the square root" if e.ident == "pow"
+                  else f"import it first: import {STD_ALIASES[e.ident]} as {e.ident};" if e.ident in STD_ALIASES
+                  else f"did you mean '{guess[0]}'?" if guess else None),
         )
         return T.ERROR
 
@@ -1959,9 +2103,11 @@ class Checker:
             sym = target.members.get(e.attr)
             if sym is None:
                 guess = difflib.get_close_matches(e.attr, list(target.members), n=1)
+                # nothing close: what the module exports, sorted, as std.cad lists its own operations
+                names = sorted(n for n, s in target.members.items() if s.exported)
                 self.diags.error(
                     "MEMBER_UNDEFINED", f"module {target.name} has no member '{e.attr}'", e.attr_span,
-                    help=f"did you mean '{guess[0]}'?" if guess else None,
+                    help=f"did you mean '{guess[0]}'?" if guess else (f"available: {', '.join(names)}" if names else None),
                 )
                 return T.ERROR
             if not sym.exported and not ctx.scope.is_within(target):
@@ -2309,6 +2455,8 @@ class Checker:
             ctx.locals.pop(e.var, None)
         if T.is_error(et):
             return T.ERROR
+        if e.flat:  # [x for row in grid for x in row]: the inner comprehension's lists, joined
+            return et
         return T.ArrayType(et)
 
     def _infer_text_tool(self, fn: str, e: Call, args: list) -> T.Type:
@@ -2603,7 +2751,13 @@ class Checker:
             elif has_data(lt) or has_data(rt):
                 self.diags.error("TYPE_MISMATCH", f"{lt if has_data(lt) else rt} values carry data and cannot be "
                                  f"compared with '{e.op}'; use match to look inside", e.span)
-            elif isinstance(lt, (T.RecordType, T.ArrayType)):
+            elif isinstance(lt, T.RecordType) and same_type(lt, rt):
+                why = _not_comparable(lt, rt)  # records compare field by field
+                if why is not None:
+                    code, reason, help_ = why
+                    self.diags.error(code, f"{lt} values cannot be compared with '{e.op}': {reason}", e.span,
+                                     help=help_)
+            elif isinstance(lt, (T.RecordType, T.ArrayType)) and not isinstance(rt, T.RecordType):
                 self.diags.error(
                     "TYPE_MISMATCH", f"{lt} values cannot be compared with '{e.op}'; compare their fields",
                     e.span,
@@ -2659,6 +2813,16 @@ class Checker:
                 return T.ERROR
             return T.QType(lt.dim, kind, lt.tol or rt.tol, lt.integer and rt.integer)
         if e.op in ("*", "/"):
+            # x * 1 K makes a temperature from a number; 20 degC * 2 scales one from absolute zero
+            if ((lt.kind == units.TEMPERATURE and rt.is_plain_scalar and not _kelvin_literal(e.left))
+                    or (e.op == "*" and rt.kind == units.TEMPERATURE and lt.is_plain_scalar
+                        and not _kelvin_literal(e.right))):
+                self.diags.error("TYPE_KIND_MISMATCH", "an absolute temperature cannot be "
+                                 + ("multiplied by a number: it scales from absolute zero, so 20 degC * 2 would be "
+                                    "313.15 degC" if e.op == "*" else "divided by a number: it scales from absolute "
+                                    "zero, so 20 degC / 2 would be -126.575 degC"), e.span,
+                                 help=TEMPERATURE_SCALE_HELP)
+                return T.ERROR
             tol = lt.tol or rt.tol
             if e.op == "*":
                 d = units.dim_mul(lt.dim, rt.dim)
@@ -3242,6 +3406,8 @@ class Checker:
         if isinstance(callee_t, StdFnRef):
             self.std_owner = ctx.owner  # domains may record provenance against the declaring constant
             return self._infer_std_call(callee_t, e, arg_types)
+        if isinstance(callee_t, T.FnType):
+            return self._call_fn_value(e, callee_t, arg_types)
         if not isinstance(callee_t, FnRef):
             self.diags.error("NOT_CALLABLE", f"{callee_t} is not a function", e.callee.span)
             return T.ERROR
@@ -3317,6 +3483,35 @@ class Checker:
             if sym.part_body is not None:
                 ret = sym.part_body
         return ret
+
+    def _call_fn_value(self, e: Call, ft: T.FnType, arg_types: list[T.Type]) -> T.Type:
+        """A call of a parameter or constant of type fn(A, B) -> R: its arguments in order, without names."""
+        self.node_types[id(e.callee)] = ft  # a field read as the callee (op.apply) is typed here: the IR reads it
+        named = next((a for a in e.args if a.name is not None), None)
+        if named is not None:
+            self.diags.error("ARGUMENT_UNKNOWN", f"a function passed as a value has no parameter names: give its "
+                             f"arguments in order", named.span, help=f"write the value alone, without `{named.name}:`")
+            return T.ERROR
+        if len(e.args) != len(ft.params):
+            self.diags.error("ARGUMENT_COUNT", f"{ft} takes {len(ft.params)} argument"
+                             f"{'' if len(ft.params) == 1 else 's'}, given {len(e.args)}", e.span)
+            return T.ERROR
+        for i, (pt, arg, at) in enumerate(zip(ft.params, e.args, arg_types)):
+            if T.is_error(pt) or T.is_error(at):
+                continue
+            if isinstance(pt, T.QType) and isinstance(at, T.QType):
+                problem = T.assignable(at, pt)
+                if problem:
+                    self.diags.error(problem[0], f"argument {i + 1} of {ft}: {problem[1]}", arg.span)
+                    return T.ERROR
+                if at.tol and not pt.tol:
+                    self.diags.error("TOLERANCE_DROPPED", f"argument {i + 1} of {ft} is {at}, and a function "
+                                     f"passed as a value takes {pt}", arg.span,
+                                     help="pass nominal(x), or declare the parameter Toleranced<...>")
+                    return T.ERROR
+            elif T.is_error(self._check_declared(pt, at, arg.span, allow_tol_transparent=False)):
+                return T.ERROR
+        return ft.ret
 
     def _infer_variant_ctor(self, ref: VariantRef, e: Call, arg_types: list[T.Type]) -> T.Type:
         """Expr.binary(op: "+", left: a, right: b): every field, by name, as a record is built."""
@@ -4162,11 +4357,18 @@ class Checker:
                 self.diags.error("TYPE_UNIT_MISMATCH", f"sqrt of {t} has no physical dimension", span)
                 return T.ERROR
             return T.QType(half, None, t.tol)
-        if name in ("asin", "acos", "atan", "exp", "ln"):
+        if name == "cbrt":
+            third = units.dim_third(t.dim)
+            if third is None:
+                self.diags.error("TYPE_UNIT_MISMATCH", f"cbrt of {t} has no physical dimension", span,
+                                 help="a cube root of a volume is a length; divide by a unit first for other values")
+                return T.ERROR
+            return T.QType(third, None, t.tol)
+        if name in ("asin", "acos", "atan", "exp", "ln", "log", "log10"):
             if t.dim != units.DIMLESS or t.kind is not None:
                 self.diags.error(
                     "TYPE_KIND_MISMATCH", f"{name}() needs a plain number, found {t.with_tol(False)}", span,
-                    help="divide by a unit first, e.g. ln(p / 1 bar)" if name in ("exp", "ln")
+                    help=f"divide by a unit first, e.g. {name}(p / 1 bar)" if name in ("exp", "ln", "log", "log10")
                     else "e.g. asin(0.5), or asin(opposite / hypotenuse)")
                 return T.ERROR
             return T.QType(units.DIMLESS, units.ANGLE if name in ("asin", "acos", "atan") else None, t.tol)
@@ -4195,6 +4397,11 @@ class Checker:
                 return T.ERROR
             return T.QType(target.dim, kind, t.tol)
         raise AssertionError(name)  # pragma: no cover
+
+
+# Names often given to a standard module, and the module: an undefined one is most likely a missing import.
+STD_ALIASES = {"test": "std.test", "cad": "std.cad", "fea": "std.fea", "cfd": "std.cfd", "mat": "std.material",
+               "asm": "std.assembly", "space": "std.space", "cnc": "std.cnc", "kin": "std.kinematics"}
 
 
 def check(program: "Program", resolving: bool = False, choices_data: dict | None = None) -> Checker:
@@ -4234,6 +4441,9 @@ def unify(a: T.Type, b: T.Type) -> T.Type | None:
         return None if err else T.join_q(a, b, kind)
     if isinstance(a, T.AssemblyType) and isinstance(b, T.AssemblyType):
         return T.AssemblyType(a.ids | b.ids)  # assemblies of different parts are still assemblies (a list of them)
+    if isinstance(a, T.InstanceType) and isinstance(b, T.InstanceType):
+        # a list of instances (or an if of two) has no one id: an item taken from it is looked at when it runs
+        return a if a.id == b.id else T.InstanceType(a.part, "")
     if isinstance(a, T.OptionType) and isinstance(b, T.OptionType):
         if a.elem is None or b.elem is None:
             return a if a.elem is not None else b
@@ -4291,6 +4501,10 @@ def unify(a: T.Type, b: T.Type) -> T.Type | None:
 
 def same_type(a: T.Type, b: T.Type) -> bool:
     """Structural equality for non-quantity types (records and enums compare by declaration)."""
+    if isinstance(a, T.FnType) or isinstance(b, T.FnType):  # each parameter and the result exactly
+        return (isinstance(a, T.FnType) and isinstance(b, T.FnType) and len(a.params) == len(b.params)
+                and all(x == y if isinstance(x, T.QType) else same_type(x, y)
+                        for x, y in zip(a.params + (a.ret,), b.params + (b.ret,))))
     if isinstance(a, T.RecordType) and isinstance(b, T.RecordType):
         return a.decl is b.decl and (not a.targs or unify(a, b) is not None)
     if isinstance(a, T.EnumType) and isinstance(b, T.EnumType):
@@ -4398,6 +4612,15 @@ def _near_pi(v) -> int:
     k = math.floor(v / (math.pi / 2) + 0.5)
     exact = k * math.pi / 2
     return k if 1 <= k <= 8 and 0 < abs(v - exact) < 0.001 * exact else 0
+
+# a unit a million times another that differs only by the shift key, with what it is in words
+_SHIFTED = {"Mm": ("mm", "a million metres"), "Ms": ("ms", "a million seconds"), "MA": ("mA", "a million amps")}
+
+
+def _writes_unit(text: str, unit: str) -> bool:
+    """Whether a source gives a number in this unit somewhere (compiler/src/checker.dp's writes_unit)."""
+    return re.search(rf"[0-9 \[]{unit}(?![A-Za-z0-9_])", text) is not None
+
 
 def _split_literal(text: str) -> tuple[str, str]:
     """A quantity literal's number and unit as written: "0.004 m" -> ("0.004", "m"), "1e-3mm" -> ("1e-3", "mm")."""

@@ -1,0 +1,10 @@
+// bug: the damping of a rocket's jet needs the mass it throws out per second, and was given the rate its mass changes, which is negative
+// source: https://github.com/openrocket/openrocket/pull/3197
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const mass_change = -0.4 [kg/s];           // d(motor mass)/dt
+    const arm = 0.5 m;
+    export const damping = mass_change * arm * arm;
+    export const ok = abs(damping - 0.1 [kg*m^2/s]) < 1e-06 [kg*m^2/s];
+}

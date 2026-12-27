@@ -1,0 +1,7 @@
+// the fix: -pd - terrain_alt
+module bug {
+    const terrain_alt: Length<up> = -160 m;
+    const pd: Length<down> = -50 m;
+    export const above_ground = (-pd) - terrain_alt;
+    export const ok = abs(above_ground - 210.0 m) < 1e-06 m;
+}

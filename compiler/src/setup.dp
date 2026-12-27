@@ -362,13 +362,6 @@ module setup {
             for h in header {
                 if ok_of(io.copy(h, walk(include(), "gmshc.h"))) { lines = lines + ["gmshc.h -> " + include()]; }
             }
-            for w in ["cadwork", "meshwork"] {
-                const name = if windows() { w + ".exe" } else { w };
-                const from = walk(walk(here, "workers"), name);
-                if io.exists(from) {
-                    if place(from, walk(lib(), name)) { lines = lines + [name + " -> " + lib()]; } else { why = "cannot write " + walk(lib(), name); }
-                }
-            }
             // on Linux the CAD workers bring the Open CASCADE they link (Gmsh's Linux builds hide theirs)
             var occt = 0;
             for n in names_in(walk(here, "workers")) {

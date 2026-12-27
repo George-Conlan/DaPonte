@@ -1,0 +1,8 @@
+// the fix: plus
+module bug {
+    const kd = 2 [N*m*s];
+    const wanted = 1 [rad/s];
+    const position_term = 0 [N*m];
+    export const push = position_term + kd * wanted;
+    export const ok = abs(push - 2.0 [N*m]) < 1e-06 [N*m];
+}

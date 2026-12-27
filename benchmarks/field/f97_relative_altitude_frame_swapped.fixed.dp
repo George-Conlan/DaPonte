@@ -1,0 +1,8 @@
+// the fix: the two names exchanged
+module bug {
+    enum AltFrame { above_sea, above_home }
+    const is_relative = true;
+    export const sent = if is_relative { AltFrame.above_home } else { AltFrame.above_sea };
+    export const right = sent == AltFrame.above_home;
+    export const ok = right;
+}

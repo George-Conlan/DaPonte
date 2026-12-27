@@ -1,0 +1,9 @@
+// bug: a material's density was read from a file as kg/m^3 whatever unit the file named beside it
+// source: https://github.com/openrocket/openrocket/pull/2191
+// expect: missed
+// why: the unit is text in a file read while the program runs; the program gives the number a fixed unit, and Da Ponte takes that unit as written
+module bug {
+    const number = 0.8944;                          // the file says g/cm3
+    export const density = number * 1 [kg/m^3];
+    export const ok = abs(density - 894.4 [kg/m^3]) < 1e-06 [kg/m^3];
+}

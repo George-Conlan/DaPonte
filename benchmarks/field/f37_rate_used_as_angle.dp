@@ -1,0 +1,10 @@
+// bug: the lean angle below which braking starts was 2 times the brake rate in deg/s, a number that had been in centidegrees, read as degrees (16 deg instead of 0.16)
+// source: https://github.com/ArduPilot/ardupilot/pull/34624
+// expect: TYPE_UNIT_MISMATCH
+// how: an angle is compared with an angular rate; the factor hid a time of 0.02 s
+module bug {
+    const brake_rate = 8 [deg/s];
+    const pilot_roll = 5 deg;
+    export const braking = pilot_roll < 2 * brake_rate;
+    export const ok = !braking;
+}

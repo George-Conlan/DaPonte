@@ -1,0 +1,7 @@
+// the fix: without the second sign
+module bug {
+    const speed = -0.3 [m/s];
+    const curvature = 0.5 [1/m];
+    export const turn = speed * curvature;
+    export const ok = abs(turn + 0.15 [1/s]) < 1e-06 [1/s];
+}

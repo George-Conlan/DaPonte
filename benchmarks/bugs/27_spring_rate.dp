@@ -1,0 +1,8 @@
+// bug: a spring rate in N/mm multiplied by a travel in metres
+// expect: correct
+module bug {
+    const rate = 2 [N/mm];
+    const travel = 0.015 m;
+    const push: Force = rate * travel;
+    export const ok = abs(push - 30 N) < 0.001 N;
+}

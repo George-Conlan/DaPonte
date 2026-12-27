@@ -1,0 +1,8 @@
+// the fix: attitude - trim
+module bug {
+    const wanted = 10 deg;
+    const attitude = 4 deg;
+    const trim = 1 deg;
+    export const error = wanted - (attitude - trim);
+    export const ok = abs(error - 7.0 deg) < 1e-06 deg;
+}

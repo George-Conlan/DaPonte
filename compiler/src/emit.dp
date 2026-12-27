@@ -72,7 +72,9 @@ module emit {
         types.Type.result(ok: o, err: e) => "vy::Res<" + ctype(ck, o) + ", " + ctype(ck, e) + ">",
         types.Type.rec(qualified) => cname("vr_", qualified),
         types.Type.enumeration(qualified) => if has_data(ck, qualified) { cname("vd_", qualified) } else { cname("ve_", qualified) },
-        types.Type.dom(cls, kind) => if cls == "Opaque" && kind == "ProgramRun" { cname("vr_", run_record) } else { not_compiled + "" + cls + " is not compiled for the host*/void" },
+        types.Type.dom(cls, kind) => if cls == "Opaque" && kind == "ProgramRun" { cname("vr_", run_record) }
+            else if cls == "Fn" { "std::function<" + ctype(ck, types.fn_result(t)) + "(" + join([param_type(ck, p) for p in types.fn_params(t)], ", ") + ")>" }
+            else { not_compiled + "" + cls + " is not compiled for the host*/void" },
         _ => not_compiled + types.name(t) + " is not compiled for the host*/void",
     };
 
@@ -152,7 +154,7 @@ module emit {
         ast.Expr.index(obj, at) => (match type_of(ck, obj) { types.Type.text => "vy::char_at(", _ => "vy::at(" }) + expr(ck, obj) + ", " + expr(ck, at) + ")",
         ast.Expr.array(items) => list_literal(ck, type_of(ck, e), items),
         ast.Expr.map(entries) => map_literal(ck, type_of(ck, e), entries),
-        ast.Expr.comprehension(span, elem, variable, low, high, items, cond) => comprehension(ck, e, span, elem, variable, low, high, items, cond),
+        ast.Expr.comprehension(span, elem, variable, low, high, items, cond, flat) => comprehension(ck, e, span, elem, variable, low, high, items, cond, flat),
         ast.Expr.unary(op, operand) => if op == "-" && checker.least_int(operand) { int_literal("9223372036854775808") } else if op == "-" && is_int(type_of(ck, operand)) { "vy::ineg(" + expr(ck, operand) + ")" } else { "(" + op + expr(ck, operand) + ")" },
         ast.Expr.binary(op, left, right) => binary(ck, type_of(ck, e), op, left, right),
         ast.Expr.nothing => ctype(ck, type_of(ck, e)) + "()",
@@ -173,7 +175,9 @@ module emit {
     fn is_some(o: Option<Int>) -> Bool = match o { some(_) => true, none => false };
 
     fn name_expr(ck: checker.Ck, span: ast.Span, ident: Text) -> Text = match get(ck.refs, key(span)) {
-        some(q) => if sym(ck, q).kind == "const" { cname("vc_", q) + "()" } else { not_compiled + "" + q + " is not a value here*/0" },
+        some(q) => if sym(ck, q).kind == "const" { cname("vc_", q) + "()" }
+            else if sym(ck, q).kind == "fn" { cname("vf_", q) }  // a function passed as a value
+            else { not_compiled + "" + q + " is not a value here*/0" },
         none => "v_" + ident,
     };
 
@@ -181,6 +185,7 @@ module emit {
         some(q) => if sym(ck, q).kind == "enum" && has_data(ck, q) { cname("vd_", q) + "{" + text(variant_index(ck, q, attr)) + ", nullptr}" }
             else if sym(ck, q).kind == "enum" { cname("ve_", q) + "::k_" + attr }
             else if sym(ck, q).kind == "const" { cname("vc_", q) + "()" }
+            else if sym(ck, q).kind == "fn" { cname("vf_", q) }
             else { not_compiled + "" + q + " is not a value here*/0" },
         none => field_or_member(ck, obj, attr),
     };
@@ -228,7 +233,7 @@ module emit {
     }
 
     fn comprehension(ck: checker.Ck, e: ast.Expr, span: ast.Span, elem: ast.Expr, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>,
-                     items: Option<ast.Expr>, cond: Option<ast.Expr>) -> Text {
+                     items: Option<ast.Expr>, cond: Option<ast.Expr>, flat: Bool) -> Text {
         const t = type_of(ck, e);
         const el = match t { types.Type.array(elem: x) => x, _ => types.Type.error };
         const out = "vy_out" + text(span.start);
@@ -239,7 +244,8 @@ module emit {
             some(xs) => "for (const auto& v_" + variable + " : " + (if lasting(xs) { expr(ck, xs) } else { "vy_c" + text(span.start) }) + ")",
             none => "for (int64_t v_" + variable + " = " + opt_expr(ck, low) + "; v_" + variable + " < " + opt_expr(ck, high) + "; ++v_" + variable + ")",
         };
-        const push = out + ".push_back(" + as_type(ck, elem, el) + ");";
+        // a `for` inside (flat): the inner comprehension's list joins this one
+        const push = if flat { "vy::append(" + out + ", " + expr(ck, elem) + ");" } else { out + ".push_back(" + as_type(ck, elem, el) + ");" };
         const guarded = match cond { some(c) => "if (" + expr(ck, c) + ") " + push, none => push };
         return "[&]() { vy::List<" + ctype(ck, el) + "> " + out + "; " + held + head + " { " + guarded + " } return " + out + "; }()";
     }
@@ -253,12 +259,18 @@ module emit {
             else if sym(ck, q).kind == "record" { record_make(ck, q, args) }
             else if sym(ck, q).kind == "enum" { variant_make(ck, q, callee_attr(callee), args) }
             else { not_compiled + "a call of " + q + "*/0" },
-        none => match callee {
+        none => if types.is_dom(type_of(ck, callee), "Fn") { value_call(ck, callee, args) } else { match callee {
             ast.Expr.name(ident) => builtin(ck, e, ident, args),
             ast.Expr.member(obj, attr) => std_call(ck, e, obj, attr, args),
             _ => not_compiled + "a call not compiled for the host*/0",
-        },
+        } },
     };
+
+    /// A call of a function held as a value: its arguments in order.
+    fn value_call(ck: checker.Ck, callee: ast.Expr, args: Array<ast.Arg>) -> Text {
+        const ps = types.fn_params(type_of(ck, callee));
+        return "(" + expr(ck, callee) + ")(" + join([as_type(ck, args[k].value, ps[k]) for k in 0..min(len(args), len(ps))], ", ") + ")";
+    }
 
     fn callee_attr(callee: ast.Expr) -> Text = match callee { ast.Expr.member(attr) => attr, ast.Expr.name(ident) => ident, _ => "" };
 
@@ -352,7 +364,9 @@ module emit {
                 "vy::text_" + (if fixed { "fixed" } else { "sig" }) + "(" + num(ck, vals[0]) + ", " + expr(ck, sig[0]) + ")" }
             else if n == "text" { text_of(ck, vals[0], s[0], exact) }
             else if any([m == n for m in math]) { (if any([c == n for c in checked]) { "vy::f" } else { "vy::m::" }) + n + "(" + join([num(ck, v) for v in vals], ", ") + ")" }
-            else if n == "ln" { "vy::fln(" + num(ck, vals[0]) + ")" }
+            else if n == "ln" || n == "log" { "vy::fln(" + num(ck, vals[0]) + ")" }
+            else if n == "log10" { "vy::flog10(" + num(ck, vals[0]) + ")" }
+            else if n == "cbrt" { "vy::m::cbrt(" + num(ck, vals[0]) + ")" }
             else if n == "abs" { if is_int(t) { "vy::iabs(" + s[0] + ")" } else { "std::fabs(" + num(ck, vals[0]) + ")" } }
             else if n == "round" || n == "floor" || n == "ceil" { "vy::i" + n + "(" + num(ck, vals[0]) + ")" }
             else if n == "bit_and" || n == "bit_or" || n == "bit_xor" { "(" + s[0] + (if n == "bit_and" { " & " } else if n == "bit_or" { " | " } else { " ^ " }) + s[1] + ")" }
@@ -444,22 +458,26 @@ module emit {
 
     // ---------------------------------------------------------------- statements
 
-    fn stmts(ck: checker.Ck, ss: Array<ast.Stmt>, ind: Text) -> Array<Text> {
+    fn stmts(ck: checker.Ck, ss: Array<ast.Stmt>, ind: Text, ret: types.Type) -> Array<Text> {
         var out: Array<Text> = [];
-        for s in ss { out = out + stmt(ck, s, ind); }
+        for s in ss { out = out + stmt(ck, s, ind, ret); }
         return out;
     }
 
-    fn stmt(ck: checker.Ck, s: ast.Stmt, ind: Text) -> Array<Text> = match s {
+    fn stmt(ck: checker.Ck, s: ast.Stmt, ind: Text, ret: types.Type) -> Array<Text> = match s {
         ast.Stmt.local(span, name, value, mutable) => [ind + (if mutable { "" } else { "const " }) + ctype(ck, local_type(ck, span, value)) + " v_" + name
                                                        + " = " + as_type(ck, value, local_type(ck, span, value)) + ";"],
         ast.Stmt.assign(name, value) => [ind + assign(ck, name, value)],
-        ast.Stmt.loop(span, variable, low, high, items, body) => loop(ck, span, variable, low, high, items, body, ind),
-        ast.Stmt.branch(cond, then, otherwise) => [ind + "if (" + expr(ck, cond) + ") {"] + stmts(ck, then, ind + "    ")
-            + (match otherwise { some(o) => [ind + "} else {"] + stmts(ck, o, ind + "    "), none => [] }) + [ind + "}"],
+        ast.Stmt.loop(span, variable, low, high, items, body) => loop(ck, span, variable, low, high, items, body, ind, ret),
+        ast.Stmt.branch(cond, then, otherwise) => [ind + "if (" + expr(ck, cond) + ") {"] + stmts(ck, then, ind + "    ", ret)
+            + (match otherwise { some(o) => [ind + "} else {"] + stmts(ck, o, ind + "    ", ret), none => [] }) + [ind + "}"],
         ast.Stmt.require(cond, why, code) => [ind + "if (!(" + expr(ck, cond) + ")) vy::fail(\"" + (match code { some(c) => c, none => "REQUIREMENT_FAILED" }) + "\", vy::utf8(" + expr(ck, why) + "));"],
         ast.Stmt.call(call) => [ind + "(void)(" + expr(ck, call) + ");"],
         ast.Stmt.local_fn => [],  // lifted to the module by the checker, written as its own function
+        ast.Stmt.while_loop(cond, body) => [ind + "while (" + expr(ck, cond) + ") {"] + stmts(ck, body, ind + "    ", ret) + [ind + "}"],
+        ast.Stmt.returned(value) => [ind + "return " + as_type(ck, value, ret) + ";"],
+        ast.Stmt.break_loop => [ind + "break;"],
+        ast.Stmt.continue_loop => [ind + "continue;"],
     };
 
     fn local_type(ck: checker.Ck, span: ast.Span, value: ast.Expr) -> types.Type = match get(ck.node_types, "let:" + key(span)) {
@@ -490,13 +508,13 @@ module emit {
     };
 
     fn loop(ck: checker.Ck, span: ast.Span, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>,
-            body: Array<ast.Stmt>, ind: Text) -> Array<Text> {
+            body: Array<ast.Stmt>, ind: Text, ret: types.Type) -> Array<Text> {
         const n = text(span.start);
         return match items {
             some(xs) => [ind + "const auto" + (if is_local_list(ck, xs) && !assigns(body, local_ident(xs)) { "&" } else { "" }) + " vy_l" + n + " = " + expr(ck, xs) + ";",
-                         ind + "for (const auto& v_" + variable + " : vy_l" + n + ") {"] + stmts(ck, body, ind + "    ") + [ind + "}"],
+                         ind + "for (const auto& v_" + variable + " : vy_l" + n + ") {"] + stmts(ck, body, ind + "    ", ret) + [ind + "}"],
             none => [ind + "for (int64_t vy_i" + n + " = " + opt_expr(ck, low) + ", vy_hi" + n + " = " + opt_expr(ck, high) + "; vy_i" + n + " < vy_hi" + n + "; ++vy_i" + n + ") {",
-                     ind + "    const int64_t v_" + variable + " = vy_i" + n + ";"] + stmts(ck, body, ind + "    ") + [ind + "}"],
+                     ind + "    const int64_t v_" + variable + " = vy_i" + n + ";"] + stmts(ck, body, ind + "    ", ret) + [ind + "}"],
         };
     }
 
@@ -514,6 +532,7 @@ module emit {
     fn assigns_in(s: ast.Stmt, name: Text) -> Bool = match s {
         ast.Stmt.assign(name: n) => n == name,
         ast.Stmt.loop(body) => assigns(body, name),
+        ast.Stmt.while_loop(body) => assigns(body, name),
         ast.Stmt.branch(then, otherwise) => assigns(then, name) || match otherwise { some(o) => assigns(o, name), none => false },
         _ => false,
     };
@@ -527,7 +546,8 @@ module emit {
         return match s.decl {
             ast.Decl.function(body) => match body {
                 ast.Body.expr(e) => [head + " {", "    return " + as_type(ck, e, sig.ret) + ";", "}"],
-                ast.Body.block(stmts: ss, result) => [head + " {"] + stmts(ck, ss, "    ") + ["    return " + as_type(ck, result, sig.ret) + ";", "}"],
+                ast.Body.block(stmts: ss, result) => [head + " {"] + stmts(ck, ss, "    ", sig.ret)
+                    + [match result { some(r) => "    return " + as_type(ck, r, sig.ret) + ";", none => "    vy::unreachable();" }, "}"],
                 ast.Body.nobody => if checker.in_native(ck, s) { native_body(ck, s, sig, head) } else { [head + " { vy::unreachable(); }"] },
             },
             _ => [],
@@ -694,12 +714,26 @@ module emit {
                 const ready = all([all([has(done, d) || !has(fields, d) for d in needs(ck, f.t)]) for f in fs]);
                 if !has(done, n) && ready {
                     out = out + ["struct " + n + " { " + join([ctype(ck, f.t) + " f_" + f.name + ";" for f in fs], " ") + " };"];
+                    // == and != on a record: field by field (the checker allows it where every field compares)
+                    if starts_with(n, "vr_") && all([eq_able(ck, f.t, 0) for f in fs]) {
+                        out = out + ["inline bool operator==(const " + n + "& a, const " + n + "& b) { return " + (if len(fs) == 0 { "true" } else { join(["a.f_" + f.name + " == b.f_" + f.name for f in fs], " && ") }) + "; }",
+                                     "inline bool operator!=(const " + n + "& a, const " + n + "& b) { return !(a == b); }"];
+                    }
                     done = put(done, n, true);
                 }
             }
         }
         return out;
     }
+
+    /// Whether values of a type compare with == in the C++ written: numbers, truth values, text, enums without data,
+    /// and records of those.
+    fn eq_able(ck: checker.Ck, t: types.Type, depth: Int) -> Bool = match t {
+        types.Type.quantity => true, types.Type.boolean => true, types.Type.text => true,
+        types.Type.enumeration(qualified) => !has_data(ck, qualified),
+        types.Type.rec(qualified) => depth < 32 && all([eq_able(ck, f.t, depth + 1) for f in record_fields(ck, qualified)]),
+        _ => false,
+    };
 
     fn record_is_generic(ck: checker.Ck, q: Text) -> Bool = match sym(ck, q).decl { ast.Decl.record_decl(tparams) => len(tparams) > 0, _ => false };
 

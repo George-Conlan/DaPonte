@@ -1,0 +1,7 @@
+// the fix: multiply by the unit the file names
+module bug {
+    const number = 0.8944;
+    const named = 1 [g/cm^3];                       // from the file's UnitsOfMeasure
+    export const density = number * named;
+    export const ok = abs(density - 894.4 [kg/m^3]) < 1e-06 [kg/m^3];
+}

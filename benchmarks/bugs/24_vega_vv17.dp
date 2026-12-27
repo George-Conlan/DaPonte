@@ -1,0 +1,12 @@
+// bug: Vega VV17 (2020): the cables of two nozzle actuators were swapped, so each one got the other's command
+// source: ESA press release 33-2020, Loss of Vega flight VV17: Independent Enquiry Commission announces conclusions (https://www.esa.int/Newsroom/Press_Releases/Loss_of_Vega_flight_VV17_Independent_Enquiry_Commission_announces_conclusions)
+// expect: missed
+// why: two values of the same type swapped in a call by position; giving them by name avoids it, but Da Ponte does not insist
+module bug {
+    record Nozzle { pitch: Angle; yaw: Angle; }
+    fn steer(pitch: Angle, yaw: Angle) -> Nozzle = Nozzle(pitch: pitch, yaw: yaw);
+    const pitch_command = 2 deg;
+    const yaw_command = -1 deg;
+    const nozzle = steer(yaw_command, pitch_command);
+    export const ok = nozzle.pitch > 0 deg;
+}

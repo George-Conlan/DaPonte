@@ -1,0 +1,8 @@
+// the fix: from the arming point to the craft
+module bug {
+    fn distance_east(from: Length<east>, to: Length<east>) -> Length<east> = to - from;
+    const craft: Length<east> = 30 m;
+    const armed_at: Length<east> = 10 m;
+    export const offset = distance_east(armed_at, craft);
+    export const ok = abs(offset - 20.0 m) < 1e-06 m;
+}

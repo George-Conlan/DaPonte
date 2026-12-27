@@ -1,0 +1,8 @@
+// bug: a time in seconds was compared with 5 ms written in microseconds (5000), so the update never ran
+// source: https://github.com/PX4/PX4-Autopilot/pull/23199
+// expect: correct
+module bug {
+    const dt = 0.02 s;
+    export const update = dt > 5 ms;
+    export const ok = update;
+}

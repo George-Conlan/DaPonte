@@ -53,6 +53,35 @@ class Properties(unittest.TestCase):
             self.assertEqual(comments(once), comments(src), f"comments changed: {f}")
 
 
+    def test_examples_and_fixtures_check_and_evaluate_the_same_after_formatting(self):
+        """Every example and test fixture that parses: formatted once it is stable, its diagnostics are the same, and
+        a light one (no CAD, FEA or machining) evaluates to the same values."""
+        from daponte.diagnostics import DaPonteError
+        from daponte.driver import check_text, evaluate
+        from daponte.evaluator import fmt_value
+
+        heavy = re.compile(r"std\.(cad|fea|cfd|cnc|mill|lathe|print3d|lpbf|lattice|pcb|board|schematic|sim|drawing)")
+        slow = {"riscv_chip.dp", "electric_aircraft.dp", "ground_robots.dp", "turbojet_ecu.dp"}  # seconds each
+        files = sorted((ROOT / "examples").rglob("*.dp")) + sorted((ROOT / "tests" / "fixtures").rglob("*.dp"))
+        evaluated = 0
+        for f in files:
+            src = f.read_text(encoding="utf-8")
+            try:
+                once = format_source(src, str(f))
+            except DaPonteError:
+                continue  # a fixture written not to parse
+            with self.subTest(file=str(f.relative_to(ROOT))):
+                self.assertEqual(format_source(once), once)
+                before, after = check_text(src, str(f), f), check_text(once, str(f), f)
+                self.assertEqual([(d.code, d.message) for d in after.diags], [(d.code, d.message) for d in before.diags])
+                if before.ok and not heavy.search(src) and f.name not in slow and evaluated < 60:
+                    evaluated += 1
+                    shown = [[(s.qualified, re.sub(r"\b[0-9a-f]{12,}\b", "<rev>", fmt_value(v)))  # a source hash
+                              for s, v in evaluate(r).values] for r in (before, after)]
+                    self.assertEqual(shown[1], shown[0])
+        self.assertGreater(evaluated, 30)
+
+
 class Style(unittest.TestCase):
     def fmt(self, src: str) -> str:
         return format_source(src)
@@ -70,6 +99,21 @@ class Style(unittest.TestCase):
         src = "module m {\nfn h(n: Int) -> Int {\nfor i in 0 .. n { }\nreturn 0;\n}\nconst q = choose in 150 mm..250 mm;\n}\n"
         want = ("module m {\n    fn h(n: Int) -> Int {\n        for i in 0..n { }\n        return 0;\n    }\n"
                 "    const q = choose in 150 mm .. 250 mm;\n}\n")
+        self.assertEqual(self.fmt(src), want)
+
+    def test_words_the_parser_reads_by_place_keep_their_space(self):
+        src = ("module m {\nfn h(n: Int) -> Int {\nconst a = [x * 2 for x in [1, 2]];\nfor i in (n - 1)..(n + 2) { }\n"
+               "for k in -3..3 { }\nfor j in xs[0]..n { }\nreturn 0;\n}\nconst c = choose in [1 mm, 2 mm];\n"
+               "const q = choose in 1 mm..2 mm minimizing -q subject to [q > 1 mm];\n}\n")
+        want = ("module m {\n    fn h(n: Int) -> Int {\n        const a = [x * 2 for x in [1, 2]];\n"
+                "        for i in (n - 1)..(n + 2) { }\n        for k in -3..3 { }\n        for j in xs[0]..n { }\n"
+                "        return 0;\n    }\n    const c = choose in [1 mm, 2 mm];\n"
+                "    const q = choose in 1 mm .. 2 mm minimizing -q subject to [q > 1 mm];\n}\n")
+        self.assertEqual(self.fmt(src), want)
+
+    def test_simple_powers_stay_tight(self):
+        src = "module m {\nconst a = 3 cm^2;\nconst b = (a + 1)^2 + r ^ 3 + 2 ^ -1 + f(x) ^ 2;\n}\n"
+        want = "module m {\n    const a = 3 cm^2;\n    const b = (a + 1)^2 + r^3 + 2 ^ -1 + f(x)^2;\n}\n"
         self.assertEqual(self.fmt(src), want)
 
     def test_unparsable_input_is_refused(self):

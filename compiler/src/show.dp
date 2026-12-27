@@ -50,8 +50,8 @@ module show {
         ast.Expr.array(span, items) => "(array " + sp(span) + " " + many([expr(x) for x in items]) + ")",
         ast.Expr.map(span, entries) =>
             "(map " + sp(span) + " " + many(["(entry " + expr(x.key) + " " + expr(x.value) + ")" for x in entries]) + ")",
-        ast.Expr.comprehension(span, elem, variable, var_span, low, high, items, cond) =>
-            "(for " + sp(span) + " " + variable + " " + sp(var_span) + " " + expr(elem) + " " + opt_expr(low) + " "
+        ast.Expr.comprehension(span, elem, variable, var_span, low, high, items, cond, flat) =>
+            (if flat { "(forflat " } else { "(for " }) + sp(span) + " " + variable + " " + sp(var_span) + " " + expr(elem) + " " + opt_expr(low) + " "
             + opt_expr(high) + " " + opt_expr(items) + " " + opt_expr(cond) + ")",
         ast.Expr.unary(span, op, operand) => "(unary " + sp(span) + " " + op + " " + expr(operand) + ")",
         ast.Expr.binary(span, op, left, right) => "(binary " + sp(span) + " " + op + " " + expr(left) + " " + expr(right) + ")",
@@ -102,11 +102,15 @@ module show {
             "(require " + sp(span) + " " + expr(cond) + " " + expr(why) + " " + opt_text(c) + " " + opt_span(code_span) + ")",
         ast.Stmt.call(span, call) => "(callstmt " + sp(span) + " " + expr(call) + ")",
         ast.Stmt.local_fn(decl: d) => "(localfn " + decl(d) + ")",
+        ast.Stmt.while_loop(span, cond, body) => "(while " + sp(span) + " " + expr(cond) + " " + stmts(body) + ")",
+        ast.Stmt.returned(span, value) => "(return " + sp(span) + " " + expr(value) + ")",
+        ast.Stmt.break_loop(span) => "(break " + sp(span) + ")",
+        ast.Stmt.continue_loop(span) => "(continue " + sp(span) + ")",
     };
 
     fn body(b: ast.Body) -> Text = match b {
         ast.Body.expr(e) => "(exprbody " + expr(e) + ")",
-        ast.Body.block(span, stmts: ss, result) => "(block " + sp(span) + " " + stmts(ss) + " " + expr(result) + ")",
+        ast.Body.block(span, stmts: ss, result) => "(block " + sp(span) + " " + stmts(ss) + " " + opt_expr(result) + ")",
         ast.Body.nobody => "-",
     };
 

@@ -72,7 +72,7 @@ module devcheck {
         for q in l.consts {
             const t = match get(l.const_types, q) { some(x) => x, none => types.Type.error };
             const listed = match t { types.Type.array => true, _ => false };
-            if !listed { lines = lines + cpp_emit(q, join(split(q, "."), "__"), t); }
+            if !listed { lines = lines + cpp_emit(q, device.cname(q), t); }
         }
         return join(lines + ["    return 0;", "}"], "\n") + "\n";
     }
@@ -92,7 +92,7 @@ module devcheck {
     fn fields_emit(path: Text, x: Text, fields: Array<types.FieldType>, in_java: Bool) -> Array<Text> {
         var out: Array<Text> = [];
         for f in fields {
-            out = out + (if in_java { java_emit(path + "." + f.name, x + "." + f.name, f.t) } else { cpp_emit(path + "." + f.name, x + "." + f.name, f.t) });
+            out = out + (if in_java { java_emit(path + "." + f.name, x + "." + device.safe(f.name), f.t) } else { cpp_emit(path + "." + f.name, x + "." + device.safe(f.name), f.t) });
         }
         return out;
     }
@@ -104,7 +104,7 @@ module devcheck {
                      "    public static void main(String[] args) {"];
         for q in l.consts {
             if !any([s == q for s in skip]) {
-                lines = lines + java_emit(q, cls + "." + join(split(q, "."), "__"), match get(l.const_types, q) { some(x) => x, none => types.Type.error });
+                lines = lines + java_emit(q, cls + "." + device.cname(q), match get(l.const_types, q) { some(x) => x, none => types.Type.error });
             }
         }
         return join(lines + ["    }", "}"], "\n") + "\n";

@@ -1,0 +1,4 @@
+module bug {
+    const turned = quaternion(x: 0, y: 0, z: 0.7071067811865476, w: 0.7071067811865476);
+    export const ok = abs(turned.w - 0.7071067811865476) < 0.001;
+}

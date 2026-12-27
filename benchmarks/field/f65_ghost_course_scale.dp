@@ -1,0 +1,9 @@
+// bug: the course in a radio's GPS frame was sent in hundredths of a degree where the frame carries tenths
+// source: https://github.com/PX4/PX4-Autopilot/pull/29151
+// expect: correct
+module bug {
+    fn course_field(course: Angle) -> Scalar = course / 0.1 deg;
+    const course = 1.5707963 rad;
+    export const sent = course_field(course);
+    export const ok = abs(sent - 900.0) < 0.001;
+}

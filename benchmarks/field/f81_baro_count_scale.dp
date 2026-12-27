@@ -1,0 +1,9 @@
+// bug: a barometer's compensation gives hundredths of a pascal; the code divided by 256 instead of 100
+// source: https://github.com/betaflight/betaflight/pull/15743
+// expect: missed
+// why: the scale of the raw number is in the maker's code and datasheet; Da Ponte takes the scale the author wrote
+module bug {
+    const compensated = 10121128;
+    export const pressure = compensated / 256 * 1 Pa;
+    export const ok = abs(pressure - 101211.28 Pa) < 0.01 Pa;
+}

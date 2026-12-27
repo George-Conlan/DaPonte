@@ -1,0 +1,6 @@
+// the fix: divide by the square of the time step
+module bug {
+    fn gyro_bias_variance(p: [rad^2], dt: Time) -> [rad^2/s^2] = p / (dt * dt);
+    export const variance = gyro_bias_variance(0.0001 [rad^2], 10 ms) / 1 [rad^2/s^2];
+    export const ok = abs(variance - 1.0) < 1e-06;
+}

@@ -1,0 +1,11 @@
+// bug: the vertical acceleration of a NED state was worked out from the negated down velocity
+// source: https://github.com/PX4/PX4-Autopilot/pull/15836
+// expect: TYPE_KIND_MISMATCH
+// how: both are components of the NED state, down-positive; the minus sign turns the velocity up-positive
+module bug {
+    const before: LinearSpeed<down> = 1 [m/s];
+    const now: LinearSpeed<down> = 2 [m/s];
+    const dt = 0.5 s;
+    export const acceleration: Acceleration<down> = ((-now) - (-before)) / dt;
+    export const ok = abs(acceleration - 2.0 [m/s^2]) < 1e-06 [m/s^2];
+}

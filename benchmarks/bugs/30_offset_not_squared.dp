@@ -1,0 +1,6 @@
+// bug: moving a moment of inertia to a new axis with m*d instead of m*d^2
+// expect: TYPE_UNIT_MISMATCH
+module bug {
+    const about_centre = 0.02 [kg*m^2];
+    export const about_joint = about_centre + 1.5 kg * 200 mm;
+}

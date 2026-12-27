@@ -1,0 +1,11 @@
+// bug: after the sign convention of the Z probe offset was reversed, one line of bed levelling still added it
+// source: https://github.com/MarlinFirmware/Marlin/pull/2391
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const wanted_z = 5 mm;
+    const real_z = 4.8 mm;
+    const probe_offset = -1.2 mm;              // the probe is below the nozzle
+    export const z = wanted_z - real_z + probe_offset;
+    export const ok = abs(z - 1.4 mm) < 1e-06 mm;
+}

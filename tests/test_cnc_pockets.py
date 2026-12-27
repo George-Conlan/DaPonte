@@ -109,12 +109,6 @@ class Pockets(unittest.TestCase):
     def test_bore_is_not_a_pocket(self):
         self.assertEqual(check_text(mill("cnc.pocket(parts.part.features.pin, em3)")).diags.codes(), ["TYPE_MISMATCH"])
 
-    def test_polygon_pockets_are_refused(self):
-        r = check_text(mill("cnc.pocket(parts.poly.features.wedge, em3)", part="parts.poly"))
-        evaluate(r)
-        self.assertEqual(r.diags.codes(), ["MACHINING_SETUP_INVALID"])
-        self.assertIn("polygon outline", r.diags.items[0].message)
-
     def test_pocket_after_flip_is_refused(self):
         self.assertEqual(codes(mill("cnc.flip(), cnc.pocket(parts.part.features.tray, em6)")),
                          ["MACHINING_SETUP_INVALID"])

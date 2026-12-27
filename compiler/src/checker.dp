@@ -627,7 +627,7 @@ module checker {
     /// The daponte.choices of the package a checked source is in (beside daponte.toml, or beside the source), read.
     export fn recorded_choices(ck: Ck) -> Option<json.Value> {
         const pkg = package_of(ck.root);
-        return if pkg.root == "" { none } else { choices_file(join_path(pkg.root, "daponte.choices", path_sep(pkg.root))) };
+        return if pkg.root == "" { none } else { choices_file(join_path(pkg.root, manifest.file_in(pkg.root, "daponte.choices"), path_sep(pkg.root))) };
     }
 
     /// A package's daponte.choices, read: none where there is none (or it is not JSON).
@@ -791,7 +791,7 @@ module checker {
         var found = "";
         for n in 0..len(parts) {
             const dir = path_text([parts[i] for i in 0..(len(parts) - n)], sep);
-            if found == "" && is_file(join_path(dir, "daponte.toml", sep)) { found = dir; }
+            if found == "" && is_file(join_path(dir, manifest.file_in(dir, "daponte.toml"), sep)) { found = dir; }
         }
         const info = if found == "" { no_manifest } else { manifest.read(found) };
         return if folder == "" { no_pkg }
@@ -823,7 +823,7 @@ module checker {
     /// is a development resolution, not reported).
     fn lock_checked(ck: Ck, pkg: Pkg) -> Ck {
         const used = [manifest.read(u.folder) for u in ck.units if u.key == "@manifest" && u.folder != pkg.root];
-        const issues = if pkg.manifest && is_file(join_path(pkg.root, "daponte.lock", path_sep(pkg.root))) { manifest.verify(pkg.root, used) } else { [] };
+        const issues = if pkg.manifest && is_file(join_path(pkg.root, manifest.file_in(pkg.root, "daponte.lock"), path_sep(pkg.root))) { manifest.verify(pkg.root, used) } else { [] };
         return Ck(ck, diags: ck.diags + [Diag(code: "LOCK_MISMATCH", start: -1, end: -1, message: x.problem,
                                               help: "if the change is intended, run `daponte lock` and commit daponte.lock", notes: [], related: [])
                                          for x in issues if !x.note]);
@@ -870,7 +870,10 @@ module checker {
         const dotted = join(path, ".");
         const lib_sep = path_sep(ck.stdlib);
         const sep = path_sep(here.src_root);
-        const file = path_text(path_walk(here.src_root, join(rest, sep) + ".dp"), sep);
+        const today = path_text(path_walk(here.src_root, join(rest, sep) + ".dp"), sep);
+        const before = path_text(path_walk(here.src_root, join(rest, sep) + ".vey"), sep);  // from when the language was called Veyra
+        const ending = if path[0] == "self" && here.src_root != "" && !is_file(today) && is_file(before) { ".vey" } else { ".dp" };
+        const file = if ending == ".vey" { before } else { today };
         return if path[0] == "std" {
                 if ck.stdlib != "" && any([x == dotted for x in daponte_stdlib]) {
                     load_file(ck, span, path_text(path_walk(ck.stdlib, join(rest, lib_sep) + ".dp"), lib_sep), dotted, ck.stdlib, ["std"], trail) }
@@ -878,7 +881,7 @@ module checker {
             else if path[0] == "self" && len(rest) == 0 { error(ck, "IMPORT_INVALID", span, "`import self` needs a module path, e.g. self.geometry") }
             else if path[0] == "self" {
                 if here.src_root == "" { ck }
-                else if !is_file(file) || !exact_case(here.src_root, sep, [rest[k] + (if k == len(rest) - 1 { ".dp" } else { "" }) for k in 0..len(rest)]) { error_with(ck, "MODULE_NOT_FOUND", span, "no file for 'self." + join(rest, ".") + "'", "create the file, or check the module path (dots map to folders)", ["looked for " + file], []) }
+                else if !is_file(file) || !exact_case(here.src_root, sep, [rest[k] + (if k == len(rest) - 1 { ending } else { "" }) for k in 0..len(rest)]) { error_with(ck, "MODULE_NOT_FOUND", span, "no file for 'self." + join(rest, ".") + "'", "create the file, or check the module path (dots map to folders)", ["looked for " + file], []) }
                 else { load_file(ck, span, file, join(here.prefix + rest, "."), here.src_root, here.prefix, trail) } }
             else { package_import(ck, span, path, here, trail, if here.folder == "" { no_pkg } else { package_of(here.folder) }) };
     }
@@ -900,7 +903,7 @@ module checker {
     fn dependency_import(ck: Ck, span: ast.Span, path: Array<Text>, trail: Array<Text>, root: Text, req: Text) -> Ck {
         const sep = path_sep(root);
         const alias = path[0];
-        const has_manifest = is_file(join_path(root, "daponte.toml", sep));
+        const has_manifest = is_file(join_path(root, manifest.file_in(root, "daponte.toml"), sep));
         const info = if has_manifest { manifest.read(root) } else { no_manifest };
         const rest = [path[k] for k in 1..len(path)];
         const read = with_manifest(ck, info);
@@ -995,7 +998,7 @@ module checker {
     fn unit_parsed(ck: Ck, span: ast.Span, u: Unit, trail: Array<Text>, ts: Array<lexer.Token>) -> Ck {
         const parsed_file = parser.parse_file(ts);
         return match parsed_file.error {
-            some(e) => Ck(ck, diags: ck.diags + [Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: [])]),
+            some(e) => Ck(ck, diags: ck.diags + [parse_diag(ts, e)]),
             none => unit_loaded(Ck(ck, diags: ck.diags + detached(ts, parsed_file.root), unit_state: put(ck.unit_state, u.file, "visiting")),
                                 span, u, trail, parsed_file.root),
         };
@@ -1270,6 +1273,7 @@ module checker {
             else if starts_with(name, "[") && len(args) == 1 { ok(ck, unit_type(args[0])) }
             else if name == "Bool" && len(args) == 0 { ok(ck, types.Type.boolean) }
             else if name == "Int" && len(args) == 0 { ok(ck, types.int) }
+            else if name == "fn" && len(args) > 0 && all_types(args) { fn_type_of(ck, arg_types(args), ctx) }
             else if name == "Option" {
                 if len(args) != 1 || !all_types(args) { fail(ck, "TYPE_INVALID", span, "Option takes one type: Option<Length>") }
                 else { wrap_option(resolve_type(ck, arg_types(args)[0], ctx)) } }
@@ -1317,6 +1321,8 @@ module checker {
             else if (name == "Signal" || name == "Event") && !is_user_type(ck, name, ctx) { signal_type(ck, span, name, args, ctx) }
             else if name == "Part" && len(args) == 0 { ok(ck, types.dom("Part")) }
             else if name == "Assembly" && len(args) == 0 { ok(ck, assembly_t([])) }  // any assembly: its instances are known when the program runs
+            else if name == "PartInstance" && len(args) == 0 && !is_user_type(ck, name, ctx) {  // a placed part (asm.place); its id is known when it runs
+                ok(ck, types.Type.dom(cls: "Instance", kind: "\u{0}", detail: "", frame: "", elems: [types.dom("Part")], names: [], tags: [], count: -1, flag: false)) }
             else if name == "Robot" {
                 if len(args) != 1 || !all_types(args) {
                     fail(ck, "TYPE_INVALID", span, "Robot takes its base frame, e.g. Robot<base> (or Robot<F> in a function generic over a frame F)") }
@@ -1613,13 +1619,106 @@ module checker {
             types.Type.dom(cls, kind) => if cls == "Ref" && starts_with(kind, "module ") {
                     TI(t: types.Type.error, ck: error_help(ck, "MODULE_NOT_A_VALUE", span, "'" + slice(kind, 7, len(kind)) + "' is a module, not a value: a constant cannot hold it",
                                                           "name its members where they are used: " + slice(kind, 7, len(kind)) + ".member")) }
+                else if cls == "Ref" && starts_with(kind, "fn ") { fn_value(ck, t, span) }
                 else { TI(t: t, ck: ck) },
             _ => TI(t: t, ck: ck),
         };
 
     /// A value of type value_t where `declared` is written.
+    /// fn(A, B) -> R as written: the parameters, then the result.
+    fn fn_type_of(ck0: Ck, written: Array<ast.Type>, ctx: Ctx) -> TI {
+        var ck = ck0;
+        var ts: Array<types.Type> = [];
+        var bad = false;
+        for w in written {
+            const r = resolve_type(ck, w, ctx);
+            ck = r.ck;
+            ts = ts + [r.t];
+            if types.is_error(r.t) { bad = true; }
+        }
+        return if bad { quiet(ck) } else { ok(ck, types.fn_type(ts)) };
+    }
+
+    /// The type of a named function used as a value, fn(A, B) -> R; an error (reported) when it cannot be one.
+    fn fn_value(ck: Ck, t: types.Type, span: ast.Span) -> TI = match t {
+        types.Type.dom(cls, kind, detail) => if cls == "Ref" && starts_with(kind, "fn ") && detail != "" { fn_ref_type(ensure_signature(ck, detail), detail, span) } else { ok(ck, t) },
+        _ => ok(ck, t),
+    };
+
+    fn fn_ref_type(ck: Ck, q: Text, span: ast.Span) -> TI {
+        const s = sym_of(ck, q);
+        const sig = sig_of(ck, q);
+        const caps = match get(ck.captures, q) { some(cs) => cs, none => [] };
+        const c_fn = match fn_body(s.decl) { ast.Body.nobody => true, _ => false };
+        const why = if sig.generic { s.name + " is generic; pass a function with definite types" }
+            else if len(caps) > 0 { s.name + " reads values of the function around it, which a value cannot carry" }
+            else if c_fn { s.name + " is a C function of an @native module" } else { "" };
+        return if why != "" { fail_help(ck, "FUNCTION_VALUE_UNSUPPORTED", span, s.name + " cannot be passed as a value: " + why,
+                                        "wrap the call in a top-level function that takes and returns definite types") }
+            else if types.is_error(sig.ret) || any([types.is_error(p.t) for p in sig.params]) { quiet(ck) }
+            else { ok(ck, types.fn_type([p.t for p in sig.params] + [sig.ret])) };
+    }
+
+    fn fn_declared(ck: Ck, declared: types.Type, value_t: types.Type, span: ast.Span) -> TI {
+        const got = fn_value(ck, value_t, span);
+        return if types.is_error(got.t) { got }
+            else if same_type(declared, got.t) { ok(got.ck, declared) }
+            else { mismatch(got.ck, declared, got.t, span) };
+    }
+
+    /// Two function types are the same when each parameter and the result are.
+    fn fn_same(a: types.Type, b: types.Type) -> Bool {
+        const xs = types.fn_params(a) + [types.fn_result(a)];
+        const ys = types.fn_params(b) + [types.fn_result(b)];
+        return types.is_dom(a, "Fn") && types.is_dom(b, "Fn") && len(xs) == len(ys)
+            && all([if is_q(xs[k]) { is_q(ys[k]) && types.name(xs[k]) == types.name(ys[k]) && q_tol(xs[k]) == q_tol(ys[k]) && types.is_int(xs[k]) == types.is_int(ys[k]) }
+                    else { same_type(xs[k], ys[k]) } for k in 0..len(xs)]);
+    }
+
+    /// A call of a parameter, constant or field of type fn(A, B) -> R: its arguments in order, without names.
+    fn fn_value_call(ck0: Ck, span: ast.Span, callee: ast.Expr, ft: types.Type, args: Array<ast.Arg>, ctx: Ctx) -> TI {
+        const at = arg_types_of(typed_at(ok(ck0, ft), callee).ck, args, ctx, [:], []);
+        const ps = types.fn_params(ft);
+        const named = [a for a in args if match a.name { some(_) => true, none => false }];
+        var ck = at.ck;
+        var good = true;
+        if len(named) > 0 {
+            ck = error_help(ck, "ARGUMENT_UNKNOWN", named[0].span, "a function passed as a value has no parameter names: give its arguments in order",
+                            "write the value alone, without `" + match named[0].name { some(n) => n, none => "" } + ":`");
+            good = false;
+        } else if len(args) != len(ps) {
+            ck = error(ck, "ARGUMENT_COUNT", span, types.name(ft) + " takes " + text(len(ps)) + " argument" + (if len(ps) == 1 { "" } else { "s" }) + ", given " + text(len(args)));
+            good = false;
+        }
+        const n = if good { len(ps) } else { 0 };
+        for k in 0..n {
+            const pt = ps[k];
+            const vt = at.ts[k];
+            if good && !types.is_error(pt) && !types.is_error(vt) {
+                if is_q(pt) && is_q(vt) {
+                    const problem = assignable(vt, pt);
+                    const code = match problem { some(p) => p.code, none => "" };
+                    if code != "" {
+                        ck = error(ck, code, args[k].span, "argument " + text(k + 1) + " of " + types.name(ft) + ": " + match problem { some(p) => p.message, none => "" });
+                        good = false;
+                    } else if q_tol(vt) && !q_tol(pt) {
+                        ck = error_help(ck, "TOLERANCE_DROPPED", args[k].span, "argument " + text(k + 1) + " of " + types.name(ft) + " is " + types.name(vt)
+                                        + ", and a function passed as a value takes " + types.name(pt), "pass nominal(x), or declare the parameter Toleranced<...>");
+                        good = false;
+                    }
+                } else {
+                    const c = check_declared(ck, pt, vt, args[k].span, false);
+                    ck = c.ck;
+                    if types.is_error(c.t) { good = false; }
+                }
+            }
+        }
+        return if good { ok(ck, types.fn_result(ft)) } else { quiet(ck) };
+    }
+
     fn check_declared(ck: Ck, declared: types.Type, value_t: types.Type, span: ast.Span, transparent: Bool) -> TI {
-        return if is_q(declared) && is_q(value_t) {
+        return if types.is_dom(declared, "Fn") { fn_declared(ck, declared, value_t, span) }
+        else if is_q(declared) && is_q(value_t) {
             match assignable(value_t, declared) {
                 some(p) => fail(ck, p.code, span, p.message),
                 none => if q_tol(value_t) && !q_tol(declared) && !transparent {
@@ -1800,6 +1899,7 @@ module checker {
         types.Type.dom(cls: c, kind: k, detail: d, frame: f, names: ns, tags: tg, count: n, flag: fl) => match b {
             types.Type.dom(cls: c2, kind: k2, detail: d2, frame: f2, names: ns2, tags: tg2, count: n2, flag: fl2) =>
                 if c != c2 { false }
+                else if c == "Fn" { fn_same(a, b) }
                 else if c == "Assembly" || c == "Joint" || c == "ElecPart" || c == "Part" || c == "Instance" || c == "Series" || c == "SensorStream" { true }
                 else if c == "Robot" || c == "KeepOut" || c == "Trajectory" { f == f2 }
                 else if c == "Opaque" { k == k2 }
@@ -1845,7 +1945,7 @@ module checker {
 
     fn infer_raw(ck: Ck, e: ast.Expr, ctx: Ctx) -> TI = match e {
         ast.Expr.number(span, digits, whole) => number_type(ck, span, digits, whole),
-        ast.Expr.quantity(span, value: x, unit: u) => near_pi_warned(quantity_type(ck, span, u, ctx), span, x, u),
+        ast.Expr.quantity(span, value: x, unit: u) => near_pi_warned(letter_case_warned(quantity_type(ck, span, u, ctx), span, u), span, x, u),
         ast.Expr.boolean => ok(ck, types.Type.boolean),
         ast.Expr.text => ok(ck, types.Type.text),
         ast.Expr.nothing => ok(ck, types.Type.option(elem: types.Type.error, known: false)),
@@ -1859,8 +1959,8 @@ module checker {
         ast.Expr.member(span, obj, attr, attr_span) => member_type(ck, span, obj, attr, attr_span, ctx),
         ast.Expr.index(obj, at) => index_type(ck, obj, at, ctx),
         ast.Expr.map(span, entries) => map_type(ck, span, entries, ctx),
-        ast.Expr.comprehension(elem, variable, var_span, low, high, items, cond) =>
-            comprehension_type(ck, elem, variable, var_span, low, high, items, cond, ctx),
+        ast.Expr.comprehension(elem, variable, var_span, low, high, items, cond, flat) =>
+            flattened(comprehension_type(ck, elem, variable, var_span, low, high, items, cond, ctx), flat),
         ast.Expr.matching(span, subject, arms) => match_type(ck, span, subject, arms, ctx),
         ast.Expr.chosen(span, low, high, options, objective, constraints, settings) =>
             if ctx.owner != "" && sym_of(ck, ctx.owner).kind == "const" && whole_value(ck, ctx.owner, span) {
@@ -1898,6 +1998,44 @@ module checker {
 
     fn find_last(t: Text, part: Text) -> Option<Int> = find_from(t, part, 0, none_at);
 
+    /// A unit a million times another that differs only by the shift key (Mm for mm), with what it is in words.
+    const shifted_units = [["Mm", "mm", "a million metres"], ["Ms", "ms", "a million seconds"], ["MA", "mA", "a million amps"]];
+
+    fn letter(c: Text) -> Bool = (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122);
+
+    fn digit_or_line(c: Text) -> Bool = (code(c) >= 48 && code(c) <= 57) || c == "_";
+
+    /// Whether a unit's text (Mm, Mm/s, N*Mm) has this symbol in it, whole.
+    fn has_symbol(unit: Text, sym: Text) -> Bool {
+        const parts = split(unit, sym);
+        return any([!(parts[k - 1] != "" && letter(slice(parts[k - 1], len(parts[k - 1]) - 1, len(parts[k - 1])))) && !(parts[k] != "" && letter(slice(parts[k], 0, 1))) for k in 1..len(parts)]);
+    }
+
+    /// Whether a source gives a number in this unit somewhere: after a digit, a space or a bracket, and whole.
+    fn writes_unit(source: Text, unit: Text) -> Bool {
+        const parts = split(source, unit);
+        return any([ends_number(parts[k - 1]) && !(parts[k] != "" && (letter(slice(parts[k], 0, 1)) || digit_or_line(slice(parts[k], 0, 1)))) for k in 1..len(parts)]);
+    }
+
+    fn ends_number(t: Text) -> Bool {
+        const c = if t == "" { "x" } else { slice(t, len(t) - 1, len(t)) };
+        return (code(c) >= 48 && code(c) <= 57) || c == " " || c == "[";
+    }
+
+    /// The whole text of the file a place is in.
+    fn source_at(ck: Ck, span: ast.Span) -> Text {
+        const at = [i for i in 0..len(ck.units) if span.start >= ck.units[i].base && span.start <= ck.units[i].base + ck.units[i].size];
+        return if span.start <= ck.entry_size || len(at) == 0 { ck.texts[0] } else { ck.texts[at[len(at) - 1] + 1] };
+    }
+
+    /// 12 Mm in a file that also uses mm: probably a slip (checker.py's _infer_QuantityLit). A warning.
+    fn letter_case_warned(c: TI, span: ast.Span, u: units.Unit) -> TI {
+        const big = if len(split(u.text, "M")) > 1 { [s for s in shifted_units if has_symbol(u.text, s[0])] } else { [] };
+        return if len(big) > 0 && writes_unit(source_at(c.ck, span), big[0][1]) {
+                TI(t: c.t, ck: error_help(c.ck, "UNIT_LETTER_CASE", span, "`" + text_of(c.ck, span) + "` uses " + big[0][0] + ", " + big[0][2] + "; this file also uses " + big[0][1],
+                                          "if " + big[0][1] + " was meant, write it with a small m")) } else { c };
+    }
+
     /// An angle written in radians within 0.1% of k*pi/2 (k from 1 to 8) without being equal to it: a rounded
     /// pi (3.1416, 1.5708, 6.28), as checker._near_pi finds it (item 192c). A warning.
     fn near_pi_warned(c: TI, span: ast.Span, x: Scalar, u: units.Unit) -> TI {
@@ -1930,11 +2068,16 @@ module checker {
     fn name_type(ck0: Ck, span: ast.Span, ident: Text, ctx: Ctx) -> TI =
         match get(ctx.locals, ident) {
             some(t) => ok(ck0, t),
-            none => match lookup(ck0, ident, ctx.scope) {
-                some(s) => name_sym(referred(used(ck0, ctx, s.qualified), span, s.qualified), s, span),
-                none => name_free(ck0, span, ident, ctx),
-            },
+            none => if has(ctx.local_fns, ident) { local_fn_value(ck0, span, ident, match get(ctx.local_fns, ident) { some(x) => x, none => "" }, ctx) }
+                else { match lookup(ck0, ident, ctx.scope) {
+                    some(s) => name_sym(referred(used(ck0, ctx, s.qualified), span, s.qualified), s, span),
+                    none => name_free(ck0, span, ident, ctx),
+                } },
         };
+
+    /// A function declared in this body, named as a value.
+    fn local_fn_value(ck: Ck, span: ast.Span, ident: Text, q: Text, ctx: Ctx) -> TI =
+        ok(ensure_signature(referred(used(ck, ctx, q), span, q), q), ref_t("fn " + ident, q));
 
     fn name_sym(ck: Ck, s: Sym, span: ast.Span) -> TI = if s.kind == "const" { ensure_const(ck, s.qualified) }
                     else if interface_op(ck, s) { quiet(op_called(ck, s, span)) }
@@ -1962,10 +2105,14 @@ module checker {
     fn name_free(ck: Ck, span: ast.Span, ident: Text, ctx: Ctx) -> TI =
                 if any([b == ident for b in catalog.builtins]) { ok(ck, ref_t("builtin " + ident, "")) }
                     else if has(units.symbols, ident) { fail_help(ck, "UNIT_WITHOUT_VALUE", span, "'" + ident + "' is a unit; a quantity needs a number", "write `1 " + ident + "`") }
-                    else { fail_help(ck, "NAME_UNDEFINED", span, "'" + ident + "' is not defined", did_you_mean(ident, visible_names(ck, ctx), "")) };
+                    else { fail_help(ck, "NAME_UNDEFINED", span, "'" + ident + "' is not defined", if ident == "pow" { "a power is written with ^: x ^ 3, and sqrt(x) is the square root" } else { match get(std_aliases, ident) {
+                        some(ns) => "import it first: import " + ns + " as " + ident + ";",
+                        none => did_you_mean(ident, visible_names(ck, ctx), ""),
+                    } }) };
 
     /// Every name an expression can see: its locals, the built-ins, and the members of its module and the modules
     /// around it.
+    const temperature_scale_help = "scale a temperature difference instead, such as (t - 0 degC) * 2, or the number of kelvin: t / 1 K * 2";
     const temperature_help = "an absolute temperature (K, degC, degF) minus another gives a difference (delta_K, delta_degC); add differences to temperatures. To average two temperatures write a + (b - a) / 2";
     const euler_help = "name the convention, e.g. euler(convention: \"zyx-intrinsic\", angles: [yaw, pitch, roll]); axes are three of x/y/z with no axis repeated back to back, then -intrinsic (rotating axes) or -extrinsic (fixed axes)";
 
@@ -2009,6 +2156,47 @@ module checker {
     }
 
     /// "did you mean 'x'?" for the option most like `word`, else `otherwise`.
+    /// What a module exports, sorted, for a name it does not have and nothing close to it (as std.cad lists its own).
+    fn members_help(ck: Ck, here: Scope) -> Text {
+        const names = sorted_texts([k for k in keys(here.members) if match get(here.members, k) { some(q) => sym_of(ck, q).exported, none => false }]);
+        return if len(names) > 0 { "available: " + join(names, ", ") } else { "" };
+    }
+
+    /// Names often given to a standard module, and the module: an undefined one is most likely a missing import.
+    const std_aliases: Map<Text, Text> = ["test": "std.test", "cad": "std.cad", "fea": "std.fea", "cfd": "std.cfd", "mat": "std.material",
+                                          "asm": "std.assembly", "space": "std.space", "cnc": "std.cnc", "kin": "std.kinematics"];
+
+    /// A syntax error as a diagnostic, with the right syntax for a common mistake as its help.
+    export fn parse_diag(ts: Array<lexer.Token>, e: parser.ParseError) -> Diag {
+        const at = [t.text for t in ts if t.start == e.start && t.kind != "EOF"];
+        return Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: syntax_help(e.message, if len(at) > 0 { at[0] } else { "" }), notes: [], related: []);
+    }
+
+    /// The right syntax, with an example, for a common mistake that a syntax error names (`found` is the token it
+    /// stopped at); "" when there is nothing better to say. parser.py gives the same help.
+    export fn syntax_help(message: Text, found: Text) -> Text {
+        const declaration = starts_with(message, "expected a declaration");
+        return if declaration && (found == "def" || found == "function" || found == "func" || found == "fun") { "declare a function with fn: fn area(w: Length, h: Length) -> Area = w * h;" }
+            else if declaration && (found == "let" || found == "val") { "declare a constant with const: const width = 40 mm;" }
+            else if declaration && (found == "struct" || found == "class" || found == "type") { "declare a record with its fields: record Plate { width: Length; height: Length; }" }
+            else if declaration && (found == "assert" || found == "test" || found == "check") { "a check is a constant in a @test module: export const fits = test.expect(gap > 2 mm, \"too tight\");" }
+            else if declaration && found == "for" { "a for loop goes inside a function body; at module level, build a list: const xs = [i * 2 for i in 0..4];" }
+            else if declaration && found == "if" { "at module level, an if gives a value: const top = if a > b { a } else { b };" }
+            else if starts_with(message, "expected '->', found") { "the result type follows ->: fn area(w: Length, h: Length) -> Area = w * h;" }
+            else if message == "expected ':', found " + parser.py_repr(found) && (found == ")" || found == "," || found == ";" || found == "}") { "each parameter and field names its type after a colon: fn f(x: Length) or record P { x: Length; }" }
+            else if message == "expected ')', found '='" { "a named argument uses a colon: Plate(width: 40 mm, height: 20 mm)" }
+            else if message == "expected ';', found ','" { "end each field or statement with ';': record P { x: Length; y: Length; }" }
+            else if message == "expected ';', found '{'" { "build a record with its fields named in parentheses: P(x: 1 mm, y: 2 mm)" }
+            else if starts_with(message, "expected loop variable, found") { "a for loop needs no parentheses: for i in 0..n { ... } or for x in xs { ... }" }
+            else if starts_with(message, "expected 'in' after the loop variable") { "a for loop runs over a range or a list: for i in 0..n { ... } or for x in xs { ... }" }
+            else if starts_with(message, "expected package or module name") && starts_with(found, "\"") { "an import names a module, not a file: import self.geometry as geometry; for src/geometry.dp of this package, or import std.cad as cad; for a standard module" }
+            else if message == "expected an expression, found '*'" { "a power is written with ^: x ^ 3, and sqrt(x) is the square root" }
+            else if message == "expected an expression, found 'for'" { "a list built by a loop puts the value first: [i * 2 for i in 0..n]" }
+            else if message == "expected an expression, found '='" { "there is no += or -=: write total = total + x;" }
+            else if ends_with(message, "found an expression whose value would be lost") { if found == "elif" { "write else if: if a { ... } else if b { ... } else { ... }" } else { "a block body gives its result with return: return x + 1;" } }
+            else { "" };
+    }
+
     fn did_you_mean(word: Text, options: Array<Text>, otherwise: Text) -> Text {
         const m = close_match(word, options);
         return if m != "" { "did you mean '" + m + "'?" } else { otherwise };
@@ -2233,12 +2421,42 @@ module checker {
         else if data_enum(ck, lt) || data_enum(ck, rt) {
             error(ck, "TYPE_MISMATCH", span, types.name(if data_enum(ck, lt) { lt } else { rt }) + " values carry data and cannot be compared with '"
                   + op + "'; use match to look inside") }
-        else if match lt { types.Type.rec => true, types.Type.array => true, _ => false } {
+        else if is_rec(lt) && same_type(lt, rt) { match not_comparable(ck, lt, rt, "") {
+            some(w) => error_help(ck, w.code, span, types.name(lt) + " values cannot be compared with '" + op + "': " + w.reason, w.help),
+            none => ck } }
+        else if match lt { types.Type.rec => true, types.Type.array => true, _ => false } && !is_rec(rt) {
             error(ck, "TYPE_MISMATCH", span, types.name(lt) + " values cannot be compared with '" + op + "'; compare their fields") }
         // two domain values of one class are refused only where their sameness is decided exactly here
         else if !same_type(lt, rt) && !surely_differ(lt, rt) { ck }
         else if !same_type(lt, rt) { error(ck, "TYPE_MISMATCH", span, "cannot compare " + types.name(lt) + " with " + types.name(rt)) }
         else { ck };
+
+    /// Why two records of one type cannot be compared with == field by field.
+    record Why { code: Text; reason: Text; help: Text; }
+
+    /// Quantities, Int, Bool, Text, enums without data and records of those compare; a field with a tolerance has no
+    /// single answer.
+    fn not_comparable(ck: Ck, a: types.Type, b: types.Type, path: Text) -> Option<Why> {
+        const fa = match a { types.Type.rec(fields) => fields, _ => [] };
+        const fb = match b { types.Type.rec(fields) => fields, _ => [] };
+        var found: Option<Why> = none;
+        for k in 0..min(len(fa), len(fb)) {
+            if match found { some(_) => false, none => true } {
+                const where = path + fa[k].name;
+                const ft = fa[k].t;
+                const gt = fb[k].t;
+                found = if is_q(ft) && is_q(gt) {
+                        if q_tol(ft) || q_tol(gt) { some(Why(code: "TOLERANCE_DROPPED", reason: "field '" + where + "' carries a tolerance, so the comparison has no single answer",
+                                                          help: "compare the nominal values yourself: nominal(a." + where + ") == nominal(b." + where + ")")) } else { none } }
+                    else if match ft { types.Type.boolean => true, types.Type.text => true, types.Type.enumeration => !data_enum(ck, ft), _ => false } { none }
+                    else if is_rec(ft) && is_rec(gt) { not_comparable(ck, ft, gt, where + ".") }
+                    else if types.is_error(ft) || types.is_error(gt) { none }
+                    else { some(Why(code: "TYPE_MISMATCH", reason: "field '" + where + "' is " + types.name(ft) + ", which == does not compare",
+                                    help: "compare the other fields one by one, and look inside '" + where + "' yourself")) };
+            }
+        }
+        return found;
+    }
 
     fn binary_of(l: TI, span: ast.Span, op: Text, left: ast.Expr, right: ast.Expr, ctx: Ctx) -> TI {
         const r = infer(l.ck, right, ctx);
@@ -2267,7 +2485,7 @@ module checker {
             else if !is_q(lt) || !is_q(rt) {
                 fail(ck, "TYPE_MISMATCH", if !is_q(lt) { ast.span_of(left) } else { ast.span_of(right) },
                      "'" + op + "' needs quantities, found " + types.name(if !is_q(lt) { lt } else { rt })) }
-            else { by_hand(exact_equality(quantity_op(ck, span, op, lt, rt), span, op, lt, left, right), span, op, left, right) };
+            else { by_hand(exact_equality(quantity_op(ck, span, op, lt, rt, left, right), span, op, lt, left, right), span, op, left, right) };
     }
 
     fn clock_of(t: types.Type) -> Text = match t { types.Type.timestamp(clock) => clock, _ => "" };
@@ -2325,9 +2543,12 @@ module checker {
             else { fail_help(ck, "TYPE_MISMATCH", span, "cannot use '" + op + "' with " + types.name(lt) + " and " + types.name(rt), "vectors scale by plain numbers; a direction times a length gives a vector") };
     }
 
+    /// A temperature written as a number in K (1 K): a plain number times it is a temperature in kelvin.
+    fn kelvin_literal(e: ast.Expr) -> Bool = match e { ast.Expr.quantity(unit) => unit.offset == 0.0, _ => false };
+
     fn left_of(span: ast.Span) -> ast.Expr = ast.Expr.nothing(span: span);
 
-    fn quantity_op(ck: Ck, span: ast.Span, op: Text, lt: types.Type, rt: types.Type) -> TI {
+    fn quantity_op(ck: Ck, span: ast.Span, op: Text, lt: types.Type, rt: types.Type, left: ast.Expr, right: ast.Expr) -> TI {
         const ld = q_dim(lt);
         const rd = q_dim(rt);
         const same = types.same_dim(ld, rd);
@@ -2344,6 +2565,12 @@ module checker {
                             + types.describe_dim(ld) + ") and " + qname(rt) + " (" + types.describe_dim(rd) + ")") }
             else if temps { merged_temp(ck, span, temperature_rule(op, q_kind(lt), q_kind(rt)), ld, tol) }
             else { merged(ck, span, kind_merge(lt, rt), ld, tol, ints) } }
+        // x * 1 K makes a temperature from a number; 20 degC * 2 scales one from absolute zero
+        else if (q_kind(lt) == "temperature" && plain_scalar(rt) && !kelvin_literal(left))
+                || (op == "*" && q_kind(rt) == "temperature" && plain_scalar(lt) && !kelvin_literal(right)) {
+            fail_help(ck, "TYPE_KIND_MISMATCH", span, "an absolute temperature cannot be "
+                      + (if op == "*" { "multiplied by a number: it scales from absolute zero, so 20 degC * 2 would be 313.15 degC" }
+                         else { "divided by a number: it scales from absolute zero, so 20 degC / 2 would be -126.575 degC" }), temperature_scale_help) }
         else if op == "*" || op == "/" { ok(ck, product(op, lt, rt)) }
         else {  // comparisons
             if !same { fail(ck, "TYPE_UNIT_MISMATCH", span, "cannot compare " + qname(lt) + " with " + qname(rt)) }
@@ -2680,7 +2907,7 @@ module checker {
             ast.Body.nobody => if in_native(ck, s) { native_signature(ck, s) } else if in_interface(ck, s) { ck } else {
                 error_help(ck, "FUNCTION_BODY_MISSING", decl_name_span(s.decl), "function " + s.name + " has no body", "write '= expression;' or a block; only an @interface module declares operations without a body, and an @native module C functions") },
             ast.Body.expr(e) => part_body(result_check(typed_infer(ck, e, sig.ret, ctx), sig.ret, ast.span_of(e)), s.qualified, sig.ret),
-            ast.Body.block(stmts, result) => lifted_check(block_check(ck, sig, stmts, result, ctx, s.qualified), s.qualified),
+            ast.Body.block(span, stmts, result) => lifted_check(block_check(ck, sig, span, stmts, result, ctx, s.qualified), s.qualified),
         };
     }
 
@@ -2701,9 +2928,11 @@ module checker {
 
     /// What statement checking carries: the checker, the locals in scope, which may change, and which vars may
     /// come to hold a toleranced value.
-    export record SS { ck: Ck; ctx: Ctx; mutable: Array<Text>; var_tol: Array<Text>; }
+    export record SS { ck: Ck; ctx: Ctx; mutable: Array<Text>; var_tol: Array<Text>;
+                       /// how many loops the statement being checked is inside (break and continue need one)
+                       loops: Int; }
 
-    fn block_check(ck0: Ck, sig: Sig, stmts: Array<ast.Stmt>, result: ast.Expr, ctx: Ctx, q: Text) -> Ck {
+    fn block_check(ck0: Ck, sig: Sig, span: ast.Span, stmts: Array<ast.Stmt>, result: Option<ast.Expr>, ctx: Ctx, q: Text) -> Ck {
         // Silent passes settle which vars can carry a tolerance; their messages are dropped, but what they
         // work out (constants' types) is kept, as in the Python checker.
         var ck = ck0;
@@ -2713,21 +2942,86 @@ module checker {
             if !settled {
                 const before = len(var_tol);
                 const kept = ck.diags;
-                const ss = check_stmts(SS(ck: ck, ctx: ctx, mutable: [], var_tol: var_tol), stmts, false);
+                const ss = check_stmts(SS(ck: ck, ctx: ctx, mutable: [], var_tol: var_tol, loops: 0), stmts, false);
                 ck = Ck(ss.ck, diags: kept);
                 var_tol = ss.var_tol;
                 if len(var_tol) == before { settled = true; }
             }
         }
-        const ss = check_stmts(SS(ck: ck, ctx: ctx, mutable: [], var_tol: var_tol), stmts, true);
-        return part_body(result_check(typed_infer(ss.ck, result, sig.ret, ss.ctx), sig.ret, ast.span_of(result)), q, sig.ret);
+        const ss = check_stmts(SS(ck: ck, ctx: ctx, mutable: [], var_tol: var_tol, loops: 0), stmts, true);
+        const name = sym_of(ck0, q).name;
+        const n = len(stmts);
+        // the final return after statements that always leave: reported here, unless with the statements already
+        const after = n > 0 && !falls_through(stmts) && falls_through([stmts[k] for k in 0..n - 1]);
+        const ck1 = match result {
+            some(r) => if after { error_help(ss.ck, "STATEMENT_UNREACHABLE", ast.span_of(r), "this statement never runs: the code before it always returns, breaks or continues",
+                                             "remove it, or move it before the return, break or continue") } else { ss.ck },
+            none => ss.ck,
+        };
+        return match result {
+            some(r) => part_body(result_check(typed_infer(ck1, r, sig.ret, ss.ctx), sig.ret, ast.span_of(r)), q, sig.ret),
+            none => if falls_through(stmts) {
+                    error_with(ss.ck, "RETURN_MISSING", ast.Span(start: span.end - 1, end: span.end), name + " can reach its end without returning a value",
+                               "end the body with `return ...;`, or give the last `if` an `else` that returns", [name + " returns " + types.name(sig.ret)], []) }
+                else { ss.ck },
+        };
     }
+
+    /// A value the function returns before its end: it must be of the declared result type.
+    fn returned_stmt(ss: SS, value: ast.Expr) -> SS {
+        const ret = sig_of(ss.ck, ss.ctx.owner).ret;
+        return SS(ss, ck: part_body(result_check(typed_infer(ss.ck, value, ret, ss.ctx), ret, ast.span_of(value)), ss.ctx.owner, ret));
+    }
+
+    /// Whether running the statements can reach their end: not when one of them always returns, breaks or
+    /// continues (an `if` whose two branches both do, or a `while true` that no `break` leaves).
+    export fn falls_through(stmts: Array<ast.Stmt>) -> Bool {
+        var falls = true;
+        for st in stmts { if falls && !stmt_falls(st) { falls = false; } }
+        return falls;
+    }
+
+    fn stmt_falls(st: ast.Stmt) -> Bool = match st {
+        ast.Stmt.returned => false,
+        ast.Stmt.break_loop => false,
+        ast.Stmt.continue_loop => false,
+        ast.Stmt.branch(then, otherwise) => match otherwise { some(o) => falls_through(then) || falls_through(o), none => true },
+        ast.Stmt.while_loop(cond, body) => !(literal_true(cond) && !breaks(body)),
+        _ => true,
+    };
+
+    fn literal_true(e: ast.Expr) -> Bool = match e { ast.Expr.boolean(value) => value, _ => false };
+
+    /// Whether a `break` in these statements leaves the loop they are the body of (one in an inner loop does not).
+    fn breaks(stmts: Array<ast.Stmt>) -> Bool = any([stmt_breaks(s) for s in stmts]);
+
+    fn stmt_breaks(s: ast.Stmt) -> Bool = match s {
+        ast.Stmt.break_loop => true,
+        ast.Stmt.branch(then, otherwise) => breaks(then) || match otherwise { some(o) => breaks(o), none => false },
+        _ => false,
+    };
+
+    fn stmt_span(st: ast.Stmt) -> ast.Span = match st {
+        ast.Stmt.local(span) => span, ast.Stmt.assign(span) => span, ast.Stmt.loop(span) => span,
+        ast.Stmt.branch(span) => span, ast.Stmt.require(span) => span, ast.Stmt.call(span) => span,
+        ast.Stmt.local_fn(span) => span, ast.Stmt.while_loop(span) => span, ast.Stmt.returned(span) => span,
+        ast.Stmt.break_loop(span) => span, ast.Stmt.continue_loop(span) => span,
+    };
 
     fn is_local(ctx: Ctx, name: Text) -> Bool = has(ctx.locals, name);
 
     fn check_stmts(ss0: SS, stmts: Array<ast.Stmt>, keep: Bool) -> SS {
         var ss = ss0;
-        for st in stmts { ss = check_stmt(ss, st); }
+        var ended = false;
+        var reported = false;
+        for st in stmts {
+            if ended && !reported {
+                ss = SS(ss, ck: error_help(ss.ck, "STATEMENT_UNREACHABLE", stmt_span(st), "this statement never runs: the code before it always returns, breaks or continues",
+                                           "remove it, or move it before the return, break or continue"));
+                reported = true;
+            } else if !ended && !stmt_falls(st) { ended = true; }
+            ss = check_stmt(ss, st);
+        }
         return if keep { ss } else { SS(ss, ctx: Ctx(ss.ctx, locals: ss0.ctx.locals, local_fns: ss0.ctx.local_fns), mutable: ss0.mutable) };
     }
 
@@ -2739,7 +3033,21 @@ module checker {
         ast.Stmt.require(cond, why, code: c, code_span) => require_stmt(ss, cond, why, c, code_span),
         ast.Stmt.call(span, call) => call_stmt(ss, span, call),
         ast.Stmt.local_fn(decl) => local_fn_stmt(ss, decl),
+        ast.Stmt.while_loop(cond, body) => while_stmt(ss, cond, body),
+        ast.Stmt.returned(value) => returned_stmt(ss, value),
+        ast.Stmt.break_loop(span) => loop_control_stmt(ss, span, "break"),
+        ast.Stmt.continue_loop(span) => loop_control_stmt(ss, span, "continue"),
     };
+
+    fn while_stmt(ss: SS, cond: ast.Expr, body: Array<ast.Stmt>) -> SS {
+        const ck = bool_check(infer(ss.ck, cond, ss.ctx), ast.span_of(cond), "a `while` condition must be Bool, found ");
+        const inner = check_stmts(SS(ss, ck: ck, loops: ss.loops + 1), body, false);
+        return SS(inner, loops: ss.loops);
+    }
+
+    fn loop_control_stmt(ss: SS, span: ast.Span, word: Text) -> SS =
+        if ss.loops > 0 { ss }
+        else { SS(ss, ck: error_help(ss.ck, "LOOP_CONTROL_OUTSIDE_LOOP", span, "`" + word + "` is only meaningful inside a loop", "use it inside `for` or `while`; to leave the function, return")) };
 
     /// `fn name(...) -> T { ... }` inside a function body, lifted to the module as owner.name. The enclosing locals
     /// it reads (and those of the earlier local functions it calls) become extra parameters, which every call
@@ -2804,7 +3112,7 @@ module checker {
     fn names_in_decl(d: ast.Decl) -> Array<Text> = match d {
         ast.Decl.function(params, body) => names_of_exprs(given_exprs([x.default for x in params])) + match body {
             ast.Body.expr(e) => names_in(e),
-            ast.Body.block(stmts, result) => names_in_stmts(stmts) + names_in(result),
+            ast.Body.block(stmts, result) => names_in_stmts(stmts) + match result { some(r) => names_in(r), none => [] },
             ast.Body.nobody => [],
         },
         _ => [],
@@ -2821,6 +3129,10 @@ module checker {
                 ast.Stmt.require(cond, why) => names_in(cond) + names_in(why),
                 ast.Stmt.call(call) => names_in(call),
                 ast.Stmt.local_fn(decl) => names_in_decl(decl),
+                ast.Stmt.while_loop(cond, body) => names_in(cond) + names_in_stmts(body),
+                ast.Stmt.returned(value) => names_in(value),
+                ast.Stmt.break_loop => [],
+                ast.Stmt.continue_loop => [],
             };
         }
         return out;
@@ -2902,8 +3214,8 @@ module checker {
         };
         const ck = if is_local(ss.ctx, variable) {
             error(over.ck, "DUPLICATE_DECLARATION", var_span, "'" + variable + "' is already defined in this function") } else { over.ck };
-        const inner = check_stmts(SS(ss, ck: ck, ctx: Ctx(ss.ctx, locals: put(ss.ctx.locals, variable, over.t))), body, false);
-        return SS(inner, ctx: Ctx(inner.ctx, locals: remove(inner.ctx.locals, variable)));
+        const inner = check_stmts(SS(ss, ck: ck, ctx: Ctx(ss.ctx, locals: put(ss.ctx.locals, variable, over.t)), loops: ss.loops + 1), body, false);
+        return SS(inner, ctx: Ctx(inner.ctx, locals: remove(inner.ctx.locals, variable)), loops: ss.loops);
     }
 
     const no_expr = ast.Expr.nothing(span: nowhere);
@@ -2960,10 +3272,12 @@ module checker {
     // ---------------------------------------------------------------- layer 3: calls
 
     fn call_type(ck: Ck, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, ctx: Ctx) -> TI = match callee {
-        ast.Expr.name(span: nspan, ident) => if is_local(ctx, ident) { not_callable(infer_args(ck, args, ctx), callee, ctx) }
+        ast.Expr.name(span: nspan, ident) => if is_local(ctx, ident) && types.is_dom(match get(ctx.locals, ident) { some(t) => t, none => types.Type.error }, "Fn") {
+                fn_value_call(ck, span, callee, match get(ctx.locals, ident) { some(t) => t, none => types.Type.error }, args, ctx) }
+            else if is_local(ctx, ident) { not_callable(infer_args(ck, args, ctx), callee, ctx) }
             else if has(ctx.local_fns, ident) { local_call(ck, span, nspan, match get(ctx.local_fns, ident) { some(q) => q, none => "" }, args, ctx) } else {
             match lookup(ck, ident, ctx.scope) {
-                some(s) => if s.kind == "const" { const_call(ensure_const(used(ck, ctx, s.qualified), s.qualified), nspan, args, ctx) }
+                some(s) => if s.kind == "const" { const_or_value_call(ensure_const(used(ck, ctx, s.qualified), s.qualified), span, nspan, s.qualified, callee, args, ctx) }
                     else if interface_op(ck, s) { named_call(op_called(used(ck, ctx, s.qualified), s, nspan), span, s, args, ctx) }
                     else { named_call(used(ck, ctx, s.qualified), span, s, args, ctx) },
                 none => if ident == "unwrap_provenance" { unwrap_call(ck, span, args, ctx) }
@@ -2971,12 +3285,13 @@ module checker {
                     else { quiet(infer_args(name_type(ck, nspan, ident, ctx).ck, args, ctx)) },
             } },
         ast.Expr.member(obj, attr, attr_span) => member_call(ck, span, callee, obj, attr, attr_span, args, ctx),
-        _ => not_called(infer(ck, callee, ctx), callee, args, ctx),
+        _ => not_called(infer(ck, callee, ctx), span, callee, args, ctx),
     };
 
     /// A call of something that is not a function: a number, a list, a text ...
-    fn not_called(ti: TI, callee: ast.Expr, args: Array<ast.Arg>, ctx: Ctx) -> TI =
-        if types.is_error(ti.t) || !comparable(ti.t) { quiet(infer_args(ti.ck, args, ctx)) }
+    fn not_called(ti: TI, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, ctx: Ctx) -> TI =
+        if types.is_dom(ti.t, "Fn") { fn_value_call(ti.ck, span, callee, ti.t, args, ctx) }
+        else if types.is_error(ti.t) || !comparable(ti.t) { quiet(infer_args(ti.ck, args, ctx)) }
         else { fail(infer_args(ti.ck, args, ctx), "NOT_CALLABLE", ast.span_of(callee), types.name(ti.t) + " is not a function") };
 
     fn member_call(ck: Ck, span: ast.Span, callee: ast.Expr, obj: ast.Expr, attr: Text, attr_span: ast.Span,
@@ -2984,7 +3299,7 @@ module checker {
         const named = match obj { ast.Expr.name(ident) => if is_local(ctx, ident) { none_sym } else { lookup(ck, ident, ctx.scope) }, _ => none_sym };
         const kind = match named { some(s) => s.kind, none => "" };
         return if kind == "enum" { variant_call(used(ck, ctx, match named { some(s) => s.qualified, none => "" }), span, match named { some(s) => s, none => no_sym }, attr, attr_span, args, ctx) }
-            else if kind == "module" { module_call(ck, span, match named { some(s) => s, none => no_sym }, attr, attr_span, args, ctx) }
+            else if kind == "module" { module_call(ck, span, callee, match named { some(s) => s, none => no_sym }, attr, attr_span, args, ctx) }
             else if kind == "import" && has(ck.stds, match named { some(s) => s.qualified, none => "" }) {
                 std_call(ck, span, match get(ck.stds, match named { some(s) => s.qualified, none => "" }) { some(x) => x, none => "" }, attr, attr_span, args, ctx) }
             else if kind == "import" { quiet(infer_args(ck, args, ctx)) }  // a module written in Da Ponte, or a package: later
@@ -2996,7 +3311,7 @@ module checker {
     fn reached_call(o: TI, span: ast.Span, callee: ast.Expr, attr: Text, attr_span: ast.Span, args: Array<ast.Arg>, ctx: Ctx) -> TI =
         match ref_sym(o.ck, o.t) {
             some(s) => if s.kind == "enum" { variant_call(used(o.ck, ctx, s.qualified), span, s, attr, attr_span, args, ctx) }
-                else { module_call(o.ck, span, s, attr, attr_span, args, ctx) },
+                else { module_call(o.ck, span, callee, s, attr, attr_span, args, ctx) },
             none => receiver_call(o, span, callee, attr, attr_span, args, ctx),
         };
 
@@ -3008,8 +3323,12 @@ module checker {
         types.Type.clock_map => method_call(o.ck, span, o.t, "ClockMap", ["apply", "inverse"], attr, attr_span, args, ctx),
         types.Type.measurement => method_call(o.ck, span, o.t, "Measurement", ["age"], attr, attr_span, args, ctx),
         types.Type.spatial(kind) => method_call(o.ck, span, o.t, kind, ["moved_to"], attr, attr_span, args, ctx),
-        _ => quiet(infer_args(value_member(o, attr, attr_span, span, ctx.owner).ck, args, ctx)),
+        _ => field_call(value_member(o, attr, attr_span, span, ctx.owner), span, callee, args, ctx),
     };
+
+    /// A call through a field: a function the record holds (op.apply(x)), else what the field is (reported where it is read).
+    fn field_call(m: TI, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, ctx: Ctx) -> TI =
+        if types.is_dom(m.t, "Fn") { fn_value_call(m.ck, span, callee, m.t, args, ctx) } else { quiet(infer_args(m.ck, args, ctx)) };
 
     fn callee_obj(callee: ast.Expr) -> ast.Expr = match callee { ast.Expr.member(obj) => obj, _ => callee };
 
@@ -3131,18 +3450,23 @@ module checker {
         return if good { ok(ck, types.Type.enumeration(qualified: s.qualified, name: s.name)) } else { quiet(ck) };
     }
 
-    fn module_call(ck: Ck, span: ast.Span, m: Sym, attr: Text, attr_span: ast.Span, args: Array<ast.Arg>, ctx: Ctx) -> TI {
+    fn module_call(ck: Ck, span: ast.Span, callee: ast.Expr, m: Sym, attr: Text, attr_span: ast.Span, args: Array<ast.Arg>, ctx: Ctx) -> TI {
         const here = scope_of(ck, m.qualified);
         return match get(here.members, attr) {
             none => quiet(infer_args(error_help(ck, "MEMBER_UNDEFINED", attr_span, "module " + here.name + " has no member '" + attr + "'",
-                                                did_you_mean(attr, keys(here.members), "")), args, ctx)),
+                                                did_you_mean(attr, keys(here.members), members_help(ck, here))), args, ctx)),
             some(q) => if !sym_of(ck, q).exported && !within(ck, ctx.scope, m.qualified) {
                 quiet(infer_args(error_with(ck, "PRIVATE_SYMBOL", attr_span, "'" + attr + "' is private to module " + here.name, "add `export` to the declaration of '" + attr + "'", [],
                                             [there(decl_name_span(sym_of(ck, q).decl), "declared here without `export`")]), args, ctx)) }
                 else if interface_op(ck, sym_of(ck, q)) { named_call(op_called(used(ck, ctx, q), sym_of(ck, q), ast.Span(start: span.start, end: attr_span.end)), span, sym_of(ck, q), args, ctx) }
+                else if sym_of(ck, q).kind == "const" { module_const_call(ensure_const(used(ck, ctx, q), q), span, callee, q, sym_of(ck, q), args, ctx) }
                 else { named_call(used(ck, ctx, q), span, sym_of(ck, q), args, ctx) },
         };
     }
+
+    /// A call of a module's constant (lib.h(x)): one that holds a function is called, else it is not callable.
+    fn module_const_call(c: TI, span: ast.Span, callee: ast.Expr, q: Text, s: Sym, args: Array<ast.Arg>, ctx: Ctx) -> TI =
+        if types.is_dom(c.t, "Fn") { fn_value_call(referred(c.ck, ast.span_of(callee), q), span, callee, c.t, args, ctx) } else { named_call(c.ck, span, s, args, ctx) };
 
     fn not_callable(ck: Ck, callee: ast.Expr, ctx: Ctx) -> TI {
         const t = match get(ctx.locals, name_of(callee)) { some(x) => x, none => types.Type.error };
@@ -3198,6 +3522,10 @@ module checker {
         else if s.kind == "record" { record_call(ensure_record(referred(ck, span, s.qualified), s.qualified), span, s, args, ctx) }
         else if s.kind == "const" { const_call(ensure_const(ck, s.qualified), span, args, ctx) }
         else { quiet(infer_args(ck, args, ctx)) };
+
+    /// A call of a module constant: one that holds a function (const g = half; g(1 mm)), else not callable.
+    fn const_or_value_call(c: TI, span: ast.Span, nspan: ast.Span, q: Text, callee: ast.Expr, args: Array<ast.Arg>, ctx: Ctx) -> TI =
+        if types.is_dom(c.t, "Fn") { fn_value_call(referred(c.ck, nspan, q), span, callee, c.t, args, ctx) } else { const_call(c, nspan, args, ctx) };
 
     fn const_call(c: TI, span: ast.Span, args: Array<ast.Arg>, ctx: Ctx) -> TI {
         const ck = infer_args(c.ck, args, ctx);
@@ -3663,7 +3991,7 @@ module checker {
         const target = s.qualified;
         const here = scope_of(ck, target);
         return match get(here.members, attr) {
-            none => fail_help(ck, "MEMBER_UNDEFINED", attr_span, "module " + here.name + " has no member '" + attr + "'", did_you_mean(attr, keys(here.members), "")),
+            none => fail_help(ck, "MEMBER_UNDEFINED", attr_span, "module " + here.name + " has no member '" + attr + "'", did_you_mean(attr, keys(here.members), members_help(ck, here))),
             some(q) => if !sym_of(ck, q).exported && !within(ck, ctx.scope, target) {
                 fail_with(ck, "PRIVATE_SYMBOL", attr_span, "'" + attr + "' is private to module " + here.name, "add `export` to the declaration of '" + attr + "'", [],
                           [there(decl_name_span(sym_of(ck, q).decl), "declared here without `export`")]) }
@@ -3843,7 +4171,7 @@ module checker {
                                              "bit_and", "bit_or", "bit_xor", "shift_left", "shift_right"]]) {
                 text_tool(ck, span, name, args, ts) }
             else if any([x == name for x in ["nominal", "upper", "lower", "sqrt", "abs", "sin", "cos", "radians", "round", "floor", "ceil",
-                                             "tan", "asin", "acos", "atan", "exp", "ln", "torque", "energy", "frequency", "angular_velocity"]]) {
+                                             "tan", "asin", "acos", "atan", "exp", "ln", "log", "log10", "cbrt", "torque", "energy", "frequency", "angular_velocity"]]) {
                 math_call(ck, span, name, args, ts) }
             else if any([x == name for x in ["point", "vector", "direction", "rot_x", "rot_y", "rot_z", "transform", "norm", "distance", "dot"]]) {
                 geom_call(ck, span, name, args, ts) }
@@ -4541,7 +4869,7 @@ module checker {
 
     fn with_material(t: types.Type, material: Text) -> types.Type = part_t(dom_names(t), dom_tags(t), material);
 
-    const cad_shape_ops = ["line", "arc", "tangent", "spline", "outline", "path", "rounded_rect", "offset", "round_corners", "on", "on_face", "airfoil", "blade_section", "extrude_to",
+    const cad_shape_ops = ["line", "arc", "tangent", "spline", "bspline", "outline", "path", "rounded_rect", "offset", "round_corners", "on", "on_face", "airfoil", "blade_section", "extrude_to",
                            "loft", "sweep", "tube", "shell", "rotate", "mirror", "circular", "linear", "named", "spur_gear", "ring_gear", "cycloid_disc"];
 
     /// std.cad's result types; a part keeps the material of the part (or parts) it was made from.
@@ -4559,17 +4887,20 @@ module checker {
         return if fn_name == "import_step" { step_ret(ck, span, bound, args) }
             else if fn_name == "opening" || fn_name == "board" { snapshot_part_ret(ck, fn_name, bound, args, ts) }
             else if fn_name == "volume" { ok(ck, quantity(units.Dim(m: 3, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false)) }
+            else if fn_name == "mass" && !has(bound, "density") && material_of(part) == "" {
+                fail_help(ck, "MATERIAL_MISSING", span, "this part has no material, so cad.mass needs a density",
+                          "give one: cad.mass(part, density: 2700 [kg/m^3]), or assign a material first with mat.assign") }
             else if fn_name == "mass" { ok(ck, quantity(units.Dim(m: 0, kg: 1, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false)) }
             else if (fn_name == "section" || fn_name == "drop" || fn_name == "triangles") { ok(ck, types.Type.array(elem: types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true), known: true)) }
             else if fn_name == "bounds" { ok(ck, types.Type.array(elem: types.Type.array(elem: quantity(units.Dim(m: 1, kg: 0, s: 0, a: 0, k: 0, mol: 0, cd: 0), "", false, false), known: true), known: true)) }
             else if fn_name == "surface" { ok(ck, types.opaque("Surface", "")) }
             else if fn_name == "edges_at" { ok(ck, types.opaque("Edges", "")) }
             else if any([x == fn_name for x in ["nearest", "in_shank", "in_tool", "holder_room"]]) { ok(ck, types.Type.array(elem: quantity(units.dimless, "", false, false), known: true)) }
-            else if any([x == fn_name for x in ["box", "cylinder", "sphere", "sphere_cap", "extrude", "revolve"]]) { ok(ck, blank_part) }
+            else if any([x == fn_name for x in ["box", "cylinder", "sphere", "sphere_cap", "torus", "extrude", "revolve"]]) { ok(ck, blank_part) }
             else if any([x == fn_name for x in ["rect", "circle", "polygon"]]) { ok(ck, types.opaque("Sketch", "")) }
             else if any([x == fn_name for x in cad_shape_ops]) {
                 if shape_keeps(fn_name, bound, args) && types.is_dom(part, "Part") { ok(ck, part_t(dom_names(part), dom_tags(part), "")) }
-                else if any([x == fn_name for x in ["line", "arc", "tangent", "spline"]]) { ok(ck, types.opaque("Segment", "")) }
+                else if any([x == fn_name for x in ["line", "arc", "tangent", "spline", "bspline"]]) { ok(ck, types.opaque("Segment", "")) }
                 else if any([x == fn_name for x in ["outline", "path", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section"]]) { ok(ck, types.opaque("Sketch", "")) }
                 else { ok(ck, blank_part) } }
             else if fn_name == "collision" { ok(ck, types.Type.dom(cls: "View", kind: "collision", detail: "", frame: "", elems: [part], names: [], tags: [], count: -1, flag: false)) }
@@ -4585,7 +4916,7 @@ module checker {
     }
 
     fn shape_keeps(fn_name: Text, bound: Map<Text, Int>, args: Array<ast.Arg>) -> Bool =
-        fn_name == "shell" || fn_name == "circular" || fn_name == "linear"
+        fn_name == "shell" || fn_name == "circular" || fn_name == "linear" || fn_name == "rotate"
         || (fn_name == "mirror" && !(has(bound, "keep") && match bound_arg(bound, args, "keep").value { ast.Expr.boolean(value) => !value, _ => false }));
 
     /// A fillet or chamfer keeps the part's features; given a name, it is a feature of its own (roadmap item 191h).
@@ -4609,13 +4940,50 @@ module checker {
             else { ok(ck, part_t(dom_names(a) + dom_names(b), dom_tags(a) + dom_tags(b), "")) };
     }
 
+    /// How many items the list expression x holds, worked out from the source alone (std_cad.written_count): a list
+    /// written out, a comprehension with no `if` over ranges with whole-number ends (nested ones too), or such lists
+    /// joined with +; -1 for any other.
+    fn written_count(x: ast.Expr) -> Int = match x {
+        ast.Expr.array(items) => len(items),
+        ast.Expr.binary(op, left, right) => if op == "+" && written_count(left) >= 0 && written_count(right) >= 0 { written_count(left) + written_count(right) } else { -1 },
+        ast.Expr.comprehension(elem, low, high, items, cond, flat) => match cond {
+            some(_) => -1,
+            none => comprehension_count(elem, low, high, items, flat),
+        },
+        _ => -1,
+    };
+
+    fn comprehension_count(elem: ast.Expr, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>, flat: Bool) -> Int {
+        const outer = match items {
+            some(xs) => written_count(xs),
+            none => match low { some(lo) => match high { some(hi) => range_count(lo, hi), none => -1 }, none => -1 },
+        };
+        const inner = if flat { written_count(elem) } else { 1 };
+        return if outer < 0 || inner < 0 { -1 } else { outer * inner };
+    }
+
+    fn range_count(lo: ast.Expr, hi: ast.Expr) -> Int {
+        const a = whole_written(lo);
+        const b = whole_written(hi);
+        return if !a.known || !b.known { -1 } else { max(0, b.k - a.k) };
+    }
+
+    record Whole { known: Bool; k: Int; }
+
+    fn whole_written(x: ast.Expr) -> Whole = match x {
+        ast.Expr.number(digits, whole) => if whole { match parse_number(digits) { some(v) => Whole(known: true, k: floor(v + 0.5)), none => Whole(known: false, k: 0) } } else { Whole(known: false, k: 0) },
+        ast.Expr.unary(op, operand) => if op == "-" && whole_written(operand).known { Whole(known: true, k: -whole_written(operand).k) } else { Whole(known: false, k: 0) },
+        _ => Whole(known: false, k: 0),
+    };
+
     fn holes_ret(ck: Ck, part: types.Type, bound: Map<Text, Int>, args: Array<ast.Arg>) -> TI {
         const at = bound_arg(bound, args, "at");
-        const n = match at.value { ast.Expr.array(items) => len(items), _ => -1 };
+        const n = written_count(at.value);
         const base = written_text(bound_arg(bound, args, "name").value);
         const names = [base + "_" + text(i) for i in 1..n + 1];
         const clash = sort_texts([x for x in names if any([m == x for m in dom_names(part)])]);
-        return if n < 0 { fail_help(ck, "TYPE_MISMATCH", at.span, "holes: 'at' must be written as a list in the source, so the holes' names are known before anything runs", "cad.holes(part, at: [[-20 mm, 0 mm], [20 mm, 0 mm]], diameter: 3.4 mm, name: \"m3\")") }
+        return if n < 0 { fail_help(ck, "TYPE_MISMATCH", at.span, "holes: how many points 'at' holds must be known before anything runs, so the holes can be named",
+                                    "write the list out, or build it with a comprehension over fixed ranges: at: [[i * 20 mm, j * 15 mm] for i in 0..5 for j in 0..4]") }
             else if len(clash) > 0 { fail(ck, "FEATURE_DUPLICATE", bound_arg(bound, args, "name").span, "the part already has a feature named " + join(clash, ", ")) }
             else { ok(ck, part_t(dom_names(part) + names, dom_tags(part) + ["bore" for x in names], "")) };
     }
@@ -4689,6 +5057,11 @@ module checker {
 
     fn instance_id(t: types.Type) -> Text = match t { types.Type.dom(cls, kind) => if cls == "Instance" { kind } else { "\u{0}" }, _ => "\u{0}" };
 
+    /// An instance of the same part whose id is known only when the program runs.
+    fn instance_unknown(t: types.Type) -> types.Type = match t {
+        types.Type.dom(elems) => types.Type.dom(cls: "Instance", kind: "\u{0}", detail: "", frame: "", elems: elems, names: [], tags: [], count: -1, flag: false),
+        _ => t };
+
     fn assembly_t(ids: Array<Text>) -> types.Type =
         types.Type.dom(cls: "Assembly", kind: "", detail: "", frame: "", elems: [], names: ids, tags: [], count: -1, flag: false);
 
@@ -4699,13 +5072,15 @@ module checker {
         const asm = bound_t(bound, ts, "assembly");
         const of = bound_arg(bound, args, "of");
         return if fn_name == "place" {
-                ok(ck, types.Type.dom(cls: "Instance", kind: written_text(bound_arg(bound, args, "id").value), detail: "", frame: "",
+                // an id worked out when the program runs ("hub_" + text(i)) is not known here: checked for twins when it runs
+                ok(ck, types.Type.dom(cls: "Instance", kind: if is_text_lit(bound_arg(bound, args, "id").value) { written_text(bound_arg(bound, args, "id").value) } else { "\u{0}" }, detail: "", frame: "",
                                       elems: [bound_t(bound, ts, "part")], names: [], tags: [], count: -1, flag: false)) }
             else if fn_name == "assembly" {
                 if len(twice) > 0 { fail_with(ck, "ASSEMBLY_ID_DUPLICATE", ast.span_of(items[twice[0]]), "two instances have the id '" + ids[twice[0]] + "'",
                                               "each placed part needs its own id, even when the parts are identical", [],
                                               [there(ast.span_of(items[[j for j in 0..twice[0] if ids[j] == ids[twice[0]]][0]]), "first instance with this id")]) }
-                else { ok(ck, assembly_t([x for x in ids if x != "\u{0}"])) } }
+                else if any([x == "\u{0}" for x in ids]) { ok(ck, assembly_t([])) }  // ids known only when it runs
+                else { ok(ck, assembly_t(ids)) } }
             else if fn_name == "joint" { ok(ck, types.opaque("AsmJoint", "")) }
             else if fn_name == "posable" || fn_name == "pose" || fn_name == "move" { ok(ck, asm) }
             else if fn_name == "mirror" { ok(ck, assembly_t([written_text(bound_arg(bound, args, "prefix").value) + x for x in dom_names(asm)])) }
@@ -4963,16 +5338,26 @@ module checker {
         if fn_name == "near" { ["actual", "expected", "within"] } else if fn_name == "margin" { ["required", "available"] } else { ["value", "limit"] };
 
     /// A check that passes, fails or is unknown; a toleranced value makes it name its method.
+    /// Whether two quantities of one dimension measure different things: a torque and an energy, a frequency and an
+    /// angular velocity, a temperature and a difference of temperatures.
+    fn other_kind(a: types.Type, b: types.Type) -> Bool =
+        if has_dim(a, temp_dim) { (q_kind(a) == "temperature_difference") != (q_kind(b) == "temperature_difference") }
+        else { q_kind(a) != "" && q_kind(b) != "" && q_kind(a) != q_kind(b) };
+
     fn test_ret(ck: Ck, span: ast.Span, fn_name: Text, bound: Map<Text, Int>, args: Array<ast.Arg>, ts: Array<types.Type>) -> TI {
         const names = test_quantities(fn_name);
         const first_t = bound_t(bound, ts, names[0]);
         const unit_bad = [n for n in names if n != names[0] && !types.same_dim(q_dim(bound_t(bound, ts, n)), q_dim(first_t))];
+        const kind_bad = [n for n in names if n != names[0] && n != "within" && other_kind(bound_t(bound, ts, n), first_t)];
         const single_bad = [n for n in ["expected", "within", "limit"] if has(bound, n) && q_tol(bound_t(bound, ts, n))];
         const toleranced = [n for n in names if has(bound, n) && q_tol(bound_t(bound, ts, n))];
         return if fn_name == "expect" || fn_name == "pending" { ok(ck, types.opaque("TestResult", "")) }
             else if len(unit_bad) > 0 {
                 fail(ck, "TYPE_UNIT_MISMATCH", bound_arg(bound, args, unit_bad[0]).span, fn_name + "(): '" + unit_bad[0] + "' is " + types.name(with_tol(bound_t(bound, ts, unit_bad[0]), false))
                      + " but '" + names[0] + "' is " + types.name(with_tol(first_t, false))) }
+            else if len(kind_bad) > 0 {
+                fail(ck, "TYPE_KIND_MISMATCH", bound_arg(bound, args, kind_bad[0]).span, fn_name + "(): '" + kind_bad[0] + "' is " + types.name(with_tol(bound_t(bound, ts, kind_bad[0]), false))
+                     + " but '" + names[0] + "' is " + types.name(with_tol(first_t, false)) + ": the same units, but not the same thing") }
             else if len(single_bad) > 0 {
                 fail_help(ck, "TOLERANCE_DROPPED", bound_arg(bound, args, single_bad[0]).span, fn_name + "(): '" + single_bad[0] + "' is a single value, not a band", "write nominal(x), upper(x) or lower(x)") }
             else if has(bound, "method") && !one_of_text(bound_arg(bound, args, "method").value, test_methods) {
@@ -5025,7 +5410,7 @@ module checker {
             fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "compressor").span, "'compressor' is from jet.axial(...) or jet.centrifugal(...)") }
         else if !has_dim(bound_t(bound, ts, "mass_flow"), units.Dim(m: 0, kg: 1, s: -1, a: 0, k: 0, mol: 0, cd: 0)) {
             fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "mass_flow").span, "mass_flow is like 0.25 [kg/s]") }
-        else if !has_dim(bound_t(bound, ts, "turbine_inlet"), temp_dim) { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "turbine_inlet").span, "turbine_inlet is like 1100 K") }
+        else if !absolute_temp(bound_t(bound, ts, "turbine_inlet")) { fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "turbine_inlet").span, "turbine_inlet is like 1100 K") }
         else if has(bound, "gas") && !one_of_text(bound_arg(bound, args, "gas").value, ["two_gamma", "real"]) {
             fail(ck, "TYPE_MISMATCH", bound_arg(bound, args, "gas").span, "gas is \"two_gamma\" (constant specific heats per section) or \"real\" (temperature-dependent properties through Cantera)") }
         else if has(bound, "nozzle") && !one_of_text(bound_arg(bound, args, "nozzle").value, ["convergent", "cd"]) {
@@ -5203,6 +5588,8 @@ module checker {
             like_eg(c, "power", power_dim, "30 kW"), like_eg(c, "rated", power_dim, "2.5 kW"),
             like_eg(c, "area", dim(2, 0, 0, 0, 0), "35 [mm^2]"), like_eg(c, "capacitance", farad_dim, "1 mF"),
             like_eg(c, "precharge", ohm_dim, "50 ohm"), like_eg(c, "precharge_energy", energy_dim, "200 J"),
+            kind_rule(c, "switching_energy", "torque", "switching_energy is an energy, e.g. 1 mJ, not a torque"),
+            kind_rule(c, "precharge_energy", "torque", "precharge_energy is an energy, e.g. 200 J, not a torque"),
             temp_rule(c, "rating", false, "rating is a temperature, e.g. 40 degC"),
             temp_rule(c, "ambient", false, "ambient is a temperature, e.g. 40 degC"),
             one_of(c, "material", ["copper", "aluminium"], "material is one of copper, aluminium"),
@@ -5301,6 +5688,10 @@ module checker {
 
     /// `key`, when given, is a quantity that fits dimension d, checked as the checker's own built-ins check theirs
     /// (the message names the operation by its example, as the Python checker does).
+    /// `key`, when given, is not of this kind (its dimension is right, but it measures something else).
+    fn kind_rule(c: SC, key: Text, kind: Text, message: Text) -> Rule =
+        Rule(broken: given(c, key) && is_q(arg_t(c, key)) && q_kind(arg_t(c, key)) == kind, key: key, code: "TYPE_KIND_MISMATCH", at: nowhere, help: "", notes: [], message: message);
+
     fn want_rule(c: SC, key: Text, d: units.Dim, example: Text) -> Rule {
         const t = arg_t(c, key);
         const want = quantity(d, "", false, false);
@@ -5440,7 +5831,8 @@ module checker {
         if fn_name == "wheeled" { ok(ck, opaque_t("Balancer")) }
         else if fn_name == "lqr" {
             rules_ret(ck, span, c, [made_found(c, "model", "Balancer", "std.balance: 'model' must be a robot from bal.wheeled(...)"),
-                                    want_rule(c, "speed", speed_dim, "0.5 [m/s]"), want_rule(c, "tilt_rate", rate_dim, "60 [deg/s]")],
+                                    want_rule(c, "speed", speed_dim, "0.5 [m/s]"), want_rule(c, "tilt_rate", rate_dim, "60 [deg/s]"),
+                                    kind_rule(c, "tilt_rate", "frequency", "tilt_rate is a rate of turning, e.g. 60 [deg/s], not a frequency")],
                       opaque_t("BalanceGain")) }
         else {
             rules_ret(ck, span, c, [made_found(c, "gain", "BalanceGain", "std.balance: 'gain' must be a controller from bal.lqr(...)")],
@@ -5648,7 +6040,8 @@ module checker {
             else if fn_name == "at" { rules_ret(ck, span, c, [side], opaque_t("PlaceAt")) }
             else if fn_name == "board" {
                 rules_ret(ck, span, c, [made_by(c, "schematic", "Schematic", "std.board: 'schematic' must be sch.schematic(...)")]
-                          + [list_made_by(c, l[0], l[1], "std.board: '" + l[0] + "' must be a list of brd." + l[2] + "(...)") for l in lists],
+                          + [list_made_by(c, l[0], l[1], "std.board: '" + l[0] + "' must be a list of brd." + l[2] + "(...)") for l in lists]
+                          + [temp_rule(c, "temp_rise", true, "temp_rise is a temperature difference, e.g. 10 delta_K")],
                           opaque_t("Board")) }
             else { rules_ret(ck, span, c, [made_found(c, "board", "Board", "std.board: 'board' must be a board from brd.board(...)")], opaque_t("TestResult")) };
     }
@@ -5661,11 +6054,11 @@ module checker {
         return if fn_name == "end_mill" || fn_name == "drill_bit" { ok(ck, opaque_t("Tool")) }
             else if fn_name == "machine" { ok(ck, opaque_t("Machine")) }
             else if fn_name == "stock" || fn_name == "stock_for" { ok(ck, opaque_t("Stock")) }
-            else if fn_name == "drill" || fn_name == "helical_bore" {
+            else if fn_name == "drill" || fn_name == "helical_bore" || fn_name == "counterbore" {
                 // a step remembers the feature it machines, so the job can check the part has it
                 rules_ret(ck, span, c, [helped(rule(feature_of(hole) != "" && feature_of(hole) != "bore", "hole",
                                              "cnc." + fn_name + ": '" + feature_name(hole) + "' is a " + feature_of(hole) + ", not a bore"),
-                                             "drill and helical_bore machine round holes made with cad.hole")],
+                                             "drill, helical_bore and counterbore machine round holes made with cad.hole")],
                           types.opaque("Step", feature_name(hole))) }
             else if fn_name == "pocket" {
                 rules_ret(ck, span, c, [helped(rule(feature_of(feat) != "pocket" && feature_of(feat) != "slot", "feature",
@@ -6289,7 +6682,10 @@ module checker {
             else if starts_with(fn_name, "delta_") { rules_ret(ck, span, c, delta, opaque_t("TestResult")) }
             else if fn_name == "stewart_ik" { rules_ret(ck, span, c, rig, opaque_t("StewartLegs")) }
             else if fn_name == "stewart_fk" { rules_ret(ck, span, c, rig, opaque_t("PlatformPose")) }
-            else if fn_name == "stewart_forces" { rules_ret(ck, span, c, rig, types.Type.array(elem: quantity(force_dim, "", false, false), known: true)) }
+            else if fn_name == "stewart_forces" { rules_ret(ck, span, c, rig + [
+                list_like(c, "load", force_dim, "load is three forces, e.g. [0 N, 0 N, -50 N]"),
+                rule(given(c, "moment") && !(is_array(arg_t(c, "moment")) && has_dim(elem_of(arg_t(c, "moment")), torque_dim) && any([q_kind(elem_of(arg_t(c, "moment"))) == k for k in ["", "torque"]])),
+                     "moment", "moment is three moments, e.g. [0 N*m, 2 N*m, 0 N*m]")], types.Type.array(elem: quantity(force_dim, "", false, false), known: true)) }
             else { rules_ret(ck, span, c, rig, opaque_t("TestResult")) };
     }
 
@@ -7114,7 +7510,7 @@ module checker {
             const sym = sym_of(ck, s);
             const names = fn_local_names(ck, s);
             const found = match fn_body(sym.decl) {
-                ast.Body.block(stmts, result) => tick_faults(ck, stmts, names, sym.scope) + host_calls(ck, result),
+                ast.Body.block(stmts, result) => tick_faults(ck, stmts, names, sym.scope) + match result { some(r) => host_calls(ck, r), none => [] },
                 ast.Body.expr(e) => host_calls(ck, e),
                 ast.Body.nobody => [],
             };
@@ -7188,6 +7584,13 @@ module checker {
                 ast.Stmt.require(cond, why) => host_calls(ck, cond) + host_calls(ck, why),
                 ast.Stmt.call(call) => host_calls(ck, call),
                 ast.Stmt.local_fn => [],
+                ast.Stmt.while_loop(cond, body) => [Diag(code: "CONTROL_LOOP_UNBOUNDED", start: ast.span_of(cond).start, end: ast.span_of(cond).end,
+                                                         message: "a while loop in a control tick has no bound",
+                                                         help: "loop over a constant range and break when done: const MAX = 8; for i in 0..MAX { if done { break; } ... }", notes: [], related: [])]
+                    + host_calls(ck, cond) + tick_faults(ck, body, names, scope),
+                ast.Stmt.returned(value) => host_calls(ck, value),
+                ast.Stmt.break_loop => [],
+                ast.Stmt.continue_loop => [],
             };
         }
         return out;
@@ -7236,6 +7639,7 @@ module checker {
             out = out + match st {
                 ast.Stmt.local(name) => [name],
                 ast.Stmt.loop(variable, body) => [variable] + stmt_names(body),
+                ast.Stmt.while_loop(body) => stmt_names(body),
                 ast.Stmt.branch(then, otherwise) => stmt_names(then) + match otherwise { some(o) => stmt_names(o), none => [] },
                 _ => [],
             };
@@ -7885,6 +8289,15 @@ module checker {
 
     const none_dim: Option<units.Dim> = none;
 
+    /// exp and the logarithms: plain numbers in, a plain number out.
+    fn logarithm(name: Text) -> Bool = name == "exp" || name == "ln" || name == "log" || name == "log10";
+
+    fn third_dim(d: units.Dim) -> Option<units.Dim> {
+        const all_thirds = d.m % 3 == 0 && d.kg % 3 == 0 && d.s % 3 == 0 && d.a % 3 == 0 && d.k % 3 == 0 && d.mol % 3 == 0 && d.cd % 3 == 0;
+        return if all_thirds { some(units.Dim(m: floor(d.m / 3), kg: floor(d.kg / 3), s: floor(d.s / 3), a: floor(d.a / 3), k: floor(d.k / 3),
+                                              mol: floor(d.mol / 3), cd: floor(d.cd / 3))) } else { none_dim };
+    }
+
     fn kind_target(name: Text) -> Text =
         if name == "torque" { "torque" } else if name == "energy" { "energy" } else if name == "frequency" { "frequency" } else { "angular_velocity" };
 
@@ -7907,9 +8320,14 @@ module checker {
                     some(h) => ok(ck, quantity(h, "", q_tol(t), false)),
                     none => fail(ck, "TYPE_UNIT_MISMATCH", aspan, "sqrt of " + types.name(t) + " has no physical dimension"),
                 } }
-            else if name == "asin" || name == "acos" || name == "atan" || name == "exp" || name == "ln" {
-                if !plain { fail_help(ck, "TYPE_KIND_MISMATCH", aspan, name + "() needs a plain number, found " + qname(t), if name == "exp" || name == "ln" { "divide by a unit first, e.g. ln(p / 1 bar)" } else { "e.g. asin(0.5), or asin(opposite / hypotenuse)" }) }
-                else { ok(ck, quantity(units.dimless, if name == "exp" || name == "ln" { "" } else { "angle" }, q_tol(t), false)) } }
+            else if name == "cbrt" {
+                match third_dim(q_dim(t)) {
+                    some(h) => ok(ck, quantity(h, "", q_tol(t), false)),
+                    none => fail_help(ck, "TYPE_UNIT_MISMATCH", aspan, "cbrt of " + types.name(t) + " has no physical dimension", "a cube root of a volume is a length; divide by a unit first for other values"),
+                } }
+            else if name == "asin" || name == "acos" || name == "atan" || name == "exp" || name == "ln" || name == "log" || name == "log10" {
+                if !plain { fail_help(ck, "TYPE_KIND_MISMATCH", aspan, name + "() needs a plain number, found " + qname(t), if logarithm(name) { "divide by a unit first, e.g. " + name + "(p / 1 bar)" } else { "e.g. asin(0.5), or asin(opposite / hypotenuse)" }) }
+                else { ok(ck, quantity(units.dimless, if logarithm(name) { "" } else { "angle" }, q_tol(t), false)) } }
             else if name == "sin" || name == "cos" || name == "tan" || name == "radians" {
                 if q_kind(t) != "angle" { fail_help(ck, "TYPE_KIND_MISMATCH", aspan, name + "() needs an Angle, found " + qname(t), "write the angle with a unit, e.g. `30 deg`") }
                 else { ok(ck, quantity(units.dimless, "", q_tol(t), false)) } }
@@ -8137,6 +8555,8 @@ module checker {
         return if is_q(a) && is_q(b) {
             if !types.same_dim(q_dim(a), q_dim(b)) { none_type } else { unify_q(a, b, kind_merge(a, b)) } }
         else if types.is_dom(a, "Assembly") && types.is_dom(b, "Assembly") { some(assembly_t(dom_names(a) + [x for x in dom_names(b) if !any([y == x for y in dom_names(a)])])) }
+        // a list of instances (or an if of two) has no one id: an item taken from it is looked at when it runs
+        else if types.is_dom(a, "Instance") && types.is_dom(b, "Instance") { some(if instance_id(a) == instance_id(b) { a } else { instance_unknown(a) }) }
         else if ajv && bjv { if dom_same(a, b) { some(a) } else if plain_vector(a) && plain_vector(b) { some(angles) } else { none_type } }
         else if ajv { if plain_vector(a) { unify(angles, b) } else { none_type } }
         else if bjv { if plain_vector(b) { unify(a, angles) } else { none_type } }
@@ -8335,6 +8755,9 @@ module checker {
             else if is_local(ctx, variable) { fail(over.ck, "DUPLICATE_DECLARATION", var_span, "'" + variable + "' is already defined here") }
             else { comprehension_body(over.ck, elem, cond, Ctx(ctx, locals: put(ctx.locals, variable, over.t))) };
     }
+
+    /// [x for row in grid for x in row]: the inner comprehension's lists, joined.
+    fn flattened(ti: TI, flat: Bool) -> TI = if !flat { ti } else { match ti.t { types.Type.array(elem) => ok(ti.ck, elem), _ => ti } };
 
     fn comprehension_list(ti: TI, span: ast.Span) -> TI = match ti.t {
         types.Type.array(elem, known) => if known { ok(ti.ck, elem) } else { quiet(ti.ck) },
@@ -8706,7 +9129,7 @@ module checker {
         // a choose with a recorded value in the package's daponte.choices is resolved (whether the record is stale
         // is not judged here yet: that needs the content of every declaration it depends on); text checked on its
         // own has no daponte.choices, so no choose of it has a recorded value
-        const recorded = if file == "" || pkg.root == "" { none } else { choices_file(join_path(pkg.root, "daponte.choices", path_sep(pkg.root))) };
+        const recorded = if file == "" || pkg.root == "" { none } else { choices_file(join_path(pkg.root, manifest.file_in(pkg.root, "daponte.choices"), path_sep(pkg.root))) };
         ck = Ck(ck, diags: ck.diags + settled(ck, recorded));
         for d in ck.prov_decls { ck = check_wrapper(ck, d); }
         return ck;
@@ -8821,7 +9244,7 @@ module checker {
                 pad + " | " + repeat(" ", at[1] - 1) + carets + (if label != "" { " " + label } else { "" })];
     }
 
-    fn warning_code(code_name: Text) -> Bool = code_name == "UNIT_SHADOWS_NAME" || code_name == "QUANTITY_RAISED" || code_name == "ANGLE_NEAR_PI" || code_name == "QUANTITY_EQUALITY_EXACT" || code_name == "ANGLE_CONVERTED_BY_HAND" || code_name == "URDF_AXIS_FLIPPED" || code_name == "DOC_COMMENT_DETACHED";
+    fn warning_code(code_name: Text) -> Bool = code_name == "UNIT_SHADOWS_NAME" || code_name == "UNIT_LETTER_CASE" || code_name == "QUANTITY_RAISED" || code_name == "ANGLE_NEAR_PI" || code_name == "QUANTITY_EQUALITY_EXACT" || code_name == "ANGLE_CONVERTED_BY_HAND" || code_name == "URDF_AXIS_FLIPPED" || code_name == "DOC_COMMENT_DETACHED";
 
     /// A place in the source, or in a file loaded beside it: that file's lines and the place within them.
     record Placed { f: Lines; start: Int; end: Int; }
@@ -8849,7 +9272,7 @@ module checker {
 
     fn rendered_parsed(ts: Array<lexer.Token>, p: parser.Parsed, source: Text, backends: Array<Text>, folder: Text, stdlib: Text, file: Text, own: Lines) -> Array<Rendered> {
         return match p.error {
-            some(e) => [rendered_one(own, Diag(code: e.code, start: e.start, end: e.end, message: e.message, help: "", notes: [], related: []))],
+            some(e) => [rendered_one(own, parse_diag(ts, e))],
             none => [rendered_one(own, d) for d in detached(ts, p.root)] + rendered_checked(checked(p.root, source, backends, folder, stdlib, file, false), own),
         };
     }

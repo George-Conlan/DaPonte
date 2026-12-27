@@ -1,0 +1,7 @@
+// the fix: scale the count first
+module bug {
+    fn kelvin_to_c(t: Temperature) -> Temperature = t;
+    const raw = 14908;
+    export const reading: Temperature = kelvin_to_c(raw * 0.02 * 1 K);
+    export const ok = abs(reading - 25.01 degC) < 0.001 delta_degC;
+}

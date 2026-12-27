@@ -42,6 +42,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -89,6 +90,8 @@ inline double c_acos(double x) { return std::acos(x); }
 inline double c_atan(double x) { return std::atan(x); }
 inline double c_exp(double x) { return std::exp(x); }
 inline double c_log(double x) { return std::log(x); }
+inline double c_log10(double x) { return std::log10(x); }
+inline double c_cbrt(double x) { return std::cbrt(x); }
 inline double c_atan2(double y, double x) { return std::atan2(y, x); }
 inline double c_pow(double x, double y) { return std::pow(x, y); }
 inline double sin(double x) { static F1 f = crt1("sin", c_sin); return f(x); }
@@ -99,6 +102,8 @@ inline double acos(double x) { static F1 f = crt1("acos", c_acos); return f(x); 
 inline double atan(double x) { static F1 f = crt1("atan", c_atan); return f(x); }
 inline double exp(double x) { static F1 f = crt1("exp", c_exp); return f(x); }
 inline double log(double x) { static F1 f = crt1("log", c_log); return f(x); }
+inline double log10(double x) { static F1 f = crt1("log10", c_log10); return f(x); }
+inline double cbrt(double x) { static F1 f = crt1("cbrt", c_cbrt); return f(x); }
 inline double atan2(double y, double x) { static F2 f = crt2("atan2", c_atan2); return f(y, x); }
 inline double pow(double x, double y) { static F2 f = crt2("pow", c_pow); return f(x, y); }
 #else
@@ -110,6 +115,8 @@ inline double acos(double x) { return std::acos(x); }
 inline double atan(double x) { return std::atan(x); }
 inline double exp(double x) { return std::exp(x); }
 inline double log(double x) { return std::log(x); }
+inline double log10(double x) { return std::log10(x); }
+inline double cbrt(double x) { return std::cbrt(x); }
 inline double atan2(double y, double x) { return std::atan2(y, x); }
 inline double pow(double x, double y) { return std::pow(x, y); }
 #endif
@@ -308,6 +315,7 @@ inline double fasin(double x) { return m::asin(x); }
 inline double facos(double x) { return m::acos(x); }
 inline double fexp(double x) { return m::exp(x); }
 inline double fln(double x) { return m::log(x); }
+inline double flog10(double x) { return m::log10(x); }
 #else
 inline double fadd(double a, double b) { return fin(a + b); }
 inline double fsub(double a, double b) { return fin(a - b); }
@@ -339,6 +347,10 @@ inline double fexp(double x) { return fin(m::exp(x)); }
 inline double fln(double x) {
     if (x <= 0.0) fail("NUMERIC_DOMAIN", "ln(" + num_g(x) + "): the argument must be positive");
     return m::log(x);
+}
+inline double flog10(double x) {
+    if (x <= 0.0) fail("NUMERIC_DOMAIN", "log10(" + num_g(x) + "): the argument must be positive");
+    return m::log10(x);
 }
 #endif
 
@@ -738,13 +750,18 @@ inline Res<List<Text>, Text> list_dir(const Text& path) {
     std::sort(names.mut().begin(), names.mut().end());
     return Res<List<Text>, Text>::Ok(names);
 }
-// a folder and any missing parents; one already there is fine
+// a folder and any missing parents; one already there is fine. 1 when this call made the folder, 0 when it was
+// there: of two programs making the same folder at once, only one is told 1.
 inline Res<int64_t, Text> make_dir(const Text& path) {
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::u8path(utf8(path)), ec);
+    auto p = std::filesystem::u8path(utf8(path));
+    if (!p.has_filename() && p.has_relative_path()) p = p.parent_path();  // "a/b/" is the folder a/b
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    ec.clear();
+    bool made = std::filesystem::create_directory(p, ec);
     std::error_code there;
-    if (ec && !std::filesystem::is_directory(std::filesystem::u8path(utf8(path)), there)) return Res<int64_t, Text>::Err(path + U": " + ascii(ec.message()));
-    return Res<int64_t, Text>::Ok(0);
+    if (!made && !std::filesystem::is_directory(p, there)) return Res<int64_t, Text>::Err(path + U": " + ascii(ec ? ec.message() : std::string("could not be made")));
+    return Res<int64_t, Text>::Ok(made ? 1 : 0);
 }
 // a file; one not there is fine
 inline Res<int64_t, Text> remove(const Text& path) {
@@ -922,6 +939,19 @@ inline Text env(const Text& name) {
 #endif
 }
 inline bool exists(const Text& path) { std::error_code ec; return std::filesystem::exists(std::filesystem::u8path(utf8(path)), ec); }
+#ifdef _WIN32
+// A Windows console shows UTF-8 (⌀, ×, °) only when told to: told once, and put back at the end.
+struct ConsoleUtf8 {
+    UINT was = 0;
+    ConsoleUtf8() {
+        DWORD mode;
+        if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) || GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode)) was = GetConsoleOutputCP();
+        if (was != 0 && was != CP_UTF8) SetConsoleOutputCP(CP_UTF8);
+    }
+    ~ConsoleUtf8() { if (was != 0 && was != CP_UTF8) SetConsoleOutputCP(was); }
+};
+inline ConsoleUtf8 console_utf8;
+#endif
 inline int64_t print(const Text& line) { std::string s = utf8(line) + "\n"; std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); return (int64_t)line.size(); }
 inline int64_t print_error(const Text& line) { std::string s = utf8(line) + "\n"; std::fwrite(s.data(), 1, s.size(), stderr); std::fflush(stderr); return (int64_t)line.size(); }
 

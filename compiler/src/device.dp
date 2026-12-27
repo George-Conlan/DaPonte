@@ -51,6 +51,11 @@ module device {
         range_loop(var_name: Text, low: Ir, high: Ir, body: Array<St>),
         each_loop(var_name: Text, t: types.Type, items: Ir, body: Array<St>),
         branch(cond: Ir, then: Array<St>, otherwise: Array<St>, has_else: Bool),
+        while_loop(cond: Ir, body: Array<St>),
+        /// `return e;` before the end of the body; `t` is the function's result type
+        returned(value: Ir, t: types.Type),
+        break_loop,
+        continue_loop,
     }
 
     /// The lowering's state: the checked source, what has been lowered (in the order met), the messages (each
@@ -358,27 +363,27 @@ module device {
         }
         l = irtype(l, sig.ret, rspan).low;
         l = Low(l, locals: locals, local_ir: local_ir);
-        const sts = match body { ast.Body.block(stmts: ss) => stmts(l, ss), _ => LS(sts: [], low: l) };
+        const sts = match body { ast.Body.block(stmts: ss) => stmts(l, ss, sig.ret), _ => LS(sts: [], low: l) };
         const result = match body {
-            ast.Body.block(result: r) => expr(sts.low, r, some(sig.ret)),
+            ast.Body.block(result: r) => match r { some(x) => expr(sts.low, x, some(sig.ret)), none => LE(ir: Ir.nothing, low: sts.low) },
             ast.Body.expr(e) => expr(sts.low, e, some(sig.ret)),
             ast.Body.nobody => LE(ir: Ir.nothing, low: sts.low),
         };
         // the caller's locals again (this may be a function its call lowered first)
         const done = Low(result.low, locals: l0.locals, local_ir: l0.local_ir);
         return if failed(done) { done }
-            else { Low(done, funcs: done.funcs + [q], fn_bodies: put(done.fn_bodies, q, sts.sts), fn_results: put(done.fn_results, q, result.ir),
+            else { Low(done, funcs: done.funcs + [q], fn_bodies: put(done.fn_bodies, q, sts.sts), fn_results: match result.ir { Ir.nothing => done.fn_results, _ => put(done.fn_results, q, result.ir) },
                        fn_params: put(done.fn_params, q, [types.FieldType(name: p.name, t: p.t) for p in sig.params]), fn_rets: put(done.fn_rets, q, sig.ret)) };
     }
 
     // ---------------------------------------------------------------- statements
 
-    fn stmts(l0: Low, ss: Array<ast.Stmt>) -> LS {
+    fn stmts(l0: Low, ss: Array<ast.Stmt>, ret: types.Type) -> LS {
         var l = l0;
         var out: Array<St> = [];
         for s in ss {
             if !failed(l) {
-                const r = stmt(l, s);
+                const r = stmt(l, s, ret);
                 l = r.low;
                 out = out + r.sts;
             }
@@ -386,15 +391,26 @@ module device {
         return LS(sts: out, low: l);
     }
 
-    fn stmt(l: Low, s: ast.Stmt) -> LS = match s {
+    fn stmt(l: Low, s: ast.Stmt, ret: types.Type) -> LS = match s {
         ast.Stmt.local_fn => LS(sts: [], low: l),
         ast.Stmt.local(span, name, value, mutable) => local(l, span, name, value, mutable),
         ast.Stmt.assign(name, value) => assigned(l, name, value),
-        ast.Stmt.loop(variable, low, high, items, body) => looped(Low(l, locals: put(l.locals, variable, true)), variable, low, high, items, body),
+        ast.Stmt.loop(variable, low, high, items, body) => looped(Low(l, locals: put(l.locals, variable, true)), variable, low, high, items, body, ret),
         ast.Stmt.require(span) => LS(sts: [], low: unsupported(l, "require runs on the host; device code reports faults with its fault policy", span)),
         ast.Stmt.call(span) => LS(sts: [], low: unsupported(l, "a call made for what it does (its value dropped) runs on the host", span)),
-        ast.Stmt.branch(cond, then, otherwise) => branched(l, cond, then, otherwise),
+        ast.Stmt.branch(cond, then, otherwise) => branched(l, cond, then, otherwise, ret),
+        ast.Stmt.while_loop(cond, body) => repeated(expr(l, cond, none_type), body, ret),
+        ast.Stmt.returned(value) => given_back(expr(l, value, some(ret)), ret),
+        ast.Stmt.break_loop => LS(sts: [St.break_loop], low: l),
+        ast.Stmt.continue_loop => LS(sts: [St.continue_loop], low: l),
     };
+
+    fn repeated(c: LE, body: Array<ast.Stmt>, ret: types.Type) -> LS {
+        const b = stmts(c.low, body, ret);
+        return LS(sts: [St.while_loop(cond: c.ir, body: b.sts)], low: b.low);
+    }
+
+    fn given_back(v: LE, ret: types.Type) -> LS = LS(sts: [St.returned(value: v.ir, t: ret)], low: v.low);
 
     fn local(l: Low, span: ast.Span, name: Text, value: ast.Expr, mutable: Bool) -> LS {
         const lt = get(l.ck.node_types, "let:" + key(span));
@@ -413,28 +429,28 @@ module device {
         return LS(sts: [St.assign(name: name, value: v.ir)], low: v.low);
     }
 
-    fn looped(l: Low, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>, body: Array<ast.Stmt>) -> LS = match items {
-        some(xs) => each(expr(l, xs, none_type), variable, body),
-        none => ranged(expr(l, some_expr(low), none_type), variable, some_expr(high), body),
+    fn looped(l: Low, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>, body: Array<ast.Stmt>, ret: types.Type) -> LS = match items {
+        some(xs) => each(expr(l, xs, none_type), variable, body, ret),
+        none => ranged(expr(l, some_expr(low), none_type), variable, some_expr(high), body, ret),
     };
 
     fn some_expr(e: Option<ast.Expr>) -> ast.Expr = match e { some(x) => x, none => ast.Expr.nothing(span: nowhere) };
 
-    fn each(items: LE, variable: Text, body: Array<ast.Stmt>) -> LS {
-        const b = stmts(items.low, body);
+    fn each(items: LE, variable: Text, body: Array<ast.Stmt>, ret: types.Type) -> LS {
+        const b = stmts(items.low, body, ret);
         return LS(sts: [St.each_loop(var_name: variable, t: list_elem(ir_type(items.ir)), items: items.ir, body: b.sts)], low: b.low);
     }
 
-    fn ranged(lo: LE, variable: Text, high: ast.Expr, body: Array<ast.Stmt>) -> LS {
+    fn ranged(lo: LE, variable: Text, high: ast.Expr, body: Array<ast.Stmt>, ret: types.Type) -> LS {
         const hi = expr(lo.low, high, none_type);
-        const b = stmts(hi.low, body);
+        const b = stmts(hi.low, body, ret);
         return LS(sts: [St.range_loop(var_name: variable, low: lo.ir, high: hi.ir, body: b.sts)], low: b.low);
     }
 
-    fn branched(l: Low, cond: ast.Expr, then: Array<ast.Stmt>, otherwise: Option<Array<ast.Stmt>>) -> LS {
+    fn branched(l: Low, cond: ast.Expr, then: Array<ast.Stmt>, otherwise: Option<Array<ast.Stmt>>, ret: types.Type) -> LS {
         const c = expr(l, cond, none_type);
-        const t = stmts(c.low, then);
-        const o = match otherwise { some(os) => stmts(t.low, os), none => LS(sts: [], low: t.low) };
+        const t = stmts(c.low, then, ret);
+        const o = match otherwise { some(os) => stmts(t.low, os, ret), none => LS(sts: [], low: t.low) };
         return LS(sts: [St.branch(cond: c.ir, then: t.sts, otherwise: o.sts, has_else: match otherwise { some(_) => true, none => false })], low: o.low);
     }
 
@@ -622,7 +638,24 @@ module device {
 
     fn bin(a: LE, t: types.Type, op: Text, right: ast.Expr) -> LE {
         const b = expr(a.low, right, none_type);
-        return LE(ir: Ir.binop(t: t, op: op, left: a.ir, right: b.ir), low: b.low);
+        const records = (op == "==" || op == "!=") && match ir_type(a.ir) { types.Type.rec => true, _ => false };
+        // records compare field by field
+        const same = if records { fields_equal(a.ir, b.ir) } else { Ir.nothing };
+        return LE(ir: if !records { Ir.binop(t: t, op: op, left: a.ir, right: b.ir) } else if op == "==" { same } else { Ir.unop(t: types.Type.boolean, op: "!", operand: same) },
+                  low: b.low);
+    }
+
+    /// a == b for two records: each field equal, a record field compared the same way.
+    fn fields_equal(a: Ir, b: Ir) -> Ir {
+        const fs = match ir_type(a) { types.Type.rec(fields) => fields, _ => [] };
+        var out = Ir.lit_bool(b: true);
+        for k in 0..len(fs) {
+            const fa = Ir.get_field(t: fs[k].t, obj: a, field: fs[k].name);
+            const fb = Ir.get_field(t: fs[k].t, obj: b, field: fs[k].name);
+            const one = match fs[k].t { types.Type.rec => fields_equal(fa, fb), _ => Ir.binop(t: types.Type.boolean, op: "==", left: fa, right: fb) };
+            out = if k == 0 { one } else { Ir.binop(t: types.Type.boolean, op: "&&", left: out, right: one) };
+        }
+        return out;
     }
 
     /// x ^ n: a written whole exponent is a power of that number; a computed one a real power.
@@ -826,7 +859,30 @@ module device {
     /// helpers a constant's initializer needs (written just before it).
     record W { text: Text; tmp: Int; in_fn: Bool; pre: Array<Text>; }
 
-    fn cname(q: Text) -> Text = join(split(q, "."), "__");
+    /// Words the code a backend writes cannot use as a name: the keywords of C++, Java and JavaScript, and the names
+    /// the generated code itself leans on (the runtime's namespaces, a board's setup and loop, main), as
+    /// src/daponte/reserved.py lists them. A name that is one is written with an underscore after it, the same in
+    /// every backend.
+    const reserved_words: Array<Text> = [
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch",
+        "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const", "consteval", "constexpr",
+        "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete",
+        "do", "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for",
+        "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast",
+        "requires", "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct",
+        "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename",
+        "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "int8_t",
+        "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "size_t", "NULL", "abstract",
+        "assert", "boolean", "byte", "extends", "final", "finally", "implements", "import", "instanceof", "interface",
+        "native", "package", "strictfp", "super", "synchronized", "throws", "transient", "var", "record", "yield",
+        "sealed", "permits", "arguments", "await", "debugger", "eval", "function", "in", "let", "null", "typeof",
+        "undefined", "with", "NaN", "Infinity", "main", "setup", "loop", "std", "daponte", "daponte_gen", "DaPonte",
+        "Math", "Object", "String", "Number", "BigInt", "Array"];
+    /// A name as the generated code writes it (a function `double` is `double_`).
+    export fn safe(name: Text) -> Text = if any([w == name for w in reserved_words]) { name + "_" } else { name };
+
+    export fn cname(q: Text) -> Text = safe(join(split(q, "."), "__"));
 
     fn si_text(d: units.Dim) -> Text {
         const syms = ["m", "kg", "s", "A", "K", "mol", "cd"];
@@ -841,7 +897,7 @@ module device {
     };
 
     export fn ctype(t: types.Type) -> Text = match t {
-        types.Type.param(name) => name,
+        types.Type.param(name) => safe(name),
         types.Type.quantity(integer) => if integer { "int64_t" } else { "double" },
         types.Type.boolean => "bool",
         types.Type.text => "uint16_t",
@@ -872,7 +928,7 @@ module device {
         Ir.lit_msg(n) => WE(code: "UINT16_C(" + text(n) + ") /* " + comment_safe(l.messages[n - 1]) + " */", w: w),
         Ir.lit_int(n) => WE(code: if n == -9223372036854775807 - 1 { "(-INT64_C(9223372036854775807) - 1)" } else { "INT64_C(" + text(n) + ")" }, w: w),
         Ir.lit_num(t, x: v) => WE(code: if is_int(t) { "INT64_C(" + text(round(v)) + ")" } else { float_text(v) }, w: w),
-        Ir.local(name) => WE(code: name, w: w),
+        Ir.local(name) => WE(code: safe(name), w: w),
         Ir.global(q) => WE(code: cname(q), w: w),
         Ir.call(q, args, targs) => joined(l, w, args, cname(q) + (if len(targs) > 0 { "<" + join([ctype(a) for a in targs], ", ") + ">" } else { "" }) + "(", ")"),
         Ir.builtin(t, name, args) => builtin_code(l, w, t, name, args),
@@ -880,10 +936,10 @@ module device {
         Ir.unop(t, op, operand) => wrap1(ex(l, w, operand), if op == "-" && is_int(t) { "daponte::ineg(" } else { "(" + op }, ")"),
         Ir.cond(c, then, otherwise) => cond_code(l, w, c, then, otherwise),
         Ir.make_record(t, values) => joined(l, w, values, ctype(t) + "{", "}"),
-        Ir.get_field(obj, field) => wrap1(ex(l, w, obj), "", "." + field),
+        Ir.get_field(obj, field) => wrap1(ex(l, w, obj), "", "." + safe(field)),
         Ir.make_array(t, items) => array_code(l, w, t, items),
         Ir.get_index(obj, index) => joined(l, w, [obj, index], "daponte::at(", ")"),
-        Ir.variant(t, name) => WE(code: cname(enum_q(t)) + "::" + name, w: w),
+        Ir.variant(t, name) => WE(code: cname(enum_q(t)) + "::" + safe(name), w: w),
         Ir.make_option(t, values) => if len(values) == 0 { WE(code: ctype(t) + "{false, " + ctype(option_elem(t)) + "{}}", w: w) }
             else { wrap1(ex(l, w, values[0]), ctype(t) + "{true, ", "}") },
         Ir.make_result(t, ok, value) => if ok { wrap1(ex(l, w, value), ctype(t) + "{true, ", ", " + ctype(result_part(t, false)) + "{}}") }
@@ -913,9 +969,9 @@ module device {
     }
 
     fn builtin_code(l: Low, w: W, t: types.Type, name: Text, args: Array<Ir>) -> WE {
-        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right"];
+        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right", "log", "log10", "cbrt"];
         const c_names = ["daponte::fsqrt", "fabs", "sin", "cos", "daponte::fpow", "daponte::ftan", "daponte::fasin", "daponte::facos", "atan", "atan2", "daponte::fexp", "daponte::fln", "daponte::ipow", "daponte::iround", "daponte::ifloor",
-                         "daponte::iceil", "daponte::ishl", "daponte::ishr"];
+                         "daponte::iceil", "daponte::ishl", "daponte::ishr", "daponte::fln", "daponte::flog10", "cbrt"];
         const fn_name = if name == "abs" && is_int(t) { "daponte::iabs" } else if name == "min" || name == "max" { "daponte::v" + name + "<" + ctype(t) + ">" } else { match first([c_names[i] for i in 0..len(table) if table[i] == name]) { some(c) => c, none => "None" } };
         return if name == "bit_and" || name == "bit_or" || name == "bit_xor" {
                 bit_code(ex(l, w, args[0]), l, args[1], if name == "bit_and" { "&" } else if name == "bit_or" { "|" } else { "^" }) }
@@ -979,7 +1035,7 @@ module device {
         var done = false;
         for i in 0..len(kinds) {
             if !done {
-                const bound = if binds[i] != "" { "const auto " + binds[i] + " = " + m + "." + (if kinds[i] == "err" { "error" } else { "value" }) + "; (void)" + binds[i] + "; " } else { "" };
+                const bound = if binds[i] != "" { "const auto " + safe(binds[i]) + " = " + m + "." + (if kinds[i] == "err" { "error" } else { "value" }) + "; (void)" + safe(binds[i]) + "; " } else { "" };
                 const b = ex(l, w, bodies[i]);
                 w = b.w;
                 const ret = bound + "return " + b.code + ";";
@@ -988,7 +1044,7 @@ module device {
                     done = true;
                 } else {
                     const c = if kinds[i] == "some" { m + ".has" } else if kinds[i] == "none" { "!" + m + ".has" } else if kinds[i] == "ok" { m + ".ok" }
-                        else if kinds[i] == "err" { "!" + m + ".ok" } else { m + " == " + cname(enum_q(ir_type(subject))) + "::" + variants[i] };
+                        else if kinds[i] == "err" { "!" + m + ".ok" } else { m + " == " + cname(enum_q(ir_type(subject))) + "::" + safe(variants[i]) };
                     parts = parts + ["if (" + c + ") { " + ret + " }"];
                 }
             }
@@ -1019,12 +1075,22 @@ module device {
     }
 
     fn statement(l: Low, w: W, s: St, ind: Text) -> WS = match s {
-        St.define(name, t, value, mutable) => define_code(l, w, name, t, value, if mutable { "" } else { "const " }, ind),
-        St.assign(name, value) => line_of(ex(l, w, value), ind + name + " = ", ";"),
-        St.range_loop(var_name, low, high, body) => range_code(l, W(w, tmp: w.tmp + 1), var_name, low, high, body, ind),
-        St.each_loop(var_name, t, items, body) => each_code(l, W(w, tmp: w.tmp + 1), var_name, t, items, body, ind),
+        St.define(name, t, value, mutable) => define_code(l, w, safe(name), t, value, if mutable { "" } else { "const " }, ind),
+        St.assign(name, value) => line_of(ex(l, w, value), ind + safe(name) + " = ", ";"),
+        St.range_loop(var_name, low, high, body) => range_code(l, W(w, tmp: w.tmp + 1), safe(var_name), low, high, body, ind),
+        St.each_loop(var_name, t, items, body) => each_code(l, W(w, tmp: w.tmp + 1), safe(var_name), t, items, body, ind),
         St.branch(cond, then, otherwise, has_else) => branch_code(l, w, cond, then, otherwise, has_else, ind),
+        St.while_loop(cond, body) => while_code(l, w, cond, body, ind),
+        St.returned(value) => line_of(ex(l, w, value), ind + "return ", ";"),
+        St.break_loop => WS(lines: [ind + "break;"], w: w),
+        St.continue_loop => WS(lines: [ind + "continue;"], w: w),
     };
+
+    fn while_code(l: Low, w: W, cond: Ir, body: Array<St>, ind: Text) -> WS {
+        const c = ex(l, w, cond);
+        const inner = statements(l, c.w, body, ind + "    ");
+        return WS(lines: [ind + "while (" + c.code + ") {"] + inner.lines + [ind + "}"], w: inner.w);
+    }
 
     fn line_of(r: WE, before: Text, after: Text) -> WS = WS(lines: [before + r.code + after], w: r.w);
 
@@ -1168,6 +1234,10 @@ module device {
                 St.range_loop(low, high, body) => used_in(low) + used_in(high) + used_by(body),
                 St.each_loop(items, body) => used_in(items) + used_by(body),
                 St.branch(cond, then, otherwise) => used_in(cond) + used_by(then) + used_by(otherwise),
+                St.while_loop(cond, body) => used_in(cond) + used_by(body),
+                St.returned(value) => used_in(value),
+                St.break_loop => [],
+                St.continue_loop => [],
             };
         }
         return out;
@@ -1193,15 +1263,15 @@ module device {
             out = out + ["// Messages: a Text is its message number here; the host keeps the words (<name>.messages.json)."]
                 + ["//   " + text(i + 1) + ": " + comment_safe(l.messages[i]) for i in 0..len(l.messages)] + [""];
         }
-        for q in l.enums { out = out + ["enum class " + cname(q) + " { " + join([v.name for v in variants_of(l.ck, q)], ", ") + " };", ""]; }
+        for q in l.enums { out = out + ["enum class " + cname(q) + " { " + join([safe(v.name) for v in variants_of(l.ck, q)], ", ") + " };", ""]; }
         for q in record_order(l) {
             const tps = match sym(l.ck, q).decl { ast.Decl.record_decl(tparams) => [p.name for p in tparams], _ => [] };
-            if len(tps) > 0 { out = out + ["template <" + join(["typename " + p for p in tps], ", ") + ">"]; }
-            out = out + ["struct " + cname(q) + " {"] + ["    " + ctype(f.t) + " " + f.name + ";" + unit_comment(f.t) for f in match get(l.record_types, q) { some(fs) => fs, none => [] }] + ["};", ""];
+            if len(tps) > 0 { out = out + ["template <" + join(["typename " + safe(p) for p in tps], ", ") + ">"]; }
+            out = out + ["struct " + cname(q) + " {"] + ["    " + ctype(f.t) + " " + safe(f.name) + ";" + unit_comment(f.t) for f in match get(l.record_types, q) { some(fs) => fs, none => [] }] + ["};", ""];
         }
         for q in l.funcs {
             const ps = match get(l.fn_params, q) { some(x) => x, none => [] };
-            out = out + [template_of(l, q) + "inline " + ctype(ret_of(l, q)) + " " + cname(q) + "(" + join([ctype(p.t) + " " + p.name + unit_comment(p.t) for p in ps], ", ") + ");"];
+            out = out + [template_of(l, q) + "inline " + ctype(ret_of(l, q)) + " " + cname(q) + "(" + join([ctype(p.t) + " " + safe(p.name) + unit_comment(p.t) for p in ps], ", ") + ");"];
         }
         if len(l.funcs) > 0 { out = out + [""]; }
         var w = W(text: "", tmp: 0, in_fn: false, pre: []);
@@ -1224,12 +1294,13 @@ module device {
             const result = match get(l.fn_results, q) { some(x) => x, none => Ir.nothing };
             const used = used_by(body) + used_in(result);
             out = out + [trim_end("/// " + line) for line in (if doc == "" { [] } else { split(doc, "\n") })]
-                + [template_of(l, q) + "inline " + ctype(ret_of(l, q)) + " " + cname(q) + "(" + join([ctype(p.t) + " " + p.name for p in ps], ", ") + ") {"]
-                + ["    (void)" + p.name + ";  // not used by the Da Ponte source" for p in ps if !any([u == p.name for u in used])];
+                + [template_of(l, q) + "inline " + ctype(ret_of(l, q)) + " " + cname(q) + "(" + join([ctype(p.t) + " " + safe(p.name) for p in ps], ", ") + ") {"]
+                + ["    (void)" + safe(p.name) + ";  // not used by the Da Ponte source" for p in ps if !any([u == p.name for u in used])];
             const sb = statements(l, w, body, "    ");
             const rr = ex(l, sb.w, result);
             w = rr.w;
-            out = out + sb.lines + ["    return " + rr.code + ";", "}", ""];
+            // no final result: every path has returned (the checker makes sure)
+            out = out + sb.lines + [if has(l.fn_results, q) { "    return " + rr.code + ";" } else { "    __builtin_unreachable();" }, "}", ""];
         }
         out = out + controllers(l);
         out = out + ["// not compiled (host only): " + q + ": " + reason_of(l, q) + " [" + place(l, file, span_of(l, q)) + "]" for q in l.skipped];
@@ -1239,7 +1310,7 @@ module device {
     /// `template <typename T> ` for a generic function (spec 5.6), else nothing.
     fn template_of(l: Low, q: Text) -> Text {
         const tps = match sym(l.ck, q).decl { ast.Decl.function(tparams) => [p.name for p in tparams], _ => [] };
-        return if len(tps) > 0 { "template <" + join(["typename " + p for p in tps], ", ") + "> " } else { "" };
+        return if len(tps) > 0 { "template <" + join(["typename " + safe(p) for p in tps], ", ") + "> " } else { "" };
     }
 
     /// A place as file:line:col, in the source or in the file loaded beside it that the place is in.

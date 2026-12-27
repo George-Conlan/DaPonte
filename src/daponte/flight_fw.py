@@ -18,6 +18,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from .reserved import safe_name
 from .firmware import Board, FirmwareError, platformio_ini
 
 BOARD_INPUTS = {"roll": "angle", "pitch": "angle", "yaw": "angle", "roll_rate": "rate", "pitch_rate": "rate",
@@ -229,7 +230,7 @@ def flight_main(fw: FlightFirmware, header: str) -> str:
             L.append(f"    input.{f} = stick(p, {chan[c.name]}, {float(c.raw_lo)!r}, {float(c.raw_hi)!r}, {float(c.v_lo)!r}, {float(c.v_hi)!r});")
     L.append("    auto step = controller.step(input);  // stale input (age > max_input_age): its on_stale decides")
     for i, m in enumerate(motors):
-        L.append(f"    esc_write({i}, daponte_flight::esc_pulse_us(step.command.{m}, true));")
+        L.append(f"    esc_write({i}, daponte_flight::esc_pulse_us(step.command.{safe_name(m)}, true));")
     L += ["}", ""]
     return "\n".join(L)
 

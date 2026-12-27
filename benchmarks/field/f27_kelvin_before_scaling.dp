@@ -1,0 +1,10 @@
+// bug: a thermometer's raw count, in steps of 0.02 K, was turned from kelvin to Celsius first and scaled afterwards
+// source: https://github.com/ArduPilot/ardupilot/pull/28151
+// expect: TYPE_KIND_MISMATCH
+// how: an absolute temperature cannot be multiplied by a number, so scaling after the conversion is refused
+module bug {
+    fn kelvin_to_c(t: Temperature) -> Temperature = t;     // Da Ponte keeps the scale with the value
+    const raw = 14908;
+    export const reading: Temperature = kelvin_to_c(raw * 1 K) * 0.02;
+    export const ok = abs(reading - 25.01 degC) < 0.001 delta_degC;
+}

@@ -47,10 +47,11 @@ Python stage 0.
   radius at the exit.
 - Bull-nose end mills (`mill3d.bull_mill`): roughing with a round-cornered tool, every path found for its true
   shape and checked against a brute-force search.
-- A benchmark that could prove Da Ponte wrong: every mistake also written in Python with the pint units library, a
-  corrected twin that must pass, three real accidents, 15 real unit, sign, frame and timing bugs from ArduPilot, PX4
-  and ROS (six of them every bug in the published ROBUST dataset that a checker could catch), and 1016 mistakes
-  planted at random ([results](../benchmarks/RESULTS.md), [ROBUST](../benchmarks/ROBUST.md)).
+- A benchmark that could prove Da Ponte wrong. It has 70 engineering mistakes (ten are real accidents), 99 real bugs
+  from ArduPilot, PX4, ROS packages and other public projects, and 32,162 mistakes planted by a program. Each of the
+  first two kinds is also written in Python with the pint units library and has a corrected twin that must pass. What
+  Da Ponte misses is listed with the rest ([results](../benchmarks/RESULTS.md),
+  [planted mistakes](../benchmarks/MUTATION.md), [ROBUST](../benchmarks/ROBUST.md)).
 - Signs on single numbers: `Length<up>`, `LinearSpeed<down>` and the other axis directions cannot be mixed up.
   Angles converted by hand (`* 180 / pi` on an angle) and angles written as a rounded pi (`3.1416 rad`) are
   warnings.

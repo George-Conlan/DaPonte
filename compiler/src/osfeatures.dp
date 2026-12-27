@@ -1,0 +1,2668 @@
+/// Onshape's feature list as Da Ponte code, feature by feature (onshape_features.py, roadmap item 191i).
+///
+/// `daponte import` of an Onshape Part Studio reads its features, its solved sketches and its STEP. Each feature
+/// becomes a few lines of code: sketches become named outlines, extrudes and revolves become cad.extrude and
+/// cad.revolve of them, and so on. A feature this version does not translate stops the translation with why.
+///
+/// Some features ask about the shape of the part so far (which parts a new solid meets, the face a hole starts on).
+/// The translator does not build anything itself. It stops with `ask` set to the question; the caller
+/// (cadimport.dp) builds the part, has the CAD worker answer, and runs the translation again with the answer.
+module osfeatures {
+    import self.json as json;
+    import self.values as val;
+    import self.osregions as rg;
+    import self.osquery as q;
+
+    const lim = 1.0e-6;
+    const pi = 3.141592653589793;
+
+    /// What Onshape gave for one Part Studio: its feature list, its solved sketches, its configuration (null when the
+    /// features use no configuration input) and, for each derived feature, the other studio's STEP and sketches.
+    export record Derived { path: Text; step: Text; sketches_only: Bool; }
+
+    export record Studio { features: json.Value; sketches: json.Value; configuration: json.Value; derived: Map<Text, Derived>;
+                           derived_sketches: Map<Text, json.Value>; }
+
+    /// The CAD worker's answer to a question about the part so far, or why it could not answer.
+    export record Got { nums: Array<Scalar>; why: Text; }
+
+    /// One segment of an outline: a line, an arc through a point, or a spline through points (its inner ones) with
+    /// its end derivatives, or a B-spline by its inner poles with its degree, knots and weights in `bs`.
+    export record Seg { kind: Text; to: Array<Scalar>; through: Array<Scalar>; pts: Array<Array<Scalar>>; dirs: Array<Array<Scalar>>; bs: Array<Scalar>; }
+
+    /// A region's boundary: a circle (centre a, radius r, its curve's id) or segments from a start, each with the id
+    /// of the curve it lies on.
+    export record Loop { circle: Bool; a: Array<Scalar>; r: Scalar; id: Text; start: Array<Scalar>; segs: Array<Seg>; ids: Array<Text>; }
+
+    export record Region { outer: Loop; holes: Array<Loop>; }
+
+    export record Placed { sketch: q.Sketch; d: Array<Scalar>; start: Scalar; end: Scalar; drafted: Bool; }
+
+    /// One part as translated. While a cut is the last change to it, `cut` holds its const after the cut, its const
+    /// before and the cut's tool (else it is empty).
+    export record Body { id: Int; name: Text; made_by: Array<Text>; cut: Array<Text>; }
+
+    export record Tool { name: Text; op: Text; }
+
+    export record LoftCap { k: Int; level: Scalar; sketch: q.Sketch; reg: Region; }
+
+    export record NamedRegion { outer: Text; holes: Array<Text>; }
+
+    export record Term { s: Scalar; name: Text; }
+
+    /// The translation so far. `why` is set by the first stop; `ask` names the question the stop waits on.
+    export record St { studio: Studio; part: Text; flips: Array<Text>; flippable: Array<Text>; taken: Map<Text, Bool>;
+                       lines: Array<Text>; pending: Array<Text>; bodies: Array<Body>; serial: Int; tools: Map<Text, Tool>;
+                       placed: Map<Text, Placed>; loft_caps: Map<Text, LoftCap>; vars: Map<Text, q.Var>; sketches: Map<Text, q.Sketch>;
+                       known: Map<Text, Int>; dims: Map<Text, Text>; named: Map<Text, Array<NamedRegion>>; region_count: Map<Text, Int>;
+                       arrs: Map<Text, rg.Arrangement>; translated: Int; answers: Map<Text, Got>; ask: Text; why: Text;
+                       surfaces: Map<Text, Surface>; walls: Bool; near: Bool; }
+
+    /// A surface extruded from sketch curves, kept for the thicken that takes it: its path's const, its height and
+    /// how many curves made it.
+    export record Surface { path: Text; height: Text; n: Int; }
+
+    /// What a translation gave: the code's lines when every feature was translated, else where and why it stopped.
+    export record Outcome { lines: Array<Text>; ok: Bool; translated: Int; total: Int; stopped: Text; parts: Int; flippable: Array<Text>; ask: Text; walls: Bool;
+                            near: Bool; }
+
+    // -------------------------------------------------------------------------------------------------- helpers
+
+    fn has_t(xs: Array<Text>, x: Text) -> Bool = any([y == x for y in xs]);
+
+    fn added(xs: Array<Text>, x: Text) -> Array<Text> = if has_t(xs, x) { xs } else { xs + [x] };
+
+    fn stop(st: St, why: Text) -> St = if st.why == "" { St(st, why: why) } else { st };
+
+    fn lower(s: Text) -> Text = join([if code(s[k]) >= 65 && code(s[k]) <= 90 { char(code(s[k]) + 32) } else { s[k] } for k in 0..len(s)], "");
+
+    /// An enum as words: UP_TO_NEXT -> up to next.
+    fn spoken(s: Text) -> Text = join(split(lower(s), "_"), " ");
+
+    fn mm(x: Scalar) -> Text = q.mm(x);
+
+    fn fmt(x: Scalar) -> Text = q.num(x);
+
+    fn pt(p: Array<Scalar>) -> Text = q.pt(p);
+
+    fn degrees(x: Scalar) -> Scalar = x * (180.0 / pi);
+
+    fn dist3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+
+    fn dist2(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+
+    fn text_less(a: Text, b: Text) -> Bool {
+        const n = min(len(a), len(b));
+        var d = -1;
+        for i in 0..n { if d < 0 && a[i] != b[i] { d = i; } }
+        return if d >= 0 { code(a[d]) < code(b[d]) } else { len(a) < len(b) };
+    }
+
+    export fn sorted_texts(xs: Array<Text>) -> Array<Text> = sorted_t(xs);
+
+    fn sorted_t(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs {
+            const at = len([y for y in out if !text_less(x, y)]);
+            out = [out[k] for k in 0..at] + [x] + [out[k] for k in at..len(out)];
+        }
+        return out;
+    }
+
+    fn round6(x: Scalar) -> Scalar = match parse_number(val.py_fixed(x, 6)) { some(v) => v + 0.0, none => x };
+
+    /// Python's round(x) of a float to a whole number (half to even).
+    fn py_round(x: Scalar) -> Int {
+        const f = floor(x);
+        const d = x - f;
+        return if d > 0.5 { f + 1 } else if d < 0.5 { f } else if f % 2 == 0 { f } else { f + 1 };
+    }
+
+    fn param(f: json.Value, k: Text) -> json.Value = q.param(q.params(f), k);
+
+    fn has_param(f: json.Value, k: Text) -> Bool = has(q.params(f), k);
+
+    fn enum_of(f: json.Value, k: Text, d: Text) -> Text = q.txt_or(param(f, k), "value", d);
+
+    fn flag(f: json.Value, k: Text) -> Bool = q.truthy(q.fld(param(f, k), "value"));
+
+    /// A parameter's value read as Python's .get("value", True).
+    fn flag_or_true(f: json.Value, k: Text) -> Bool = if q.has_field(param(f, k), "value") { q.truthy(q.fld(param(f, k), "value")) } else { true };
+
+    fn queries(f: json.Value, k: Text) -> Array<json.Value> = q.items(param(f, k), "queries");
+
+    fn qtext(x: json.Value) -> Text = q.txt(x, "queryString");
+
+    const no_sketch_matrix = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    fn no_sketch() -> q.Sketch {
+        const cs: Array<rg.Curve> = [];
+        const cons: Array<json.Value> = [];
+        const pts: Map<Text, Array<Scalar>> = [:];
+        return q.Sketch(fid: "", name: "", matrix: no_sketch_matrix, curves: cs, constraints: cons, points: pts);
+    }
+
+    fn no_loop() -> Loop {
+        const segs: Array<Seg> = [];
+        const ids: Array<Text> = [];
+        return Loop(circle: false, a: [0.0, 0.0], r: 0.0, id: "", start: [0.0, 0.0], segs: segs, ids: ids);
+    }
+
+    fn circle_loop(c: Array<Scalar>, r: Scalar, id: Text) -> Loop = Loop(no_loop(), circle: true, a: c, r: r, id: id);
+
+    /// (index, sign) when v lies along a coordinate axis; [] when it does not.
+    fn axis_of(v: Array<Scalar>) -> Array<Scalar> = q.axis_of(v);
+
+    fn axis_k(ax: Array<Scalar>) -> Int = if len(ax) > 0 { floor(ax[0]) } else { 0 };
+
+    fn plane_of_axis(k: Int) -> Text = if k == 2 { "xy" } else if k == 1 { "xz" } else { "yz" };
+
+    fn plane_u(k: Int) -> Int = if k == 2 { 0 } else if k == 1 { 0 } else { 1 };
+
+    fn plane_v(k: Int) -> Int = if k == 2 { 1 } else if k == 1 { 2 } else { 2 };
+
+    fn plane_sign(k: Int) -> Scalar = if k == 1 { -1.0 } else { 1.0 };
+
+    fn xyz(k: Int) -> Text = if k == 0 { "x" } else if k == 1 { "y" } else { "z" };
+
+    /// c mm plus signed names: `12 mm + depth`, `-depth`.
+    fn lin(c: Scalar, terms: Array<Term>) -> Text {
+        var out = if abs(c) > lim || len(terms) == 0 { mm(c) } else { "" };
+        for t in terms {
+            if out == "" { out = if t.s > 0.0 { t.name } else { "-" + t.name }; }
+            else { out = out + (if t.s > 0.0 { " + " + t.name } else { " - " + t.name }); }
+        }
+        return out;
+    }
+
+    /// c degrees plus scaled names: `90 deg - revolve_1_angle`, `-0.5 * angle`.
+    fn angle_text(c_deg: Scalar, terms: Array<Term>) -> Text {
+        var out = if abs(c_deg) > 1.0e-9 || len(terms) == 0 { fmt(c_deg) + " deg" } else { "" };
+        for t in terms {
+            const name = if abs(abs(t.s) - 1.0) < 1.0e-12 { t.name } else { fmt(abs(t.s)) + " * " + t.name };
+            if out == "" { out = if t.s > 0.0 { name } else { "-" + name }; }
+            else { out = out + (if t.s > 0.0 { " + " + name } else { " - " + name }); }
+        }
+        return out;
+    }
+
+    /// v turned as cad.rotate turns it: about X or Y by the angle (right-handed), or not at all (axis "").
+    fn turned(v: Array<Scalar>, axis: Text, deg: Scalar) -> Array<Scalar> {
+        const a = deg * (pi / 180.0);
+        const c = val.r_cos(a);
+        const s = val.r_sin(a);
+        return if axis == "" { v } else if axis == "x" { [v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c] } else { [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c] };
+    }
+
+    fn frame_text(sk: q.Sketch) -> Text {
+        const f = q.frame(sk);
+        return "origin: [" + join([mm(v) for v in f[0]], ", ") + "], x: [" + join([fmt(v) for v in f[1]], ", ") + "], normal: [" + join([fmt(v) for v in f[3]], ", ") + "]";
+    }
+
+    fn is_wordy(t: Text) -> Bool {
+        var ok = len(t) > 0;
+        for i in 0..len(t) {
+            const n = code(t[i]);
+            if !((n >= 97 && n <= 122) || (n >= 65 && n <= 90) || (n >= 48 && n <= 57) || t[i] == "_" || n > 127) { ok = false; }
+        }
+        return ok;
+    }
+
+    // ------------------------------------------------------------------------------------------- outlines
+
+    fn centre_of(a: Array<Scalar>, m: Array<Scalar>, b: Array<Scalar>) -> Array<Scalar> {
+        const ax = a[0];
+        const ay = a[1];
+        const bx = m[0];
+        const by = m[1];
+        const cx = b[0];
+        const cy = b[1];
+        const d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+        const ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d;
+        const uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d;
+        return [ux, uy, sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy))];
+    }
+
+    fn arc_curve(a: Array<Scalar>, b: Array<Scalar>, through: Array<Scalar>) -> rg.Curve {
+        const c = centre_of(a, through, b);
+        const no_p: Array<Array<Scalar>> = [];
+        return rg.Curve(kind: "arc", id: "", a: a, b: b, through: through, r: c[2], centre: [c[0], c[1]], construction: false, pts: no_p, dirs: no_p, bs: []);
+    }
+
+    /// A closed loop as a polygon (arcs and circles divided finely enough to test crossings and nesting).
+    fn poly(lp: Loop) -> Array<Array<Scalar>> {
+        var pts: Array<Array<Scalar>> = [];
+        var cur = lp.start;
+        if lp.circle { pts = [[lp.a[0] + lp.r * val.r_cos(2.0 * pi * k / 64), lp.a[1] + lp.r * val.r_sin(2.0 * pi * k / 64)] for k in 0..64]; }
+        else {
+            for s in lp.segs {
+                if s.kind == "line" { pts = pts + [cur]; }
+                else if s.kind == "spline" { pts = pts + [cur] + s.pts; }
+                else {
+                    const c = arc_curve(cur, s.to, s.through);
+                    const an = rg.angles(c);
+                    pts = pts + [[c.centre[0] + c.r * val.r_cos(an[0] + an[1] * k / 24), c.centre[1] + c.r * val.r_sin(an[0] + an[1] * k / 24)] for k in 0..24];
+                }
+                cur = s.to;
+            }
+        }
+        return pts;
+    }
+
+    fn inside(p: Array<Scalar>, pl: Array<Array<Scalar>>) -> Bool {
+        var ins = false;
+        for i in 0..len(pl) {
+            const a = pl[i];
+            const b = pl[(i + 1) % len(pl)];
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) { ins = !ins; }
+        }
+        return ins;
+    }
+
+    /// Points inside a region (inside its outline, outside its holes) on a grid over its box.
+    fn interior(reg: Region) -> Array<Array<Scalar>> {
+        const n = 9;
+        const outer = poly(reg.outer);
+        const holes = [poly(h) for h in reg.holes];
+        const xs = [p[0] for p in outer];
+        const ys = [p[1] for p in outer];
+        var x0 = xs[0];
+        var x1 = xs[0];
+        var y0 = ys[0];
+        var y1 = ys[0];
+        for x in xs { x0 = min(x0, x); x1 = max(x1, x); }
+        for y in ys { y0 = min(y0, y); y1 = max(y1, y); }
+        var out: Array<Array<Scalar>> = [];
+        for i in 0..n {
+            for j in 0..n {
+                const p = [x0 + (x1 - x0) * (i + 0.5) / n, y0 + (y1 - y0) * (j + 0.5) / n];
+                if inside(p, outer) && !any([inside(p, h) for h in holes]) { out = out + [p]; }
+            }
+        }
+        return out;
+    }
+
+    fn ri(x: Scalar) -> Int = py_round(x / lim);
+
+    /// The outline from its lowest corner (least y, then least x), counter-clockwise (cad_import Loop.canonical).
+    fn canonical(lp: Loop) -> Loop {
+        const verts0 = [lp.start] + [s.to for s in lp.segs];
+        var pts: Array<Array<Scalar>> = [];
+        for i in 0..len(lp.segs) {
+            const s = lp.segs[i];
+            pts = pts + [verts0[i]] + (if s.kind == "arc" { [s.through] } else if s.kind == "spline" { s.pts } else { [] });
+        }
+        var area = 0.0;
+        for i in 0..len(pts) { area = area + (pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]); }
+        const n = len(lp.segs);
+        const back = [lp.segs[n - 1 - j] for j in 0..n];
+        const back_segs = [Seg(back[j], to: verts0[n - 1 - j], pts: [back[j].pts[len(back[j].pts) - 1 - i] for i in 0..len(back[j].pts)],
+                               dirs: [[-back[j].dirs[len(back[j].dirs) - 1 - i][0], -back[j].dirs[len(back[j].dirs) - 1 - i][1]] for i in 0..len(back[j].dirs)],
+                               bs: back_bs(back[j].bs, len(back[j].pts) + 2)) for j in 0..n];
+        const segs = if area < 0.0 { back_segs } else { lp.segs };
+        const verts = if area < 0.0 { [verts0[len(verts0) - 1]] + [s.to for s in back_segs] } else { verts0 };
+        var k = 0;
+        for i in 0..n {
+            const a = [ri(verts[i][1]), ri(verts[i][0])];
+            const b = [ri(verts[k][1]), ri(verts[k][0])];
+            if a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]) { k = i; }
+        }
+        return Loop(lp, start: verts[k], segs: [segs[(k + i) % n] for i in 0..n]);
+    }
+
+    /// A B-spline's degree, knots and weights (n poles) when it is run the other way (cad_import._back_bs); none
+    /// stays none.
+    fn back_bs(bs: Array<Scalar>, n: Int) -> Array<Scalar> {
+        const p = if len(bs) > 0 { floor(bs[0]) } else { 0 };
+        const ks = if len(bs) > 0 { [bs[1 + i] for i in 0..n + p + 1] } else { [] };
+        const ws = if len(bs) > 0 { [bs[i] for i in n + p + 2..len(bs)] } else { [] };
+        return if len(bs) == 0 { [] } else { [bs[0]] + [ks[0] + ks[len(ks) - 1] - ks[len(ks) - 1 - i] for i in 0..len(ks)] + [ws[len(ws) - 1 - i] for i in 0..len(ws)] };
+    }
+
+    /// A plain number as written in the source (a knot or a weight): up to twelve decimals, no trailing zeros
+    /// (cad_import._plain).
+    fn plain(x: Scalar) -> Text {
+        var s = val.py_fixed(x, 12);
+        for k in 0..13 { if ends_with(s, "0") { s = slice(s, 0, len(s) - 1); } }
+        if ends_with(s, ".") { s = slice(s, 0, len(s) - 1); }
+        return if abs(x) <= 5.0e-13 || s == "-0" || s == "" { "0" } else { s };
+    }
+
+    /// cad.bspline to `to` through the inner poles, with `bs` its degree, knots and weights; the degree left out
+    /// when it is 3 and the knots when they are evenly spaced (cad_import.bspline_text).
+    fn bspline_text(to: Array<Scalar>, poles: Array<Array<Scalar>>, bs: Array<Scalar>) -> Text {
+        const p = floor(bs[0]);
+        const n = len(poles) + 2;
+        const ks = [bs[1 + i] for i in 0..n + p + 1];
+        const ws = [bs[i] for i in n + p + 2..len(bs)];
+        const even = [0.0 for i in 0..p + 1] + [1.0 * i / (n - p) for i in 1..n - p] + [1.0 for i in 0..p + 1];
+        const uneven = len(ks) != len(even) || any([abs(ks[i] - even[i]) > 1.0e-12 for i in 0..len(ks)]);
+        return "cad.bspline(to: " + pt(to) + (if len(poles) > 0 { ", poles: [" + join([pt(x) for x in poles], ", ") + "]" } else { "" })
+            + (if p != 3 { ", degree: " + text(p) } else { "" })
+            + (if uneven { ", knots: [" + join([plain(k) for k in ks], ", ") + "]" } else { "" })
+            + (if len(ws) > 0 { ", weights: [" + join([plain(w) for w in ws], ", ") + "]" } else { "" }) + ")";
+    }
+
+    /// The Da Ponte sketch of an outline of segments (cad_import Loop.sketch).
+    fn loop_sketch(lp: Loop) -> Text {
+        const c = canonical(lp);
+        var segs: Array<Text> = [];
+        for s in c.segs {
+            if s.kind == "line" { segs = segs + ["cad.line(to: " + pt(s.to) + ")"]; }
+            else if s.kind == "spline" && len(s.bs) > 0 { segs = segs + [bspline_text(s.to, s.pts, s.bs)]; }
+            else if s.kind == "spline" {
+                const thr = if len(s.pts) > 0 { ", through: [" + join([pt(x) for x in s.pts], ", ") + "]" } else { "" };
+                const ends = if len(s.dirs) == 2 { ", start: " + pt(s.dirs[0]) + ", end: " + pt(s.dirs[1]) } else { "" };
+                segs = segs + ["cad.spline(to: " + pt(s.to) + thr + ends + ")"];
+            } else { segs = segs + ["cad.arc(to: " + pt(s.to) + ", through: " + pt(s.through) + ")"]; }
+        }
+        return "cad.outline(start: " + pt(c.start) + ", segments: [\n    " + join(segs, ",\n    ") + "])";
+    }
+
+    /// A rectangle along the axes: [width, height, centre x, centre y], with the indexes of its width sides and height
+    /// sides; `ok` false for any other outline.
+    record Rect { ok: Bool; w: Scalar; h: Scalar; cx: Scalar; cy: Scalar; across: Array<Int>; up: Array<Int>; }
+
+    fn uniq_sorted(xs: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for x in xs {
+            if !any([y == x for y in out]) {
+                const at = len([y for y in out if y < x]);
+                out = [out[k] for k in 0..at] + [x] + [out[k] for k in at..len(out)];
+            }
+        }
+        return out;
+    }
+
+    fn rect(lp: Loop) -> Rect {
+        const none_i: Array<Int> = [];
+        const no = Rect(ok: false, w: 0.0, h: 0.0, cx: 0.0, cy: 0.0, across: none_i, up: none_i);
+        const lines = len(lp.segs) == 4 && all([s.kind == "line" for s in lp.segs]);
+        const pts = if lines { [lp.start] + [lp.segs[i].to for i in 0..3] } else { [] };
+        const xs = uniq_sorted([round6(p[0]) for p in pts]);
+        const ys = uniq_sorted([round6(p[1]) for p in pts]);
+        const square = lines && len(xs) == 2 && len(ys) == 2
+            && all([!(abs(pts[i][0] - pts[(i + 1) % 4][0]) > 1.0e-6 && abs(pts[i][1] - pts[(i + 1) % 4][1]) > 1.0e-6) for i in 0..len(pts)]);
+        const across = [i for i in 0..len(pts) if abs(pts[i][1] - pts[(i + 1) % 4][1]) <= 1.0e-6];
+        return if !square { no }
+            else { Rect(ok: true, w: xs[1] - xs[0], h: ys[1] - ys[0], cx: (xs[0] + xs[1]) / 2.0, cy: (ys[0] + ys[1]) / 2.0, across: across, up: [i for i in 0..4 if !any([j == i for j in across])]) };
+    }
+
+    /// The map from a sketch's coordinates to those the code writes: the sketch's own ("id"), a main plane's (u, v
+    /// of the Part Studio), or a revolve's profile (distance from the axis line, along it).
+    export record Coords { kind: Text; sk: q.Sketch; iu: Int; iv: Int; la: Array<Scalar>; ux: Scalar; uy: Scalar; }
+
+    fn ident_coords() -> Coords = Coords(kind: "id", sk: no_sketch(), iu: 0, iv: 1, la: [0.0, 0.0], ux: 1.0, uy: 0.0);
+
+    fn plane_coords(sk: q.Sketch, k: Int) -> Coords = Coords(kind: "plane", sk: sk, iu: plane_u(k), iv: plane_v(k), la: [0.0, 0.0], ux: 1.0, uy: 0.0);
+
+    fn mapped(c: Coords, p: Array<Scalar>) -> Array<Scalar> {
+        const w = if c.kind == "plane" { q.world(c.sk, p, q.zero3) } else { [0.0, 0.0, 0.0] };
+        const dx = p[0] - c.la[0];
+        const dy = p[1] - c.la[1];
+        return if c.kind == "plane" { [w[c.iu], w[c.iv]] } else if c.kind == "rh" { [abs(dx * -c.uy + dy * c.ux), dx * c.ux + dy * c.uy] } else { p };
+    }
+
+    fn way(c: Coords, d: Array<Scalar>) -> Array<Scalar> {
+        const o0 = mapped(c, [0.0, 0.0]);
+        const m = mapped(c, d);
+        return [m[0] - o0[0], m[1] - o0[1]];
+    }
+
+    fn mapped_loop(c: Coords, lp: Loop) -> Loop =
+        Loop(lp, start: mapped(c, lp.start), segs: [Seg(s, to: mapped(c, s.to), through: if s.kind == "arc" { mapped(c, s.through) } else { s.through },
+                                                        pts: [mapped(c, x) for x in s.pts], dirs: [way(c, d) for d in s.dirs], bs: s.bs) for s in lp.segs]);
+
+    // ------------------------------------------------------------------------------------------- regions
+
+    fn as_loop(ps: Array<rg.Piece>, ring: Array<rg.Edge>) -> Loop {
+        const runs = rg.simplified(ps, ring);
+        const segs = [Seg(kind: r.kind, to: r.end, through: if r.kind == "arc" { r.mid } else { [0.0, 0.0] }, pts: r.through, dirs: r.dirs, bs: r.bs) for r in runs];
+        return if len(runs) == 1 && runs[0].kind == "circle" { circle_loop(runs[0].centre, runs[0].r, runs[0].src) }
+            else { Loop(no_loop(), start: runs[0].start, segs: segs, ids: [r.src for r in runs]) };
+    }
+
+    record ArrR { st: St; arr: rg.Arrangement; }
+
+    fn arrangement(st0: St, sk: q.Sketch) -> ArrR {
+        const cached = get(st0.arrs, sk.fid);
+        const curves = [c for c in sk.curves if !c.construction];
+        const moved = [c.id for c in curves if c.kind == "moved spline"];
+        const bad = sorted_t(q.unique_texts([c.kind for c in curves if !(c.kind == "line" || c.kind == "arc" || c.kind == "circle" || c.kind == "spline")]));
+        const arr = match cached { some(a) => a, none => if len(bad) > 0 { rg.arrange([]) } else { rg.arrange(curves) } };
+        const why = if len(moved) > 0 { sk.name + " was solved again since its spline " + moved[0] + " was drawn (the feature list keeps the old shape, and the sketch answer gives none)" }
+            else if len(bad) > 0 { sk.name + " has curves of a kind not translated yet (" + join(bad, ", ") + ")" }
+            else if arr.why != "" { sk.name + ": " + arr.why }
+            else if len(arr.faces) == 0 { sk.name + " has no closed outline" } else { "" };
+        const st = if why != "" { stop(st0, why) } else { St(st0, arrs: put(st0.arrs, sk.fid, arr)) };
+        return ArrR(st: st, arr: arr);
+    }
+
+    record RegsR { st: St; regs: Array<Region>; which: Text; }
+
+    fn regions_of(st: St, ps: Array<rg.Piece>, faces: Array<rg.Face>, which: Text) -> RegsR {
+        const m = rg.merged(ps, faces);
+        const regs = if m.why != "" { [] } else { [Region(outer: as_loop(ps, f.outer), holes: [as_loop(ps, h) for h in f.holes]) for f in m.faces] };
+        return RegsR(st: if m.why != "" { stop(st, m.why) } else { st }, regs: regs, which: which);
+    }
+
+    /// The sketch's regions as a whole-sketch extrude takes them (filtered: each outline with the outlines directly
+    /// inside it as holes; else the holes filled too).
+    fn regions(st0: St, sk: q.Sketch, filt: Bool) -> RegsR {
+        const a = arrangement(st0, sk);
+        const faces = [a.arr.faces[i] for i in 0..len(a.arr.faces) if !filt || a.arr.depth[i] % 2 == 0];
+        return if a.st.why != "" { RegsR(st: a.st, regs: [], which: "") } else { regions_of(a.st, a.arr.pieces, faces, "all:" + (if filt { "true" } else { "false" })) };
+    }
+
+    /// Which of n readings Onshape's answers leave open: a number in bits the rebuild check flips.
+    record ChoiceR { st: St; k: Int; }
+
+    fn reading(st0: St, key: Text, n: Int) -> ChoiceR {
+        var bits = 0;
+        for b in 0..4 { if shift_left(1, b) < n { bits = b + 1; } }
+        const names = ["pick:" + key + ":" + text(b) for b in 0..bits];
+        var st = St(st0, flippable: st0.flippable);
+        for nm in names { st = St(st, flippable: added(st.flippable, nm)); }
+        var k = 0;
+        for b in 0..bits { if has_t(st.flips, names[b]) { k = k + shift_left(1, b); } }
+        const st2 = if n > 8 { stop(st0, "it picks regions that could be read too many ways") } else if k >= n { stop(st, "that reading of its regions does not exist") } else { st };
+        return ChoiceR(st: st2, k: k);
+    }
+
+    fn subset(a: Array<Text>, b: Array<Text>) -> Bool = all([has_t(b, x) for x in a]);
+
+    fn picked_regions(st0: St, sk: q.Sketch, named: Array<Array<Text>>, key: Text) -> RegsR {
+        const a = arrangement(st0, sk);
+        var st = a.st;
+        const ids = [c.id for c in sk.curves if !c.construction];
+        var options: Array<Array<Int>> = [];
+        for strings in named {
+            const want = q.unique_texts([x for x in strings if has_t(ids, x)]);
+            const hits = [i for i in 0..len(a.arr.faces) if subset(want, rg.face_ids(a.arr.pieces, a.arr.faces[i]))];
+            if len(want) == 0 { st = stop(st, "a region it picks names no curve of " + sk.name); }
+            else if len(hits) == 0 { st = stop(st, "a region it picks is not a region of " + sk.name + " as solved"); }
+            options = options + [hits];
+        }
+        const no_combo: Array<Int> = [];
+        var combos: Array<Array<Int>> = [no_combo];
+        for o in options {
+            var next: Array<Array<Int>> = [];
+            for c in combos { for h in o { next = next + [c + [h]]; } }
+            combos = next;
+        }
+        const singles = all([len(o) == 1 for o in options]);
+        var sets: Array<Array<Int>> = [];
+        for combo in combos {
+            var s: Array<Int> = [];
+            for h in combo {
+                if !any([x == h for x in s]) {
+                    const at = len([x for x in s if x < h]);
+                    s = [s[k] for k in 0..at] + [h] + [s[k] for k in at..len(s)];
+                }
+            }
+            if (len(s) == len(combo) || singles) && !any([len(t) == len(s) && all([t[i] == s[i] for i in 0..len(s)]) for t in sets]) { sets = sets + [s]; }
+        }
+        if len(sets) == 0 { st = stop(st, "the regions it picks in " + sk.name + " cannot be told apart"); }
+        const ch = if len(sets) > 1 { reading(st, key, len(sets)) } else { ChoiceR(st: st, k: 0) };
+        const which = if ch.st.why == "" && ch.k < len(sets) { sets[ch.k] } else { [] };
+        return if ch.st.why != "" { RegsR(st: ch.st, regs: [], which: "") }
+            else { regions_of(ch.st, a.arr.pieces, [a.arr.faces[i] for i in which], "picked:" + join([text(i) for i in which], ",")) };
+    }
+
+    // ----------------------------------------------------------------------------------- the CAD worker's answers
+
+    /// The part so far (every part together).
+    fn all_parts(st: St) -> Text {
+        var whole = if len(st.bodies) > 0 { st.bodies[0].name } else { "" };
+        for i in 1..len(st.bodies) { whole = "cad.union(" + whole + ", " + st.bodies[i].name + ")"; }
+        return whole;
+    }
+
+    export const ask_mark = "it asks the CAD worker about the part so far";
+
+    /// The question a translation waits on: its kind, its numbers, the solids it asks about (each a Da Ponte
+    /// expression), and the code they are built from.
+    export record Question { kind: Text; nums: Array<Scalar>; exprs: Array<Text>; lines: Array<Text>; }
+
+    export fn question_key(x: Question) -> Text =
+        x.kind + "\n" + join([text(v, exact: true) for v in x.nums], " ") + "\n" + join(x.exprs, "\n//@\n") + "\n//@@\n" + join(x.lines, "\n");
+
+    export fn question_of(key: Text) -> Question {
+        const at = match find(key, "\n//@@\n") { some(i) => i, none => len(key) };
+        const head = slice(key, 0, at);
+        const body = slice(key, min(at + 6, len(key)), len(key));
+        const first = match find(head, "\n") { some(i) => i, none => len(head) };
+        const kind = slice(head, 0, first);
+        const rest = slice(head, min(first + 1, len(head)), len(head));
+        const second = match find(rest, "\n") { some(i) => i, none => len(rest) };
+        const nums = [match parse_number(w) { some(v) => v + 0.0, none => 0.0 } for w in split(slice(rest, 0, second), " ") if w != ""];
+        const exprs = split(slice(rest, min(second + 1, len(rest)), len(rest)), "\n//@\n");
+        return Question(kind: kind, nums: nums, exprs: exprs, lines: if body == "" { [] } else { split(body, "\n") });
+    }
+
+    record GeoR { st: St; nums: Array<Scalar>; }
+
+    /// The worker's answer to a question about the part so far: its numbers, or a stop that waits for them.
+    fn geo(st: St, kind: Text, exprs: Array<Text>, nums: Array<Scalar>) -> GeoR {
+        const key = question_key(Question(kind: kind, nums: nums, exprs: exprs, lines: st.lines));
+        const got = get(st.answers, key);
+        const none_n: Array<Scalar> = [];
+        return if st.why != "" { GeoR(st: st, nums: none_n) }
+            else if len(st.bodies) == 0 { GeoR(st: stop(st, "it needs the part so far, which is not built here"), nums: none_n) }
+            else { match got {
+                some(g) => GeoR(st: if g.why != "" { stop(st, g.why) } else { st }, nums: g.nums),
+                none => GeoR(st: St(stop(st, ask_mark), ask: key), nums: none_n),
+            } };
+    }
+
+    // -------------------------------------------------------------------------------------- the translation
+
+    export fn start(studio: Studio, part: Text, flips: Array<Text>, answers: Map<Text, Got>) -> St {
+        const taken: Map<Text, Bool> = [:];
+        const no_t: Array<Text> = [];
+        const no_b: Array<Body> = [];
+        const tools: Map<Text, Tool> = [:];
+        const placed: Map<Text, Placed> = [:];
+        const caps: Map<Text, LoftCap> = [:];
+        const vars: Map<Text, q.Var> = [:];
+        const known: Map<Text, Int> = [:];
+        const dims: Map<Text, Text> = [:];
+        const named: Map<Text, Array<NamedRegion>> = [:];
+        const counts: Map<Text, Int> = [:];
+        const arrs: Map<Text, rg.Arrangement> = [:];
+        const surfaces: Map<Text, Surface> = [:];
+        const st = St(studio: studio, part: part, flips: flips, flippable: no_t, taken: put(taken, part, true), lines: no_t, pending: no_t, bodies: no_b,
+                      serial: 0, tools: tools, placed: placed, loft_caps: caps, vars: vars, sketches: q.sketches_of(studio.sketches, studio.features),
+                      known: known, dims: dims, named: named, region_count: counts, arrs: arrs, translated: 0, answers: answers, ask: "", why: "",
+                      surfaces: surfaces, walls: false, near: false);
+        return config(st);
+    }
+
+    record NameR { st: St; name: Text; }
+
+    fn ident(st: St, name: Text) -> NameR {
+        const n = q.ident(name, st.taken);
+        return NameR(st: St(st, taken: n.taken), name: n.name);
+    }
+
+    fn line(st: St, t: Text) -> St = St(st, lines: st.lines + [t]);
+
+    fn config(st0: St) -> St {
+        const cfg = st0.studio.configuration;
+        var st = st0;
+        for p in q.items(cfg, "configurationParameters") {
+            if starts_with(q.txt(p, "btType"), "BTMConfigurationParameterQuantity") {
+                const rd = q.fld(p, "rangeAndDefault");
+                const u = q.txt(rd, "units");
+                const unit = if u == "inch" { "in" } else if u == "millimeter" { "mm" } else if u == "centimeter" { "cm" } else if u == "meter" { "m" }
+                    else if u == "foot" { "ft" } else if u == "degree" { "deg" } else if u == "radian" { "rad" } else { u };
+                const qt = q.txt(p, "quantityType");
+                const kind = if qt == "LENGTH" { "length" } else if qt == "ANGLE" { "angle" } else { "number" };
+                const dv = if q.has_field(rd, "defaultValue") { q.number(q.fld(rd, "defaultValue")) } else { 0.0 };
+                st = variable(st, q.txt(p, "parameterId"), trim(fmt(dv) + " " + unit), kind, "configuration input \"" + q.txt(p, "parameterName") + "\" (its default)");
+            }
+        }
+        return st;
+    }
+
+    fn variable(st0: St, name: Text, expr: Text, kind: Text, why: Text) -> St {
+        const v = q.evaluate(expr, st0.vars, kind);
+        const n = ident(st0, name);
+        return if st0.why != "" { st0 } else if v.why != "" { stop(st0, v.why) }
+            else { St(line(n.st, "const " + n.name + " = " + v.text + ";  // Onshape: #" + name + ", " + why), vars: put(n.st.vars, name, q.Var(v: v.v, kind: kind, name: n.name))) };
+    }
+
+    record VR { st: St; v: q.Value; }
+
+    fn no_value(kind: Text) -> q.Value = q.Value(v: 0.0, kind: kind, text: "", plain: false, why: "");
+
+    /// A parameter's value; a plain number or a variable becomes the named const `const_name` (when given).
+    fn value(st0: St, f: json.Value, pid: Text, kind: Text, const_name: Text, what: Text) -> VR {
+        const p = param(f, pid);
+        const there = has_param(f, pid) && q.has_field(p, "expression");
+        const v = if there { q.evaluate(q.txt(p, "expression"), st0.vars, kind) } else { no_value(kind) };
+        const named = st0.why == "" && there && v.why == "" && const_name != "" && v.plain && !q.is_name(v.text);
+        const n = if named { ident(st0, const_name) } else { NameR(st: st0, name: "") };
+        return if st0.why != "" { VR(st: st0, v: no_value(kind)) }
+            else if !there { VR(st: stop(st0, "it has no " + what), v: no_value(kind)) }
+            else if v.why != "" { VR(st: stop(st0, v.why), v: no_value(kind)) }
+            else if named { VR(st: line(n.st, "const " + n.name + " = " + v.text + ";  // " + what), v: q.Value(v: v.v, kind: kind, text: n.name, plain: true, why: "")) }
+            else { VR(st: st0, v: v) };
+    }
+
+    fn evaluated(st: St, expr: Text, kind: Text) -> VR {
+        const v = q.evaluate(expr, st.vars, kind);
+        return if v.why != "" { VR(st: stop(st, v.why), v: no_value(kind)) } else { VR(st: st, v: v) };
+    }
+
+    /// The translation of every feature, as far as it goes.
+    export fn run(st0: St) -> Outcome {
+        const feats = q.items(st0.studio.features, "features");
+        const states = q.fld(st0.studio.features, "featureStates");
+        var st = st0;
+        var stopped = if st0.why != "" { st0.why } else { "" };
+        for f in feats {
+            if stopped == "" {
+                const name = q.txt(f, "name");
+                if q.truthy(q.fld(f, "suppressed")) { st = St(line(st, "// " + name + ": suppressed in Onshape"), translated: st.translated + 1); }
+                else {
+                    const s = q.txt_or(q.fld(states, q.txt(f, "featureId")), "featureStatus", "OK");
+                    st = if s != "OK" && s != "INFO" { stop(st, "Onshape reports it as " + lower(s)) } else { feature(st, f) };
+                    if st.why != "" { stopped = name + " (" + st.why + ")"; } else { st = St(st, translated: st.translated + 1); }
+                }
+            }
+        }
+        const nb = len(st.bodies);
+        const none_l: Array<Text> = [];
+        var out = st.lines;
+        if stopped == "" && nb == 1 { out = out + ["export const " + st.part + " = " + st.bodies[0].name + ";"]; }
+        if stopped == "" && nb > 1 {
+            out = out + ["// The Part Studio makes " + text(nb) + " parts, each its own const"] + ["export const " + st.part + "_" + text(j + 1) + " = " + st.bodies[j].name + ";" for j in 0..nb]
+                + ["export const " + st.part + " = " + all_parts(st) + ";  // every part together"];
+        }
+        return if stopped != "" { Outcome(lines: none_l, ok: false, translated: st.translated, total: len(feats), stopped: stopped, parts: 1, flippable: st.flippable, ask: st.ask, walls: st.walls, near: st.near) }
+            else if nb == 0 { Outcome(lines: none_l, ok: false, translated: st.translated, total: len(feats), stopped: "the end of the list (it makes no solid)", parts: 1, flippable: st.flippable, ask: "", walls: st.walls, near: st.near) }
+            else { Outcome(lines: out, ok: true, translated: st.translated, total: len(feats), stopped: "", parts: nb, flippable: st.flippable, ask: "", walls: st.walls, near: st.near) };
+    }
+
+    const passive = ["cPlane", "mateConnector", "assignVariable", "cAxis", "cPoint", "mateConnectorRelation"];
+
+    fn nice(kind: Text) -> Text =
+        if kind == "loft" { "a loft" } else if kind == "sweep" { "a sweep" } else if kind == "importDerived" { "a derived part" }
+        else if kind == "linearPattern" { "a linear pattern" } else if kind == "circularPattern" { "a circular pattern" } else if kind == "curvePattern" { "a curve pattern" }
+        else if kind == "mirror" { "a mirror" } else if kind == "shell" { "a shell" } else if kind == "hole" { "a hole feature" } else if kind == "draft" { "a draft" }
+        else if kind == "thicken" { "a thicken" } else if kind == "boolean" { "a boolean" } else if kind == "splitPart" { "a split" } else if kind == "transform" { "a transform" }
+        else if kind == "deleteBodies" { "a delete" } else if kind == "rib" { "a rib" } else if kind == "helix" { "a helix" } else if kind == "sheetMetalStart" { "sheet metal" }
+        else if kind == "moveFace" { "a move face" } else if kind == "replaceFace" { "a replace face" } else if kind == "deleteFace" { "a delete face" }
+        else if kind == "modifyFillet" { "a modify fillet" } else if kind == "wrap" { "a wrap" } else if kind == "enclose" { "an enclose" }
+        else if kind == "importForeign" { "an imported part" } else { "a " + kind + " feature" };
+
+    fn feature(st: St, f: json.Value) -> St {
+        const kind = q.txt(f, "featureType");
+        const fid = q.txt(f, "featureId");
+        return if starts_with(q.txt(f, "btType"), "BTMSketch") {
+                if has(st.sketches, fid) { St(st, known: put(st.known, fid, (match get(st.known, fid) { some(g) => g, none => 0 }) + 1)) }
+                else { stop(st, "Onshape gave no solved geometry for it") }
+            }
+            else if kind == "assignVariable" { assign(st, f) }
+            else if has_t(passive, kind) { line(st, "// " + q.txt(f, "name") + ": " + kind + " (makes no geometry of the part)") }
+            else if kind == "extrude" { extrude(st, f) }
+            else if kind == "revolve" { revolve(st, f) }
+            else if kind == "fillet" || kind == "chamfer" { edge_feature(st, f, kind) }
+            else if kind == "shell" { shell(st, f) }
+            else if kind == "linearPattern" || kind == "circularPattern" || kind == "mirror" { pattern(st, f, kind) }
+            else if kind == "hole" { hole(st, f) }
+            else if kind == "loft" { loft(st, f) }
+            else if kind == "sweep" { sweep(st, f) }
+            else if kind == "thicken" { thicken(st, f) }
+            else if kind == "importDerived" { derived(st, f) }
+            else if kind == "booleanBodies" { boolean(st, f) }
+            else { stop(st, nice(kind) + " isn't translated yet") };
+    }
+
+    fn assign(st: St, f: json.Value) -> St {
+        const vname = q.txt_or(param(f, "name"), "value", "");
+        const vtype = q.txt_or(param(f, "variableType"), "value", "LENGTH");
+        const pid = if vtype == "LENGTH" { "lengthValue" } else if vtype == "ANGLE" { "angleValue" } else if vtype == "NUMBER" { "numberValue" } else if vtype == "ANY" { "anyValue" } else { "" };
+        const k = if vtype == "LENGTH" { "length" } else if vtype == "ANGLE" { "angle" } else if vtype == "NUMBER" { "number" } else { "" };
+        return if vname == "" || pid == "" || !has_param(f, pid) || k == "" { stop(st, "a variable of a kind not translated yet") }
+            else { variable(st, vname, q.txt_or(param(f, pid), "expression", ""), k, "the variable feature \"" + q.txt(f, "name") + "\"") };
+    }
+
+    // ----- profiles
+
+    record Prof { st: St; sk: q.Sketch; regs: Array<Region>; which: Text; }
+
+    fn known_sketch(st: St, fid: Text) -> Prof {
+        const sk = match get(st.sketches, fid) { some(s) => s, none => no_sketch() };
+        const none_r: Array<Region> = [];
+        return if !has(st.sketches, fid) || !has(st.known, fid) { Prof(st: stop(st, "its sketch comes later or is not known"), sk: no_sketch(), regs: none_r, which: "") }
+            else { Prof(st: st, sk: sk, regs: none_r, which: "") };
+    }
+
+    /// The sketch (or the face, as a sketch on its plane) and the regions a feature's profile queries take.
+    fn profile(st: St, name: Text, fid: Text, qs: Array<json.Value>) -> Prof {
+        const none_r: Array<Region> = [];
+        const wholes = [q.whole_region(qtext(x)) for x in qs];
+        const texts = [qtext(x) for x in qs];
+        const picks = [q.region_query(t) for t in texts];
+        const bad = [p.why for p in picks if p.why != ""];
+        const fids = q.unique_texts([p.fid for p in picks]);
+        const known = if len(qs) == 1 && wholes[0].ok { known_sketch(st, wholes[0].fid) } else if len(bad) == 0 && len(fids) == 1 { known_sketch(st, fids[0]) } else { Prof(st: st, sk: no_sketch(), regs: none_r, which: "") };
+        const whole1 = len(qs) == 1 && wholes[0].ok;
+        const rw = if whole1 && known.st.why == "" && st.why == "" { regions(known.st, known.sk, wholes[0].filt) } else { RegsR(st: st, regs: none_r, which: "") };
+        const rp = if !whole1 && len(qs) > 0 && !any([w.ok for w in wholes]) && len(bad) == 0 && len(fids) == 1 && known.st.why == "" && st.why == "" {
+                picked_regions(known.st, known.sk, [p.strings for p in picks], fid + ":" + known.sk.fid) } else { RegsR(st: st, regs: none_r, which: "") };
+        return if st.why != "" { Prof(st: st, sk: no_sketch(), regs: none_r, which: "") }
+            else if len(qs) == 0 { Prof(st: stop(st, "it takes nothing to extrude"), sk: no_sketch(), regs: none_r, which: "") }
+            else if len(qs) == 1 && wholes[0].ok { if known.st.why != "" { known } else { Prof(st: rw.st, sk: known.sk, regs: rw.regs, which: rw.which) } }
+            else if any([w.ok for w in wholes]) { Prof(st: stop(st, "it takes a whole sketch and more, which isn't translated yet"), sk: no_sketch(), regs: none_r, which: "") }
+            else if len(bad) > 0 { if len(texts) == 1 { face_profile(st, name, fid, texts[0]) } else { Prof(st: stop(st, bad[0]), sk: no_sketch(), regs: none_r, which: "") } }
+            else if len(fids) != 1 { Prof(st: stop(st, "it picks regions of more than one sketch, which isn't translated yet"), sk: no_sketch(), regs: none_r, which: "") }
+            else if known.st.why != "" { known }
+            else { Prof(st: rp.st, sk: known.sk, regs: rp.regs, which: rp.which) };
+    }
+
+    /// The flat face of the part so far an extrude's cap made, as a face query names it: the axis it is square to,
+    /// where it lies along it, the side its normal points to, and the face's edges (each by a point on it) when
+    /// `edges` is asked for.
+    record CapR { st: St; k: Int; level: Scalar; sign: Scalar; nums: Array<Scalar>; }
+
+    fn cap_face_on(st: St, text: Text, expr: Text, kind: Text) -> CapR {
+        const cap = q.cap_face(text);
+        const pl0 = get(st.placed, cap.extrude);
+        const pl = match pl0 { some(p) => p, none => Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) };
+        const off = if cap.start { pl.start } else { pl.end };
+        const ks = [i for i in 0..3 if abs(pl.d[i]) > 0.5];
+        const k = if len(ks) > 0 { ks[0] } else { 0 };
+        const offv = [off * v for v in pl.d];
+        const level = q.world(pl.sketch, [0.0, 0.0], offv)[k];
+        const curves = [c for c in pl.sketch.curves if has_t(cap.strings, c.id) && !c.construction];
+        var pts: Array<Scalar> = [];
+        for c in curves { for p in rg.samples(c, 3) { pts = pts + q.world(pl.sketch, p, offv); } }
+        const st1 = if cap.why != "" { stop(st, cap.why) } else if !has(st.placed, cap.extrude) { stop(st, "it extrudes a face of a feature that was not translated as an extrude") } else { st };
+        const g = geo(st1, kind, [if expr == "" { all_parts(st1) } else { expr }], [1.0 * k, level, 1.0 * floor(len(pts) / 3)] + pts);
+        const count = if len(g.nums) > 0 { floor(g.nums[0]) } else { 1 };
+        const st2 = if g.st.why != "" { g.st } else if count == 0 { stop(g.st, "the face it extrudes cannot be found on the part as translated") }
+            else if count > 1 { stop(g.st, "the face it extrudes cannot be told from another on the part as translated") } else { g.st };
+        return CapR(st: st2, k: k, level: level, sign: if len(g.nums) > 1 { g.nums[1] } else { 1.0 }, nums: g.nums);
+    }
+
+    /// The flat face a face query names: an extrude's cap, or the end of a loft lying in one of its profiles'
+    /// sketches (the query names that sketch's region).
+    fn end_face_on(st: St, text: Text, expr: Text, kind: Text) -> CapR {
+        const first = cap_face_on(st, text, expr, kind);
+        const plain = text;
+        const decoded = q.decoded(plain);
+        const ends = [fid for fid in keys(st.loft_caps) if q.has_text(decoded, fid)];
+        const lc = if len(ends) == 1 { match get(st.loft_caps, ends[0]) { some(c) => c, none => LoftCap(k: 0, level: 0.0, sketch: no_sketch(), reg: Region(outer: no_loop(), holes: [])) } }
+            else { LoftCap(k: 0, level: 0.0, sketch: no_sketch(), reg: Region(outer: no_loop(), holes: [])) };
+        var pts: Array<Scalar> = [];
+        if lc.reg.outer.circle {
+            const c = rg.Curve(kind: "circle", id: "", a: lc.reg.outer.a, b: [0.0, 0.0], through: [0.0, 0.0], r: lc.reg.outer.r, centre: [0.0, 0.0], construction: false, pts: [], dirs: [], bs: []);
+            for p in rg.samples(c, 5) { pts = pts + q.world(lc.sketch, p, q.zero3); }
+        }
+        const g = geo(st, kind, [expr], [1.0 * lc.k, lc.level, 1.0 * floor(len(pts) / 3)] + pts);
+        const count = if len(g.nums) > 0 { floor(g.nums[0]) } else { 1 };
+        const st2 = if g.st.why != "" { g.st } else if count != 1 { stop(g.st, "the loft's end face it names cannot be found on the part as translated") } else { g.st };
+        return if st.why != "" { CapR(first, st: st) }
+            else if first.st.why == "" || first.st.ask != "" || len(ends) != 1 { first }
+            else { CapR(st: st2, k: lc.k, level: lc.level, sign: if len(g.nums) > 1 { g.nums[1] } else { 1.0 }, nums: g.nums) };
+    }
+
+    /// A flat face of the part so far, as a sketch on its plane: the face an extrude's cap made. The CAD worker
+    /// gives its outline and holes (cad_import._loop): each wire a circle, or its edges in order, each a line or an
+    /// arc by its start, end and middle.
+    fn face_profile(st: St, name: Text, fid: Text, text: Text) -> Prof {
+        const c = cap_face_on(st, text, "", "capwires");
+        const none_r: Array<Region> = [];
+        const iu = if c.k == 0 { 1 } else { 0 };
+        const iv = if c.k == 2 { 1 } else { 2 };
+        const ns = c.nums;
+        const nw = if len(ns) > 2 { floor(ns[2]) } else { 0 };
+        var at = 3;
+        var loops: Array<Loop> = [];
+        var other = false;
+        for w in 0..nw {
+            if at < len(ns) {
+                const n = floor(ns[at]);
+                if n < 0 {
+                    loops = loops + [Loop(circle: true, a: [ns[at + 1 + iu], ns[at + 1 + iv]], r: ns[at + 4], id: "", start: [0.0, 0.0], segs: [], ids: [])];
+                    at = at + 5;
+                } else {
+                    var segs: Array<Seg> = [];
+                    for e in 0..n {
+                        const b = at + 1 + 10 * e;
+                        if b + 9 < len(ns) {
+                            const kind = floor(ns[b]);
+                            if kind == 0 { other = true; }
+                            segs = segs + [Seg(kind: if kind == 2 { "arc" } else { "line" }, to: [ns[b + 4 + iu], ns[b + 4 + iv]], through: if kind == 2 { [ns[b + 7 + iu], ns[b + 7 + iv]] } else { [] }, pts: [], dirs: [], bs: [])];
+                        }
+                    }
+                    const start = if at + 3 + iv < len(ns) && n > 0 { [ns[at + 2 + iu], ns[at + 2 + iv]] } else { [0.0, 0.0] };
+                    loops = loops + [Loop(circle: false, a: [0.0, 0.0], r: 0.0, id: "", start: start, segs: segs, ids: [])];
+                    at = at + 1 + 10 * n;
+                }
+            }
+        }
+        var m = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        m = [if i == iu * 4 { 1.0 } else if i == iv * 4 + 1 { 1.0 } else if i == c.k * 4 + 2 { (if c.sign > 0.0 { 1.0 } else { -1.0 }) } else if i == c.k * 4 + 3 { c.level / 1000.0 } else { m[i] } for i in 0..16];
+        const cs: Array<rg.Curve> = [];
+        const cons: Array<json.Value> = [];
+        const pts: Map<Text, Array<Scalar>> = [:];
+        const sk = q.Sketch(fid: "face:" + fid, name: name + " face", matrix: m, curves: cs, constraints: cons, points: pts);
+        return if c.st.why != "" { Prof(st: c.st, sk: no_sketch(), regs: none_r, which: "") }
+            else if other || len(loops) == 0 { Prof(st: stop(c.st, "an outline has a curve other than a line or an arc (a spline or ellipse)"), sk: no_sketch(), regs: none_r, which: "") }
+            else { Prof(st: c.st, sk: sk, regs: [Region(outer: loops[0], holes: [loops[i] for i in 1..len(loops)])], which: "face") };
+    }
+
+    // ----- named sketches
+
+    fn dimension(st0: St, sk: q.Sketch, cid: Text, r: Scalar) -> NameR {
+        var st = st0;
+        var found = "";
+        var done = false;
+        for i in 0..len(sk.constraints) {
+            const c = sk.constraints[i];
+            const ct = q.txt(c, "constraintType");
+            if !done && (ct == "DIAMETER" || ct == "RADIUS") && q.txt(param(c, "localFirst"), "value") == cid {
+                const v = q.evaluate(q.txt_or(param(c, "length"), "expression", ""), st.vars, "length");
+                const dia = ct == "DIAMETER";
+                done = true;
+                if v.why == "" && !(abs((if dia { v.v / 2.0 } else { v.v }) - r) > 1.0e-6) {
+                    const n = sketch_const(st, sk, i, if dia { "diameter" } else { "radius" }, v);
+                    st = n.st;
+                    found = if dia { n.name + " / 2" } else { n.name };
+                }
+            }
+        }
+        return NameR(st: st, name: if found != "" { found } else { mm(r) });
+    }
+
+    fn side_dimension(st0: St, sk: q.Sketch, sides: Array<Text>, length: Scalar, what: Text, groups: Array<Array<Text>>) -> NameR {
+        var ids = sides;
+        for pass_k in 0..4 {
+            for g in groups { if any([has_t(ids, x) for x in g]) { for x in g { ids = added(ids, x); } } }
+            for c in sk.constraints {
+                if q.txt(c, "constraintType") == "EQUAL" {
+                    const a = q.txt(param(c, "localFirst"), "value");
+                    const b = q.txt(param(c, "localSecond"), "value");
+                    if has_t(ids, a) || has_t(ids, b) { ids = added(added(ids, a), b); }
+                }
+            }
+        }
+        var st = st0;
+        var found = "";
+        for i in 0..len(sk.constraints) {
+            const c = sk.constraints[i];
+            if found == "" && q.txt(c, "constraintType") == "LENGTH" && has_t(ids, q.txt(param(c, "localFirst"), "value")) {
+                const v = q.evaluate(q.txt_or(param(c, "length"), "expression", ""), st.vars, "length");
+                if v.why == "" && abs(v.v - length) <= 1.0e-6 {
+                    const n = sketch_const(st, sk, i, what, v);
+                    st = n.st;
+                    found = n.name;
+                }
+            }
+        }
+        return NameR(st: st, name: if found != "" { found } else { mm(length) });
+    }
+
+    fn gen(st: St, fid: Text) -> Text = text(match get(st.known, fid) { some(g) => g, none => 0 });
+
+    /// A sketch dimension as a named const (a variable stays the variable; a formula stays its value).
+    fn sketch_const(st: St, sk: q.Sketch, ci: Int, what: Text, v: q.Value) -> NameR {
+        const key = sk.fid + "|" + gen(st, sk.fid) + "|dim|" + text(ci);
+        const n = if has(st.dims, key) { NameR(st: st, name: "") } else { ident(st, sk.name + " " + what) };
+        return if !v.plain || q.is_name(v.text) { NameR(st: st, name: v.text) }
+            else { match get(st.dims, key) {
+                some(name) => NameR(st: st, name: name),
+                none => NameR(st: St(n.st, dims: put(n.st.dims, key, n.name), pending: n.st.pending + ["const " + n.name + " = " + v.text + ";  // a dimension of " + sk.name]), name: n.name),
+            } };
+    }
+
+    record LoopR { st: St; text: Text; }
+
+    /// The Da Ponte sketch for a loop, in the coordinates `c` maps the sketch's into.
+    fn loop_text(st: St, sk: q.Sketch, lp: Loop, c: Coords) -> LoopR {
+        const at = mapped(c, lp.a);
+        const m = mapped_loop(c, lp);
+        const rc = if lp.circle { Rect(ok: false, w: 0.0, h: 0.0, cx: 0.0, cy: 0.0, across: [], up: []) } else { rect(m) };
+        const groups = [[lp.ids[i] for i in rc.across if i < len(lp.ids)], [lp.ids[i] for i in rc.up if i < len(lp.ids)]];
+        const r = if lp.circle { dimension(st, sk, lp.id, lp.r) } else { NameR(st: st, name: "") };
+        const ws = if rc.ok { side_dimension(st, sk, groups[0], rc.w, "width", groups) } else { NameR(st: st, name: "") };
+        const hs = if rc.ok { side_dimension(ws.st, sk, groups[1], rc.h, "height", groups) } else { NameR(st: st, name: "") };
+        return if lp.circle {
+                LoopR(st: r.st, text: "cad.circle(radius: " + r.name + (if abs(at[0]) > lim { ", x: " + mm(at[0]) } else { "" }) + (if abs(at[1]) > lim { ", y: " + mm(at[1]) } else { "" }) + ")")
+            }
+            else if rc.ok {
+                LoopR(st: hs.st, text: "cad.rect(width: " + ws.name + ", height: " + hs.name + (if abs(rc.cx) > lim { ", x: " + mm(rc.cx) } else { "" }) + (if abs(rc.cy) > lim { ", y: " + mm(rc.cy) } else { "" }) + ")")
+            }
+            else { LoopR(st: st, text: loop_sketch(m)) };
+    }
+
+    record NamedR { st: St; named: Array<NamedRegion>; }
+
+    /// The sketch's regions as named Da Ponte sketches, written once before the first feature that uses them.
+    fn sketch_consts(st0: St, sk: q.Sketch, regs: Array<Region>, which: Text, c: Coords, tag: Text, user: Text) -> NamedR {
+        const g = gen(st0, sk.fid);
+        const key = sk.fid + "|" + g + "|regions|" + which + "|" + tag;
+        const ckey = sk.fid + "|" + g;
+        const again = (match get(st0.region_count, ckey) { some(n) => n, none => 0 }) > 0;
+        const picked = starts_with(which, "picked") && again;
+        const none_n: Array<NamedRegion> = [];
+        var st = St(st0, pending: []);
+        const b = ident(st, sk.name + (if tag != "" { " " + tag } else { "" }) + (if picked { " region" } else { "" }));
+        st = b.st;
+        const base = b.name;
+        var out: Array<NamedRegion> = [];
+        var body: Array<Text> = [];
+        const many = len(regs) > 1 || any([len(r.holes) > 0 for r in regs]);
+        for j in 0..len(regs) {
+            const reg = regs[j];
+            const outer = if !many { base } else if len(regs) == 1 { base + "_outline" } else { base + "_outline_" + text(j + 1) };
+            const lt = loop_text(st, sk, reg.outer, c);
+            st = lt.st;
+            body = body + ["const " + outer + " = " + lt.text + ";"];
+            var holes: Array<Text> = [];
+            for m in 0..len(reg.holes) {
+                const hn = if len(regs) == 1 { base + "_hole_" + text(m + 1) } else { base + "_" + text(j + 1) + "_hole_" + text(m + 1) };
+                const ht = loop_text(st, sk, reg.holes[m], c);
+                st = ht.st;
+                body = body + ["const " + hn + " = " + ht.text + ";"];
+                holes = holes + [hn];
+            }
+            out = out + [NamedRegion(outer: outer, holes: holes)];
+        }
+        for n in out { for x in [n.outer] + n.holes { st = St(st, taken: put(st.taken, x, true)); } }
+        const where = if tag != "" { "" } else { ", on " + q.plane_name(sk) };
+        const head = if starts_with(which, "face") { "// " + sk.name + ": " + slice(sk.name, 0, max(0, len(sk.name) - 5)) + " extrudes a face of the part, on " + q.plane_name(sk) }
+            else if again { if user != "" && picked { "// " + sk.name + " again: the regions " + user + " picks" } else { "// " + sk.name + " again" } }
+            else { "// " + sk.name + " (an Onshape sketch" + where + ")" };
+        st = St(st, lines: st.lines + [head] + st.pending + body, pending: []);
+        st = St(st, named: put(st.named, key, out), region_count: put(st.region_count, ckey, (match get(st.region_count, ckey) { some(n) => n, none => 0 }) + 1));
+        return if st0.why != "" { NamedR(st: st0, named: none_n) }
+            else { match get(st0.named, key) { some(done) => NamedR(st: st0, named: done), none => NamedR(st: st, named: out) } };
+    }
+
+    // ----- bounds of extrudes
+
+    record LevelR { st: St; level: Scalar; }
+
+    fn cap_level(st: St, f: json.Value, pid: Text, k: Int) -> LevelR {
+        const qs = queries(f, pid);
+        const text = if len(qs) == 1 { qtext(qs[0]) } else { "" };
+        const plain = q.cap_face(text);
+        // an extrude's cap that a boolean has changed since: still on the cap's plane
+        const cap = if plain.why == "" { plain } else { q.derived_cap(text) };
+        const pl = match get(st.placed, cap.extrude) { some(p) => p, none => Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) };
+        const off = if cap.start { pl.start } else { pl.end };
+        return if len(qs) != 1 { LevelR(st: stop(st, "it goes up to more or less than one face"), level: 0.0) }
+            else if cap.why != "" { side_level(st, text, k) }
+            else if !has(st.placed, cap.extrude) { LevelR(st: stop(st, "it goes up to a face of a feature that was not translated as an extrude"), level: 0.0) }
+            else if abs(abs(pl.d[k]) - 1.0) > 1.0e-9 { LevelR(st: stop(st, "it goes up to a face that is not square to its direction"), level: 0.0) }
+            else { LevelR(st: st, level: q.world(pl.sketch, [0.0, 0.0], [off * v for v in pl.d])[k]) };
+    }
+
+    fn count_t(xs: Array<Text>, x: Text) -> Int = len([y for y in xs if y == x]);
+
+    fn after_key(ss: Array<Text>, key: Text) -> Text {
+        var at = -1;
+        for i in 0..len(ss) { if at < 0 && ss[i] == key { at = i; } }
+        return if at >= 0 && at + 1 < len(ss) { ss[at + 1] } else { "" };
+    }
+
+    fn side_level(st: St, text: Text, k: Int) -> LevelR {
+        const qs = q.query_strings(text);
+        const ss = qs.ss;
+        const exts = [slice(s, 0, len(s) - 10) for s in ss if ends_with(s, ".opExtrude")];
+        const cid = after_key(ss, "sketchEntityId");
+        const pl = if len(exts) == 1 { match get(st.placed, exts[0]) { some(p) => p, none => Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) } }
+            else { Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) };
+        const cvs = [c for c in pl.sketch.curves if c.id == cid];
+        const flat = len(cvs) > 0 && cvs[0].kind == "line" && !pl.drafted;
+        const a = if flat { q.world(pl.sketch, cvs[0].a, q.zero3) } else { [0.0, 0.0, 0.0] };
+        const b = if flat { q.world(pl.sketch, cvs[0].b, q.zero3) } else { [0.0, 0.0, 0.0] };
+        const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        const d = pl.d;
+        const n = [u[1] * d[2] - u[2] * d[1], u[2] * d[0] - u[0] * d[2], u[0] * d[1] - u[1] * d[0]];
+        const size = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        return if qs.why != "" { LevelR(st: stop(st, qs.why), level: 0.0) }
+            else if !has_t(ss, "SWEPT_FACE") || !has_t(ss, "sketchEntityId") { LevelR(st: stop(st, "it goes up to a face that is not an extrude's cap or side, which isn't translated yet"), level: 0.0) }
+            else if len(exts) != 1 || count_t(ss, "sketchEntityId") != 1 || any([ends_with(s, ".opBoolean") for s in ss]) {
+                LevelR(st: stop(st, "it goes up to a face that is not an extrude's cap or plain side, which isn't translated yet"), level: 0.0) }
+            else if !has(st.placed, exts[0]) { LevelR(st: stop(st, "it goes up to a face of a feature that was not translated as an extrude"), level: 0.0) }
+            else if !flat { LevelR(st: stop(st, "it goes up to a side face that is not flat, which isn't translated yet"), level: 0.0) }
+            else if size == 0.0 || abs(abs(n[k]) / size - 1.0) > 1.0e-9 { LevelR(st: stop(st, "it goes up to a face that is not square to its direction"), level: 0.0) }
+            else { LevelR(st: st, level: a[k]) };
+    }
+
+    /// The point (mm, in the Part Studio) a vertex query names: a point of a sketch, here or in a derived studio.
+    record PointR { st: St; p: Array<Scalar>; }
+
+    /// `(\w+)\.derived\.\*\.merge\.(\w+)\.(?:wireOp|pointOp)` matched whole: [the derived feature, the sketch] or [].
+    fn derived_op(s: Text) -> Array<Text> {
+        const at = match find(s, ".derived.*.merge.") { some(i) => i, none => -1 };
+        const tail = if at >= 0 { slice(s, at + 17, len(s)) } else { "" };
+        const sk = if ends_with(tail, ".wireOp") { slice(tail, 0, len(tail) - 7) } else if ends_with(tail, ".pointOp") { slice(tail, 0, len(tail) - 8) } else { "" };
+        const first = if at >= 0 { slice(s, 0, at) } else { "" };
+        return if at > 0 && is_wordy(first) && is_wordy(sk) { [first, sk] } else { [] };
+    }
+
+    fn vertex(st: St, f: json.Value, pid: Text) -> PointR {
+        const qs = queries(f, pid);
+        const got = q.query_strings(if len(qs) == 1 { qtext(qs[0]) } else { "" });
+        const ss = got.ss;
+        const point = after_key(ss, "sketchEntityId");
+        const ops = [s for s in ss if ends_with(s, ".wireOp") || ends_with(s, ".pointOp")];
+        const dm = if len(ops) > 0 { derived_op(ops[0]) } else { [] };
+        const dsk = if len(dm) == 2 { get(st.studio.derived_sketches, dm[0]) } else { none };
+        const dpts = match dsk { some(info) => match get(q.sketch_points(info), dm[1]) { some(m) => m, none => [:] }, none => [:] };
+        const own = if len(ops) > 0 && len(dm) == 0 { known_sketch(st, slice(ops[0], 0, len(ops[0]) - len(last_part(ops[0])) - 1)) } else { Prof(st: st, sk: no_sketch(), regs: [], which: "") };
+        const p = if len(dm) == 2 { get(dpts, point) } else { match get(own.sk.points, point) { some(uv) => some(q.world(own.sk, uv, q.zero3)), none => none } };
+        return if len(qs) != 1 { PointR(st: stop(st, "it is bounded by more or less than one point"), p: [0.0, 0.0, 0.0]) }
+            else if got.why != "" { PointR(st: stop(st, got.why), p: [0.0, 0.0, 0.0]) }
+            else if !has_t(ss, "VERTEX") || !has_t(ss, "sketchEntityId") { PointR(st: stop(st, "it is bounded by a point that is not a sketch point, which isn't translated yet"), p: [0.0, 0.0, 0.0]) }
+            else if len(ops) == 0 { PointR(st: stop(st, "it is bounded by a point whose sketch is not named"), p: [0.0, 0.0, 0.0]) }
+            else if len(dm) == 2 && !has(st.studio.derived_sketches, dm[0]) { PointR(st: stop(st, "it is bounded by a point of a derived studio's sketch that was not read"), p: [0.0, 0.0, 0.0]) }
+            else if own.st.why != "" { PointR(st: own.st, p: [0.0, 0.0, 0.0]) }
+            else { match p { some(x) => PointR(st: st, p: x), none => PointR(st: stop(st, "it is bounded by a point its sketch does not have"), p: [0.0, 0.0, 0.0]) } };
+    }
+
+    /// The part after the last "." of a text (all of it when there is none).
+    fn last_part(s: Text) -> Text {
+        var at = -1;
+        for i in 0..len(s) { if s[i] == "." { at = i; } }
+        return slice(s, at + 1, len(s));
+    }
+
+    fn before_last_dot(s: Text) -> Text {
+        var at = -1;
+        for i in 0..len(s) { if s[i] == "." { at = i; } }
+        return if at < 0 { s } else { slice(s, 0, at) };
+    }
+
+    // ----- extrudes
+
+    fn extruded(shape: Text, plane: Text, at: Text, height: Text, sym: Bool, draft: Text, placed: Bool) -> Text {
+        const bare = at == "0 mm" || at == "";
+        const on = if plane != "xy" || !bare || placed { "cad.on(" + shape + ", plane: \"" + plane + "\"" + (if !bare { ", at: " + at } else { "" }) + ")" } else { shape };
+        return "cad.extrude(" + on + ", height: " + height + (if sym { ", symmetric: true" } else { "" }) + (if draft != "" { ", draft: " + draft + ", closes: true" } else { "" }) + ")";
+    }
+
+    fn extrude(st: St, f: json.Value) -> St = if enum_of(f, "bodyType", "SOLID") == "SURFACE" { surface_extrude(st, f) } else { solid_extrude(st, f) };
+
+    fn solid_extrude(st0: St, f: json.Value) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        const op = enum_of(f, "operationType", "NEW");
+        var st = st0;
+        if enum_of(f, "bodyType", "SOLID") != "SOLID" { st = stop(st, "a " + lower(enum_of(f, "bodyType", "")) + " extrude isn't translated yet"); }
+        if flag(f, "hasExtrudeDirection") { st = stop(st, "an extrude with a direction of its own isn't translated yet"); }
+        if !(op == "NEW" || op == "ADD" || op == "REMOVE" || op == "INTERSECT") { st = stop(st, "an extrude that does " + op + " isn't translated yet"); }
+        if (op == "REMOVE" || op == "INTERSECT") && len(st.bodies) == 0 { st = stop(st, "it cuts a part that does not exist yet"); }
+        const pr = profile(st, name, fid, queries(f, "entities"));
+        st = pr.st;
+        const sk = pr.sk;
+        const fr = q.frame(sk);
+        const ax = axis_of(fr[3]);
+        const tilted = len(ax) == 0 || len(axis_of(fr[1])) == 0 || len(axis_of(fr[2])) == 0;
+        return if st.why != "" { st } else if tilted { extrude_tilted(st, f, op, sk, pr.regs, pr.which) } else { extrude_square(st, f, op, sk, pr.regs, pr.which) };
+    }
+
+    fn extrude_square(st0: St, f: json.Value, op: Text, sk: q.Sketch, regs: Array<Region>, which: Text) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        const fr = q.frame(sk);
+        const ax = axis_of(fr[3]);
+        const k = axis_k(ax);
+        const sn = ax[1];
+        const plane = plane_of_axis(k);
+        const sp = plane_sign(k);
+        const sd = if flag(f, "oppositeDirection") { -sn } else { sn };
+        const bound = enum_of(f, "endBound", "BLIND");
+        const sym = flag(f, "symmetric") || bound == "SYMMETRIC";
+        const c = fr[0][k];
+        const nr = sketch_consts(st0, sk, regs, which, plane_coords(sk, k), "", name);
+        var st = nr.st;
+        const named = nr.named;
+        var shift: Array<Term> = [];
+        var moved = 0.0;
+        if flag(f, "startOffset") {
+            const sb = enum_of(f, "startOffsetBound", "BLIND");
+            if sb == "BLIND" {
+                const off = value(st, f, "startOffsetDistance", "length", name + " start offset", "how far from its sketch " + name + " starts");
+                st = off.st;
+                const sgn = if flag(f, "startOffsetOppositeDirection") { -1.0 } else { 1.0 };
+                shift = [Term(s: sd * sgn, name: off.v.text)];
+                moved = sgn * off.v.v;
+            } else if sb == "ENTITY" && len(queries(f, "startOffsetEntity")) > 0 {
+                const v = vertex(st, f, "startOffsetEntity");
+                st = v.st;
+                moved = (v.p[k] - c) * sd;
+                const n = ident(st, name + " start offset");
+                st = line(n.st, "const " + n.name + " = " + mm(abs(moved)) + ";  // " + name + " starts at a sketch point in Onshape: this is how far that is from its sketch");
+                shift = [Term(s: sd * (if moved >= 0.0 { 1.0 } else { -1.0 }), name: n.name)];
+            } else { st = stop(st, "an extrude that starts at a face or plane isn't translated yet"); }
+        }
+        var depth = no_value("length");
+        const second = flag(f, "hasSecondDirection");
+        if (bound == "UP_TO_VERTEX" || bound == "UP_TO_FACE" || bound == "UP_TO_SURFACE") && !sym && !second {
+            var at_k = 0.0;
+            if bound == "UP_TO_VERTEX" { const v = vertex(st, f, "endBoundEntityVertex"); st = v.st; at_k = v.p[k]; }
+            else { const lv = cap_level(st, f, "endBoundEntityFace", k); st = lv.st; at_k = lv.level; }
+            var depth_mm = (at_k - c) * sd - moved;
+            if flag(f, "hasOffset") {
+                const off = value(st, f, "offsetDistance", "length", name + " end offset", "how far from the bound " + name + " stops");
+                st = off.st;
+                const past = flag(f, "offsetOppositeDirection") != has_t(st.flips, "end_offset");
+                st = St(st, flippable: added(st.flippable, "end_offset"));
+                depth_mm = depth_mm + (if past { off.v.v } else { -off.v.v });
+            }
+            if depth_mm <= 0.0 { st = stop(st, "the point it goes up to is behind its start"); }
+            const n = ident(st, name + " depth");
+            const what = if bound == "UP_TO_VERTEX" { "a sketch point" } else { "a face" };
+            st = line(n.st, "const " + n.name + " = " + mm(depth_mm) + ";  // " + name + " goes up to " + what + " in Onshape: this is how far that is");
+            depth = q.Value(v: depth_mm, kind: "length", text: n.name, plain: true, why: "");
+        } else if flag(f, "hasOffset") { st = stop(st, "an extrude with an end offset that is not up to a face or point isn't translated yet"); }
+        else if (bound == "UP_TO_NEXT" || bound == "THROUGH_ALL") && !sym && !second {
+            const md = measured_depth(st, sk, regs, k, sd, c, bound);
+            st = md.st;
+            const n = ident(st, name + " depth");
+            st = line(n.st, "const " + n.name + " = " + mm(md.level) + ";  // " + name + " goes " + spoken(bound) + " in Onshape: this is how far that is");
+            depth = q.Value(v: md.level, kind: "length", text: n.name, plain: true, why: "");
+        } else if bound == "BLIND" || bound == "SYMMETRIC" {
+            const d = value(st, f, "depth", "length", name + " depth", "the depth of " + name);
+            st = d.st;
+            depth = d.v;
+        } else { st = stop(st, "an extrude " + spoken(bound) + " isn't translated yet"); }
+        if depth.v <= 0.0 { st = stop(st, "its depth is not positive"); }
+        var terms = [depth.text];
+        var total = depth.v;
+        var lo = 0.0;
+        if second && !sym {
+            if enum_of(f, "secondDirectionBound", "BLIND") != "BLIND" || !flag(f, "secondDirectionOppositeDirection") {
+                st = stop(st, "an extrude whose second direction is not blind and opposite isn't translated yet");
+            }
+            const d2 = value(st, f, "secondDirectionDepth", "length", name + " second depth", "the second depth of " + name);
+            st = d2.st;
+            terms = terms + [d2.v.text];
+            total = total + d2.v.v;
+            lo = -d2.v.v;
+        }
+        const height = join(terms, " + ");
+        lo = lo + moved;
+        var draft = "";
+        const drafted = flag(f, "hasDraft") || flag(f, "hasSecondDirectionDraft");
+        if drafted {
+            if sym || second || flag(f, "hasSecondDirectionDraft") { st = stop(st, "a drafted extrude in two directions isn't translated yet"); }
+            if any([len(n.holes) > 0 for n in named]) { st = stop(st, "a drafted extrude of an outline with holes isn't translated yet"); }
+            const ang = value(st, f, "draftAngle", "angle", name + " draft", "the draft of " + name);
+            st = ang.st;
+            const narrows = flag(f, "draftPullDirection") != has_t(st.flips, "draft");
+            st = St(st, flippable: added(st.flippable, "draft"));
+            draft = if narrows { ang.v.text } else if ang.v.plain || is_wordy(ang.v.text) { "-" + ang.v.text } else { "-(" + ang.v.text + ")" };
+        }
+        const dvec = [if i == k { sd } else { 0.0 } for i in 0..3];
+        var exprs: Array<Text> = [];
+        if drafted {
+            for n in named {
+                if sd == sp { exprs = exprs + [extruded(n.outer, plane, lin(c, shift), height, false, draft, false)]; }
+                else { exprs = exprs + ["cad.mirror(" + extruded(n.outer, plane, lin(-c, [Term(s: -t.s, name: t.name) for t in shift]), height, false, draft, true) + ", plane: \"" + plane + "\", keep: false)"]; }
+            }
+        } else {
+            const at = if sym { lin(c, shift) } else if sd == sp { lin(c, [Term(s: -sd, name: terms[i]) for i in 1..len(terms)] + shift) } else { lin(c, [Term(s: sd, name: terms[0])] + shift) };
+            for n in named {
+                var e = extruded(n.outer, plane, at, height, sym, "", false);
+                for h in n.holes { e = "cad.cut(" + e + ", " + extruded(h, plane, at, height, sym, "", false) + ")"; }
+                exprs = exprs + [e];
+            }
+        }
+        if st.why == "" { st = join_part(st, f, name, fid, op, exprs, "", true); }
+        const s0 = if sym && !drafted { moved - total / 2.0 } else { lo };
+        const s1 = if sym && !drafted { moved + total / 2.0 } else { lo + total };
+        return if st.why != "" { st } else { St(st, placed: put(st.placed, fid, Placed(sketch: sk, d: dvec, start: s0, end: s1, drafted: drafted))) };
+    }
+
+    record DepthR { st: St; level: Scalar; }
+
+    fn ceil_of(x: Scalar) -> Scalar = 1.0 * (-floor(-x));
+
+    fn measured_depth(st: St, sk: q.Sketch, regs: Array<Region>, k: Int, sd: Scalar, c: Scalar, bound: Text) -> DepthR {
+        const through = bound == "THROUGH_ALL";
+        var pts: Array<Scalar> = [];
+        if !through { for reg in regs { for p in interior(reg) { pts = pts + q.world(sk, p, q.zero3); } } }
+        const dvec = [if i == k { sd } else { 0.0 } for i in 0..3];
+        const g = if through { geo(st, "box", [all_parts(st)], []) } else { geo(st, "rays", [all_parts(st)], dvec + pts) };
+        const far = if len(g.nums) == 6 { (if sd > 0.0 { g.nums[3 + k] } else { g.nums[k] }) } else { 0.0 };
+        const reach = (far - c) * sd;
+        var found: Array<Scalar> = [];
+        for i in 0..floor(len(g.nums) / 2) { if !through && g.nums[2 * i] > 0.5 { found = found + [g.nums[2 * i + 1]]; } }
+        var lo = if len(found) > 0 { found[0] } else { 0.0 };
+        var hi = lo;
+        for x in found { lo = min(lo, x); hi = max(hi, x); }
+        return if g.st.why != "" { DepthR(st: g.st, level: 0.0) }
+            else if through { if reach <= lim { DepthR(st: stop(g.st, "through all reaches nothing of the part"), level: 0.0) } else { DepthR(st: g.st, level: ceil_of((reach + 1.0) * 1000.0) / 1000.0) } }
+            else if len(found) == 0 || hi - lo > 1.0e-6 { DepthR(st: stop(g.st, "up to next does not end on one flat face here"), level: 0.0) }
+            else { DepthR(st: g.st, level: lo) };
+    }
+
+    fn extrude_tilted(st0: St, f: json.Value, op: Text, sk: q.Sketch, regs: Array<Region>, which: Text) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        const fr = q.frame(sk);
+        const nrm = fr[3];
+        const bound = enum_of(f, "endBound", "BLIND");
+        const sym = flag(f, "symmetric") || bound == "SYMMETRIC";
+        var st = st0;
+        if bound != "BLIND" && bound != "SYMMETRIC" { st = stop(st, "an extrude " + spoken(bound) + " from a tilted plane isn't translated yet"); }
+        if flag(f, "hasDraft") || flag(f, "hasSecondDirectionDraft") { st = stop(st, "a drafted extrude from a tilted plane isn't translated yet"); }
+        const nr = if st.why == "" { sketch_consts(st, sk, regs, which, ident_coords(), "", name) } else { NamedR(st: st, named: []) };
+        st = nr.st;
+        const depth = value(st, f, "depth", "length", name + " depth", "the depth of " + name);
+        st = depth.st;
+        if depth.v.v <= 0.0 { st = stop(st, "its depth is not positive"); }
+        const sd = if flag(f, "oppositeDirection") { -1.0 } else { 1.0 };
+        var terms = [depth.v.text];
+        var total = depth.v.v;
+        var lo = 0.0;
+        if flag(f, "hasSecondDirection") && !sym {
+            if enum_of(f, "secondDirectionBound", "BLIND") != "BLIND" || !flag(f, "secondDirectionOppositeDirection") {
+                st = stop(st, "an extrude whose second direction is not blind and opposite isn't translated yet");
+            }
+            const d2 = value(st, f, "secondDirectionDepth", "length", name + " second depth", "the second depth of " + name);
+            st = d2.st;
+            terms = terms + [d2.v.text];
+            total = total + d2.v.v;
+            lo = -d2.v.v;
+        }
+        var moved = 0.0;
+        if flag(f, "startOffset") {
+            if enum_of(f, "startOffsetBound", "BLIND") != "BLIND" { st = stop(st, "an extrude from a tilted plane that starts at a face or point isn't translated yet"); }
+            const off = value(st, f, "startOffsetDistance", "length", name + " start offset", "how far from its sketch " + name + " starts");
+            st = off.st;
+            moved = if flag(f, "startOffsetOppositeDirection") { -off.v.v } else { off.v.v };
+        }
+        lo = lo + moved;
+        const s = if sym { moved * sd } else if sd > 0.0 { lo } else { -(lo + total) };
+        const origin = [fr[0][i] + s * nrm[i] for i in 0..3];
+        const frame = "origin: [" + join([mm(v) for v in origin], ", ") + "], x: [" + join([fmt(v) for v in fr[1]], ", ") + "], normal: [" + join([fmt(v) for v in nrm], ", ") + "]";
+        const height = join(terms, " + ");
+        var exprs: Array<Text> = [];
+        for n in nr.named {
+            var e = "cad.extrude(cad.on(" + n.outer + ", " + frame + "), height: " + height + (if sym { ", symmetric: true" } else { "" }) + ")";
+            for h in n.holes { e = "cad.cut(" + e + ", cad.extrude(cad.on(" + h + ", " + frame + "), height: " + height + (if sym { ", symmetric: true" } else { "" }) + "))"; }
+            exprs = exprs + [e];
+        }
+        if st.why == "" { st = join_part(st, f, name, fid, op, exprs, " (on " + sk.name + ", a tilted plane)", true); }
+        const s0 = if sym { moved - total / 2.0 } else { lo };
+        const s1 = if sym { moved + total / 2.0 } else { lo + total };
+        return if st.why != "" { st } else { St(st, placed: put(st.placed, fid, Placed(sketch: sk, d: [sd * v for v in nrm], start: s0, end: s1, drafted: false))) };
+    }
+
+    // ----- joining a feature's solid to the parts
+
+    fn body_at(st: St, id: Int) -> Body {
+        const hits = [b for b in st.bodies if b.id == id];
+        return if len(hits) > 0 { hits[0] } else { Body(id: -1, name: "", made_by: [], cut: []) };
+    }
+
+    fn set_body(st: St, b: Body) -> St = St(st, bodies: [if x.id == b.id { b } else { x } for x in st.bodies]);
+
+    fn drop_body(st: St, id: Int) -> St = St(st, bodies: [x for x in st.bodies if x.id != id]);
+
+    fn new_body(st: St, name: Text, fid: Text) -> St = St(st, bodies: st.bodies + [Body(id: st.serial, name: name, made_by: [fid], cut: [])], serial: st.serial + 1);
+
+    /// The feature's solid joined to the part, cut from it or intersected with it, named after the feature.
+    fn join_part(st0: St, f: json.Value, fname: Text, fid: Text, op: Text, exprs0: Array<Text>, how: Text, scoped: Bool) -> St {
+        const n0 = ident(st0, if q.has_field(f, "name") { fname } else { "feature" });
+        var st = n0.st;
+        const name = n0.name;
+        var exprs = exprs0;
+        if len(exprs0) > 1 {
+            var parts: Array<Text> = [];
+            for j in 0..len(exprs0) {
+                const p = ident(st, fname + " region " + text(j + 1));
+                st = line(p.st, "const " + p.name + " = " + exprs0[j] + ";");
+                parts = parts + [p.name];
+            }
+            exprs = parts;
+        }
+        var whole = if len(exprs) > 0 { exprs[0] } else { "" };
+        for i in 1..len(exprs) { whole = "cad.union(" + whole + ", " + exprs[i] + ")"; }
+        const sc = if scoped { scope(st, f, op) } else { ScopeR(st: st, ids: [b.id for b in st.bodies]) };
+        st = sc.st;
+        const rr = if op != "NEW" { reached(st, whole, sc.ids, op) } else { ScopeR(st: st, ids: []) };
+        st = rr.st;
+        const reach = rr.ids;
+        const many = len(st.bodies) > 1;
+        var out = st;
+        if op == "NEW" || (op == "ADD" && len(reach) == 0) {
+            const what = (if len(st.bodies) > 0 { "a new part" } else { "a new body" })
+                + (if op == "ADD" { if len(st.bodies) == 0 { " (there is nothing yet to add it to)" } else { " (it meets no part)" } } else { "" });
+            out = new_body(line(st, "const " + name + " = " + whole + ";  // " + fname + ": " + what + how), name, fid);
+            out = St(out, tools: put(out.tools, fid, Tool(name: name, op: op)));
+        } else if (op == "REMOVE" || op == "INTERSECT") && len(reach) == 0 {
+            out = stop(st, if op == "REMOVE" { "it cuts nothing" } else { "it meets no part to intersect with" });
+        } else {
+            const what0 = if op == "ADD" { "added to the part" } else if op == "REMOVE" { "cut from the part" } else { "intersected with the part" };
+            const what = if many { (if op == "ADD" { replaced(what0, "the part", "the parts it meets") } else { replaced(what0, "the part", "the parts it reaches") }) } else { what0 };
+            const t = ident(st, fname + " " + (if op == "REMOVE" { "cut" } else { "body" }));
+            out = line(t.st, "const " + t.name + " = " + whole + ";  // " + fname + ": " + what + how);
+            out = St(out, tools: put(out.tools, fid, Tool(name: t.name, op: op)));
+            out = apply(out, name, op, t.name, reach, fid);
+        }
+        return out;
+    }
+
+    fn replaced(s: Text, a: Text, b: Text) -> Text = join(split(s, a), b);
+
+    /// `tool` added to, cut from or intersected with the parts reached: one const for each part changed.
+    fn apply(st0: St, name: Text, op: Text, tool: Text, reach: Array<Int>, fid: Text) -> St {
+        const fnm = if op == "NEW" || op == "ADD" { "union" } else if op == "REMOVE" { "cut" } else { "intersect" };
+        var st = st0;
+        if op == "NEW" || op == "ADD" {
+            var first = body_at(st, reach[0]);
+            var whole = first.name;
+            for i in 1..len(reach) {
+                const b = body_at(st, reach[i]);
+                whole = "cad.union(" + whole + ", " + b.name + ")";
+                st = drop_body(st, b.id);
+                for x in b.made_by { first = Body(first, made_by: added(first.made_by, x)); }
+            }
+            st = line(st, "const " + name + " = cad." + fnm + "(" + whole + ", " + tool + ");");
+            st = set_body(st, Body(first, name: name, made_by: added(first.made_by, fid)));
+        } else {
+            for j in 0..len(reach) {
+                const b = body_at(st, reach[j]);
+                const nm = if j == 0 { NameR(st: st, name: name) } else { ident(st, name + " " + text(j + 1)) };
+                st = line(nm.st, "const " + nm.name + " = cad." + fnm + "(" + b.name + ", " + tool + ");");
+                st = set_body(st, Body(b, name: nm.name, made_by: added(b.made_by, fid), cut: if op == "REMOVE" { [nm.name, b.name, tool] } else { [] }));
+            }
+        }
+        return st;
+    }
+
+    record ScopeR { st: St; ids: Array<Int>; }
+
+    fn scope(st: St, f: json.Value, op: Text) -> ScopeR {
+        const all_ids = [b.id for b in st.bodies];
+        const qs = queries(f, "booleanScope");
+        var found: Array<Int> = [];
+        var failed = "";
+        for x in qs {
+            const b = body_of(st, qtext(x));
+            if b.why != "" { if failed == "" { failed = b.why; } }
+            else if !any([i == b.id for i in found]) { found = found + [b.id]; }
+        }
+        return if flag_or_true(f, "defaultScope") || op == "NEW" { ScopeR(st: st, ids: all_ids) }
+            else if failed != "" { if len(st.bodies) == 1 { ScopeR(st: st, ids: all_ids) } else { ScopeR(st: stop(st, "its merge scope names parts this version cannot find"), ids: []) } }
+            else { ScopeR(st: st, ids: found) };
+    }
+
+    record BodyR { id: Int; why: Text; }
+
+    /// `\.op[A-Z]\w*$`: the text after the last "." starts "op" and a capital, then word characters.
+    fn op_name(x: Text) -> Bool {
+        const t = last_part(x);
+        return len(t) > 2 && starts_with(t, "op") && code(t[2]) >= 65 && code(t[2]) <= 90 && is_wordy(t) && len(t) < len(x);
+    }
+
+    /// The part a body query names: the part a feature made (or that a feature joined).
+    fn body_of(st: St, text: Text) -> BodyR {
+        const qs = q.query_strings(text);
+        const ss = qs.ss;
+        const ops = [before_last_dot(x) for x in ss if op_name(x)];
+        const uops = q.unique_texts(ops);
+        const hits = if len(ops) > 0 { [b for b in st.bodies if has_t(b.made_by, ops[0])] } else { [] };
+        return if qs.why != "" { BodyR(id: -1, why: qs.why) }
+            else if !has_t(ss, "BODY") || len(uops) != 1 || any([q.has_text(o, ".") for o in ops]) { BodyR(id: -1, why: "a part query of a form not translated yet") }
+            else if len(hits) != 1 { BodyR(id: -1, why: "a part it names is not a part as translated") }
+            else { BodyR(id: hits[0].id, why: "") };
+    }
+
+    /// The parts of the scope the tool meets (touching counts), found by building them.
+    fn reached(st: St, tool: Text, ids: Array<Int>, op: Text) -> ScopeR {
+        const g = if len(ids) == 0 || (op == "REMOVE" && len(ids) == 1) { GeoR(st: st, nums: []) } else { geo(st, "touch", [tool] + [body_at(st, i).name for i in ids], []) };
+        return if len(ids) == 0 || (op == "REMOVE" && len(ids) == 1) { ScopeR(st: st, ids: ids) }
+            else if g.st.why != "" { ScopeR(st: g.st, ids: []) }
+            else { ScopeR(st: g.st, ids: [ids[i] for i in 0..len(ids) if i < len(g.nums) && g.nums[i] > 0.5]) };
+    }
+
+    // ----- revolves
+
+    fn revolve(st0: St, f: json.Value) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        const rtype = enum_of(f, "revolveType", "FULL");
+        const op = enum_of(f, "operationType", "NEW");
+        var st = st0;
+        if enum_of(f, "bodyType", "SOLID") != "SOLID" { st = stop(st, "a thin or surface revolve isn't translated yet"); }
+        if !(rtype == "FULL" || rtype == "ONE_DIRECTION" || rtype == "SYMMETRIC" || rtype == "TWO_DIRECTIONS") { st = stop(st, "a revolve of the kind " + lower(rtype) + " isn't translated yet"); }
+        if !(op == "NEW" || op == "ADD" || op == "REMOVE" || op == "INTERSECT") { st = stop(st, "a revolve that does " + op + " isn't translated yet"); }
+        if (op == "REMOVE" || op == "INTERSECT") && len(st.bodies) == 0 { st = stop(st, "it cuts a part that does not exist yet"); }
+        const pr = if st.why == "" { profile(st, name, fid, queries(f, "entities")) } else { Prof(st: st, sk: no_sketch(), regs: [], which: "") };
+        st = pr.st;
+        const sk = pr.sk;
+        if starts_with(pr.which, "face") { st = stop(st, "it turns a face, which isn't translated yet"); }
+        const aq = queries(f, "axis");
+        if len(aq) != 1 { st = stop(st, "its axis is not one line of the sketch"); }
+        const ent = q.sketch_entity(q.decoded(if len(aq) == 1 { qtext(aq[0]) } else { "" }));
+        if ent.why != "" { st = stop(st, ent.why); }
+        const lines = [c for c in sk.curves if c.id == ent.entity && c.kind == "line"];
+        if ent.sketch != sk.fid || len(lines) == 0 { st = stop(st, "its axis is not a line of its own sketch"); }
+        return if st.why != "" { st } else { revolved(st, f, op, rtype, sk, pr.regs, pr.which, lines[0]) };
+    }
+
+    fn revolved(st0: St, f: json.Value, op: Text, rtype: Text, sk: q.Sketch, regs: Array<Region>, which: Text, ln: rg.Curve) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        var st = st0;
+        const ux0 = ln.b[0] - ln.a[0];
+        const uy0 = ln.b[1] - ln.a[1];
+        const nn = sqrt(ux0 * ux0 + uy0 * uy0);
+        const ux = ux0 / nn;
+        const uy = uy0 / nn;
+        var side = 0;
+        for reg in regs {
+            for lp in [reg.outer] + reg.holes {
+                for p in poly(lp) {
+                    const dx = p[0] - ln.a[0];
+                    const dy = p[1] - ln.a[1];
+                    const r = dx * -uy + dy * ux;
+                    if abs(r) > 1.0e-9 {
+                        const s = if r > 0.0 { 1 } else { -1 };
+                        if side == 0 { side = s; } else if side != s { st = stop(st, "its profile lies on both sides of the axis"); }
+                    }
+                }
+            }
+        }
+        if side == 0 { side = 1; }
+        const fr = q.frame(sk);
+        const x = fr[1];
+        const y = fr[2];
+        const axis_w = [ux * x[i] + uy * y[i] for i in 0..3];
+        const a = axis_of(axis_w);
+        if len(a) == 0 { st = stop(st, "its axis is not along X, Y or Z, which isn't translated yet"); }
+        const i = axis_k(a);
+        const sg = if len(a) > 0 { a[1] } else { 1.0 };
+        const turn_axis = if i == 2 && sg > 0.0 { "" } else if i == 2 || i == 1 { "x" } else { "y" };
+        const turn_deg = if i == 2 && sg > 0.0 { 0.0 } else if i == 2 { 180.0 } else if i == 0 { 90.0 * sg } else { -90.0 * sg };
+        var how = ", a full turn";
+        var angle = "";
+        var begin = "";
+        if rtype != "FULL" {
+            const th = value(st, f, "angle", "angle", name + " angle", "the angle of " + name);
+            st = th.st;
+            var back = no_value("angle");
+            if rtype == "TWO_DIRECTIONS" {
+                const b = value(st, f, "angleBack", "angle", name + " angle back", "the second angle of " + name);
+                st = b.st;
+                back = b.v;
+            }
+            const total = th.v.v + (if rtype == "TWO_DIRECTIONS" { back.v } else { 0.0 });
+            if !(0.0 < total && total <= 2.0 * pi + 1.0e-9) { st = stop(st, "its angle is not between 0 and a full turn"); }
+            const ws = [-uy * side, ux * side];
+            const w = [ws[0] * x[k] + ws[1] * y[k] for k in 0..3];
+            const rx = turned([1.0, 0.0, 0.0], turn_axis, turn_deg);
+            const u = axis_w;
+            const cr = [rx[1] * w[2] - rx[2] * w[1], rx[2] * w[0] - rx[0] * w[2], rx[0] * w[1] - rx[1] * w[0]];
+            const phi = degrees(val.r_atan2(cr[0] * u[0] + cr[1] * u[1] + cr[2] * u[2], rx[0] * w[0] + rx[1] * w[1] + rx[2] * w[2]));
+            const forward = flag(f, "oppositeDirection") == has_t(st.flips, "revolve");
+            st = St(st, flippable: added(st.flippable, "revolve"));
+            if rtype == "SYMMETRIC" { begin = angle_text(phi, [Term(s: -0.5, name: th.v.text)]); angle = th.v.text; how = ", turned both ways about its sketch"; }
+            else if rtype == "ONE_DIRECTION" { begin = angle_text(phi, if forward { [] } else { [Term(s: -1.0, name: th.v.text)] }); angle = th.v.text; how = ", part of a turn"; }
+            else { begin = angle_text(phi, if forward { [Term(s: -1.0, name: back.text)] } else { [Term(s: -1.0, name: th.v.text)] }); angle = th.v.text + " + " + back.text; how = ", part of a turn each way"; }
+        }
+        const nr = if st.why == "" { sketch_consts(st, sk, regs, which, Coords(kind: "rh", sk: sk, iu: 0, iv: 1, la: ln.a, ux: ux, uy: uy), "profile", "") } else { NamedR(st: st, named: []) };
+        st = nr.st;
+        const arg = if angle != "" { ", angle: " + angle } else { "" };
+        const s0 = q.world(sk, ln.a, q.zero3);
+        var placed: Array<Text> = [];
+        for n in nr.named {
+            var e = "cad.revolve(" + n.outer + arg + ")";
+            for h in n.holes { e = "cad.cut(" + e + ", cad.revolve(" + h + arg + "))"; }
+            if begin != "" && begin != "0 deg" { e = "cad.rotate(" + e + ", axis: \"z\", angle: " + begin + ")"; }
+            if turn_axis != "" { e = "cad.rotate(" + e + ", axis: \"" + turn_axis + "\", angle: " + fmt(turn_deg) + " deg)"; }
+            if any([abs(v) > lim for v in s0]) { e = "cad.translate(" + e + ", x: " + mm(s0[0]) + ", y: " + mm(s0[1]) + ", z: " + mm(s0[2]) + ")"; }
+            placed = placed + [e];
+        }
+        return if st.why != "" { st } else { join_part(st, f, name, fid, op, placed, how, true) };
+    }
+
+    // ----- patterns and mirrors
+
+    record PlaneR { st: St; k: Int; level: Scalar; }
+
+    fn plane_query(st: St, text: Text) -> PlaneR {
+        const qs = q.query_strings(text);
+        const std = [slice(x, 0, len(x) - 8) for x in qs.ss if ends_with(x, ".planeOp")];
+        const k = if len(std) > 0 { (if std[0] == "Top" { 2 } else if std[0] == "Front" { 1 } else if std[0] == "Right" { 0 } else { -1 }) } else { -1 };
+        const cf = if len(std) == 0 && qs.why == "" { cap_face_on(st, text, "", "capface") } else { CapR(st: st, k: 0, level: 0.0, sign: 1.0, nums: []) };
+        return if qs.why != "" { PlaneR(st: stop(st, qs.why), k: 0, level: 0.0) }
+            else if len(std) > 0 { if k < 0 || len(std) != 1 { PlaneR(st: stop(st, "its plane is not one this version knows"), k: 0, level: 0.0) } else { PlaneR(st: st, k: k, level: 0.0) } }
+            else { PlaneR(st: cf.st, k: cf.k, level: cf.level) };
+    }
+
+    record LineR { st: St; at: Array<Scalar>; d: Array<Scalar>; }
+
+    /// (a point, a unit direction) of the line a direction or axis query names.
+    fn line_query(st: St, text: Text) -> LineR {
+        const qs = q.query_strings(text);
+        const std = [slice(x, 0, len(x) - 8) for x in qs.ss if ends_with(x, ".planeOp")];
+        const dstd = if len(std) > 0 { (if std[0] == "Top" { [0.0, 0.0, 1.0] } else if std[0] == "Front" { [0.0, -1.0, 0.0] } else if std[0] == "Right" { [1.0, 0.0, 0.0] } else { [] }) } else { [] };
+        const dec = q.decoded(text);
+        const ent = q.sketch_entity(dec);
+        const ks = if ent.why == "" { known_sketch(st, ent.sketch) } else { Prof(st: stop(st, ent.why), sk: no_sketch(), regs: [], which: "") };
+        const by_entity = ent.why == "" && ks.st.why == "";
+        const ce = q.cap_edge(dec);
+        const pl = match get(st.placed, ce.extrude) { some(p) => p, none => Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) };
+        const sk = if by_entity { ks.sk } else { pl.sketch };
+        const cid = if by_entity { ent.entity } else { ce.entity };
+        const cvs = [c for c in sk.curves if c.id == cid];
+        const offs = if by_entity { 0.0 } else if ce.start { pl.start } else { pl.end };
+        const off = [offs * v for v in pl.d];
+        const offv = if by_entity { q.zero3 } else { off };
+        const cv = if len(cvs) > 0 { cvs[0] } else { rg.Curve(kind: "", id: "", a: [0.0, 0.0], b: [0.0, 0.0], through: [0.0, 0.0], r: 0.0, centre: [0.0, 0.0], construction: false, pts: [], dirs: [], bs: []) };
+        const a = q.world(sk, cv.a, offv);
+        const b = q.world(sk, cv.b, offv);
+        const n = dist3(a, b);
+        return if qs.why != "" { LineR(st: stop(st, qs.why), at: q.zero3, d: [0.0, 0.0, 1.0]) }
+            else if len(std) > 0 { if len(dstd) == 0 { LineR(st: stop(st, "its direction is not one this version knows"), at: q.zero3, d: [0.0, 0.0, 1.0]) } else { LineR(st: st, at: q.zero3, d: dstd) } }
+            else if !by_entity && ce.why != "" { LineR(st: stop(st, ce.why), at: q.zero3, d: [0.0, 0.0, 1.0]) }
+            else if !by_entity && (!has(st.placed, ce.extrude) || pl.sketch.fid != ce.sketch) { LineR(st: stop(st, "its direction comes from a feature that was not translated as an extrude"), at: q.zero3, d: [0.0, 0.0, 1.0]) }
+            else if len(cvs) == 0 || !(cv.kind == "line" || cv.kind == "circle" || cv.kind == "arc") { LineR(st: stop(st, "its direction or axis is not a line or a circle this version can find"), at: q.zero3, d: [0.0, 0.0, 1.0]) }
+            else if cv.kind == "line" { LineR(st: st, at: a, d: [(b[i] - a[i]) / n for i in 0..3]) }
+            else { LineR(st: st, at: q.world(sk, if cv.kind == "arc" { cv.centre } else { cv.a }, offv), d: q.frame(sk)[3]) };
+    }
+
+    /// How one copy is placed: mirrored, moved by a grid step of a linear pattern, or turned k steps about an axis.
+    record Move { kind: Text; plane: Text; shift: Text; g: Array<Int>; k: Int; step: Text; sgn: Scalar; axis: Text; about: Text; }
+
+    record Dir { d: Array<Scalar>; step: q.Value; n: Int; }
+
+    /// The pattern as one std.cad call (every instance, the original too): cad.linear in each direction, or
+    /// cad.circular; kind "" when there is none.
+    record Whole { kind: Text; dirs: Array<Dir>; n: Int; axis: Text; }
+
+    record MovesR { st: St; moves: Array<Move>; dirs: Array<Dir>; whole: Whole; }
+
+    fn step_text(d: Array<Scalar>, stp: q.Value) -> Text {
+        const a = axis_of(d);
+        return if len(a) > 0 { "[" + join([if j == axis_k(a) { (if a[1] > 0.0 { stp.text } else { "-" + stp.text }) } else { "0 mm" } for j in 0..3], ", ") + "]" }
+            else { "[" + join([mm(d[j] * stp.v) for j in 0..3], ", ") + "]" };
+    }
+
+    fn whole_of(w: Whole, e0: Text) -> Text {
+        var e = e0;
+        if w.kind == "linear" { for d in w.dirs { if d.n > 1 { e = "cad.linear(" + e + ", count: " + text(d.n) + ", step: " + step_text(d.d, d.step) + ")"; } } }
+        if w.kind == "circular" { e = "cad.circular(" + e + ", count: " + text(w.n) + ", axis: \"" + w.axis + "\")"; }
+        return e;
+    }
+
+    fn moved(m: Move, dirs: Array<Dir>, e: Text) -> Text {
+        var out = e;
+        if m.kind == "mirror" {
+            const mr = "cad.mirror(" + e + ", plane: \"" + m.plane + "\", keep: false)";
+            out = if m.shift != "" { "cad.translate(" + mr + m.shift + ")" } else { mr };
+        } else if m.kind == "linear" {
+            var parts: Array<Text> = [];
+            for i in 0..3 {
+                var txt: Array<Array<Text>> = [];
+                for mi in 0..len(dirs) {
+                    const coef = 1.0 * m.g[mi] * dirs[mi].d[i];
+                    if abs(coef) > 1.0e-12 {
+                        const stp = dirs[mi].step;
+                        if abs(abs(dirs[mi].d[i]) - 1.0) < 1.0e-12 {
+                            const cnt = m.g[mi];
+                            txt = txt + [[if coef < 0.0 { "-" } else { "+" }, if cnt == 1 { stp.text } else { text(cnt) + " * " + stp.text }]];
+                        } else { txt = txt + [[if coef * stp.v < 0.0 { "-" } else { "+" }, mm(abs(coef * stp.v))]]; }
+                    }
+                }
+                if len(txt) > 0 {
+                    var o = (if txt[0][0] == "-" { "-" } else { "" }) + txt[0][1];
+                    for j in 1..len(txt) { o = o + " " + txt[j][0] + " " + txt[j][1]; }
+                    parts = parts + [xyz(i) + ": " + o];
+                }
+            }
+            out = "cad.translate(" + e + ", " + join(parts, ", ") + ")";
+        } else {
+            const a0 = if m.k == 1 { m.step } else if q.has_text(m.step, " ") { text(m.k) + " * (" + m.step + ")" } else { text(m.k) + " * " + m.step };
+            const a = if m.sgn > 0.0 { a0 } else if !q.has_text(a0, " ") { "-" + a0 } else { "-(" + a0 + ")" };
+            out = "cad.rotate(" + e + ", axis: \"" + m.axis + "\", angle: " + a + m.about + ")";
+        }
+        return out;
+    }
+
+    record CountR { st: St; n: Int; }
+
+    fn count_of(st: St, f: json.Value, pid: Text, what: Text) -> CountR {
+        const p = param(f, pid);
+        const ev = if q.has_field(p, "expression") { q.evaluate(q.txt(p, "expression"), st.vars, "number") } else { no_value("number") };
+        const n = if q.has_field(p, "expression") { ev.v } else if q.has_field(p, "value") { q.number(q.fld(p, "value")) } else { 0.0 };
+        return if !has_param(f, pid) { CountR(st: stop(st, "it has no " + what), n: 1) }
+            else if ev.why != "" { CountR(st: stop(st, ev.why), n: 1) }
+            else if abs(n - py_round(n)) > 1.0e-9 || py_round(n) < 1 { CountR(st: stop(st, what + " is not a whole number"), n: 1) }
+            else { CountR(st: st, n: py_round(n)) };
+    }
+
+    fn moves_of(st0: St, f: json.Value, kind: Text) -> MovesR {
+        const name = if q.has_field(f, "name") { q.txt(f, "name") } else { kind };
+        const no_m: Array<Move> = [];
+        const no_d: Array<Dir> = [];
+        const none_w = Whole(kind: "", dirs: no_d, n: 0, axis: "");
+        const blank = Move(kind: "", plane: "", shift: "", g: [], k: 0, step: "", sgn: 1.0, axis: "", about: "");
+        var st = st0;
+        var moves: Array<Move> = [];
+        var dirs: Array<Dir> = [];
+        var whole = none_w;
+        if kind == "mirror" {
+            const mq = queries(f, "mirrorPlane");
+            if len(mq) != 1 { st = stop(st, "its mirror plane is not one plane"); }
+            const pq = if st.why == "" { plane_query(st, qtext(mq[0])) } else { PlaneR(st: st, k: 0, level: 0.0) };
+            st = pq.st;
+            const shift = if abs(pq.level) > lim { ", " + xyz(pq.k) + ": " + mm(2.0 * pq.level) } else { "" };
+            moves = [Move(blank, kind: "mirror", plane: plane_of_axis(pq.k), shift: shift)];
+        } else if flag(f, "isCentered") || flag(f, "isCenteredTwo") { st = stop(st, "a centred pattern isn't translated yet"); }
+        else if kind == "linearPattern" {
+            const flip = has_t(st.flips, "pattern");
+            for two in [false, true] {
+                if !two || flag(f, "hasSecondDir") {
+                    const dq = if two { "directionTwo" } else { "directionOne" };
+                    const label = if two { " second" } else { "" };
+                    const lq = queries(f, dq);
+                    if len(lq) != 1 { st = stop(st, "its direction is not one edge or plane"); }
+                    const lr = if st.why == "" { line_query(st, qtext(lq[0])) } else { LineR(st: st, at: q.zero3, d: [0.0, 0.0, 1.0]) };
+                    st = lr.st;
+                    const d = if flag(f, if two { "oppositeDirectionTwo" } else { "oppositeDirection" }) != flip { [-lr.d[0], -lr.d[1], -lr.d[2]] } else { lr.d };
+                    st = St(st, flippable: added(st.flippable, "pattern"));
+                    const sv = value(st, f, if two { "distanceTwo" } else { "distance" }, "length", name + label + " distance", "the" + label + " spacing of " + name);
+                    st = sv.st;
+                    const n = count_of(st, f, if two { "instanceCountTwo" } else { "instanceCount" }, "how many" + label + " copies " + name + " makes");
+                    st = n.st;
+                    dirs = dirs + [Dir(d: d, step: sv.v, n: n.n)];
+                }
+            }
+            var grid: Array<Array<Int>> = [];
+            if len(dirs) == 2 { for i in 0..dirs[0].n { for j in 0..dirs[1].n { grid = grid + [[i, j]]; } } }
+            else if len(dirs) == 1 { for i in 0..dirs[0].n { grid = grid + [[i, 0]]; } }
+            moves = [Move(blank, kind: "linear", g: g) for g in grid if !(g[0] == 0 && g[1] == 0)];
+            if any([d.n > 1 for d in dirs]) { whole = Whole(kind: "linear", dirs: dirs, n: 0, axis: ""); }
+        } else {
+            const flip = has_t(st.flips, "pattern");
+            const aq = queries(f, "axis");
+            if len(aq) != 1 { st = stop(st, "its axis is not one edge"); }
+            const lr = if st.why == "" { line_query(st, qtext(aq[0])) } else { LineR(st: st, at: q.zero3, d: [0.0, 0.0, 1.0]) };
+            st = lr.st;
+            const ax = axis_of(lr.d);
+            if len(ax) == 0 { st = stop(st, "its axis is not along X, Y or Z, which isn't translated yet"); }
+            const k = axis_k(ax);
+            const sgn = (if len(ax) > 0 { ax[1] } else { 1.0 }) * (if flag(f, "oppositeDirection") != flip { -1.0 } else { 1.0 });
+            st = St(st, flippable: added(st.flippable, "pattern"));
+            const cn = count_of(st, f, "instanceCount", "how many copies " + name + " makes");
+            st = cn.st;
+            const n = cn.n;
+            const full = evaluated(st, q.txt_or(param(f, "angle"), "expression", ""), "angle");
+            st = full.st;
+            const off_axis = any([abs(lr.at[i]) > lim for i in 0..3 if i != k]);
+            const equal = flag_or_true(f, "equalSpace");
+            const is_whole = !off_axis && equal && abs(full.v.v - 2.0 * pi) < 1.0e-9 && n > 1;
+            const av = if is_whole { VR(st: st, v: full.v) } else { value(st, f, "angle", "angle", name + " angle", "the angle of " + name) };
+            st = av.st;
+            const ang = av.v;
+            const full_turn = abs(ang.v - 2.0 * pi) < 1.0e-9;
+            const parts = if full_turn { n } else { n - 1 };
+            const step = if equal { (if parts == 1 { ang.text } else { ang.text + " / " + text(parts) }) } else { ang.text };
+            const about = if off_axis { ", about: [" + join([mm(if i != k { lr.at[i] } else { 0.0 }) for i in 0..3], ", ") + "]" } else { "" };
+            if is_whole { whole = Whole(kind: "circular", dirs: no_d, n: n, axis: xyz(k)); }
+            moves = [Move(blank, kind: "turn", k: j, step: step, sgn: sgn, axis: xyz(k), about: about) for j in 1..n];
+        }
+        return MovesR(st: st, moves: moves, dirs: dirs, whole: whole);
+    }
+
+    fn feature_named(st: St, fid: Text) -> Text {
+        const hits = [q.txt(x, "name") for x in q.items(st.studio.features, "features") if q.txt(x, "featureId") == fid];
+        return if len(hits) > 0 { hits[0] } else { fid };
+    }
+
+    fn pattern(st0: St, f: json.Value, kind: Text) -> St {
+        const what = if kind == "linearPattern" { "linear pattern" } else if kind == "circularPattern" { "circular pattern" } else { "mirror" };
+        const ptype = enum_of(f, "patternType", "PART");
+        const fid = q.txt(f, "featureId");
+        var st = st0;
+        if ptype != "PART" && ptype != "FEATURE" { st = stop(st, "a " + what + " of faces isn't translated yet"); }
+        if len(st.bodies) == 0 { st = stop(st, "there is no part yet"); }
+        const mr = if st.why == "" { moves_of(st, f, kind) } else { MovesR(st: st, moves: [], dirs: [], whole: Whole(kind: "", dirs: [], n: 0, axis: "")) };
+        st = mr.st;
+        const name = if q.has_field(f, "name") { q.txt(f, "name") } else { what };
+        if ptype == "FEATURE" && st.why == "" {
+            const fl = param(f, "instanceFunction");
+            const ids0 = [json.text_of(x) for x in q.items(fl, "featureIds")];
+            const fids = if len(ids0) > 0 { ids0 } else { [q.txt(x, "featureId") for x in q.items(fl, "features")] };
+            if len(fids) == 0 { st = stop(st, "the " + what + " names no features"); }
+            for ofid in fids {
+                if st.why == "" {
+                    const orig = feature_named(st, ofid);
+                    const t = match get(st.tools, ofid) { some(x) => x, none => Tool(name: "", op: "") };
+                    if !has(st.tools, ofid) { st = stop(st, "it repeats " + orig + ", which was not translated as an extrude or a revolve"); }
+                    else {
+                            const copies = [moved(m, mr.dirs, t.name) for m in mr.moves];
+                            var whole = if len(copies) > 0 { copies[0] } else { t.name };
+                            for i in 1..len(copies) { whole = "cad.union(" + whole + ", " + copies[i] + ")"; }
+                            if mr.whole.kind != "" { whole = whole_of(mr.whole, t.name); }
+                            const tag = if len(fids) == 1 { name } else { name + " " + orig };
+                            const n = len(copies);
+                            st = join_part(st, f, tag, fid, t.op, [whole], ", " + text(n) + " cop" + (if n == 1 { "y" } else { "ies" }) + " of " + orig, false);
+                    }
+                }
+            }
+        } else if st.why == "" {
+            const op = enum_of(f, "operationType", "NEW");
+            if op != "NEW" && op != "ADD" { st = stop(st, "a " + what + " of parts that does " + lower(op) + " isn't translated yet"); }
+            const qs = queries(f, "entities");
+            var targets: Array<Int> = [];
+            var failed = "";
+            for x in qs {
+                const b = body_of(st, qtext(x));
+                if b.why != "" { if failed == "" { failed = b.why; } } else if failed == "" { targets = targets + [b.id]; }
+            }
+            if failed != "" { if len(st.bodies) != 1 || len(qs) == 0 { st = stop(st, failed); } else { targets = [b.id for b in st.bodies]; } }
+            var seen: Array<Int> = [];
+            for id in targets {
+                if st.why == "" && !any([s == id for s in seen]) {
+                    seen = seen + [id];
+                    const b = body_at(st, id);
+                    const copies = [moved(m, mr.dirs, b.name) for m in mr.moves];
+                    if op == "NEW" {
+                        for j in 0..len(copies) {
+                            const nm = ident(st, name + " " + text(j + 1));
+                            st = new_body(line(nm.st, "const " + nm.name + " = " + copies[j] + ";  // " + name + ": a new part, a copy of " + b.name), nm.name, fid);
+                        }
+                    } else {
+                        var whole = if len(copies) > 0 { copies[0] } else { b.name };
+                        for i in 1..len(copies) { whole = "cad.union(" + whole + ", " + copies[i] + ")"; }
+                        if mr.whole.kind != "" { whole = whole_of(mr.whole, b.name); }
+                        const t = ident(st, name + " copies");
+                        st = line(t.st, "const " + t.name + " = " + whole + ";  // " + name + ": copies of the part, joined to it");
+                        const nm = ident(st, name);
+                        st = apply(nm.st, nm.name, "ADD", t.name, [id], fid);
+                    }
+                }
+            }
+        }
+        return st;
+    }
+
+    // ----- holes
+
+    fn face_x(face: Text) -> Array<Scalar> =
+        if face == "+x" { [0.0, 1.0, 0.0] } else if face == "-x" { [0.0, -1.0, 0.0] } else if face == "+y" { [-1.0, 0.0, 0.0] } else { [1.0, 0.0, 0.0] };
+
+    fn hole(st0: St, f: json.Value) -> St {
+        const name = if q.has_field(f, "name") { q.txt(f, "name") } else { "hole" };
+        const style = enum_of(f, "style", "SIMPLE");
+        const endst = enum_of(f, "endStyle", "THROUGH");
+        var st = st0;
+        if len(st.bodies) != 1 { st = stop(st, if len(st.bodies) > 0 { "a hole in a studio of several parts isn't translated yet" } else { "there is no part yet" }); }
+        if style != "SIMPLE" && style != "C_BORE" && style != "C_SINK" { st = stop(st, "a hole of the style " + lower(style) + " isn't translated yet"); }
+        if endst != "THROUGH" && endst != "BLIND" { st = stop(st, "a hole that ends " + spoken(endst) + " isn't translated yet"); }
+        if flag(f, "isTappedHole") || flag(f, "tapped") { st = stop(st, "a tapped hole isn't translated yet"); }
+        var extra: Array<Text> = [];
+        const dia = value(st, f, "holeDiameter", "length", name + " diameter", "the diameter of " + name);
+        st = dia.st;
+        if endst == "BLIND" {
+            const tip = evaluated(st, q.txt_or(param(f, "tipAngle"), "expression", "118 deg"), "angle");
+            st = tip.st;
+            if st.why == "" && abs(degrees(tip.v.v) - 118.0) > 1.0e-6 { st = stop(st, "a blind hole whose drill point is not 118 deg isn't translated yet"); }
+            const d = value(st, f, "holeDepth", "length", name + " depth", "the depth of " + name);
+            st = d.st;
+            extra = extra + ["depth: " + d.v.text];
+        }
+        if style == "C_BORE" {
+            const cb = value(st, f, "cBoreDiameter", "length", name + " counterbore", "the counterbore of " + name);
+            st = cb.st;
+            const cbd = value(st, f, "cBoreDepth", "length", name + " counterbore depth", "the counterbore depth of " + name);
+            st = cbd.st;
+            extra = extra + ["counterbore: " + cb.v.text, "counterbore_depth: " + cbd.v.text];
+        } else if style == "C_SINK" {
+            const ang = evaluated(st, q.txt_or(param(f, "cSinkAngle"), "expression", "90 deg"), "angle");
+            st = ang.st;
+            if st.why == "" && abs(degrees(ang.v.v) - 90.0) > 1.0e-6 { st = stop(st, "a countersink of other than 90 deg isn't translated yet"); }
+            const cs = value(st, f, "cSinkDiameter", "length", name + " countersink", "the countersink of " + name);
+            st = cs.st;
+            extra = extra + ["countersink: " + cs.v.text];
+        }
+        const qs = queries(f, "locations");
+        if len(qs) == 0 { st = stop(st, "it has no points to drill at"); }
+        var pts: Array<Array<Scalar>> = [];
+        var normal: Array<Scalar> = [];
+        for x in qs {
+            const sp = q.sketch_point(qtext(x));
+            if sp.why != "" { st = stop(st, sp.why); }
+            const ks = if st.why == "" { known_sketch(st, sp.sketch) } else { Prof(st: st, sk: no_sketch(), regs: [], which: "") };
+            st = ks.st;
+            const sk = ks.sk;
+            if st.why == "" && !has(sk.points, sp.entity) { st = stop(st, "a point it drills at is not a point of " + sk.name); }
+            const n = q.frame(sk)[3];
+            if st.why == "" && len(normal) == 3 && any([abs(n[i] - normal[i]) > 1.0e-9 for i in 0..3]) { st = stop(st, "its points lie on sketches facing different ways"); }
+            normal = n;
+            pts = pts + [q.world(sk, match get(sk.points, sp.entity) { some(p) => p, none => [0.0, 0.0] }, q.zero3)];
+        }
+        const ax = if len(normal) == 3 { axis_of(normal) } else { [] };
+        return if st.why == "" && len(ax) == 0 { tilted_holes(st, f, pts, normal, dia.v.text, extra) } else { square_holes(st, f, pts, ax, dia.v.text, extra) };
+    }
+
+    /// A hole feature on a tilted sketch plane: cad.hole drilled along the plane's normal from each point, which
+    /// std.cad checks lies on the part's outermost face that way (one call for each point, named as cad.holes names
+    /// its holes when there are several).
+    fn tilted_holes(st0: St, f: json.Value, pts: Array<Array<Scalar>>, normal: Array<Scalar>, dia: Text, extra: Array<Text>) -> St {
+        const name = if q.has_field(f, "name") { q.txt(f, "name") } else { "hole" };
+        const sg = if flag(f, "oppositeDirection") { -1.0 } else { 1.0 };
+        const along = join([plain(-sg * c) for c in normal], ", ");
+        const body = st0.bodies[0];
+        const fname = q.feature_name(name);
+        const args = join(["diameter: " + dia] + extra, ", ");
+        var st = st0;
+        var last = body.name;
+        for i in 0..len(pts) {
+            const res = ident(st, if i == 0 { name } else { name + " " + text(i + 1) });
+            const each = if len(pts) == 1 { fname } else { fname + "_" + text(i + 1) };
+            const how = if len(pts) == 1 { "drilled square into its tilted sketch plane" }
+                else if i == 0 { "drilled square into its tilted sketch plane, one hole at each point (" + fname + "_1 on)" } else { "its hole " + text(i + 1) };
+            const p = pts[i];
+            st = line(res.st, "const " + res.name + " = cad.hole(" + last + ", x: " + mm(p[0]) + ", y: " + mm(p[1]) + ", z: " + mm(p[2]) + ", along: [" + along + "], " + args + ", name: \"" + each + "\");  // Onshape: " + name + ", " + how);
+            last = res.name;
+        }
+        return set_body(st, Body(body, name: last, made_by: added(body.made_by, q.txt(f, "featureId"))));
+    }
+
+    /// A hole feature on a sketch plane square to an axis, drilled into the part's outermost face that way.
+    fn square_holes(st0: St, f: json.Value, pts: Array<Array<Scalar>>, ax: Array<Scalar>, dia: Text, extra: Array<Text>) -> St {
+        var st = st0;
+        const name = if q.has_field(f, "name") { q.txt(f, "name") } else { "hole" };
+        const k = axis_k(ax);
+        const sg = (if len(ax) > 0 { ax[1] } else { 1.0 }) * (if flag(f, "oppositeDirection") { -1.0 } else { 1.0 });
+        const face = (if sg > 0.0 { "+" } else { "-" }) + xyz(k);
+        const g = geo(st, "box", [all_parts(st)], []);
+        st = g.st;
+        const top = if len(g.nums) == 6 { (if sg > 0.0 { g.nums[3 + k] } else { g.nums[k] }) } else { 0.0 };
+        if st.why == "" && any([abs(p[k] - top) > 1.0e-6 for p in pts]) { st = stop(st, "a hole that does not start on the part's outermost face that way isn't translated yet"); }
+        const xd = face_x(face);
+        const nv = [if i == k { sg } else { 0.0 } for i in 0..3];
+        const yd = [nv[1] * xd[2] - nv[2] * xd[1], nv[2] * xd[0] - nv[0] * xd[2], nv[0] * xd[1] - nv[1] * xd[0]];
+        const local = [[p[0] * xd[0] + p[1] * xd[1] + p[2] * xd[2], p[0] * yd[0] + p[1] * yd[1] + p[2] * yd[2]] for p in pts];
+        const res = ident(st, name);
+        const fname = q.feature_name(name);
+        const where = if face == "+z" { "" } else { ", face: \"" + face + "\"" };
+        const args = join(["diameter: " + dia] + extra, ", ");
+        const body = if len(st.bodies) > 0 { st.bodies[0] } else { Body(id: -1, name: "", made_by: [], cut: []) };
+        const ln = if len(local) == 1 { "const " + res.name + " = cad.hole(" + body.name + ", x: " + mm(local[0][0]) + ", y: " + mm(local[0][1]) + ", " + args + ", name: \"" + fname + "\"" + where + ");  // Onshape: " + name }
+            else { "const " + res.name + " = cad.holes(" + body.name + ", at: [" + join(["[" + mm(p[0]) + ", " + mm(p[1]) + "]" for p in local], ", ") + "], " + args + ", name: \"" + fname + "\"" + where + ");  // Onshape: " + name + ", one hole at each point (" + fname + "_1 on)" };
+        return if st.why != "" { st } else { set_body(line(res.st, ln), Body(body, name: res.name, made_by: added(body.made_by, q.txt(f, "featureId")))) };
+    }
+
+    // ----- booleans and derived parts
+
+    record PartsR { ids: Array<Int>; why: Text; }
+
+    fn parts_named(st: St, f: json.Value, key: Text) -> PartsR {
+        var out: Array<Int> = [];
+        var why = "";
+        for x in queries(f, key) {
+            const qs = q.query_strings(qtext(x));
+            var said: Array<Text> = [];
+            for s in qs.ss { said = added(added(said, s), before_last_dot(s)); }
+            const found = [b for b in st.bodies if any([has_t(said, m) for m in b.made_by])];
+            if why == "" {
+                if qs.why != "" { why = qs.why; }
+                else if len(found) != 1 { why = if len(found) > 0 { "a part it names cannot be told from the others" } else { "a part it names was not made by a feature translated here" }; }
+                else if !any([i == found[0].id for i in out]) { out = out + [found[0].id]; }
+            }
+        }
+        return PartsR(ids: out, why: why);
+    }
+
+    fn boolean(st0: St, f: json.Value) -> St {
+        const op = enum_of(f, "operationType", "UNION");
+        const keep = flag(f, "keepTools");
+        const fid = q.txt(f, "featureId");
+        const fname = q.txt(f, "name");
+        var st = st0;
+        if q.truthy(q.fld(param(f, "offset"), "value")) { st = stop(st, "a boolean with an offset isn't translated yet"); }
+        const tp = parts_named(st, f, "tools");
+        if tp.why != "" { st = stop(st, tp.why); }
+        const tools = tp.ids;
+        if len(tools) == 0 { st = stop(st, "it names no part"); }
+        const nm = ident(st, if q.has_field(f, "name") { fname } else { "boolean" });
+        const name = nm.name;
+        if st.why == "" { st = nm.st; }
+        if st.why == "" && (op == "UNION" || op == "INTERSECTION") {
+            const fnm = if op == "UNION" { "union" } else { "intersect" };
+            var whole = body_at(st, tools[0]).name;
+            for i in 1..len(tools) { whole = "cad." + fnm + "(" + whole + ", " + body_at(st, tools[i]).name + ")"; }
+            st = line(st, "const " + name + " = " + whole + ";  // " + fname + ": the parts " + (if fnm == "union" { "joined" } else { "intersected" }));
+            var first = body_at(st, tools[0]);
+            for i in 1..len(tools) {
+                const b = body_at(st, tools[i]);
+                if !keep { st = drop_body(st, b.id); }
+                for x in b.made_by { first = Body(first, made_by: added(first.made_by, x)); }
+            }
+            st = set_body(st, Body(first, name: name, made_by: added(first.made_by, fid)));
+        } else if st.why == "" {
+            if op != "SUBTRACTION" { st = stop(st, "a boolean that does " + lower(op) + " isn't translated yet"); }
+            const tg = parts_named(st, f, "targets");
+            if st.why == "" && tg.why != "" { st = stop(st, tg.why); }
+            const targets = [i for i in tg.ids if !any([t == i for t in tools])];
+            if len(targets) == 0 { st = stop(st, "it names no part to cut from"); }
+            var tool = if len(tools) > 0 { body_at(st, tools[0]).name } else { "" };
+            for i in 1..len(tools) { tool = "cad.union(" + tool + ", " + body_at(st, tools[i]).name + ")"; }
+            for j in 0..len(targets) {
+                if st.why == "" {
+                    const b = body_at(st, targets[j]);
+                    const n = if j == 0 { NameR(st: st, name: name) } else { ident(st, name + " " + text(j + 1)) };
+                    st = line(n.st, "const " + n.name + " = cad.cut(" + b.name + ", " + tool + ");  // " + fname + ": " + (if j == 0 { "the tools cut from it" } else { "cut from this part too" }));
+                    st = set_body(st, Body(b, name: n.name, made_by: added(b.made_by, fid)));
+                }
+            }
+            if !keep && st.why == "" { for t in tools { st = drop_body(st, t); } }
+        }
+        return st;
+    }
+
+    fn raw_param(f: json.Value, k: Text) -> json.Value {
+        var out = json.empty_object();
+        for p in q.items(f, "parameters") { if q.txt(p, "parameterId") == k { out = p; } }
+        return out;
+    }
+
+    fn derived(st: St, f: json.Value) -> St {
+        const fid = q.txt(f, "featureId");
+        const fname = q.txt(f, "name");
+        const got = get(st.studio.derived, fid);
+        const ref = raw_param(f, "partStudio");
+        const qs = [qtext(x) for x in q.items(q.fld(ref, "partQuery"), "queries")];
+        const placement = q.txt_or(raw_param(f, "placement"), "value", "AT_ORIGIN");
+        const path = match got { some(d) => d.path, none => "" };
+        const nm = ident(st, if q.has_field(f, "name") { fname } else { "derived" });
+        const what = if len(st.bodies) > 0 { "a new part" } else { "a new body" };
+        const s2 = new_body(line(nm.st, "const " + nm.name + " = cad.import_step(\"" + path + "\");  // " + fname + ": " + what + ", the parts of the Part Studio it derives from, as Onshape exported them"), nm.name, fid);
+        return match got {
+            some(d) => if d.sketches_only { line(st, "// " + fname + ": sketches from a Part Studio of sketches only (no solid)") }
+                else if placement != "AT_ORIGIN" { stop(st, "a derived part placed at a mate connector isn't translated yet") }
+                else if q.truthy(q.fld(ref, "configuration")) { stop(st, "a derived part from a configured Part Studio isn't translated yet") }
+                else if len(qs) == 0 || any([!q.has_text(x, "qEverything(EntityType.BODY)") for x in qs]) { stop(st, "a derived part that takes only some of the other studio's parts isn't translated yet") }
+                else { St(s2, tools: put(s2.tools, fid, Tool(name: nm.name, op: "NEW"))) },
+            none => stop(st, "the Part Studio it derives from was not exported"),
+        };
+    }
+
+    // ----- lofts and sweeps
+
+    record Profile { outer: Text; plane: Text; k: Int; level: Scalar; sk: q.Sketch; reg: Region; c: Coords; }
+
+    fn corners(lp: Loop, c: Coords) -> Array<Array<Scalar>> = if lp.circle { [] } else { [mapped(c, s.to) for s in lp.segs] };
+
+    fn loft(st0: St, f: json.Value) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        const op = enum_of(f, "operationType", "NEW");
+        var st = st0;
+        if enum_of(f, "bodyType", "SOLID") != "SOLID" { st = stop(st, "a " + lower(enum_of(f, "bodyType", "")) + " loft isn't translated yet"); }
+        if flag(f, "addGuides") { st = stop(st, "a loft with guides isn't translated yet"); }
+        if flag(f, "matchConnections") { st = stop(st, "a loft with matched connections isn't translated yet"); }
+        if flag(f, "makePeriodic") { st = stop(st, "a loft with a closed loop isn't translated yet"); }
+        if flag(f, "addSections") && len(queries(f, "spine")) > 0 { st = stop(st, "a loft with sections along a spine isn't translated yet"); }
+        for k in ["startCondition", "endCondition"] {
+            if enum_of(f, k, "DEFAULT") != "DEFAULT" { st = stop(st, "a loft with an end condition (" + spoken(enum_of(f, k, "")) + ") isn't translated yet"); }
+        }
+        if any([len(q.items(it, "parameters")) > 0 for it in q.items(param(f, "wireProfilesArray"), "items")]) { st = stop(st, "a loft through points or wires isn't translated yet"); }
+        if !(op == "NEW" || op == "ADD" || op == "REMOVE" || op == "INTERSECT") { st = stop(st, "a loft that does " + op + " isn't translated yet"); }
+        if (op == "REMOVE" || op == "INTERSECT") && len(st.bodies) == 0 { st = stop(st, "it cuts a part that does not exist yet"); }
+        const items = q.items(param(f, "sheetProfilesArray"), "items");
+        if len(items) < 2 { st = stop(st, "a loft needs two profiles or more"); }
+        var profiles: Array<Profile> = [];
+        for j in 0..len(items) {
+            if st.why == "" {
+                var qs: Array<json.Value> = [];
+                for p in q.items(items[j], "parameters") { qs = qs + q.items(p, "queries"); }
+                const pr = profile(st, name, fid, qs);
+                st = pr.st;
+                if st.why == "" && (len(pr.regs) != 1 || len(pr.regs[0].holes) > 0) { st = stop(st, "profile " + text(j + 1) + " is not one outline without holes, which a loft needs"); }
+                const sk = pr.sk;
+                const fr = q.frame(sk);
+                const ax = axis_of(fr[3]);
+                const tilted = len(ax) == 0 || len(axis_of(fr[1])) == 0 || len(axis_of(fr[2])) == 0;
+                if st.why == "" {
+                    const k = axis_k(ax);
+                    const c = if tilted { ident_coords() } else { plane_coords(sk, k) };
+                    const nr = sketch_consts(st, sk, pr.regs, pr.which, c, "", name);
+                    st = nr.st;
+                    const outer = if len(nr.named) > 0 { nr.named[0].outer } else { "" };
+                    profiles = profiles + [Profile(outer: outer, plane: if tilted { "" } else { plane_of_axis(k) }, k: if tilted { -1 } else { k }, level: fr[0][k], sk: sk, reg: pr.regs[0], c: c)];
+                    if !tilted { st = St(st, loft_caps: put(st.loft_caps, sk.fid, LoftCap(k: k, level: fr[0][k], sketch: sk, reg: pr.regs[0]))); }
+                }
+            }
+        }
+        const aligned = all([p.plane != "" for p in profiles]);
+        if st.why == "" && aligned && len(profiles) > 0 && any([p.k != profiles[0].k for p in profiles]) { st = stop(st, "its profiles are not on parallel planes, which isn't translated yet"); }
+        const cs = [corners(p.reg.outer, p.c) for p in profiles];
+        var placed: Array<Text> = [];
+        for j in 0..len(profiles) {
+            if st.why == "" {
+                const p = profiles[j];
+                if p.plane == "" { placed = placed + ["cad.on(" + p.outer + ", " + frame_text(p.sk) + ")"]; }
+                else {
+                    const others = if aligned { [cs[i] for i in 0..len(cs) if i != j && len(cs[i]) > 0] } else { [] };
+                    var outer = p.outer;
+                    if p.reg.outer.circle && len(others) > 0 {
+                        const sc = split_circle(st, p.outer, p.reg.outer, p.c, others[0], name);
+                        st = sc.st;
+                        outer = sc.name;
+                    }
+                    const at = lin(p.level, []);
+                    placed = placed + ["cad.on(" + outer + ", plane: \"" + p.plane + "\"" + (if at != "0 mm" && at != "" { ", at: " + at } else { "" }) + ")"];
+                }
+            }
+        }
+        return if st.why != "" { st } else { join_part(st, f, name, fid, op, ["cad.loft([" + join(placed, ", ") + "])"], "", true) };
+    }
+
+    fn split_circle(st: St, name: Text, c: Loop, co: Coords, cs: Array<Array<Scalar>>, user: Text) -> NameR {
+        const cc = mapped(co, c.a);
+        const ang = [val.r_atan2(p[1] - cc[1], p[0] - cc[0]) for p in cs];
+        var un = [ang[0]];
+        for i in 1..len(ang) {
+            var a = ang[i];
+            for step in 0..64 { if a < un[len(un) - 1] { a = a + 2.0 * pi; } }
+            un = un + [a];
+        }
+        if un[len(un) - 1] - un[0] >= 2.0 * pi {
+            var dn = [ang[0]];
+            for i in 1..len(ang) {
+                var a = ang[i];
+                for step in 0..64 { if a > dn[len(dn) - 1] { a = a - 2.0 * pi; } }
+                dn = dn + [a];
+            }
+            un = [dn[len(dn) - 1 - i] for i in 0..len(dn)];
+        }
+        const ends = [un[i] for i in 1..len(un)] + [un[0] + 2.0 * pi];
+        const segs = join(["cad.arc(to: " + arc_pt(cc, c.r, ends[i]) + ", through: " + arc_pt(cc, c.r, (un[i] + ends[i]) / 2.0) + ")" for i in 0..len(un)], ",\n    ");
+        const n = ident(st, name + " split");
+        const s2 = line(line(n.st, "// " + name + " as arcs that end across from the other profile's corners: " + user + " in Onshape matches the two outlines that way"),
+                        "const " + n.name + " = cad.outline(start: " + arc_pt(cc, c.r, un[0]) + ", segments: [\n    " + segs + "]);");
+        return NameR(st: s2, name: n.name);
+    }
+
+    fn arc_pt(c: Array<Scalar>, r: Scalar, a: Scalar) -> Text = "[" + mm(c[0] + r * val.r_cos(a)) + ", " + mm(c[1] + r * val.r_sin(a)) + "]";
+
+    fn placed_on(sk: q.Sketch, t: Text, plane: Text, at: Text) -> Text =
+        if plane == "" { "cad.on(" + t + ", " + frame_text(sk) + ")" } else { "cad.on(" + t + ", plane: \"" + plane + "\"" + (if at != "0 mm" && at != "" { ", at: " + at } else { "" }) + ")" };
+
+    record AxisPlane { plane: Text; c: Coords; at: Text; }
+
+    fn axis_plane(sk: q.Sketch) -> AxisPlane {
+        const fr = q.frame(sk);
+        const ax = axis_of(fr[3]);
+        const tilted = len(ax) == 0 || len(axis_of(fr[1])) == 0 || len(axis_of(fr[2])) == 0;
+        const k = axis_k(ax);
+        return if tilted { AxisPlane(plane: "", c: ident_coords(), at: "") } else { AxisPlane(plane: plane_of_axis(k), c: plane_coords(sk, k), at: lin(fr[0][k], [])) };
+    }
+
+    fn before_wire(s: Text) -> Text = match find(s, ".wireOp") { some(i) => slice(s, 0, i), none => s };
+
+    fn sweep(st0: St, f: json.Value) -> St {
+        const name = q.txt(f, "name");
+        const fid = q.txt(f, "featureId");
+        const op = enum_of(f, "operationType", "NEW");
+        var st = st0;
+        const body_type = enum_of(f, "bodyType", "SOLID");
+        if body_type != "SOLID" && body_type != "THIN" { st = stop(st, "a " + lower(body_type) + " sweep isn't translated yet"); }
+        const thin = body_type == "THIN";
+        if enum_of(f, "profileControl", "NONE") != "NONE" { st = stop(st, "a sweep that keeps its profile square to a direction or face isn't translated yet"); }
+        if flag(f, "hasTwist") { st = stop(st, "a sweep with a twist isn't translated yet"); }
+        if flag(f, "pathOppositeDirection") { st = stop(st, "a sweep with a reversed path isn't translated yet"); }
+        if !(op == "NEW" || op == "ADD" || op == "REMOVE" || op == "INTERSECT") { st = stop(st, "a sweep that does " + op + " isn't translated yet"); }
+        if (op == "REMOVE" || op == "INTERSECT") && len(st.bodies) == 0 { st = stop(st, "it cuts a part that does not exist yet"); }
+        const pq = queries(f, if thin { "surfaceProfiles" } else { "profiles" });
+        if len(pq) != 1 { st = stop(st, "a sweep of more or less than one profile isn't translated yet"); }
+        var pr = Prof(st: st, sk: no_sketch(), regs: [], which: "");
+        if st.why == "" {
+            if q.is_region(qtext(pq[0])) { pr = profile(st, name, fid, pq); }
+            else {
+                const ss = q.query_strings(qtext(pq[0]));
+                const fids = q.unique_texts([before_wire(s) for s in ss.ss if ends_with(s, ".wireOp")]);
+                if ss.why != "" { pr = Prof(pr, st: stop(st, ss.why)); }
+                else if len(fids) != 1 { pr = Prof(pr, st: stop(st, "its profile is not a sketch region")); }
+                else {
+                    const ks = known_sketch(st, fids[0]);
+                    const r = if ks.st.why == "" { regions(ks.st, ks.sk, true) } else { RegsR(st: ks.st, regs: [], which: "") };
+                    pr = Prof(st: r.st, sk: ks.sk, regs: r.regs, which: "all:true");
+                }
+            }
+        }
+        st = pr.st;
+        if st.why == "" && (len(pr.regs) != 1 || len(pr.regs[0].holes) > 0) { st = stop(st, "its profile is not one outline without holes, which a sweep needs"); }
+        // a scaled sweep is written with scale: and a thin one with inside: and outside:, the path then drawn from the profile's end
+        var extra: Array<Text> = [];
+        if st.why == "" && flag(f, "hasScale") {
+            const expr = q.txt_or(param(f, "scaleFactor"), "expression", "");
+            const sv = evaluated(st, expr, "number");
+            st = sv.st;
+            if st.why == "" && sv.v.v <= 0.0 { st = stop(st, "its scale " + expr + " is not more than 0"); }
+            if st.why == "" {
+                if q.is_name(sv.v.text) { extra = extra + ["scale: " + sv.v.text]; }
+                else {
+                    const sn = ident(st, name + " scale");
+                    st = line(sn.st, "const " + sn.name + " = " + fmt(sv.v.v) + ";  // the scale of " + name + " at the path's end");
+                    extra = extra + ["scale: " + sn.name];
+                }
+                st = St(st, near: true);  // Onshape's scaled sweep is an approximation of a few micrometres
+            }
+        }
+        if st.why == "" && thin {
+            var sides: Array<Text> = [];
+            if flag(f, "midplane") {
+                const t = value(st, f, "thickness", "length", name + " thickness", "the wall of " + name);
+                const half = ident(t.st, name + " half wall");
+                st = if t.st.why != "" { t.st } else { line(half.st, "const " + half.name + " = " + t.v.text + " / 2;  // a wall on both sides of the profile") };
+                sides = [half.name, half.name];
+            } else {
+                const t1 = value(st, f, "thickness1", "length", name + " thickness 1", "the wall of " + name + " one way");
+                const t2 = value(t1.st, f, "thickness2", "length", name + " thickness 2", "the wall of " + name + " the other way");
+                st = t2.st;
+                // Onshape's answers do not say which way is in: found by the rebuild when the two differ
+                if t1.v.v != t2.v.v { st = St(st, flippable: added(st.flippable, "thin_flipped")); }
+                sides = if flag(f, "flipWall") != has_t(st.flips, "thin_flipped") { [t2.v.text, t1.v.text] } else { [t1.v.text, t2.v.text] };
+            }
+            extra = extra + ["inside: " + sides[0], "outside: " + sides[1]];
+            st = St(st, near: true);  // its faces are offsets of the swept outline
+        }
+        const ap = axis_plane(pr.sk);
+        const nr = if st.why == "" { sketch_consts(st, pr.sk, pr.regs, pr.which, ap.c, "", name) } else { NamedR(st: st, named: []) };
+        st = nr.st;
+        const on_plane = if st.why == "" && len(extra) > 0 { [q.frame(pr.sk)[0], q.frame(pr.sk)[3]] } else { [] };
+        const pa = if st.why == "" { path_from(st, f, [qtext(x) for x in queries(f, "path")], [], on_plane) } else { NameR(st: st, name: "") };
+        st = pa.st;
+        const prof = placed_on(pr.sk, if len(nr.named) > 0 { nr.named[0].outer } else { "" }, ap.plane, ap.at);
+        return if st.why != "" { st } else { join_part(st, f, name, fid, op, ["cad.sweep(" + prof + ", along: " + pa.name + join([", " + x for x in extra], "") + ")"], "", true) };
+    }
+
+    record Link { c: rg.Curve; rev: Bool; }
+
+    fn end_a(c: rg.Curve) -> Array<Scalar> = c.a;
+
+    fn end_b(c: rg.Curve) -> Array<Scalar> = if c.kind == "spline" { c.pts[len(c.pts) - 1] } else { c.b };
+
+    fn near(p: Array<Scalar>, r: Array<Scalar>) -> Bool = dist2(p, r) < 1.0e-6;
+
+    fn head_of(l: Link) -> Array<Scalar> = if l.rev { end_b(l.c) } else { end_a(l.c) };
+
+    fn tail_of(l: Link) -> Array<Scalar> = if l.rev { end_a(l.c) } else { end_b(l.c) };
+
+    /// How far the sketch point p lies from the plane through pl[0] square to pl[1].
+    fn plane_off(sk: q.Sketch, p: Array<Scalar>, pl: Array<Array<Scalar>>) -> Scalar {
+        const w = q.world(sk, p, [0.0, 0.0, 0.0]);
+        return abs((w[0] - pl[0][0]) * pl[1][0] + (w[1] - pl[0][1]) * pl[1][1] + (w[2] - pl[0][2]) * pl[1][2]);
+    }
+
+    /// The sketch curves a sweep's path query names, chained end to end, as a placed cad.path.
+    fn path(st0: St, f: json.Value, texts: Array<Text>, shift: Array<Term>) -> NameR = path_from(st0, f, texts, shift, []);
+
+    /// path, drawn from the end on the plane `from_plane` (its origin and normal) when that is given, as a scaled or
+    /// thin sweep's path is; else the way the chain runs, or the other way as a flip.
+    fn path_from(st0: St, f: json.Value, texts: Array<Text>, shift: Array<Term>, from_plane: Array<Array<Scalar>>) -> NameR {
+        var st = st0;
+        if len(texts) == 0 { st = stop(st, "its path is empty"); }
+        var fids: Array<Text> = [];
+        var ids: Array<Text> = [];
+        for t in texts {
+            const ss = q.query_strings(t);
+            if ss.why != "" { st = stop(st, ss.why); }
+            if !has_t(ss.ss, "SKETCH_ENTITY") || !has_t(ss.ss, "sketchEntityId") { st = stop(st, "its path is not made of sketch curves, which isn't translated yet"); }
+            for s in ss.ss { if ends_with(s, ".wireOp") { fids = added(fids, before_wire(s)); } }
+            ids = ids + [after_key(ss.ss, "sketchEntityId")];
+        }
+        if st.why == "" && len(fids) != 1 { st = stop(st, "its path runs through more than one sketch, which isn't translated yet"); }
+        const ks = if st.why == "" { known_sketch(st, fids[0]) } else { Prof(st: st, sk: no_sketch(), regs: [], which: "") };
+        st = ks.st;
+        const sk = ks.sk;
+        const found = [[c for c in sk.curves if c.id == i] for i in ids];
+        if st.why == "" && any([len(x) == 0 for x in found]) { st = stop(st, "its path names a curve its sketch does not have"); }
+        const curves = [x[0] for x in found if len(x) > 0];
+        if st.why == "" && any([c.kind == "circle" for c in curves]) { st = stop(st, "a sweep along a whole circle isn't translated yet"); }
+        const moved = [c.id for c in curves if c.kind == "moved spline"];
+        if st.why == "" && len(moved) > 0 { st = stop(st, sk.name + " was solved again since its spline " + moved[0] + " was drawn (the feature list keeps the old shape, and the sketch answer gives none)"); }
+        const odd = sorted_t(q.unique_texts([c.kind for c in curves if !(c.kind == "line" || c.kind == "arc" || c.kind == "spline")]));
+        if st.why == "" && len(odd) > 0 { st = stop(st, "its path has curves of a kind not translated yet (" + join(odd, ", ") + ")"); }
+        var chain: Array<Link> = if len(curves) > 0 { [Link(c: curves[0], rev: false)] } else { [] };
+        var left = [i for i in 1..len(curves)];
+        for step in 0..len(curves) {
+            if st.why == "" && len(left) > 0 {
+                const head = head_of(chain[0]);
+                const tail = tail_of(chain[len(chain) - 1]);
+                var took = -1;
+                for li in 0..len(left) {
+                    if took < 0 {
+                        const c = curves[left[li]];
+                        const a = end_a(c);
+                        const b = end_b(c);
+                        if near(a, tail) || near(b, tail) { chain = chain + [Link(c: c, rev: near(b, tail))]; took = li; }
+                        else if near(b, head) || near(a, head) { chain = [Link(c: c, rev: near(a, head))] + chain; took = li; }
+                    }
+                }
+                if took < 0 { st = stop(st, "its path is not one chain of curves end to end"); }
+                else { left = [left[i] for i in 0..len(left) if i != took]; }
+            }
+        }
+        if st.why == "" && near(head_of(chain[0]), tail_of(chain[len(chain) - 1])) { st = stop(st, "a sweep along a closed path isn't translated yet"); }
+        if len(from_plane) == 2 {
+            if st.why == "" && len(chain) > 0 && plane_off(sk, tail_of(chain[len(chain) - 1]), from_plane) < plane_off(sk, head_of(chain[0]), from_plane) {
+                chain = [Link(c: chain[len(chain) - 1 - i].c, rev: !chain[len(chain) - 1 - i].rev) for i in 0..len(chain)];
+            }
+        } else {
+            if st.why == "" && has_t(st.flips, "path_reversed") { chain = [Link(c: chain[len(chain) - 1 - i].c, rev: !chain[len(chain) - 1 - i].rev) for i in 0..len(chain)]; }
+            st = St(st, flippable: added(st.flippable, "path_reversed"));
+        }
+        const start = if len(chain) > 0 { head_of(chain[0]) } else { [0.0, 0.0] };
+        const ap0 = axis_plane(sk);
+        const fr = q.frame(sk);
+        const ap = if len(shift) > 0 && ap0.plane != "" { AxisPlane(ap0, at: lin(fr[0][axis_k(axis_of(fr[3]))], shift)) } else { ap0 };
+        var segs: Array<Text> = [];
+        for l in chain {
+            const c = l.c;
+            const to = if l.rev { end_a(c) } else { end_b(c) };
+            if c.kind == "line" { segs = segs + ["cad.line(to: " + pt(mapped(ap.c, to)) + ")"]; }
+            else if c.kind == "arc" { segs = segs + ["cad.arc(to: " + pt(mapped(ap.c, to)) + ", through: " + pt(mapped(ap.c, c.through)) + ")"]; }
+            else if len(c.bs) > 0 {
+                const b = if l.rev { rg.bs_reversed(c.pts, c.bs) } else { rg.Bs(pts: c.pts, bs: c.bs) };
+                segs = segs + [bspline_text(mapped(ap.c, to), [mapped(ap.c, b.pts[i]) for i in 1..len(b.pts) - 1], b.bs)];
+            } else {
+                const ps = if l.rev { [c.pts[len(c.pts) - 1 - i] for i in 0..len(c.pts)] } else { c.pts };
+                const thr = [ps[i] for i in 1..len(ps) - 1];
+                var body = "cad.spline(to: " + pt(mapped(ap.c, to)) + (if len(thr) > 0 { ", through: [" + join([pt(mapped(ap.c, x)) for x in thr], ", ") + "]" } else { "" });
+                if len(c.dirs) == 2 {
+                    const d0 = if l.rev { [-c.dirs[1][0], -c.dirs[1][1]] } else { c.dirs[0] };
+                    const d1 = if l.rev { [-c.dirs[0][0], -c.dirs[0][1]] } else { c.dirs[1] };
+                    body = body + ", start: " + pt(way(ap.c, d0)) + ", end: " + pt(way(ap.c, d1));
+                }
+                segs = segs + [body + ")"];
+            }
+        }
+        const n = ident(st, q.txt(f, "name") + " path");
+        const path_text = "cad.path(start: " + pt(mapped(ap.c, start)) + ", segments: [\n    " + join(segs, ",\n    ") + "])";
+        return if st.why != "" { NameR(st: st, name: "") }
+            else { NameR(st: line(n.st, "const " + n.name + " = " + placed_on(sk, path_text, ap.plane, ap.at) + ";  // " + q.txt(f, "name") + ": the path, from " + sk.name), name: n.name) };
+    }
+
+    // ----- surfaces and thicken
+
+    /// A surface extruded from sketch curves, a blind distance: kept as the path those curves make, for the thicken
+    /// that makes a solid of it (cad.extrude of the path with left: and right:, a wall).
+    fn surface_extrude(st0: St, f: json.Value) -> St {
+        const name = q.txt(f, "name");
+        const texts = [qtext(x) for x in queries(f, "surfaceEntities")];
+        const sss = [q.query_strings(t) for t in texts];
+        const fids = q.unique_texts([before_wire(s) for x in sss for s in x.ss if ends_with(s, ".wireOp")]);
+        const other = enum_of(f, "endBound", "BLIND") != "BLIND" || any([flag(f, k) for k in ["symmetric", "hasSecondDirection", "hasDraft", "startOffset", "hasOffset", "hasExtrudeDirection"]]);
+        const bad = len(texts) == 0 || any([x.why != "" || !has_t(x.ss, "SKETCH_ENTITY") || has_t(x.ss, "FACE") for x in sss]);
+        const ks = if !other && !bad && len(fids) == 1 { known_sketch(st0, fids[0]) } else { Prof(st: st0, sk: no_sketch(), regs: [], which: "") };
+        const ax = axis_of(q.frame(ks.sk)[3]);
+        const d = if ks.st.why == "" && !other && !bad && len(fids) == 1 { value(ks.st, f, "depth", "length", name + " depth", "the depth of " + name) } else { VR(st: ks.st, v: no_value("length")) };
+        const opposite = flag(f, "oppositeDirection");
+        const sd = if len(ax) == 2 { if opposite { -ax[1] } else { ax[1] } } else { 1.0 };
+        const shift = if len(ax) == 2 && sd != plane_sign(axis_k(ax)) { [Term(s: sd, name: d.v.text)] } else { [] };
+        const st1 = if st0.why != "" { st0 }
+            else if other { stop(st0, "a surface extrude other than a blind one from sketch curves isn't translated yet") }
+            else if bad { stop(st0, "a surface extrude of anything but sketch curves isn't translated yet") }
+            else if len(fids) != 1 { stop(st0, "its curves come from more than one sketch, which isn't translated yet") }
+            else if ks.st.why != "" { ks.st }
+            else if d.st.why != "" { d.st }
+            else if d.v.v <= 0.0 { stop(d.st, "its depth is not positive") }
+            else if len(ax) == 0 && opposite { stop(d.st, "a surface extruded the other way from a tilted sketch isn't translated yet") }
+            else { d.st };
+        const pa = if st1.why == "" { path(st1, f, texts, shift) } else { NameR(st: st1, name: "") };
+        return if pa.st.why != "" { pa.st }
+            else { line(St(pa.st, surfaces: put(pa.st.surfaces, q.txt(f, "featureId"), Surface(path: pa.name, height: d.v.text, n: len(texts)))),
+                        "// " + name + ": a surface, made a solid by the thicken that takes it") };
+    }
+
+    /// A thicken of a surface extruded from sketch curves: a wall along the curves' path (cad.extrude of the path
+    /// with left: and right:), joined to the part, cut from it or intersected with it.
+    fn thicken(st0: St, f: json.Value) -> St {
+        const name = if q.has_field(f, "name") { q.txt(f, "name") } else { "Thicken" };
+        const fid = q.txt(f, "featureId");
+        const qs = [qtext(x) for x in queries(f, "entities")];
+        var why = if len(qs) == 0 { "it takes nothing to thicken" } else { "" };
+        var made: Array<Text> = [];
+        for t in qs {
+            if why == "" {
+                const ss = q.query_strings(t).ss;
+                const exts = [slice(x, 0, len(x) - 10) for x in ss if ends_with(x, ".opExtrude")];
+                const known = len(exts) == 1 && has(st0.surfaces, exts[0]);
+                const sf = if known { match get(st0.surfaces, exts[0]) { some(x) => x, none => Surface(path: "", height: "", n: 0) } } else { Surface(path: "", height: "", n: 0) };
+                if !known || !(has_t(ss, "SWEPT_BODY") || has_t(ss, "SWEPT_FACE")) || any([ends_with(x, ".opBoolean") for x in ss]) {
+                    why = "a thicken of anything but a surface extruded from sketch curves isn't translated yet";
+                } else if !has_t(ss, "SWEPT_BODY") && sf.n != 1 { why = "a thicken of some faces of a surface isn't translated yet"; }
+                else { made = added(made, exts[0]); }
+            }
+        }
+        const op = enum_of(f, "operationType", "NEW");
+        if why == "" && len(made) != 1 { why = "a thicken of more than one surface isn't translated yet"; }
+        if why == "" && flag(f, "midplane") { why = "a thicken about its surface's middle isn't translated yet"; }
+        if why == "" && !(op == "NEW" || op == "ADD" || op == "REMOVE" || op == "INTERSECT") { why = "a thicken that does " + op + " isn't translated yet"; }
+        if why == "" && (op == "REMOVE" || op == "INTERSECT") && len(st0.bodies) == 0 { why = "it cuts a part that does not exist yet"; }
+        const st1 = if why != "" { stop(st0, why) } else { st0 };
+        const one = value(st1, f, "thickness1", "length", name + " thickness", "the thickness of " + name);
+        const two0 = if one.st.why == "" { evaluated(one.st, q.txt_or(param(f, "thickness2"), "expression", "0 mm"), "length") } else { VR(st: one.st, v: no_value("length")) };
+        const two = if two0.st.why == "" && two0.v.v > 0.0 { value(two0.st, f, "thickness2", "length", name + " other side", "how far " + name + " reaches the other way") } else { two0 };
+        // Onshape thickens along the surface's normal (the other way when its flip is set); which side of the path
+        // that is, is the convention the check against Onshape's STEP tries both ways
+        const flip = flag(f, "oppositeDirection") != has_t(st0.flips, "thicken");
+        const left = if flip { two.v } else { one.v };
+        const right = if flip { one.v } else { two.v };
+        const sides = join((if left.v > 0.0 { ["left: " + left.text] } else { [] }) + (if right.v > 0.0 { ["right: " + right.text] } else { [] }), ", ");
+        const sf = if len(made) == 1 { match get(st0.surfaces, made[0]) { some(x) => x, none => Surface(path: "", height: "", n: 0) } } else { Surface(path: "", height: "", n: 0) };
+        const st2 = St(two.st, flippable: added(two.st.flippable, "thicken"), walls: true);
+        return if two.st.why != "" { two.st }
+            else { join_part(st2, f, name, fid, op, ["cad.extrude(" + sf.path + ", height: " + sf.height + ", " + sides + ")"], "", true) };
+    }
+
+    // ----- shells
+
+    fn shell(st0: St, f: json.Value) -> St {
+        const fname = q.txt(f, "name");
+        var st = st0;
+        if len(st.bodies) != 1 { st = stop(st, if len(st.bodies) > 0 { "a shell of a studio of several parts isn't translated yet" } else { "there is no part yet" }); }
+        if flag(f, "oppositeDirection") { st = stop(st, "a shell that grows outward isn't translated yet"); }
+        const th = value(st, f, "thickness", "length", fname + " thickness", "the wall of " + fname);
+        st = th.st;
+        const qs = queries(f, "entities");
+        if len(qs) > 1 { st = stop(st, "a shell open on more than one face isn't translated yet"); }
+        const body = if len(st.bodies) > 0 { st.bodies[0] } else { Body(id: -1, name: "", made_by: [], cut: []) };
+        var open = "";
+        var side = "";
+        if len(qs) == 1 && st.why == "" {
+            const ef = end_face_on(st, qtext(qs[0]), body.name, "shellface");
+            st = ef.st;
+            side = (if ef.sign > 0.0 { "+" } else { "-" }) + xyz(ef.k);
+            if st.why == "" && !(len(ef.nums) > 2 && ef.nums[2] > 0.5) { st = stop(st, "the face it opens is not the part's outermost face that way, as cad.shell opens"); }
+            open = ", open: \"" + side + "\"";
+        }
+        st = St(st, near: true);  // the inside of a curved wall is an offset, which Onshape approximates
+        const res = ident(st, if q.has_field(f, "name") { fname } else { "shell" });
+        const ln = "const " + res.name + " = cad.shell(" + body.name + ", thickness: " + th.v.text + open + ");  // " + fname + (if open != "" { ": open on its " + side + " face" } else { ": closed inside" });
+        return if st.why != "" { st } else { set_body(line(res.st, ln), Body(body, name: res.name, made_by: added(body.made_by, q.txt(f, "featureId")))) };
+    }
+
+    // ----- fillets and chamfers
+
+    /// Points along the edge an edge query names, and the outward normal of the cap it lies on ([] for a side
+    /// edge); `between` when the query names its edge by the faces that meet there.
+    record Samples { st: St; pts: Array<Array<Scalar>>; cap: Array<Scalar>; between: Bool; }
+
+    fn edge_samples(st: St, text: Text) -> Samples {
+        const ce = q.cap_edge(q.decoded(text));
+        const se = if ce.why != "" { q.swept_edge(text) } else { q.Swept(sketch: "", entity: "", extrude: "", why: "") };
+        const swept = ce.why != "";
+        const ext = if swept { se.extrude } else { ce.extrude };
+        const skid = if swept { se.sketch } else { ce.sketch };
+        const ent = if swept { se.entity } else { ce.entity };
+        const none_p: Array<Array<Scalar>> = [];
+        const pl = match get(st.placed, ext) { some(p) => p, none => Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) };
+        const at = get(pl.sketch.points, ent);
+        const cvs = [c for c in pl.sketch.curves if c.id == ent];
+        const off = if ce.start { pl.start } else { pl.end };
+        return if swept && se.why != "" { Samples(st: st, pts: none_p, cap: [], between: true) }
+            else if !has(st.placed, ext) || pl.sketch.fid != skid { Samples(st: stop(st, "its edges come from a feature that was not translated as an extrude"), pts: none_p, cap: [], between: false) }
+            else if swept { match at {
+                none => Samples(st: stop(st, "its edges come from a sketch point this version cannot find"), pts: none_p, cap: [], between: false),
+                some(p) => Samples(st: st, pts: [q.world(pl.sketch, p, [(pl.start + (pl.end - pl.start) * (j + 1) / 8.0) * v for v in pl.d]) for j in 0..7], cap: [], between: false),
+            } }
+            else if len(cvs) == 0 { Samples(st: stop(st, "its edges come from a sketch curve this version cannot find"), pts: none_p, cap: [], between: false) }
+            else { Samples(st: st, pts: [q.world(pl.sketch, p, [off * v for v in pl.d]) for p in rg.samples(cvs[0], 7)], cap: [if ce.start { -v } else { v } for v in pl.d], between: false) };
+    }
+
+    record FaceRef { cv: rg.Curve; plain: Bool; pl: Placed; }
+
+    record FacesR { st: St; faces: Array<FaceRef>; }
+
+    fn faces_named(st: St, text: Text) -> FacesR {
+        const qs = q.query_strings(text);
+        const ss = qs.ss;
+        var known: Array<Text> = [];
+        for pl in values(st.placed) { for c in pl.sketch.curves { known = known + [c.id]; } }
+        var out: Array<FaceRef> = [];
+        var pending: Array<Text> = [];
+        var why = if qs.why != "" { qs.why } else if !has_t(ss, "sketchEntityId") { "an edge query of a form not translated yet" } else { "" };
+        var at = -1;
+        for i in 0..len(ss) { if at < 0 && ss[i] == "sketchEntityId" { at = i; } }
+        const rest = if at >= 0 { [ss[i] for i in at + 1..len(ss)] } else { [] };
+        var going = true;
+        const blank = rg.Curve(kind: "", id: "", a: [0.0, 0.0], b: [0.0, 0.0], through: [0.0, 0.0], r: 0.0, centre: [0.0, 0.0], construction: false, pts: [], dirs: [], bs: []);
+        for j in 0..len(rest) {
+            const s = rest[j];
+            if going && why == "" {
+                if ends_with(s, ".opExtrude") {
+                    const pid = slice(s, 0, len(s) - 10);
+                    const pl = match get(st.placed, pid) { some(x) => x, none => Placed(sketch: no_sketch(), d: [0.0, 0.0, 1.0], start: 0.0, end: 0.0, drafted: false) };
+                    if !has(st.placed, pid) { why = "its edges come from a feature that was not translated as an extrude"; }
+                    else {
+                            if j + 1 < len(rest) && rest[j + 1] == "CAP_FACE" { out = out + [FaceRef(cv: blank, plain: true, pl: pl)]; }
+                            else { for cid in pending { for c in first_of(pl.sketch.curves, cid) { out = out + [FaceRef(cv: c, plain: false, pl: pl)]; } } }
+                            pending = [];
+                    }
+                } else if s == "TOPOLOGY" || s == "CAP_EDGE" || ends_with(s, ".opBoolean") { going = false; }
+                else if has_t(known, s) { pending = pending + [s]; }
+            }
+        }
+        if why == "" && len(out) < 2 { why = "an edge query of a form not translated yet"; }
+        return FacesR(st: if why != "" { stop(st, why) } else { st }, faces: out);
+    }
+
+    fn first_of(cs: Array<rg.Curve>, id: Text) -> Array<rg.Curve> {
+        const hits = [c for c in cs if c.id == id];
+        return if len(hits) > 0 { [hits[0]] } else { [] };
+    }
+
+    fn dot3(a: Array<Scalar>, b: Array<Scalar>) -> Scalar = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+    /// Whether the point lies on the face the extrude swept from the sketch curve (plain: on one of its caps).
+    fn on_swept(p: Array<Scalar>, fr: FaceRef) -> Bool {
+        const pl = fr.pl;
+        const f = q.frame(pl.sketch);
+        const r = [p[0] - f[0][0], p[1] - f[0][1], p[2] - f[0][2]];
+        const u = dot3(r, f[1]);
+        const v = dot3(r, f[2]);
+        const w = dot3(r, pl.d);
+        const lo = min(pl.start, pl.end);
+        const hi = max(pl.start, pl.end);
+        const cv = fr.cv;
+        const tl = 1.0e-4;
+        const l2 = (cv.b[0] - cv.a[0]) * (cv.b[0] - cv.a[0]) + (cv.b[1] - cv.a[1]) * (cv.b[1] - cv.a[1]);
+        const s = if l2 != 0.0 { ((u - cv.a[0]) * (cv.b[0] - cv.a[0]) + (v - cv.a[1]) * (cv.b[1] - cv.a[1])) / l2 } else { 0.0 };
+        const c = if cv.kind == "circle" { cv.a } else { cv.centre };
+        const an = if cv.kind == "arc" { rg.angles(cv) } else { [0.0, 0.0] };
+        const ang = (val.r_atan2(v - c[1], u - c[0]) - an[0]) % (2.0 * pi);
+        return if fr.plain { min(abs(w - pl.start), abs(w - pl.end)) < 1.0e-4 }
+            else if w < lo - 1.0e-4 || w > hi + 1.0e-4 { false }
+            else if cv.kind == "line" { !(s < -1.0e-6 || s > 1.0 + 1.0e-6) && sqrt((cv.a[0] + s * (cv.b[0] - cv.a[0]) - u) * (cv.a[0] + s * (cv.b[0] - cv.a[0]) - u) + (cv.a[1] + s * (cv.b[1] - cv.a[1]) - v) * (cv.a[1] + s * (cv.b[1] - cv.a[1]) - v)) < tl }
+            else if cv.kind == "arc" || cv.kind == "circle" {
+                if abs(sqrt((u - c[0]) * (u - c[0]) + (v - c[1]) * (v - c[1])) - cv.r) > tl { false }
+                else if cv.kind == "circle" { true }
+                else if an[1] > 0.0 { ang <= an[1] + 1.0e-6 } else { ang >= 2.0 * pi + an[1] - 1.0e-6 || ang < 1.0e-9 }
+            }
+            else { false };
+    }
+
+    /// The part's edges as the worker reads them: for each, three points (at 0.15, 0.5 and 0.85 of its length) and
+    /// its point where the code names it (`cad.edges_at`).
+    record EdgeInfo { probe: Array<Array<Scalar>>; at: Array<Scalar>; }
+
+    fn edge_infos(nums: Array<Scalar>) -> Array<EdgeInfo> {
+        const n = if len(nums) > 0 { floor(nums[0]) } else { 0 };
+        return [EdgeInfo(probe: [[nums[1 + 12 * e + 3 * j], nums[2 + 12 * e + 3 * j], nums[3 + 12 * e + 3 * j]] for j in 0..3], at: [nums[10 + 12 * e], nums[11 + 12 * e], nums[12 + 12 * e]]) for e in 0..n if 12 + 12 * e < len(nums)];
+    }
+
+    record CurvesR { st: St; curves: Array<Array<Array<Scalar>>>; }
+
+    /// Where the faces a query names meet, found on the part as translated: each edge by one point on it.
+    fn edge_between(st: St, text: Text) -> CurvesR {
+        const fn_ = faces_named(st, text);
+        const g = if fn_.st.why == "" { geo(fn_.st, "edges", [all_parts(fn_.st)], []) } else { GeoR(st: fn_.st, nums: []) };
+        const hits = [e.at for e in edge_infos(g.nums) if all([all([on_swept(p, fr) for fr in fn_.faces]) for p in e.probe])];
+        return if g.st.why != "" { CurvesR(st: g.st, curves: []) }
+            else if len(hits) == 0 { CurvesR(st: stop(g.st, "the edge it names cannot be found on the part as translated"), curves: []) }
+            else { CurvesR(st: g.st, curves: [[h] for h in hits]) };
+    }
+
+    fn edge_feature(st0: St, f: json.Value, kind: Text) -> St {
+        const fname = q.txt(f, "name");
+        var st = st0;
+        var uneven_kind = "";
+        var uneven = no_value("length");
+        var size = no_value("length");
+        if len(st.bodies) == 0 { st = stop(st, "there is no part yet"); }
+        if kind == "fillet" {
+            if enum_of(f, "crossSection", "CIRCULAR") == "CURVATURE" { st = stop(st, "a curvature-continuous fillet can't be translated: Open CASCADE makes round fillets only"); }
+            if enum_of(f, "filletType", "EDGE") != "EDGE" || enum_of(f, "crossSection", "CIRCULAR") != "CIRCULAR" || flag(f, "isVariable") || flag(f, "isAsymmetric")
+                || flag(f, "isPartial") || enum_of(f, "blendControlType", "RADIUS") != "RADIUS" { st = stop(st, "a fillet other than a plain round of one radius isn't translated yet"); }
+            const r = value(st, f, "radius", "length", fname + " radius", "the radius of " + fname);
+            st = r.st;
+            size = r.v;
+        } else {
+            const ct = enum_of(f, "chamferType", "EQUAL_OFFSETS");
+            if ct == "EQUAL_OFFSETS" { const r = value(st, f, "width", "length", fname + " size", "the size of " + fname); st = r.st; size = r.v; }
+            else if ct == "TWO_OFFSETS" {
+                const w1 = evaluated(st, q.txt_or(param(f, "width1"), "expression", ""), "length");
+                st = w1.st;
+                const w2 = evaluated(st, q.txt_or(param(f, "width2"), "expression", ""), "length");
+                st = w2.st;
+                const r = value(st, f, "width1", "length", fname + " size", "the first distance of " + fname);
+                st = r.st;
+                size = r.v;
+                if abs(w1.v.v - w2.v.v) > 1.0e-9 {
+                    const r2 = value(st, f, "width2", "length", fname + " size2", "the second distance of " + fname);
+                    st = r2.st;
+                    uneven_kind = "size2";
+                    uneven = r2.v;
+                }
+            } else if ct == "OFFSET_ANGLE" {
+                const r = value(st, f, "width", "length", fname + " size", "the distance of " + fname);
+                st = r.st;
+                size = r.v;
+                const a = value(st, f, "angle", "angle", fname + " angle", "the angle of " + fname);
+                st = a.st;
+                uneven_kind = "angle";
+                uneven = a.v;
+            } else { st = stop(st, "a chamfer of the kind " + lower(ct) + " isn't translated yet"); }
+        }
+        const qs = queries(f, "entities");
+        if len(qs) == 0 { st = stop(st, "it names no edges"); }
+        var curves: Array<Array<Array<Scalar>>> = [];
+        var caps: Array<Array<Scalar>> = [];
+        var side_cap = false;
+        for x in qs {
+            if st.why == "" {
+                const text = qtext(x);
+                const cf = q.cap_face(text);
+                if cf.why == "" && has(st.placed, cf.extrude) {
+                    const c = cap_face_on(st, text, "", "capedges");
+                    st = c.st;
+                    const n = if len(c.nums) > 2 { floor(c.nums[2]) } else { 0 };
+                    for e in 0..n { if 5 + 3 * e < len(c.nums) { curves = curves + [[[c.nums[3 + 3 * e], c.nums[4 + 3 * e], c.nums[5 + 3 * e]]]]; } }
+                    const nrm = [if i == c.k { c.sign } else { 0.0 } for i in 0..3];
+                    if !any([dist3(y, nrm) == 0.0 for y in caps]) { caps = caps + [nrm]; }
+                } else if cf.why == "" {
+                    st = stop(st, "it extrudes a face of a feature that was not translated as an extrude");
+                } else {
+                    const s = edge_samples(st, text);
+                    st = s.st;
+                    if s.between {
+                        const b = edge_between(st, text);
+                        st = b.st;
+                        curves = curves + b.curves;
+                        side_cap = true;
+                    } else {
+                        curves = curves + [s.pts];
+                        if len(s.cap) == 0 { side_cap = true; } else if !any([dist3(y, s.cap) == 0.0 for y in caps]) { caps = caps + [s.cap]; }
+                    }
+                }
+            }
+        }
+        var on = "";
+        if uneven_kind != "" && st.why == "" {
+            if len(caps) != 1 || side_cap { st = stop(st, "a chamfer of two distances or a distance and an angle on edges of more than one cap isn't translated yet"); }
+            const nrm = if len(caps) > 0 { caps[0] } else { [0.0, 0.0, 1.0] };
+            const flip = flag(f, "oppositeDirection") != has_t(st.flips, "chamfer");
+            const ks = [i for i in 0..3 if abs(nrm[i]) > 0.5];
+            const k = if len(ks) > 0 { ks[0] } else { 2 };
+            if flip && uneven_kind == "angle" { st = stop(st, "a flipped chamfer of a distance and an angle isn't translated yet"); }
+            const first = if flip { uneven } else { size };
+            const other = if flip { size } else { uneven };
+            size = first;
+            on = ", " + uneven_kind + ": " + other.text + ", on: \"" + (if nrm[k] > 0.0 { "+" } else { "-" }) + xyz(k) + "\"";
+            st = St(st, flippable: added(st.flippable, "chamfer"));
+        }
+        // the part whose edges the curves lie along, one point on each edge, and a named set when one fits
+        var flat: Array<Scalar> = [];
+        for c in curves { flat = flat + [1.0 * len(c)]; for p in c { flat = flat + p; } }
+        var chosen_body = Body(id: -1, name: "", made_by: [], cut: []);
+        var points: Array<Array<Scalar>> = [];
+        var sel = "";
+        var why_body = "";
+        for b in st.bodies {
+            if chosen_body.id < 0 && st.why == "" {
+                const g = geo(st, "edgepoints", [b.name], [1.0 * len(curves)] + flat);
+                if g.st.why != "" && g.st.ask != "" { st = g.st; }
+                else if g.st.why != "" { why_body = g.st.why; }
+                else if len(g.nums) > 0 && g.nums[0] < 0.5 { why_body = "an edge it names is not an edge of the part as translated"; }
+                else {
+                    chosen_body = b;
+                    const n = if len(g.nums) > 1 { floor(g.nums[1]) } else { 0 };
+                    points = [[g.nums[2 + 3 * i], g.nums[3 + 3 * i], g.nums[4 + 3 * i]] for i in 0..n if 4 + 3 * i < len(g.nums)];
+                    const ni = 2 + 3 * n;
+                    const named = if ni < len(g.nums) { floor(g.nums[ni]) } else { -1 };
+                    sel = if named >= 0 && named < len(edge_names) { "\"" + edge_names[named] + "\"" } else { "" };
+                }
+            }
+        }
+        if st.why == "" && chosen_body.id < 0 { st = stop(st, if len(st.bodies) == 1 && why_body != "" { why_body } else { "an edge it names is not an edge of a part as translated" }); }
+        const text = if sel != "" { sel } else { "cad.edges_at(points: [" + join(["[" + mm(p[0]) + ", " + mm(p[1]) + ", " + mm(p[2]) + "]" for p in points], ", ") + "])" };
+        const res = ident(st, if q.has_field(f, "name") { fname } else { kind });
+        const arg = if kind == "fillet" { "radius" } else { "size" };
+        const featname = q.feature_name(if q.has_field(f, "name") { fname } else { kind });
+        const note = if featname != fname { "  // Onshape: " + fname } else { "" };
+        const ln = "const " + res.name + " = cad." + kind + "(" + chosen_body.name + ", edges: " + text + ", " + arg + ": " + size.text + on + ", name: \"" + featname + "\");" + note;
+        const split = kind == "fillet" && len(chosen_body.cut) == 3 && chosen_body.cut[0] == chosen_body.name;
+        const out = if st.why != "" { st } else if split { fillet_before_cut(res.st, ln, chosen_body, res.name, points, size, fname, featname, note) } else { line(res.st, ln) };
+        return if out.why != "" { out } else { set_body(out, Body(chosen_body, name: res.name, made_by: added(chosen_body.made_by, q.txt(f, "featureId")))) };
+    }
+
+    /// A fillet on edges the cut just before it split, which Open CASCADE cannot round when the cut's faces come
+    /// within the radius (Parasolid can): written instead on the whole edges before the cut, and the cut made again
+    /// after it (onshape_features._fillet_before_cut). The check against Onshape's STEP says whether that is the
+    /// same part.
+    fn fillet_before_cut(st: St, ln: Text, body: Body, res: Text, points: Array<Array<Scalar>>, size: q.Value, fname: Text, featname: Text, note: Text) -> St {
+        const written = line(st, ln);
+        const built = geo(written, "box", [res], []);
+        const broke = built.st.why != "" && built.st.ask == "";
+        const before = body.cut[1];
+        var flat: Array<Scalar> = [];
+        for p in points { flat = flat + [1.0] + p; }
+        const g = if broke { geo(st, "edgepoints", [before], [1.0 * len(points)] + flat) } else { GeoR(st: st, nums: []) };
+        const n = if len(g.nums) > 1 { floor(g.nums[1]) } else { 0 };
+        const pts = [[g.nums[2 + 3 * i], g.nums[3 + 3 * i], g.nums[4 + 3 * i]] for i in 0..n if 4 + 3 * i < len(g.nums)];
+        const ni = 2 + 3 * n;
+        const named = if ni < len(g.nums) { floor(g.nums[ni]) } else { -1 };
+        const sel = if named >= 0 && named < len(edge_names) { "\"" + edge_names[named] + "\"" }
+            else { "cad.edges_at(points: [" + join(["[" + mm(p[0]) + ", " + mm(p[1]) + ", " + mm(p[2]) + "]" for p in pts], ", ") + "])" };
+        const first = ident(g.st, fname + " before cut");
+        return if built.st.ask != "" { built.st }
+            else if !broke { written }
+            else if g.st.ask != "" { g.st }
+            else if g.st.why != "" || len(g.nums) == 0 || g.nums[0] < 0.5 { written }  // a piece not on an edge of the part before the cut: left as written
+            else { line(line(line(first.st, "// " + fname + " is rounded before the cut that split its edges, which the kernel cannot round in pieces, and the cut is made again after it"),
+                             "const " + first.name + " = cad.fillet(" + before + ", edges: " + sel + ", radius: " + size.text + ", name: \"" + featname + "\");" + note),
+                        "const " + res + " = cad.cut(" + first.name + ", " + body.cut[2] + ");") };
+    }
+
+
+    /// The named edge sets cad.fillet and cad.chamfer take, in the order they are tried.
+    export const edge_names = ["top", "bottom", "+x", "-x", "+y", "-y", "vertical", "|x", "|y", "circular", "all"];
+    fn loop_line(lp: Loop) -> Text =
+        if lp.circle { "circle " + fmt(lp.a[0]) + " " + fmt(lp.a[1]) + " " + fmt(lp.r) + " " + lp.id } else { loop_sketch(lp) + " " + join(lp.ids, ",") };
+
+    /// Each sketch's regions as a whole-sketch extrude takes them, one line for each outline and hole (for the tests
+    /// that compare this with sketch_regions.py).
+    export fn sketch_regions_text(studio: Studio) -> Array<Text> {
+        const st0 = start(studio, "part", [], [:]);
+        var out: Array<Text> = [];
+        for fid in keys(st0.sketches) {
+            const sk = match get(st0.sketches, fid) { some(s) => s, none => no_sketch() };
+            const r = regions(st0, sk, true);
+            out = out + ["sketch " + sk.name];
+            if r.st.why != "" { out = out + ["stop " + r.st.why]; }
+            else { for reg in r.regs { out = out + ["outer " + loop_line(reg.outer)] + ["hole " + loop_line(h) for h in reg.holes]; } }
+        }
+        return out;
+    }
+}

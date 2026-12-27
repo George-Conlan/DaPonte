@@ -1,0 +1,11 @@
+// bug: a velocity worked out in the Earth-centred frame was written straight into the north, east and down fields
+// source: https://github.com/mavlink/mavros/pull/2261
+// expect: missed
+// why: Da Ponte's frame vectors hold lengths only, and a component taken out of one (d.x) no longer knows its frame, so the velocity has no frame to check
+module bug {
+    frame ecef;
+    const moved = vector(0 m, 0 m, 2 m, frame: ecef);     // at the equator, ECEF z is north
+    const dt = 1 s;
+    export const vn = moved.x / dt;
+    export const ok = abs(vn - 2.0 [m/s]) < 1e-06 [m/s];
+}

@@ -72,9 +72,10 @@ class Statements(unittest.TestCase):
     def test_var_not_allowed_in_modules(self):
         self.assertEqual(codes(wrap("var x = 1;")), ["VAR_NOT_ALLOWED"])
 
-    def test_return_only_at_the_end(self):
-        self.assertEqual(codes(wrap("fn f() -> Scalar {\n if true { return 1; }\n return 2;\n}")),
-                         ["SYNTAX_ERROR"])
+    def test_return_anywhere_in_a_body(self):
+        # an early return is fine (tests/test_control_flow.py has the rest); a path without one is not
+        self.assertEqual(codes(wrap("fn f() -> Scalar {\n if true { return 1; }\n return 2;\n}")), [])
+        self.assertEqual(codes(wrap("fn f() -> Scalar {\n if true { return 1; }\n}")), ["RETURN_MISSING"])
 
     def test_loop_budget(self):
         src = wrap("fn f() -> Scalar {\n var n = 0;\n for i in 0..2000000 { n = n + 1; }\n return n;\n}\n"

@@ -1,0 +1,8 @@
+// bug: a function named farenheight_to_C used the formula that gives kelvin, so the engine temperatures were 273 degrees too high
+// source: https://github.com/ArduPilot/ardupilot/pull/33192
+// expect: correct
+module bug {
+    const cylinder_head = 212 degF;
+    export const reported: Temperature = cylinder_head;      // no formula is written: the unit is kept
+    export const ok = abs(reported - 100.0 degC) < 0.01 delta_degC;
+}

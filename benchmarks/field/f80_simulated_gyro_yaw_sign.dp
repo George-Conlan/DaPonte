@@ -1,0 +1,9 @@
+// bug: the simulator's yaw rate, already about the body's down axis, was negated as if it were about the up axis
+// source: https://github.com/betaflight/betaflight/pull/15354
+// expect: missed
+// why: Da Ponte gives a direction to lengths, speeds, accelerations and forces, but not to an AngularVelocity (Angle<up> and AngularVelocity<down> are TYPE_INVALID), so the axis of a turn rate cannot be written down
+module bug {
+    const wz = 20 [deg/s];                // from Gazebo, about the down axis
+    export const gyro_z = -wz;            // wanted about the down axis
+    export const ok = abs(gyro_z - 20.0 [deg/s]) < 1e-06 [deg/s];
+}

@@ -1,0 +1,6 @@
+// the fix: minus
+module bug {
+    const stick_pitch = 0.4;
+    export const torque_y = -stick_pitch;
+    export const ok = abs(torque_y + 0.4) < 1e-06;
+}

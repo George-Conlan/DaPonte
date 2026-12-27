@@ -1,0 +1,20 @@
+// bug: a 1.8 V output driving an input that needs 3.5 V to read as on
+// expect: ELEC_SIGNAL_TOO_WEAK
+@electrical module e {
+    import std.electrical as elec;
+    const supply = elec.part(name: "supply", pins: [
+        elec.pin(name: "out", kind: "power_out", voltage: 5 V, max_current: 3 A),
+        elec.pin(name: "gnd", kind: "ground")]);
+    const board = elec.part(name: "board", pins: [
+        elec.pin(name: "io", kind: "signal_out", level: 1.8 V),
+        elec.pin(name: "gnd", kind: "ground")]);
+    const sensor = elec.part(name: "sensor", pins: [
+        elec.pin(name: "vcc", kind: "power_in", min: 4.5 V, max: 5.5 V, draw: 0.1 A),
+        elec.pin(name: "rx", kind: "signal_in", max: 5.5 V, min_high: 3.5 V),
+        elec.pin(name: "gnd", kind: "ground")]);
+    export const c = elec.circuit(parts: [supply, board, sensor], wires: [
+        elec.wire(from: supply.pins.out, to: sensor.pins.vcc),
+        elec.wire(from: board.pins.io, to: sensor.pins.rx),
+        elec.wire(from: supply.pins.gnd, to: board.pins.gnd),
+        elec.wire(from: supply.pins.gnd, to: sensor.pins.gnd)]);
+}

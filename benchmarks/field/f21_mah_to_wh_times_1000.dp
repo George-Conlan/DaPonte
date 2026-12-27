@@ -1,0 +1,9 @@
+// bug: consumed charge in mAh was multiplied by 1000 and the voltage to give Wh (a million times too large)
+// source: https://github.com/ArduPilot/ardupilot/pull/17652
+// expect: correct
+module bug {
+    const consumed = 2000 mAh;
+    const voltage = 11.1 V;
+    export const energy = consumed * voltage;
+    export const ok = abs(energy - 22.2 Wh) < 1e-06 Wh;
+}

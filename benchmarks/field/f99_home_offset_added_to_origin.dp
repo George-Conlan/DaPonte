@@ -1,0 +1,11 @@
+// bug: a height already measured from the estimator's origin had the height of home above that origin added to it
+// source: https://github.com/ArduPilot/ardupilot/pull/19995
+// expect: missed
+// why: both heights are up-positive lengths; Da Ponte has no type for the level a height is measured from unless each is written as a point in a frame, and the original has plain heights
+module bug {
+    fn above_origin(above_home: Length<up>, home: Length<up>) -> Length<up> = above_home + home;
+    const target: Length<up> = 20 m;           // the message says: from the origin
+    const home: Length<up> = 3 m;              // home, from the origin
+    export const used = above_origin(target, home);
+    export const ok = abs(used - 20.0 m) < 1e-06 m;
+}

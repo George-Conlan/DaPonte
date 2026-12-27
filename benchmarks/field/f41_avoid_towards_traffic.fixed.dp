@@ -1,0 +1,7 @@
+// the fix: -velocity_neu.z
+module bug {
+    fn set_vel_ned(z: LinearSpeed<down>) -> LinearSpeed<down> = z;
+    const velocity_neu_z: LinearSpeed<up> = 2.5 [m/s];
+    export const commanded = set_vel_ned(-velocity_neu_z);
+    export const ok = abs(commanded + 2.5 [m/s]) < 1e-06 [m/s];
+}

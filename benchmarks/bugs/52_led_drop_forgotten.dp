@@ -1,0 +1,8 @@
+// bug: an LED's resistor sized from the whole 5 V, without taking off the LED's own 2 V
+// expect: missed
+// why: a term left out of a sum of voltages leaves the units right
+module bug {
+    const resistor = 5 V / 10 mA;
+    const current = (5 V - 2 V) / resistor;
+    export const ok = abs(current - 10 mA) < 0.5 mA;
+}

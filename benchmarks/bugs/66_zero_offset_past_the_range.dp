@@ -1,0 +1,21 @@
+// bug: a servo's zero moved by 15°, so one end of the joint's range is now past what the servo can do
+// expect: DEVICE_LIMIT_MISMATCH
+module bug {
+    frame base;
+    @mechanics module m {
+        import std.mechanics as mech;
+        export const arm = mech.chain(base: base, joints: [
+            mech.revolute("pan", axis: "z", offset: [0 mm, 0 mm, 0 mm], lower: -90 deg, upper: 90 deg),
+            mech.revolute("tilt", axis: "y", offset: [60 mm, 0 mm, 0 mm], lower: -45 deg, upper: 45 deg)
+        ], tool: [40 mm, 0 mm, 0 mm]);
+    }
+    @device module bus {
+        import std.driver as drv;
+        import std.device as device;
+        const servo = drv.pwm_servo(name: "MG996R", pulse: [500 us, 2500 us], range: [-90 deg, 90 deg], rate: 50 Hz, max_speed: 300 [deg/s]);
+        const pan = device.bind(joint: "pan", actuator: servo, channel: 0, zero: 15 deg);
+        const tilt = device.bind(joint: "tilt", actuator: servo, channel: 1, zero: 0 deg);
+        const faults = device.fault_policy(disconnected: "stop", stale: "hold", rejected: "hold", driver_error: "stop");
+        export const system = device.system(robot: m.arm, bindings: [pan, tilt], faults: faults);
+    }
+}

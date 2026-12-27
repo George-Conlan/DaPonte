@@ -48,6 +48,10 @@ EXAMPLES: dict[str, tuple[str, str, str]] = {
         "compare within a bound: lengths worked out two ways differ in the last digit",
         "const sum = 100 mm + 200 mm;\nconst same = sum == 300 mm;",
         "const sum = 100 mm + 200 mm;\nconst same = abs(sum - 300 mm) < 1 um;"),
+    "UNIT_LETTER_CASE": (
+        "write mm with a small m: Mm is a megametre, a million metres",
+        "const width = 40 mm;\nconst depth = 12 Mm;",
+        "const width = 40 mm;\nconst depth = 12 mm;"),
     "UNIT_SHADOWS_NAME": (
         "write the multiplication out: 2 m means two metres, not two times a constant named m",
         "const m = 3;\nconst x = 2 m;",
@@ -80,6 +84,22 @@ EXAMPLES: dict[str, tuple[str, str, str]] = {
         "declare a generic function at module level",
         "fn pick(a: Int) -> Int {\n    fn first<T>(x: T, y: T) -> T = x;\n    return first(a, 2);\n}",
         "fn first<T>(x: T, y: T) -> T = x;\nfn pick(a: Int) -> Int = first(a, 2);"),
+    "RETURN_MISSING": (
+        "return a value on every path",
+        "fn sign(x: Int) -> Int {\n    if x > 0 { return 1; }\n    if x < 0 { return -1; }\n}",
+        "fn sign(x: Int) -> Int {\n    if x > 0 { return 1; }\n    if x < 0 { return -1; }\n    return 0;\n}"),
+    "STATEMENT_UNREACHABLE": (
+        "remove what comes after the return",
+        "fn half(x: Int) -> Scalar {\n    return x / 2;\n    const unused = x;\n}",
+        "fn half(x: Int) -> Scalar {\n    return x / 2;\n}"),
+    "LOOP_CONTROL_OUTSIDE_LOOP": (
+        "leave the function with return",
+        "fn clip(x: Int) -> Int {\n    if x > 10 { break; }\n    return x;\n}",
+        "fn clip(x: Int) -> Int {\n    if x > 10 { return 10; }\n    return x;\n}"),
+    "FUNCTION_VALUE_UNSUPPORTED": (
+        "pass a function with definite types",
+        "fn same<T>(x: T) -> T = x;\nfn twice(f: fn(Int) -> Int, x: Int) -> Int = f(f(x));\nconst four = twice(same, 4);",
+        "fn same(x: Int) -> Int = x;\nfn twice(f: fn(Int) -> Int, x: Int) -> Int = f(f(x));\nconst four = twice(same, 4);"),
     "ASSIGN_TO_CONST": (
         "declare it with var to change it",
         "fn twice(x: Int) -> Int {\n    const y = x;\n    y = y * 2;\n    return y;\n}",

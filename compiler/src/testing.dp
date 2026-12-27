@@ -22,6 +22,12 @@ module testing {
 
     fn show(x: Scalar, like: val.Q) -> Text = val.fmt_quantity(val.Q(val.scalar(x), dim: like.dim, kind: like.kind, unit: like.unit), false);
 
+    /// q shown in other's unit when it has none of its own: a limit worked out reads in the value's unit (std_test._like).
+    fn like(q: val.Q, other: val.Q) -> val.Q = match q.unit {
+        some(_) => q,
+        none => match other.unit { some(u) => if val.dim_eq(u.dim, q.dim) && u.offset == 0.0 { val.Q(q, unit: other.unit) } else { q }, none => q },
+    };
+
     fn verdict(status: Text, message: Text) -> mech.Out = mech.gave(val.Value.verdict(status: status, message: message));
 
     fn q(a: Map<Text, val.Value>, name: Text) -> val.Q = val.q_of(mech.arg(a, name));
@@ -29,10 +35,12 @@ module testing {
     /// One operation of std.test, its arguments by name.
     export fn call(op: Text, a: Map<Text, val.Value>) -> mech.Out {
         const method = mech.text_arg(a, "method", "");
-        return if op == "expect" { verdict(if (match mech.arg(a, "condition") { val.Value.flag(b) => b, _ => false }) { "pass" } else { "fail" }, mech.text_arg(a, "why", "")) }
+        // why says what the check guards against: written when it fails, not when it passes
+        const held = match mech.arg(a, "condition") { val.Value.flag(b) => b, _ => false };
+        return if op == "expect" { if held { verdict("pass", "") } else { verdict("fail", mech.text_arg(a, "why", "")) } }
             else if op == "pending" { verdict("unknown", "not measured yet: " + mech.text_arg(a, "why", "")) }
-            else if op == "at_most" || op == "at_least" { limit(op, q(a, "value"), q(a, "limit"), method) }
-            else if op == "near" { near(q(a, "actual"), q(a, "expected"), q(a, "within"), method) }
+            else if op == "at_most" || op == "at_least" { limit(op, q(a, "value"), like(q(a, "limit"), q(a, "value")), method) }
+            else if op == "near" { near(q(a, "actual"), like(q(a, "expected"), q(a, "actual")), like(q(a, "within"), q(a, "actual")), method) }
             else { margin(q(a, "required"), q(a, "available"), q(a, "at_least").n, method) };
     }
 

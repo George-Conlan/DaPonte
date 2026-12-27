@@ -1,0 +1,11 @@
+// bug: a position and speed servo subtracted the wanted speed's term instead of adding it, so it drove the joint backwards
+// source: https://github.com/RobotLocomotion/drake/pull/25290
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const kd = 2 [N*m*s];
+    const wanted = 1 [rad/s];
+    const position_term = 0 [N*m];
+    export const push = position_term - kd * wanted;
+    export const ok = abs(push - 2.0 [N*m]) < 1e-06 [N*m];
+}

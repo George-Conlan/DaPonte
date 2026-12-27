@@ -1,6 +1,6 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/daponte-wordmark-dark.png"><img alt="Da Ponte" src="docs/media/daponte-wordmark-light.png" width="440"></picture></h1>
 
-> Da Ponte was called Veyra until version 0.7. Old `.vey` files still run if you name them on the command line. Rename them to `.dp` and everything picks them up.
+> Da Ponte was called Veyra until version 0.7. Projects with a `veyra.toml` and `.vey` files still work as they are.
 >
 > The only official places for Da Ponte are this repository, [dapontelang.com](https://dapontelang.com) and the `georgeconlan` publisher on the VS Code Marketplace. It has nothing to do with daponte.com.
 
@@ -33,9 +33,9 @@ Running `daponte eval` on this prints `strong_enough = unknown: safety factor 2.
 
 I compared Da Ponte against Python with the pint units library, which is the best Python has for this, and against plain Python.
 
-- **18 engineering mistakes.** Three of them caused real accidents: the Mars Climate Orbiter, the Gimli Glider and Korean Air 6316. Da Ponte caught all 18 before the program ran, and it raised no false alarms on the corrected versions. Python with pint caught 11, and six of those only when the bad line actually ran. Plain Python caught 2. I wrote these cases myself, so I knew what Da Ponte could catch when I wrote them.
-- **15 real bugs** taken from the fix history of ArduPilot, PX4 and ROS code. They're unit, sign, frame and timing bugs. Da Ponte caught 14, pint caught 5 and plain Python caught none. Six of the 15 come from ROBUST, a published dataset of ROS bugs. They're every bug in it that a checker could find without running the robot. Two of the six were only caught after I added a check for them. [ROBUST.md](benchmarks/ROBUST.md) goes through all 35 of its physics bugs and explains why the other 29 are out of reach.
-- **1016 mistakes planted at random** in Da Ponte's own examples. The checker now catches every one. The first run caught 96.9%, and the misses showed a real gap in the checker, which is fixed.
+- **70 engineering mistakes.** Ten of them are real accidents, such as the Mars Climate Orbiter, the Gimli Glider and the Hyatt Regency walkways. Da Ponte caught or prevented 55 before the program ran, five of the ten accidents among them, and it raised no false alarms on the corrected versions. Python with pint caught 21, and 15 of those only when the bad line actually ran. Plain Python caught 3. I wrote these cases myself, so I knew what Da Ponte could catch when I wrote them.
+- **99 real bugs** from the fix history of ArduPilot, PX4, ROS packages and other public projects. They're unit, sign, frame, angle and timing bugs. Da Ponte caught or prevented 70, pint 49 and plain Python none. Most of the 29 misses are wrong signs. Six of the 99 come from ROBUST, a published dataset of ROS bugs. They're every bug in it that a checker could find without running the robot. Two of the six were only caught after I added a check for them. [ROBUST.md](benchmarks/ROBUST.md) goes through all 35 of its physics bugs and explains why the other 29 are out of reach.
+- **32,162 mistakes planted by a program** in Da Ponte's own examples. The checker catches 28,602 of them (88.9%); on the first run it caught 28,592. When a unit is left off or belongs to another dimension, it catches 11,278 of 11,288 (99.9%). Most of what gets through has the right type and the wrong value, such as `mm` mistyped as `m`. Wrong signs and wrong sizes are counted apart, and the checker sees almost none of those.
 
 The details are in [RESULTS.md](benchmarks/RESULTS.md), [MUTATION.md](benchmarks/MUTATION.md) and [EVALUATION.md](docs/EVALUATION.md), along with how to rerun them.
 
@@ -184,7 +184,7 @@ Each system's extension package has Da Ponte built in, so you don't need to inst
 
 ## Language basics
 
-A file holds one root module, and modules nested inside it are private unless you export them. An annotation on a module says what kind of work it does. There are 21 of them, including `@cad`, `@mechanics`, `@motion`, `@sim`, `@test` and `@fabricate(process: cnc)`. Most of the engineering libraries, like `std.fea` or `std.vehicle`, can be used in any module.
+A file holds one root module, and modules nested inside it are private unless you export them. An annotation on a module says what kind of work it does. There are 21 of them, including `@cad`, `@mechanics`, `@motion`, `@sim`, `@test` and `@fabricate(process: cnc)`. Many engineering libraries, like `std.vehicle` or `std.motor`, can be used in any module. Others belong to one annotation. `std.cad` needs a `@cad` module, and `std.fea` and `std.cfd` need a `@test` module, because a study is a check on the design.
 
 Units are part of a value's type. You write `180 mm`, `9.81 [m/s^2]` or `0.5 [N*m]`, with compound units in brackets. The checker knows that torque and energy are different things even though both are N·m. It also knows an angle isn't a plain number and an absolute temperature isn't a temperature difference.
 
@@ -197,6 +197,64 @@ A check returns `pass`, `fail` or `unknown`. You get `unknown` when the answer c
 The rest is a normal typed language. It has `Int`, records, enums, `Option` and `Result` with exhaustive `match`, and generics. It also has coordinate frames and transforms, quaternions, clocks and timestamps, and signals typed by their rate. `choose` leaves a design value open and lets a search pick it.
 
 If you're an AI model or a tool learning the language, [docs/DAPONTE_FOR_AI.md](docs/DAPONTE_FOR_AI.md) is a short reference that covers the rules new code gets wrong most often.
+
+## Writing a program
+
+This short program shows most of the syntax you need day to day.
+
+```daponte
+module shelf {
+    // A constant has a type, and a quantity carries its unit.
+    export const width = 600 mm;
+    export const load = 12 kg * 9.81 [m/s^2];
+
+    // A record groups named fields.
+    export record Bracket {
+        name: Text;
+        reach: Length;
+        rated: Force;
+    }
+
+    export const brackets = [
+        Bracket(name: "left", reach: 150 mm, rated: 80 N),
+        Bracket(name: "right", reach: 150 mm, rated: 60 N),
+    ];
+
+    // A function with one expression uses `=`. `if` needs an `else` when it gives a value.
+    export fn share(total: Force, count: Int) -> Force = if count > 0 { total / count } else { 0 N };
+
+    // A block body ends with `return`. A `for` loop runs over a list or a range like 0..n.
+    export fn weakest(bs: Array<Bracket>) -> Force {
+        var least = bs[0].rated;
+        for b in bs {
+            if b.rated < least { least = b.rated; }
+        }
+        return least;
+    }
+
+    export const per_bracket = share(load, len(brackets));
+    export const reaches = [b.reach for b in brackets];
+    export const spacing = [i * width / 4 for i in 1..4];
+
+    @test module checks {
+        import std.test as test;
+
+        export const strong_enough = test.expect(per_bracket < weakest(brackets), "a bracket is overloaded");
+        export const fits = test.at_most(sum(reaches), width);
+        export const two_brackets = len(brackets) == 2;
+    }
+}
+```
+
+A file holds one `module`, and `export` makes a name visible outside it. `const` names a value that never changes, and its type is inferred unless you write one (`const width: Length = 600 mm;`). A number with a unit is written with a space, as in `600 mm`, and a compound unit goes in brackets.
+
+A record lists its fields, and you build one by naming every field. You read a field with a dot, as in `b.rated`. Lists hold values of one type. `len(xs)` counts them, `xs + ys` joins two lists and `[f(x) for x in xs if ...]` builds a new one.
+
+Functions declare their parameter and result types. A body that is one expression follows `=`, while a block body ends with `return`. Inside a block, `var` makes a local you can reassign. `for x in xs` and `for i in 0..n` are the loops, and `0..n` stops before `n`. An `if` that gives a value needs an `else`.
+
+In a `@test` module, every exported check is a test, and `daponte test` runs them. A `Bool` constant counts as a test too. `test.expect(cond, "why")` passes when the condition holds and prints its reason only when it fails. `test.at_most`, `test.at_least` and `test.near` compare quantities and print both values. You can try the program above with `daponte check`, `daponte eval` and `daponte test`.
+
+[docs/DAPONTE_SYNTAX_GUIDE.md](docs/DAPONTE_SYNTAX_GUIDE.md) covers the rest of the language with examples, including enums, `match`, `Option` and `Result`, generics, frames and `choose`.
 
 ## Commands
 
@@ -250,7 +308,7 @@ editors/vscode/   the VS Code extension
 
 ## Further reading
 
-[Specification](DaPonte_Unified_Robotics_Specification.md) · [Roadmap](docs/ROADMAP.md) · [Design decisions](docs/DESIGN_DECISIONS.md) · [Evaluation](docs/EVALUATION.md) · [Writing CNC jobs by hand](docs/CNC_GUIDE.md) · [For AI models](docs/DAPONTE_FOR_AI.md)
+[Specification](DaPonte_Unified_Robotics_Specification.md) · [Syntax guide](docs/DAPONTE_SYNTAX_GUIDE.md) · [Roadmap](docs/ROADMAP.md) · [Design decisions](docs/DESIGN_DECISIONS.md) · [Evaluation](docs/EVALUATION.md) · [Writing CNC jobs by hand](docs/CNC_GUIDE.md) · [For AI models](docs/DAPONTE_FOR_AI.md)
 
 ## License
 

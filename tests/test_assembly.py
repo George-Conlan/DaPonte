@@ -48,9 +48,14 @@ class Assembly(unittest.TestCase):
                            "const rig = asm.assembly([p1, p2]);"))
         self.assertEqual(r.diags.codes(), ["ASSEMBLY_ID_DUPLICATE"])
 
-    def test_id_must_be_written_in_the_source(self):
+    def test_an_id_may_be_worked_out(self):
+        """A loop names its parts ("hub_" + text(k)); a written id must still be a name."""
         r = check_text(cad("const n = \"pin\";\nconst p1 = asm.place(pin, id: n);"))
+        self.assertEqual(r.diags.codes(), [])
+        r = check_text(cad("const p1 = asm.place(pin, id: \"2pin\");"))
         self.assertEqual(r.diags.codes(), ["FEATURE_NAME_INVALID"])
+        r = check_text(cad("const p1 = asm.place(pin, id: 2);"))
+        self.assertEqual(r.diags.codes(), ["TYPE_MISMATCH"])
 
     def test_interference_is_measured(self):
         v = values(cad("const fat = cad.extrude(cad.circle(6 mm), 20 mm);\n"

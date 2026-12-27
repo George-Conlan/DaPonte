@@ -1,0 +1,11 @@
+// bug: a foot's turning speed used angleDiff(new, old), and the function gives the second minus the first
+// source: https://github.com/RobotLocomotion/drake/pull/752
+// expect: missed
+// why: both arguments are angles, so the wrong order has the right types
+module bug {
+    fn angle_diff(first: Angle, second: Angle) -> Angle = second - first;
+    const old = 10 deg;
+    const new_yaw = 16 deg;
+    export const yaw_rate = angle_diff(new_yaw, old) / 0.5 s;
+    export const ok = abs(yaw_rate - 12.0 [deg/s]) < 1e-06 [deg/s];
+}

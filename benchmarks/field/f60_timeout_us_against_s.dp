@@ -1,0 +1,9 @@
+// bug: a time in microseconds was compared with a timeout in seconds, so it always looked expired
+// source: https://github.com/PX4/PX4-Autopilot/pull/26497
+// expect: correct
+module bug {
+    const since_motion = 500000 us;
+    const timeout = 2 s;
+    export const expired = since_motion > timeout;
+    export const ok = !expired;
+}

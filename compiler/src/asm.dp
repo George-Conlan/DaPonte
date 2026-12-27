@@ -138,7 +138,18 @@ module asm {
                  tool: if f.tool == "" { "" } else { affine([r[0], r[1], r[2], 0.0, r[3], r[4], r[5], 0.0, r[6], r[7], r[8], 0.0], f.tool) },
                  axis: [0.0 + r[3 * i] * f.axis[0] + r[3 * i + 1] * f.axis[1] + r[3 * i + 2] * f.axis[2] for i in 0..3]);
 
-    fn place(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
+    /// A valid name, as Python's str.isidentifier() says for the names people write (kinds.identifier).
+    fn identifier(s: Text) -> Bool =
+        len(s) > 0 && !(code(s[0]) >= 48 && code(s[0]) <= 57)
+        && all([(code(s[i]) >= 48 && code(s[i]) <= 57) || (code(s[i]) >= 65 && code(s[i]) <= 90) || (code(s[i]) >= 97 && code(s[i]) <= 122)
+                || s[i] == "_" || code(s[i]) > 127 for i in 0..len(s)]);
+
+    fn place(a: Map<Text, val.Value>, worker: Text) -> mech.Out =
+        if identifier(val.text_value(mech.arg(a, "id"))) { placed_at(a, worker) }
+        else { mech.fail("FEATURE_NAME_INVALID", "'" + val.text_value(mech.arg(a, "id")) + "' cannot be an instance's id: use letters, digits and _, not starting with a digit"
+                         + mech.help_mark + "e.g. \"hub_\" + text(i)") };
+
+    fn placed_at(a: Map<Text, val.Value>, worker: Text) -> mech.Out {
         const original = mech.arg(a, "part");
         const part = cad.part_of(original);
         const id = val.text_value(mech.arg(a, "id"));
@@ -188,8 +199,10 @@ module asm {
 
     // ---------------------------------------------------------------- overlaps
 
-    /// The worker's answers to many statements, asked in batches that fit one request.
+    /// The worker's answers to many statements: a big assembly's pairs shared among four workers, else asked in
+    /// batches that fit one request.
     fn volumes(statements: Array<Text>, worker: Text) -> cad.Asked {
+        if all([len(s) < 25000 for s in statements]) { return cad.ask_side_by_side(worker, statements, 4); }
         var lines: Array<Text> = [];
         var batch: Array<Text> = [];
         var size = 0;
@@ -211,16 +224,42 @@ module asm {
 
     fn shape_of(i: Inst) -> Text = cad.part_of(i.placed).shape;
 
-    /// The overlap of every pair from `xs` with every pair from `ys` (each pair once when they are one list).
+    /// Where an instance stands: its part's box turned and moved as the instance is, as [xmin, ymin, zmin, xmax, ymax,
+    /// zmax] (mm), a little larger than the part so that parts that touch are still asked about.
+    fn placed_box(i: Inst) -> Array<Scalar> =
+        if len(cad.part_of(i.def).low) == 3 && len(cad.part_of(i.def).high) == 3 && len(i.m) == 12 { box_of(i) } else { [-1.0e300, -1.0e300, -1.0e300, 1.0e300, 1.0e300, 1.0e300] };
+
+    fn box_of(i: Inst) -> Array<Scalar> {
+        const p = cad.part_of(i.def);
+        const corners = [[if floor(c / 4) % 2 == 0 { p.low[0] } else { p.high[0] }, if floor(c / 2) % 2 == 0 { p.low[1] } else { p.high[1] },
+                          if c % 2 == 0 { p.low[2] } else { p.high[2] }] for c in 0..8];
+        const at = [[i.m[4 * r] * x[0] + i.m[4 * r + 1] * x[1] + i.m[4 * r + 2] * x[2] + i.m[4 * r + 3] for r in 0..3] for x in corners];
+        const lo = [min([x[r] for x in at]) for r in 0..3];
+        const hi = [max([x[r] for x in at]) for r in 0..3];
+        const pad = 1.0e-6 * max(1.0, max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])));
+        return [lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad];
+    }
+
+    fn boxes_meet(a: Array<Scalar>, b: Array<Scalar>) -> Bool =
+        !(a[3] < b[0] || b[3] < a[0] || a[4] < b[1] || b[4] < a[1] || a[5] < b[2] || b[5] < a[2]);
+
+    /// The least overlap (mm³) that counts (std_assembly._least_overlap): a millionth of a cubic millimetre, or a
+    /// millionth of the smaller part when that is less.
+    fn least_overlap(a: Inst, b: Inst) -> Scalar = min(1.0e-6, 1.0e-6 * min(cad.part_of(a.def).volume, cad.part_of(b.def).volume));
+
+    /// The overlap of every pair from `xs` with every pair from `ys` (each pair once when they are one list). Only
+    /// pairs whose boxes meet are intersected: the rest cannot overlap.
     fn overlaps(xs: Array<Inst>, ys: Array<Inst>, same: Bool, worker: Text) -> Found {
+        const xb = [placed_box(i) for i in xs];
+        const yb = if same { xb } else { [placed_box(i) for i in ys] };
         var pairs: Array<Array<Int>> = [];
-        for i in 0..len(xs) { for j in (if same { i + 1 } else { 0 })..len(ys) { pairs = pairs + [[i, j]]; } }
+        for i in 0..len(xs) { for j in (if same { i + 1 } else { 0 })..len(ys) { if boxes_meet(xb[i], yb[j]) { pairs = pairs + [[i, j]]; } } }
         const r = volumes(["volume common " + shape_of(xs[p[0]]) + " " + shape_of(ys[p[1]]) for p in pairs], worker);
         const bad = [l for l in r.lines if starts_with(l, "fail ")];
         const vols = [if len(cad.words(l)) > 1 { cad.num(cad.words(l)[1]) } else { 0.0 } for l in r.lines];
         return if r.code != "" { Found(overlaps: [], code: r.code, message: r.message) }
             else if len(bad) > 0 { Found(overlaps: [], code: cad.words(bad[0])[1], message: join([cad.words(bad[0])[k] for k in 2..len(cad.words(bad[0]))], " ")) }
-            else { Found(overlaps: [Overlap(a: xs[pairs[k][0]].id, b: ys[pairs[k][1]].id, vol: vols[k]) for k in 0..len(pairs) if k < len(vols) && vols[k] > 1e-6],
+            else { Found(overlaps: [Overlap(a: xs[pairs[k][0]].id, b: ys[pairs[k][1]].id, vol: vols[k]) for k in 0..len(pairs) if k < len(vols) && vols[k] > 0.0 && vols[k] > least_overlap(xs[pairs[k][0]], ys[pairs[k][1]])],
                          code: "", message: "") };
     }
 
@@ -468,6 +507,79 @@ module asm {
     /// and title), its name, its material, the instances of it, and its BREP file in the work folder.
     record Def { key: Text; name: Text; title: Text; material: Text; colour: Text; insts: Array<Int>; brep: Text; }
 
+    // ---------------------------------------------------------------- the assembly as exports write it
+
+    /// A shape as the shape it was moved or turned from (cad.translate, cad.rotate, asm.place) and the 3x4 transform
+    /// (rows, mm) that puts that one here.
+    record Peel { shape: Text; m: Array<Scalar>; }
+
+    /// Where the k words from `at` end (each followed by one space): the start of what follows them.
+    fn after_words(t: Text, at: Int, k: Int) -> Int =
+        if k == 0 { at } else { match find(t, " ", at) { some(e) => after_words(t, e + 1, k - 1), none => -1 } };
+
+    fn numbers_in(t: Text, from: Int, to: Int) -> Array<Scalar> =
+        [match parse_number(w) { some(x) => x, none => 0.0 } for w in split(slice(t, from, to - 1), " ")];
+
+    /// The transform that turns by rad about the axis through o (Rodrigues; cos and sin to 12 places, so quarter turns
+    /// are exact), as std_cad.turn_matrix.
+    fn turn_matrix(o: Array<Scalar>, axis: Array<Scalar>, rad: Scalar) -> Array<Scalar> {
+        const size = sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+        const k = [x / size for x in axis];
+        const c = round12(mech.r_cos(rad));
+        const s = round12(mech.r_sin(rad));
+        const r = [c + (1.0 - c) * k[0] * k[0], (1.0 - c) * k[0] * k[1] - s * k[2], (1.0 - c) * k[0] * k[2] + s * k[1],
+                   (1.0 - c) * k[1] * k[0] + s * k[2], c + (1.0 - c) * k[1] * k[1], (1.0 - c) * k[1] * k[2] - s * k[0],
+                   (1.0 - c) * k[2] * k[0] - s * k[1], (1.0 - c) * k[2] * k[1] + s * k[0], c + (1.0 - c) * k[2] * k[2]];
+        var out: Array<Scalar> = [];
+        for i in 0..3 { out = out + [r[3 * i], r[3 * i + 1], r[3 * i + 2], o[i] - (r[3 * i] * o[0] + r[3 * i + 1] * o[1] + r[3 * i + 2] * o[2])]; }
+        return out;
+    }
+
+    /// The shape with its leading moves, turns and placements taken off, and the transform they made.
+    fn peel(shape: Text) -> Peel {
+        const words = if starts_with(shape, "move ") { 4 } else if starts_with(shape, "rotate ") { 8 } else if starts_with(shape, "affine ") { 13 } else { 0 };
+        const e = if words > 0 { after_words(shape, 0, words) } else { -1 };
+        const xs = if e > 0 { numbers_in(shape, after_words(shape, 0, 1), e) } else { [] };
+        const inner = if e > 0 && len(xs) == words - 1 { peel(slice(shape, e, len(shape))) } else { Peel(shape: shape, m: ident) };
+        const m = if e <= 0 || len(xs) != words - 1 { ident }
+            else if words == 4 { [1.0, 0.0, 0.0, xs[0], 0.0, 1.0, 0.0, xs[1], 0.0, 0.0, 1.0, xs[2]] }
+            else if words == 8 { turn_matrix([xs[0], xs[1], xs[2]], [xs[3], xs[4], xs[5]], xs[6]) }
+            else { xs };
+        return if e <= 0 || len(xs) != words - 1 { inner } else { Peel(shape: inner.shape, m: compose(m, inner.m)) };
+    }
+
+    /// The assembly as exports write it (std_assembly.exported): each instance's part as the part it was moved or turned
+    /// from, placed by both transforms, so copies moved apart are one part used where each stands. `keys` tells parts
+    /// apart where they stand (std_assembly._definition_key) and `shapes` is each instance's part as defined.
+    record View { a: Asm; keys: Array<Text>; shapes: Array<Text>; code: Text; message: Text; }
+
+    fn round_to(x: Scalar, places: Int) -> Scalar {
+        const f = if places == 6 { 1.0e6 } else { 1.0e4 };
+        return (0.0 + floor(x * f + 0.5)) / f;
+    }
+
+    fn view_of(a: Asm, worker: Text) -> View {
+        const peels = [peel(cad.part_of(i.def).shape) for i in a.insts];
+        var at: Map<Text, Int> = [:];
+        var distinct: Array<Text> = [];
+        for p in peels { if !has(at, p.shape) { at = put(at, p.shape, len(distinct)); distinct = distinct + [p.shape]; } }
+        var asked: Array<Text> = [];
+        for d in distinct { asked = asked + ["measure " + d, "inertia " + d]; }
+        const r = if worker != "" && len(distinct) > 0 { volumes(asked, worker) } else { cad.Asked(lines: [], code: "", message: "") };
+        // a part the worker cannot measure keeps its own shape as its key (its STEP then says what is wrong with it)
+        const geometry = [if 2 * k + 1 < len(r.lines) && starts_with(r.lines[2 * k], "measure ") && starts_with(r.lines[2 * k + 1], "inertia ")
+                              && len(cad.words(r.lines[2 * k])) >= 8 && len(cad.words(r.lines[2 * k + 1])) >= 5 {
+                              val.g_sig(cad.num(cad.words(r.lines[2 * k])[1]) / 1.0e9, 12) + " "
+                              + join([val.g_sig(round_to(cad.num(cad.words(r.lines[2 * k])[c]), 6), 12) for c in 2..8], " ") + " "
+                              + join([val.g_sig(round_to(cad.num(cad.words(r.lines[2 * k + 1])[c]), 4), 10) for c in 2..5], " ") }
+                          else { distinct[k] } for k in 0..len(distinct)];
+        const keys = [match get(at, peels[k].shape) { some(d) => geometry[d], none => peels[k].shape } + "|" + material_name(cad.part_of(a.insts[k].def)) + "|" + cad.title_of(a.insts[k].def)
+                      for k in 0..len(a.insts)];
+        const insts = [Inst(a.insts[k], m: compose(a.insts[k].m, peels[k].m)) for k in 0..len(a.insts)];
+        return if r.code != "" { View(a: a, keys: keys, shapes: [], code: r.code, message: r.message) }
+            else { View(a: Asm(a, insts: insts), keys: keys, shapes: [p.shape for p in peels], code: "", message: "") };
+    }
+
     fn material_name(part: cad.Part) -> Text = if len(part.material) > 0 { val.text_value(val.member_of(part.material[0], "@desc")) } else { "" };
     fn material_colour(part: cad.Part) -> Text = if len(part.material) > 0 { val.text_value(val.member_of(part.material[0], "@colour")) } else { "" };
 
@@ -502,12 +614,12 @@ module asm {
 
     /// The parts of an assembly in the order it first places each, named as std_assembly.part_names names them: the
     /// part's title, else its first instance's id less a side or number suffix its instances share, unique.
-    fn defs_of(a: Asm) -> Array<Def> {
+    fn defs_of(a: Asm, keys: Array<Text>) -> Array<Def> {
         var out: Array<Def> = [];
         for k in 0..len(a.insts) {
             const part = cad.part_of(a.insts[k].def);
             const title = cad.title_of(a.insts[k].def);
-            const key = cad.revision(part) + "|" + material_name(part) + "|" + title;
+            const key = keys[k];
             const at = [d for d in 0..len(out) if out[d].key == key];
             out = if len(at) == 0 { out + [Def(key: key, name: "", title: title, material: material_name(part), colour: look_colour(material_name(part), material_colour(part)),
                                                insts: [k], brep: "")] }
@@ -530,7 +642,7 @@ module asm {
 
     /// A number as STEP writes a real: always with its point ("35.", "1.E-07").
     fn real(x: Scalar) -> Text {
-        const s = if x == 0.0 { "0." } else { val.g_sig(x, 15) };
+        const s = if x == 0.0 { "0." } else { text(x, exact: true) };
         const e = match find(s, "e") { some(k) => k, none => len(s) };
         const mant = slice(s, 0, e);
         const point = if val.is_found(find(mant, ".")) { mant } else { mant + "." };
@@ -681,7 +793,8 @@ module asm {
     /// each instance, and its STL, every instance meshed where it stands (0.01 mm, 0.1 rad); the first "file" is what
     /// build says of it.
     export fn assembly_files(q: Text, v: val.Value, stem: Text, formats: Array<Text>, worker: Text, mesher: Text, folder: Text) -> cad.Written {
-        const a = asm_of(v);
+        const seen = view_of(asm_of(v), worker);
+        const a = seen.a;
         // each instance's box where it stands (the placed part keeps its definition's), as CadQuery boxes the compound
         const measured = if worker != "" && len(a.insts) > 0 { cad.ask(worker, ["measure " + shape_of(i) for i in a.insts]) } else { cad.Asked(lines: [], code: "", message: "") };
         const boxes = [[cad.num(w) for w in [cad.words(l)[k] for k in 2..8]] for l in measured.lines if starts_with(l, "measure ") && len(cad.words(l)) >= 8];
@@ -689,7 +802,7 @@ module asm {
         const high = [if len(boxes) > 0 { max([b[k + 3] for b in boxes]) } else { 0.0 } for k in 0..3];
         const said = "@@said " + q + ": assembly of " + text(len(a.insts)) + " instances (" + join([i.id for i in a.insts], ", ") + "), "
             + join([val.g_sig(high[k] - low[k], 4) for k in 0..3], " × ") + " mm";
-        const found = defs_of(a);
+        const found = defs_of(a, seen.keys);
         const defs = [Def(found[k], brep: folder + "/asm_part_" + text(k) + ".brep") for k in 0..len(found)];
         var out = if any([f == "3mf" for f in formats]) { cad.Written(files: [], code: "CAD_INVALID", message: "3MF output is for single parts; build an assembly as STEP or STL") }
             else if !all([f == "stl" || f == "step" for f in formats]) { cad.Written(files: [], code: "NOT_EVALUATED", message: "building an assembly as " + join(formats, ", ") + " is not worked out by the evaluator in Da Ponte yet") }
@@ -697,11 +810,12 @@ module asm {
             else if folder == "" { cad.Written(files: [], code: "NOT_EVALUATED", message: "writing an assembly's files needs a work folder (--work) in the evaluator in Da Ponte") }
             else if len(a.insts) == 0 { cad.Written(files: [], code: "CAD_INVALID", message: "the assembly has no instances") }
             else if measured.code != "" { cad.Written(files: [], code: measured.code, message: measured.message) }
+            else if seen.code != "" { cad.Written(files: [], code: seen.code, message: seen.message) }
             else if len(boxes) != len(a.insts) { cad.Written(files: [], code: "CAD_OPERATION_FAILED", message: "the CAD worker could not measure the assembly's parts") }
             else { cad.Written(files: [], code: "", message: "") };
         for d in defs {
             if out.code == "" {
-                const wrote = cad.ask(worker, ["brep " + cad.escaped(d.brep) + " " + cad.part_of(a.insts[d.insts[0]].def).shape]);
+                const wrote = cad.ask(worker, ["brep " + cad.escaped(d.brep) + " " + seen.shapes[d.insts[0]]]);
                 out = if wrote.code != "" { cad.Written(files: [], code: wrote.code, message: wrote.message) }
                       else if len(wrote.lines) > 0 && starts_with(wrote.lines[0], "fail ") { cad.Written(files: [], code: cad.words(wrote.lines[0])[1], message: join([cad.words(wrote.lines[0])[k] for k in 2..len(cad.words(wrote.lines[0]))], " ")) }
                       else { out };
@@ -716,13 +830,13 @@ module asm {
                 var lines: Array<Text> = [];
                 if f == "stl" {
                     const ran = io.run(mesher, args: ["stl", "@" + list, path, "0.01", "0.1"], limit: 600 s);
-                    lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] };
+                    lines = match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED " + cad.no_answer("the mesh worker", why, "10 minutes")] };
                 }
                 else {
                     for k in 0..len(defs) {
                         if len(lines) == 0 || lines[len(lines) - 1] == "step" {
                             const ran = io.run(mesher, args: ["step", defs[k].brep, parts[k]], limit: 600 s);
-                            lines = lines + (match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED the mesh worker could not run: " + why] });
+                            lines = lines + (match ran { ok(r) => [trim(x) for x in split(r.output, "\n") if trim(x) != ""], err(why) => ["fail CAD_OPERATION_FAILED " + cad.no_answer("the mesh worker", why, "10 minutes")] });
                         }
                     }
                 }
@@ -775,9 +889,10 @@ module asm {
     /// parent link and of its own link, the parent's reference turned to the middle of the joint's range; the parts
     /// that move; and the mates (axis lines and points coincident, the range as a limit angle, the rest of a link
     /// locked to its main part). The base (every part on no joint) stays fixed. [] when it has no joints.
-    export fn solidworks_plan(v: val.Value) -> Array<Text> {
-        const a = asm_of(v);
-        const defs = defs_of(a);
+    export fn solidworks_plan(v: val.Value, worker: Text) -> Array<Text> {
+        const seen = view_of(asm_of(v), if len(asm_of(v).joints) == 0 { "" } else { worker });
+        const a = seen.a;
+        const defs = defs_of(a, seen.keys);
         const part = [match first([d.name for d in defs if any([k == x for x in d.insts])]) { some(nm) => nm, none => "" } for k in 0..len(a.insts)];
         var moving: Array<Text> = [];
         for j in a.joints { moving = moving + j.parts; }

@@ -1,0 +1,6 @@
+// bug: a housing 8 mm tall hollowed out with 5 mm walls, which leaves no inside
+// expect: CAD_OPERATION_FAILED
+@cad module part {
+    import std.cad as cad;
+    export const box = cad.shell(cad.box([30 mm, 20 mm, 8 mm]), thickness: 5 mm);
+}

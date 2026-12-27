@@ -1,0 +1,11 @@
+// bug: a rewrite of one line moved a bracket and turned the sign of the accelerometer trim round
+// source: https://github.com/betaflight/betaflight/pull/2547
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const wanted = 10 deg;
+    const attitude = 4 deg;
+    const trim = 1 deg;
+    export const error = wanted - (attitude + trim);
+    export const ok = abs(error - 7.0 deg) < 1e-06 deg;
+}

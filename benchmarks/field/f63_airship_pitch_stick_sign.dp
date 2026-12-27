@@ -1,0 +1,9 @@
+// bug: an airship's pitch stick, positive for nose down, was published as a pitch torque, positive for nose up
+// source: https://github.com/PX4/PX4-Autopilot/pull/28739
+// expect: missed
+// why: the stick and the torque setpoint are both plain numbers from -1 to 1, and a plain number has no direction in Da Ponte
+module bug {
+    const stick_pitch = 0.4;                 // nose down
+    export const torque_y = stick_pitch;     // positive is nose up
+    export const ok = abs(torque_y + 0.4) < 1e-06;
+}

@@ -1,0 +1,9 @@
+// bug: the speed below which braking ends stayed 10 (cm/s) when the speeds compared with it were changed to m/s
+// source: https://github.com/ArduPilot/ardupilot/pull/34287
+// expect: correct
+module bug {
+    const speed_0 = 10 [cm/s];
+    const vel_right = 2.5 [m/s];
+    export const slow = abs(vel_right) <= speed_0;
+    export const ok = !slow;
+}

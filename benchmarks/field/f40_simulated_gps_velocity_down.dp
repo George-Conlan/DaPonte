@@ -1,0 +1,10 @@
+// bug: a simulated GPS packed the down velocity where the receiver reads an up velocity
+// source: https://github.com/ArduPilot/ardupilot/pull/35182
+// expect: TYPE_KIND_MISMATCH
+// how: speedD is down-positive by name; the corrected comment says the reader takes it up-positive
+module bug {
+    fn pack_vertical(v: LinearSpeed<up>) -> LinearSpeed<up> = v;
+    const speed_d: LinearSpeed<down> = 1.5 [m/s];
+    export const packed = pack_vertical(speed_d);
+    export const ok = abs(packed + 1.5 [m/s]) < 1e-06 [m/s];
+}

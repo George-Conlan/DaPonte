@@ -103,5 +103,32 @@ class Refusals(unittest.TestCase):
                                               'brd.track("BUF", from: "U2.1", to: "U2.9"')))    # no pad 9
 
 
+class MotorDriver(unittest.TestCase):
+    """examples/motor_driver.dp: a chip with an exposed pad, on four layers, beside pads no net uses."""
+
+    def test_openings_in_the_paste_are_not_copper(self):
+        from daponte.std_board import real_footprint
+        fp = real_footprint("Package_DFN_QFN:QFN-56-1EP_7x7mm_P0.4mm_EP3.2x3.2mm")
+        self.assertEqual([p.name for p in fp.pads if not p.name], [])  # the paste under the ground pad
+        self.assertEqual(len(fp.pads), 57)
+
+    def test_an_unused_pad_keeps_the_copper_clearance_and_not_the_holes(self):
+        from daponte import std_board as B
+        fp = B.FootprintVal("two", [B.PadVal("1", 0.0, 0.0, 1e-3, 1e-3, "rect", None),
+                                    B.PadVal("2", 1.15e-3, 0.0, 1e-3, 1e-3, "rect", None)])  # 0.15 mm apart
+        b = B.BoardVal(name="b", outline=[(-5e-3, -5e-3), (5e-3, -5e-3), (5e-3, 5e-3), (-5e-3, 5e-3)],
+                       parts=[B.PlacementVal("U1", fp, 0.0, 0.0, 0.0, ["A", ""])], nets=[B.NetVal("A", None)], tracks=[],
+                       vias=[], holes=[], thickness=1.6e-3, copper=35e-6, clearance=0.13e-3, edge=0.3e-3,
+                       hole_clearance=0.25e-3, min_width=0.15e-3, rise=10.0)
+        self.assertNotIn("mm apart, at least", str(B.check(b)))
+
+    def test_the_example_passes_its_checks(self):
+        text = (EXAMPLE.parent / "motor_driver.dp").read_text(encoding="utf-8")
+        v = values(text.replace("export const kicad_wiring = sch.erc(wiring);", "")
+                   .replace("export const kicad_board = brd.drc(board);", ""))
+        self.assertEqual(v["driver.wiring_rules"].status, "pass", v["driver.wiring_rules"].message)
+        self.assertEqual(v["driver.board_rules"].status, "pass", v["driver.board_rules"].message)
+
+
 if __name__ == "__main__":
     unittest.main()

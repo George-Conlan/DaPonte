@@ -1,0 +1,11 @@
+// bug: a control loop that goes over every sample since it started, so each tick takes longer until it misses its time
+// expect: CONTROL_LOOP_UNBOUNDED
+@control(rate: 1000 Hz) module c {
+    import std.control as control;
+    export record State { samples: Int; }
+    export record Input { x: Scalar; }
+    export record Step { state: State; y: Scalar; }
+    export const initial = State(samples: 0);
+    fn sum_to(k: Int) -> Int { var s = 0; for i in 0..k { s = s + i; } return s; }
+    export fn tick(state: State, input: Input) -> Step = Step(state: State(samples: state.samples + 1), y: sum_to(state.samples) * input.x);
+}

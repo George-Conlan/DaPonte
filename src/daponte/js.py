@@ -15,7 +15,10 @@ from . import ir
 
 
 def jname(qualified: str) -> str:
-    return qualified.replace(".", "__")
+    return ir.safe_name(qualified.replace(".", "__"))
+
+
+safe = ir.safe_name
 
 
 RUNTIME = """// ---- runtime: faults never throw; they are recorded and the code carries on with a safe value
@@ -63,7 +66,7 @@ function fln(x) { if (x <= 0) { fault("ln of a value that is not positive"); ret
 
 NUM_FNS = {"sqrt": "fsqrt", "sin": "Math.sin", "cos": "Math.cos", "pow": "fpow", "tan": "ftan", "asin": "fasin",
            "acos": "facos", "atan": "Math.atan", "atan2": "Math.atan2", "exp": "fexp", "ln": "fln",
-           "round": "iround", "floor": "ifloor", "ceil": "iceil"}
+           "log": "fln", "log10": "Math.log10", "cbrt": "Math.cbrt", "round": "iround", "floor": "ifloor", "ceil": "iceil"}
 INT_FNS = {"ipow": "ipow", "shift_left": "ishl", "shift_right": "ishr"}
 
 
@@ -99,7 +102,7 @@ class JsGen:
         if isinstance(x, ir.Lit):
             return self.lit(x)
         if isinstance(x, ir.Local):
-            return x.name
+            return safe(x.name)
         if isinstance(x, ir.Global):
             return jname(x.qualified)
         if isinstance(x, ir.CallFn):
@@ -139,15 +142,15 @@ class JsGen:
         if isinstance(x, ir.MakeRecord):  # each field as its record declares it
             decl = self.p.records.get(x.type.name)
             types = dict(decl.fields) if decl is not None else {}
-            return "{ " + ", ".join(f"{n}: {self.to(v, types.get(n))}" for n, v in x.fields) + " }"
+            return "{ " + ", ".join(f"{safe(n)}: {self.to(v, types.get(n))}" for n, v in x.fields) + " }"
         if isinstance(x, ir.GetField):
-            return f"{self.e(x.obj)}.{x.field}"
+            return f"{self.e(x.obj)}.{safe(x.field)}"
         if isinstance(x, ir.MakeArray):
             return "[" + ", ".join(self.to(i, x.type.elem) for i in x.items) + "]"
         if isinstance(x, ir.GetIndex):
             return f"at({self.e(x.obj)}, {self.e(x.index)})"
         if isinstance(x, ir.Variant):
-            return f"{jname(x.type.name)}.{x.variant}"
+            return f"{jname(x.type.name)}.{safe(x.variant)}"
         if isinstance(x, ir.MakeOption):
             if x.value is None:
                 return "{ has: false, value: undefined }"
@@ -168,14 +171,14 @@ class JsGen:
         for i, (kind, bind, variant, body) in enumerate(x.arms):
             bound = ""
             if bind is not None:
-                bound = f"const {bind} = {m}.{'error' if kind == 'err' else 'value'}; "
+                bound = f"const {safe(bind)} = {m}.{'error' if kind == 'err' else 'value'}; "
             ret = f"{bound}return {self.to(body, x.type)};"
             if i == len(x.arms) - 1 or kind == "wild":
                 parts.append(ret)  # the match is exhaustive, so the last arm needs no test
                 break
             cond = {"some": f"{m}.has", "none": f"!{m}.has", "ok": f"{m}.ok", "err": f"!{m}.ok"}.get(kind)
             if cond is None:
-                cond = f"{m} === {jname(x.subject.type.name)}.{variant}"
+                cond = f"{m} === {jname(x.subject.type.name)}.{safe(variant)}"
             parts.append(f"if ({cond}) {{ {ret} }}")
         parts.append("})()")
         return " ".join(parts)
@@ -188,18 +191,18 @@ class JsGen:
             if isinstance(s, ir.Let):
                 self.locals[s.name] = s.type
                 q = "let" if s.mutable else "const"
-                out.append(f"{ind}{q} {s.name} = {self.to(s.value, s.type)};")
+                out.append(f"{ind}{q} {safe(s.name)} = {self.to(s.value, s.type)};")
             elif isinstance(s, ir.Set):
-                out.append(f"{ind}{s.name} = {self.to(s.value, self.locals.get(s.name))};")
+                out.append(f"{ind}{safe(s.name)} = {self.to(s.value, self.locals.get(s.name))};")
             elif isinstance(s, ir.ForRange):
                 self.tmp += 1
                 k = f"daponte_i{self.tmp}"
                 out.append(f"{ind}for (let {k} = {self.e(s.low)}; {k} < {self.e(s.high)}; ++{k}) {{")
-                out.append(f"{ind}    const {s.var} = {k};")
+                out.append(f"{ind}    const {safe(s.var)} = {k};")
                 out += self.stmts(s.body, ind + "    ")
                 out.append(f"{ind}}}")
             elif isinstance(s, ir.ForEach):
-                out.append(f"{ind}for (const {s.var} of {self.e(s.items)}) {{")
+                out.append(f"{ind}for (const {safe(s.var)} of {self.e(s.items)}) {{")
                 out += self.stmts(s.body, ind + "    ")
                 out.append(f"{ind}}}")
             elif isinstance(s, ir.IfThen):
@@ -209,6 +212,16 @@ class JsGen:
                     out.append(f"{ind}}} else {{")
                     out += self.stmts(s.otherwise, ind + "    ")
                 out.append(f"{ind}}}")
+            elif isinstance(s, ir.While):
+                out.append(f"{ind}while ({self.e(s.cond)}) {{")
+                out += self.stmts(s.body, ind + "    ")
+                out.append(f"{ind}}}")
+            elif isinstance(s, ir.Return):
+                out.append(f"{ind}return {self.to(s.value, self.ret)};")
+            elif isinstance(s, ir.Break):
+                out.append(f"{ind}break;")
+            elif isinstance(s, ir.Continue):
+                out.append(f"{ind}continue;")
         return out
 
     def generate(self, title: str) -> str:
@@ -216,17 +229,18 @@ class JsGen:
                "// Quantities are numbers in SI units (m, kg, s, rad); Int is a BigInt, kept to 64 bits.",
                "", RUNTIME]
         for name, et in self.p.enums.items():
-            items = ", ".join(f"{v}: {i}" for i, v in enumerate(et.variants))
+            items = ", ".join(f"{safe(v)}: {i}" for i, v in enumerate(et.variants))
             out += [f"export const {jname(name)} = Object.freeze({{ {items} }});"]
         if self.p.enums:
             out.append("")
         for name, fn in self.p.functions.items():
             self.locals = {n: t for n, t in fn.params}
-            params = ", ".join(n for n, _ in fn.params)
+            params = ", ".join(safe(n) for n, _ in fn.params)
+            self.ret = fn.ret
             body = self.stmts(fn.body, "    ")
             out += [f"/** {line} */" for line in fn.doc.splitlines()[:1]]
             out += [f"export function {jname(name)}({params}) {{"] + body
-            out += [f"    return {self.to(fn.result, fn.ret)};", "}", ""]
+            out += ([f"    return {self.to(fn.result, fn.ret)};"] if fn.result is not None else []) + ["}", ""]
         self.locals = {}
         for name, c in self.p.constants.items():
             out.append(f"export const {jname(name)} = {self.to(c.value, c.type)};")
@@ -270,7 +284,7 @@ def harness(prog: ir.Program, module_file: str) -> str:
             lines.append(f'flat("{path}", {expr} ? 1 : 0);')
         elif t.kind == "record":
             for f, ft in t.fields:
-                emit(f"{path}.{f}", f"{expr}.{f}", ft)
+                emit(f"{path}.{f}", f"{expr}.{safe(f)}", ft)
 
     for name, c in prog.constants.items():
         if name not in prog.skipped and c.type.kind in ("num", "int", "bool", "enum", "record"):

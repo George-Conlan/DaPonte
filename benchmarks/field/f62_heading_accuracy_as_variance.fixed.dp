@@ -1,0 +1,7 @@
+// the fix: square it first
+module bug {
+    fn reset_yaw(variance: [rad^2]) -> Scalar = variance;
+    const heading_accuracy = 0.1 rad;
+    export const used = reset_yaw(heading_accuracy * heading_accuracy);
+    export const ok = abs(used - 0.01) < 1e-06;
+}

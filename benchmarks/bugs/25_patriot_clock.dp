@@ -1,0 +1,9 @@
+// bug: Patriot battery at Dhahran (1991): the 0.1 s clock tick was cut to 24 bits, so after 100 hours the time was a third of a second out and the radar looked in the wrong place
+// source: US General Accounting Office, Patriot Missile Defense, IMTEC-92-26 (February 1992) (https://www.gao.gov/assets/imtec-92-26.pdf)
+// expect: missed
+// why: a rounding error of the machine's number format has the right unit, and Da Ponte has no type for a fixed-point number of so many bits
+module bug {
+    const tick = 209715 / 2097152 * 1 s;   // 0.1 s cut to the register's bits
+    const ticks = 3600000;                 // 100 hours
+    export const ok = abs(ticks * tick - 100 h) < 0.1 s;
+}

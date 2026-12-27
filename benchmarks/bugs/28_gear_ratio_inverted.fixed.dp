@@ -1,0 +1,6 @@
+module bug {
+    const motor: Torque = torque(0.4 [N*m]);
+    const ratio = 5;                          // motor turns per output turn
+    const output = motor * ratio;
+    export const ok = output > motor;
+}

@@ -1,0 +1,7 @@
+// the fix: the factor for knots
+module bug {
+    const vcas = 100;
+    const knot = 0.514444 [m/s];
+    export const airspeed = vcas * knot;
+    export const ok = abs(airspeed - 51.4444 [m/s]) < 0.001 [m/s];
+}

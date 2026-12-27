@@ -33,7 +33,7 @@ class Piece:
     va: int = -1
     vb: int = -1
     poly: list = field(default_factory=list)  # a spline: points along it, from a to b
-    spline: tuple = ()  # a spline: (the points it passes through, its start direction, its end direction)
+    spline: tuple = ()  # a spline: (the points it passes through, its end directions, its B-spline data)
     also: tuple = ()  # the ids of other curves lying along this same piece (lines drawn over each other)
 
     def at(self, s: float) -> tuple:
@@ -61,9 +61,81 @@ def centripetal(pts) -> list:
     return [x / u[-1] for x in u]
 
 
-def spline_points(pts, dirs=(), n: int = 96) -> list:
+def bspline_at(pts, bs, t: float) -> tuple:
+    """The point of the B-spline with poles `pts` and bs = (degree, whole knot vector, weights or none) at parameter
+    t (de Boor's algorithm, on the poles times their weights when it is rational)."""
+    p, ks, ws = bs
+    n = len(pts)
+    k = p
+    while k < n - 1 and ks[k + 1] <= t:
+        k += 1
+    w = list(ws) if ws else [1.0] * n
+    d = [(pts[j + k - p][0] * w[j + k - p], pts[j + k - p][1] * w[j + k - p], w[j + k - p]) for j in range(p + 1)]
+    for r in range(1, p + 1):
+        for j in range(p, r - 1, -1):
+            lo, hi = ks[j + k - p], ks[j + 1 + k - r]
+            a = (t - lo) / (hi - lo)
+            d[j] = tuple((1.0 - a) * d[j - 1][c] + a * d[j][c] for c in range(3))
+    return (d[p][0] / d[p][2], d[p][1] / d[p][2])
+
+
+def bspline_piece(pts, bs, t0: float, t1: float) -> tuple:
+    """The part of a B-spline from parameter t0 to t1 as a B-spline of its own, exactly: each end's knot inserted
+    until it is repeated degree + 1 times (Boehm's algorithm), the poles between kept, and the knots then scaled to
+    run from 0 to 1. Returns (poles, (degree, knots, weights))."""
+    p, ks, ws = bs
+    rational = bool(ws)
+    hs = [(x * w, y * w, w) for (x, y), w in zip(pts, ws if rational else [1.0] * len(pts))]
+    ks = list(ks)
+    ends = []
+    for u in (t0, t1):
+        for kv in ks:  # an end at a knot already there is that knot
+            if abs(kv - u) <= 1e-12 * max(1.0, abs(ks[-1] - ks[0])):
+                u = kv
+        while sum(1 for kv in ks if kv == u) < p + 1:
+            n = len(hs)
+            k = p
+            while k < n - 1 and ks[k + 1] <= u:
+                k += 1
+            new = []
+            for i in range(n + 1):
+                if i <= k - p:
+                    new.append(hs[i])
+                elif i <= k:
+                    a = (u - ks[i]) / (ks[i + p] - ks[i])
+                    new.append(tuple((1.0 - a) * hs[i - 1][c] + a * hs[i][c] for c in range(3)))
+                else:
+                    new.append(hs[i - 1])
+            hs = new
+            ks = ks[:k + 1] + [u] + ks[k + 1:]
+        ends.append(u)
+    t0, t1 = ends
+    first = min(i for i, kv in enumerate(ks) if kv == t0)
+    last = max(i for i, kv in enumerate(ks) if kv == t1)
+    sub = ks[first:last + 1]
+    poles = hs[first:first + len(sub) - p - 1]
+    span = sub[-1] - sub[0]
+    knots = tuple((kv - sub[0]) / span for kv in sub)
+    return ([(h[0] / h[2], h[1] / h[2]) for h in poles],
+            (p, knots, tuple(h[2] for h in poles) if rational else ()))
+
+
+def bspline_reversed(pts, bs) -> tuple:
+    """The same B-spline run the other way: (poles, bs)."""
+    p, ks, ws = bs
+    a, b = ks[0], ks[-1]
+    return list(pts)[::-1], (p, tuple(a + b - kv for kv in reversed(ks)), tuple(reversed(ws)))
+
+
+def spline_points(pts, dirs=(), n: int = 96, bs=()) -> list:
     """Points along the spline through `pts`, as Da Ponte's cad.spline draws it: with `dirs` (its end derivatives,
-    in mm, as Onshape gives them) the cubic with centripetal knots that leaves and arrives with them."""
+    in mm, as Onshape gives them) the cubic with centripetal knots that leaves and arrives with them. With `bs`
+    (degree, knots, weights), the B-spline whose poles are `pts`, at evenly spread parameters."""
+    if bs:
+        lo, hi = bs[1][bs[0]], bs[1][len(pts)]
+        out = [bspline_at(pts, bs, lo + (hi - lo) * k / n) for k in range(n + 1)]
+        out[0], out[-1] = tuple(pts[0]), tuple(pts[-1])
+        return out
     import cadquery as cq
 
     vs = [cq.Vector(x, y, 0) for x, y in pts]
@@ -329,7 +401,8 @@ def curves_of(curves) -> list:
             t0, sweep = c.angles()
             out.append(_C("arc", c.id, c.a, c.b, c.centre, c.r, t0, sweep))
         elif c.kind == "spline":
-            out.append(_C("spline", c.id, c.a, c.b, poly=spline_points(c.pts, c.dirs), spline=(c.pts, c.dirs)))
+            out.append(_C("spline", c.id, c.a, c.b, poly=spline_points(c.pts, c.dirs, bs=c.bs),
+                          spline=(c.pts, c.dirs, c.bs)))
     return out
 
 
@@ -569,10 +642,13 @@ def simplified(ring: Ring) -> list:
         pc = run[0].piece
         if pc.kind == "spline":
             for e in run:  # each piece a whole spline, run its way: its points and directions that way too
-                pts, dirs = e.piece.spline
-                pts, dirs = (list(pts), list(dirs)) if e.forward else \
-                    (list(pts)[::-1], [(-d[0], -d[1]) for d in list(dirs)[::-1]])
-                out.append(("spline", e.start, e.end, (tuple(pts[1:-1]), tuple(dirs)), pc.src, False))
+                pts, dirs, bs = e.piece.spline
+                if bs:
+                    pts, bs = (list(pts), bs) if e.forward else bspline_reversed(pts, bs)
+                else:
+                    pts, dirs = (list(pts), list(dirs)) if e.forward else \
+                        (list(pts)[::-1], [(-d[0], -d[1]) for d in list(dirs)[::-1]])
+                out.append(("spline", e.start, e.end, (tuple(pts[1:-1]), tuple(dirs), bs), pc.src, False))
             continue
         if pc.kind == "line":
             out.append(("line", run[0].start, run[-1].end, None, pc.src, False))

@@ -1,0 +1,9 @@
+// bug: a magnetic field in milligauss was multiplied by 1000 to give gauss (it should be divided)
+// source: https://github.com/ArduPilot/ardupilot/pull/32286
+// expect: correct
+module bug {
+    const gauss = 0.1 mT;
+    const field = 480 * 0.001 * gauss;       // the compass library keeps milligauss
+    export const sent = field / gauss;       // the message's field is in gauss
+    export const ok = abs(sent - 0.48) < 1e-06;
+}

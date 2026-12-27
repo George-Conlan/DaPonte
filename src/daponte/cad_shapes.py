@@ -44,6 +44,11 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     # direction counts), or its exact derivatives along a centripetal parameter from 0 to 1 (lengths)
     "spline": (("to", "length2", True), ("through", "points2", False), ("start", "tangent2", False),
                ("end", "tangent2", False)),
+    # a B-spline from the outline's last point to `to` by its poles (control points) between them, its degree (3
+    # unless given), its whole knot vector (evenly spaced unless given; clamped, so it starts and ends at its end
+    # poles) and its weights (a rational B-spline, one weight for each pole, its start and to: included)
+    "bspline": (("to", "length2", True), ("poles", "points2", False), ("degree", "count", False),
+                ("knots", "numbers", False), ("weights", "numbers", False)),
     # sketches
     "outline": (("start", "length2", True), ("segments", "segments", True)),
     # an open chain of the same segments, not closed back to its start: the path a sweep follows (cad.sweep along:)
@@ -70,14 +75,18 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "loft": (("sketches", "sketches", True), ("ruled", "bool", False)),
     # along a smooth spline through points (path:), or along a cad.path placed with cad.on (along:), the profile
     # swept from where it is drawn
-    "sweep": (("sketch", "sketch", True), ("path", "points3", False), ("along", "sketch", False)),
+    # scale: the profile's size at the far end of an along: path (1 at the profile); inside: and outside: make it a
+    # thin sweep, a wall that thick on each side of the swept outline
+    "sweep": (("sketch", "sketch", True), ("path", "points3", False), ("along", "sketch", False),
+              ("scale", "scalar", False), ("inside", "length", False), ("outside", "length", False)),
     # a round section along straight runs joined by bends of one radius: a wire, a hose, a bent rod
     "tube": (("path", "points3", True), ("diameter", "length", True), ("bend", "length", False), ("bends", "any", False)),
     "shell": (("part", "part", True), ("thickness", "length", True), ("open", "face_name", False)),
-    "rotate": (("part", "part", True), ("axis", "axis", True), ("angle", "angle", True),
+    # about "x", "y", "z" or any direction ([1, 1, 0]), through the origin or the point `about`
+    "rotate": (("part", "part", True), ("axis", "axis_any", True), ("angle", "angle", True),
                ("about", "length3", False)),
     "mirror": (("part", "part", True), ("plane", "plane_name", True), ("keep", "bool", False)),
-    "circular": (("part", "part", True), ("count", "count", True), ("axis", "axis", False)),
+    "circular": (("part", "part", True), ("count", "count", True), ("axis", "axis_any", False)),
     "linear": (("part", "part", True), ("count", "count", True), ("step", "length3", True)),
     "named": (("part", "part", True), ("name", "text", True)),
     "spur_gear": (("gear_module", "length", True), ("teeth", "count", True), ("width", "length", True),
@@ -88,7 +97,7 @@ SIGNATURES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "cycloid_disc": (("pins", "count", True), ("pin_circle", "length", True), ("pin", "length", True),
                      ("eccentricity", "length", True), ("width", "length", True), ("bore", "length", False)),
 }
-SEGMENTS = ("line", "arc", "tangent", "spline")
+SEGMENTS = ("line", "arc", "tangent", "spline", "bspline")
 SKETCH_OPS = ("outline", "path", "rounded_rect", "offset", "on", "on_face", "round_corners", "airfoil", "blade_section")
 PLANES = ("xy", "xz", "yz")
 FACES = ("+x", "-x", "+y", "-y", "+z", "-z", "none")
@@ -103,12 +112,397 @@ class Segment:
     through: tuple = ()  # mm points
     tangents: tuple = ()  # a spline's start and end directions, or none
     exact: bool = False  # the tangents are derivatives (mm) along a centripetal parameter from 0 to 1
+    degree: int = 0  # a B-spline: its degree, its whole knot vector and its weights (none: not rational)
+    knots: tuple = ()
+    weights: tuple = ()
 
     def daponte_fmt(self) -> str:
         return f"Segment({self.kind} to ({self.to[0]:g} mm, {self.to[1]:g} mm))"
 
     def daponte_key(self):
-        return ("segment", self.kind, self.to, self.through, self.tangents, self.exact)
+        return ("segment", self.kind, self.to, self.through, self.tangents, self.exact, self.degree, self.knots,
+                self.weights)
+
+
+BSPLINE_HELP = "list the whole knot vector, its first degree + 1 knots equal and its last degree + 1 equal, or leave " \
+               "knots: out for evenly spaced ones"
+
+
+
+# ---------------------------------------------------------------- joins and cuts, checked
+#
+# Open CASCADE can lose a whole solid from a join, or take two parts that overlap for two that do not, and report
+# nothing: a wheel of seven twin spokes came back with three (roadmap item 200). compiler/src/cadwork.dp checks its
+# joins in the same way (`checked`): the volumes of the operands, of what they share and of the result are tied, and
+# a face of one inside the other means they overlap. A result that fails is worked out again with the kernel's
+# tolerance raised, up to a hundredth of a millimetre, and refused when that does not help.
+
+
+def _solids(wp) -> list:
+    return [s for v in wp.vals() if hasattr(v, "Solids") for s in v.Solids()]
+
+
+def _mass(solids, closely: bool = False) -> float:
+    """The solids' volume, by Open CASCADE's plain rule, which is quick and can read a thin spline blade 40% low, or
+    closely, as cad.volume measures it (std_cad.volume_props)."""
+    from .std_cad import volume_props
+
+    return sum(abs(volume_props(s).Mass() if closely else s.Volume()) for s in solids)
+
+
+def _box_meets(a, b) -> bool:
+    ba, bb = [s.BoundingBox() for s in a], [s.BoundingBox() for s in b]
+    return all(min(getattr(x, c + "min") for x in ba) <= max(getattr(x, c + "max") for x in bb) + 1e-6
+               and min(getattr(x, c + "min") for x in bb) <= max(getattr(x, c + "max") for x in ba) + 1e-6 for c in "xyz")
+
+
+def _bool_solids(a: list, b: list, how: str, tol: float) -> list:
+    import cadquery as cq
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.TopTools import TopTools_ListOfShape
+
+    op = {"union": BRepAlgoAPI_Fuse, "cut": BRepAlgoAPI_Cut, "common": BRepAlgoAPI_Common}[how]()
+    args, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+    for s in a:
+        args.Append(s.wrapped)
+    for s in b:
+        tools.Append(s.wrapped)
+    op.SetArguments(args)
+    op.SetTools(tools)
+    if tol:
+        op.SetFuzzyValue(tol)
+    op.SetNonDestructive(True)
+    op.SetRunParallel(True)
+    op.Build()
+    return cq.Shape.cast(op.Shape()).Solids() if op.IsDone() else []
+
+
+def _goes_inside(a: list, b: list) -> bool:
+    """Whether a face of `a` has a point inside `b`, more than 0.01 mm in."""
+    import cadquery as cq
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepClass import BRepClass_FaceExplorer, BRepClass_FClassifier
+    from OCP.BRepTools import BRepTools
+    from OCP.gp import gp_Pnt2d
+    from OCP.TopAbs import TopAbs_IN
+
+    boxes = [s.BoundingBox() for s in b]
+    faces = [f for s in a for f in s.Faces()]
+    for f in faces[:: max(1, len(faces) // 200)]:
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f.wrapped)
+        surface = BRep_Tool.Surface_s(f.wrapped)
+        for t in (0.5, 0.25, 0.75):
+            u, v = u0 + t * (u1 - u0), v0 + t * (v1 - v0)
+            q = surface.Value(u, v)
+            p = (q.X(), q.Y(), q.Z())
+            near = [s for s, bb in zip(b, boxes) if bb.xmin < p[0] < bb.xmax and bb.ymin < p[1] < bb.ymax and bb.zmin < p[2] < bb.zmax]
+            if not near or BRepClass_FClassifier(BRepClass_FaceExplorer(f.wrapped), gp_Pnt2d(u, v), 1e-7).State() != TopAbs_IN:
+                continue
+            if any(s.isInside(cq.Vector(*p)) and cq.Vertex.makeVertex(*p).distance(cq.Shell.makeShell(s.Faces())) > 0.01 for s in near):
+                return True
+    return False
+
+
+def _off_by(a: list, b: list, how: str, out: list, tol: float) -> float:
+    """How far (as a share of the smaller operand) the result is from what the volumes say it should be; 1 when the
+    shapes overlap and the kernel says they do not. Volumes that do not add up are measured again closely, so that a
+    good join is not blamed for the plain rule's error."""
+    other = _bool_solids(a, b, "cut" if how == "common" else "common", tol)
+    for closely in (False, True):
+        va, vb, vo, v2 = (_mass(s, closely) for s in (a, b, out, other))
+        should = va + vb - v2 if how == "union" else va - v2
+        small = max(min(va, vb), 1e-12)
+        off = max(0.0, abs(vo - should) - 1e-6 * max(va, vb)) / small
+        if off <= 1e-3:
+            break
+    shared = vo if how == "common" else v2
+    return off if off > 1e-3 else 1.0 if shared <= 1e-6 * small and (_goes_inside(a, b) or _goes_inside(b, a)) else off
+
+
+def boolean(wa, wb, how: str, tol: list | None = None):
+    """`wa` joined with, cut by or intersected with `wb` (Workplanes; how: union, cut, common), its result checked.
+    `tol`, a one-item list, holds the tolerance to start from and is given the one that worked."""
+    import cadquery as cq
+
+    from .std_cad import CadError
+
+    a, b = _solids(wa), _solids(wb)
+    start = tol[0] if tol else 0.0
+    va, vb = _mass(a), _mass(b)
+
+    def made(t: float):
+        if t:
+            return cq.Workplane("XY").newObject([cq.Compound.makeCompound(_bool_solids(a, b, how, t)).clean()])
+        return wa.union(wb) if how == "union" else wa.cut(wb) if how == "cut" else wa.intersect(wb)
+
+    if not a or not b or not _box_meets(a, b):
+        return made(start)
+    try:
+        out = made(start)
+        vo = _mass(_solids(out))
+        e = 1e-6 * (va + vb)
+        doubt = (len(a) + len(b) > 2 or vo <= max(va, vb) + e or vo >= va + vb - e) if how == "union" else \
+            (vo >= va - e or vo < va - vb - e or vo <= e) if how == "cut" else (vo <= e or vo > min(va, vb) + e)
+        off = _off_by(a, b, how, _solids(out), start) if doubt else 0.0
+    except CadError:
+        raise
+    except Exception:
+        out, vo, off = None, 0.0, 1.0
+    if off <= 1e-3:
+        return out
+    for t in (1e-4, 1e-3, 1e-2):
+        again = made(t)
+        if _off_by(a, b, how, _solids(again), t) <= 1e-3:
+            if tol is not None:
+                tol[0] = t
+            return again
+    if off <= 0.01 and out is not None:
+        return out
+    va, vb, vo = _mass(a, True), _mass(b, True), _mass(_solids(out), True) if out is not None else 0.0
+    what = {"union": "joining these shapes", "cut": "cutting one shape from the other", "common": "finding what the shapes share"}[how]
+    raise CadError("CAD_OPERATION_FAILED", f"{what} went wrong in the CAD kernel: shapes of {va:g} and {vb:g} mm^3 gave {vo:g} mm^3",
+                   help=LOST_HELP)
+
+
+LOST_HELP = "move or turn one of them a little, or let them overlap more: faces that only just touch are what the kernel gets wrong"
+
+
+def _pattern(shape, copies: list, axis=None):
+    """The shape and its copies joined. When none touches another there is nothing to join. Copies placed evenly about
+    an axis balance on it, so a ring that does not has lost some of them."""
+    import cadquery as cq
+
+    from .std_cad import CadError, volume_props
+
+    first = _solids(shape)
+
+    def apart(wp) -> bool:
+        return all(not _box_meets([x], [y]) or x.distance(y) > 1e-3 for x in first for y in _solids(wp))
+
+    near = copies[: (len(copies) + 1) // 2] if axis is not None else copies
+    if first and all(apart(c) for c in near):
+        solids = first + [s for c in copies for s in _solids(c)]
+        return cq.Workplane("XY").newObject([cq.Compound.makeCompound(solids)])
+
+    def joined(t: float):
+        tol, out = [t], shape
+        for c in copies:
+            out = boolean(out, c, "union", tol)
+        return out
+
+    def balanced(wp) -> bool:
+        got = cq.Compound.makeCompound(_solids(wp))
+        ax = cq.Vector(*axis).normalized()
+        near = 2e-4 * max(got.BoundingBox().DiagonalLength, 1e-12)
+
+        def off(c) -> float:
+            return (c - ax * c.dot(ax)).Length
+
+        return off(cq.Shape.centerOfMass(got)) <= near or off(cq.Vector(volume_props(got).CentreOfMass())) <= near
+
+    out = joined(0.0)
+    if axis is None or balanced(out):
+        return out
+    for t in (1e-3, 1e-2):
+        out = joined(t)
+        if balanced(out):
+            return out
+    raise CadError("CAD_OPERATION_FAILED", f"joining the {len(copies) + 1} copies went wrong in the CAD kernel: the result is not the same all the way round",
+                   help=LOST_HELP)
+
+
+def bspline_knots(n: int, degree: int, knots, weights, cad_error) -> tuple:
+    """A B-spline's whole knot vector (evenly spaced and clamped when `knots` is None) for n poles, its start and
+    end included, after checking the degree, knots and weights fit them."""
+    d = degree
+    if d < 1:
+        raise cad_error("CAD_INVALID", f"a B-spline's degree must be 1 or more, found {d}",
+                        help="degree: 3 makes a cubic, the usual choice; degree: 1 joins the poles with lines")
+    if n < d + 1:
+        raise cad_error("CAD_INVALID", f"a B-spline of degree {d} needs at least {d + 1} poles, its start and to: "
+                        f"included; it has {n}", help="give more poles:, or a lower degree:")
+    if knots is None:
+        ks = tuple([0.0] * (d + 1) + [1.0 * i / (n - d) for i in range(1, n - d)] + [1.0] * (d + 1))
+    else:
+        ks = tuple(float(k) for k in knots)
+    if len(ks) != n + d + 1:
+        raise cad_error("CAD_INVALID", f"a B-spline of degree {d} with {n} poles (its start and to: included) takes "
+                        f"{n + d + 1} knots; found {len(ks)}", help=BSPLINE_HELP)
+    if any(ks[i + 1] < ks[i] for i in range(len(ks) - 1)):
+        raise cad_error("CAD_INVALID", "a B-spline's knots must never decrease", help=BSPLINE_HELP)
+    if ks[-1] <= ks[0]:
+        raise cad_error("CAD_INVALID", "a B-spline's last knot must be greater than its first", help=BSPLINE_HELP)
+    if any(ks[i] != ks[0] for i in range(d + 1)) or any(ks[len(ks) - 1 - i] != ks[-1] for i in range(d + 1)):
+        raise cad_error("CAD_INVALID", f"a B-spline's first {d + 1} knots must be equal, and so must its last "
+                        f"{d + 1}, so that it starts at the outline's last point and ends at to:", help=BSPLINE_HELP)
+    inner = ks[d + 1:n]
+    i = 0
+    while i < len(inner):
+        j = i
+        while j + 1 < len(inner) and inner[j + 1] == inner[i]:
+            j += 1
+        if j - i + 1 > d:
+            raise cad_error("CAD_INVALID", f"a B-spline's inner knot {inner[i]:g} is repeated {j - i + 1} times, more "
+                            f"than its degree ({d})", help="repeat an inner knot at most degree times (that many make "
+                                                           "a corner)")
+        i = j + 1
+    if weights is not None:
+        if len(weights) != n:
+            raise cad_error("CAD_INVALID", f"a B-spline with {n} poles (its start and to: included) takes {n} weights; "
+                            f"found {len(weights)}", help="give one weight for each pole, or leave weights: out")
+        if any(w <= 0 for w in weights):
+            raise cad_error("CAD_INVALID", "a B-spline's weights must all be more than 0")
+    return ks
+
+
+def bspline_edge(points: list, degree: int, knots: tuple, weights: tuple):
+    """The Open CASCADE B-spline curve through `points` (3D, mm) as its poles: an edge."""
+    import cadquery as cq
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.Geom import Geom_BSplineCurve
+    from OCP.gp import gp_Pnt
+    from OCP.TColgp import TColgp_Array1OfPnt
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+
+    distinct, mults = [], []
+    for k in knots:
+        if distinct and k == distinct[-1]:
+            mults[-1] += 1
+        else:
+            distinct.append(k)
+            mults.append(1)
+    poles = TColgp_Array1OfPnt(1, len(points))
+    for i, p in enumerate(points, 1):
+        poles.SetValue(i, gp_Pnt(*p))
+    ks = TColStd_Array1OfReal(1, len(distinct))
+    ms = TColStd_Array1OfInteger(1, len(mults))
+    for i, (k, m) in enumerate(zip(distinct, mults), 1):
+        ks.SetValue(i, k)
+        ms.SetValue(i, m)
+    if weights:
+        ws = TColStd_Array1OfReal(1, len(weights))
+        for i, w in enumerate(weights, 1):
+            ws.SetValue(i, w)
+        curve = Geom_BSplineCurve(poles, ws, ks, ms, degree)
+    else:
+        curve = Geom_BSplineCurve(poles, ks, ms, degree)
+    return cq.Edge(BRepBuilderAPI_MakeEdge(curve).Edge())
+
+
+def inset_limit(s, hi: float, cq) -> float:
+    """The most the outline can be inset (mm), found by halving between 0 and hi, as cad.offset finds it."""
+    lo = 0.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if _inset_fits(s, mid, cq) else (lo, mid)
+    return hi
+
+
+def fresh_circle(w):
+    """The wire, made again already placed when it is one whole circle with a placement of its own: Open CASCADE 7.9
+    applies that placement twice when it offsets such a wire, so a circle at x = 15 mm came back at x = 30 mm."""
+    import cadquery as cq
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire
+
+    edges = w.Edges()
+    if len(edges) != 1 or edges[0].geomType() != "CIRCLE" or edges[0].wrapped.Location().IsIdentity():
+        return w
+    e = edges[0].wrapped
+    first, last = BRep_Tool.Range_s(e)
+    curve = BRep_Tool.Curve_s(e, first, last)  # the curve with the edge's placement applied
+    fresh = BRepBuilderAPI_MakeEdge(curve, first, last).Edge()
+    fresh.Orientation(e.Orientation())
+    return cq.Wire(BRepBuilderAPI_MakeWire(fresh).Wire())
+
+
+def offset_drawn(wp, d: float):
+    """A drawn outline offset by d mm with arc joins, where it was drawn (fresh_circle)."""
+    wp.ctx.pendingWires = [fresh_circle(w) for w in wp.ctx.pendingWires]
+    return wp.offset2D(d, "arc")
+
+
+def inset_fits(s, d: float, cq) -> bool:
+    return _inset_fits(s, d, cq)
+
+
+def _inset_fits(s, d: float, cq) -> bool:
+    """Whether the outline inset by d (mm, d > 0) is still an outline: something is left, and all of it lies at least
+    d inside the outline's box (an inset that closes an outline up gives nothing, or a turned-out outline that
+    reaches past it)."""
+    try:
+        drawn = s.draw(cq.Workplane("XY"))
+        box = cq.Compound.makeCompound(drawn.vals()).BoundingBox()
+        got = offset_drawn(drawn, -d).vals()
+    except Exception:
+        return False
+    if not got:
+        return False
+    b = cq.Compound.makeCompound(got).BoundingBox()
+    tol = 1e-6 * max(1.0, box.xlen, box.ylen)
+    return (b.xmin >= box.xmin + d - tol and b.xmax <= box.xmax - d + tol and b.ymin >= box.ymin + d - tol
+            and b.ymax <= box.ymax - d + tol and b.xlen > tol and b.ylen > tol)
+
+
+def edges_cross(pts, what: str) -> str:
+    """Why the closed outline through the corners pts (mm) is not a simple outline: two edges that cross or touch,
+    and where, or a corner where it turns straight back; "" when it is simple."""
+    n = len(pts)
+    scale = max([1.0] + [abs(c) for p in pts for c in p])
+    eps = 1e-9 * scale * scale
+    near = 1e-9 * scale
+
+    def cr(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def on(p, a, b):
+        return (min(a[0], b[0]) - near <= p[0] <= max(a[0], b[0]) + near
+                and min(a[1], b[1]) - near <= p[1] <= max(a[1], b[1]) + near)
+
+    def pt(p):
+        return f"({p[0]:g}, {p[1]:g})"
+
+    for k in range(n):
+        a, b, c = pts[k - 1], pts[k], pts[(k + 1) % n]
+        if abs(cr(a, b, c)) <= eps and (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0:
+            return f"{what} turns straight back on itself at {pt(b)} mm (corner {k + 1})"
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # the last edge ends where the first starts
+            c, d = pts[j], pts[(j + 1) % n]
+            d1, d2, d3, d4 = cr(c, d, a), cr(c, d, b), cr(a, b, c), cr(a, b, d)
+            hit = None
+            if (d1 > eps and d2 < -eps or d1 < -eps and d2 > eps) and (d3 > eps and d4 < -eps or d3 < -eps and d4 > eps):
+                t = d1 / (d1 - d2)
+                hit = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+            elif abs(d1) <= eps and on(a, c, d):
+                hit = a
+            elif abs(d2) <= eps and on(b, c, d):
+                hit = b
+            elif abs(d3) <= eps and on(c, a, b):
+                hit = c
+            elif abs(d4) <= eps and on(d, a, b):
+                hit = d
+            if hit is not None:
+                return (f"{what}'s edges cross: edge {i + 1} ({pt(a)} to {pt(b)} mm) meets edge {j + 1} ({pt(c)} to "
+                        f"{pt(d)} mm) at {pt(hit)} mm")
+    return ""
+
+
+CROSS_HELP = "list the corners in order around the outline, so that no two edges cross"
+
+
+def axis_of(v, cad_error) -> tuple:
+    """An axis given as "x", "y" or "z", or as three numbers: its direction (not made unit length)."""
+    if isinstance(v, str):
+        return {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}[v]
+    ax = tuple(float(getattr(c, "n", c)) for c in v)
+    if len(ax) != 3 or math.sqrt(sum(c * c for c in ax)) < 1e-12:
+        raise cad_error("CAD_INVALID", "the axis has no direction: its three numbers are all zero",
+                        help='give a direction such as [1, 1, 0], or "x", "y" or "z"')
+    return ax
 
 
 def ret_type(fn: str) -> T.Type:
@@ -375,6 +769,14 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
             tans = tuple((_pt if exact else _dir2)(a[k]) for k in ("start", "end"))
             if any(math.hypot(*t) == 0.0 for t in tans):
                 raise cad_error("CAD_INVALID", "a spline's start and end directions must not be [0, 0]")
+        if op == "bspline":
+            poles = tuple(_pt(p) for p in a.get("poles") or [])
+            degree = _int(a["degree"]) if a.get("degree") is not None else 3
+            plain = lambda v: [float(getattr(x, "n", x)) for x in v]  # noqa: E731
+            weights = plain(a["weights"]) if a.get("weights") is not None else None
+            knots = bspline_knots(len(poles) + 2, degree, plain(a["knots"]) if a.get("knots") is not None else None,
+                                  weights, cad_error)
+            return Segment(op, _pt(a["to"]), poles, degree=degree, knots=knots, weights=tuple(weights or ()))
         return Segment(op, _pt(a["to"]), thr, tans, exact)
     if op in ("outline", "path"):
         start = _pt(a["start"])
@@ -386,6 +788,17 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
         if segs[0].kind == "tangent":
             raise cad_error("CAD_INVALID", f"{what} cannot start with a tangent arc: there is nothing to be "
                             "tangent to", help="start with cad.line(...) or cad.arc(...)")
+        cur = start
+        for k, s in enumerate(segs):
+            if s.kind == "arc":
+                m, e = s.through[0], s.to
+                scale = max([1.0] + [abs(c) for q in (cur, m, e) for c in q])
+                if abs((m[0] - cur[0]) * (e[1] - cur[1]) - (m[1] - cur[1]) * (e[0] - cur[0])) <= 1e-9 * scale * scale:
+                    raise cad_error("CAD_INVALID", f"{what}'s arc {k + 1} from ({cur[0]:g}, {cur[1]:g}) through "
+                                    f"({m[0]:g}, {m[1]:g}) to ({e[0]:g}, {e[1]:g}) mm is a straight line, so no circle "
+                                    "passes through its points",
+                                    help="move through: off the line from the arc's start to to:, or use cad.line")
+            cur = s.to
         cur = start
         for s in segs:
             if s.exact and any(math.dist(p, q) == 0.0 for p, q in zip([cur, *s.through], [*s.through, s.to])):
@@ -402,6 +815,11 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
                     w = w.threePointArc(s.through[0], s.to)
                 elif s.kind == "tangent":
                     w = w.tangentArcPoint(s.to, relative=False)
+                elif s.kind == "bspline":
+                    pts3 = [w.plane.toWorldCoords(p).toTuple() for p in [cur, *s.through, s.to]]
+                    e = bspline_edge(pts3, s.degree, s.knots, s.weights)
+                    w._addPendingEdge(e)
+                    w = w.newObject([e])
                 else:
                     w = w.spline(list(s.through) + [s.to], tangents=list(s.tangents) or None, includeCurrent=True,
                                  parameters=_centripetal([cur, *s.through, s.to]) if s.exact else None,
@@ -411,6 +829,14 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
 
         if op == "path":
             return _sketch_of("path", lambda wp: chain(wp).wire(), pts, sketch_val)
+
+        if all(sg.kind == "line" for sg in segs):
+            corners = [start] + [sg.to for sg in segs]
+            if math.dist(corners[-1], start) <= 1e-9:
+                corners.pop()
+            why = edges_cross(corners, "the outline") if len(corners) >= 3 else ""
+            if why:
+                raise cad_error("CAD_INVALID", why, help=CROSS_HELP)
 
         def draw(wp, segs=segs, start=start):
             w = chain(wp)
@@ -441,7 +867,15 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
     if op == "offset":
         s = a["sketch"]
         d = _mm(a["distance"])
-        out = sketch_val(s.kind, lambda wp, s=s, d=d: _plain_curves(s.draw(wp).offset2D(d, "arc"), cq), s.x, s.y,
+        if d < 0 and not _inset_fits(s, -d, cq):
+            lo, hi = 0.0, -d  # the most it can be inset lies between: found by halving
+            for _ in range(40):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if _inset_fits(s, mid, cq) else (lo, mid)
+            raise cad_error("CAD_INVALID", f"an inset of {-d:g} mm closes this outline up. It can be inset by less "
+                            f"than {hi:.3g} mm", help="an inset that large leaves nothing of the outline: inset it "
+                            "less, or draw the smaller outline itself")
+        out = sketch_val(s.kind, lambda wp, s=s, d=d: _plain_curves(offset_drawn(s.draw(wp), d), cq), s.x, s.y,
                          s.width, s.height, s.xmin_mm - max(d, 0.0))
         out.plane = getattr(s, "plane", ("xy", 0.0))
         return out
@@ -488,8 +922,14 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
             raise cad_error("CAD_INVALID", "a sweep follows either path: (points a spline runs through) or along: "
                             "(a cad.path), and needs one of them",
                             help="cad.sweep(profile, along: cad.on(cad.path(...), plane: \"xy\"))")
+        scale = a["scale"].n if a.get("scale") is not None else None
+        inside = _mm(a["inside"]) if a.get("inside") is not None else None
+        outside = _mm(a["outside"]) if a.get("outside") is not None else None
         if a.get("along") is not None:
-            return _swept_along(a["sketch"], a["along"], part_val, cad_error, cq)
+            return _swept_along(a["sketch"], a["along"], part_val, cad_error, cq, scale, inside, outside)
+        if scale is not None or inside is not None or outside is not None:
+            raise cad_error("CAD_INVALID", "scale:, inside: and outside: go with a sweep along: a cad.path",
+                            help="cad.sweep(profile, along: cad.on(cad.path(...), plane: \"xy\"), scale: 0.5)")
         pts = [tuple(_mm(c) for c in p) for p in a["path"]]
         if len(pts) < 2:
             raise cad_error("CAD_INVALID", "a sweep's path needs at least two points")
@@ -564,43 +1004,53 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
             # Open CASCADE's shell gives up on some blends (a fillet on a loft): hollow the part instead by
             # cutting out its inward offset, carried out through the open side
             new = _hollow(solid, th, side, cq)
+            if new is None:  # nor can it offset the part whole (a loft from a circle to an octagon): face by face
+                new = hollow_by_faces(solid, th, side, cq)
             if new is None:
                 raise cad_error("CAD_OPERATION_FAILED", f"shelling to a {th:g} mm wall failed ({err})",
                                 help="the wall must be thinner than half the part's thinnest section") from None
+        if new.Volume() >= solid.Volume() * (1 - 1e-9):
+            raise cad_error("CAD_INVALID", f"a {th:g} mm wall leaves no hollow in this part",
+                            help="the wall must be thinner than half the part's thinnest section")
         return part_val(cq.Workplane("XY").newObject([new]), dict(p.features))
     if op == "rotate":
+        from .std_cad import moved_from, turn_matrix, turned_feature
+
         p = a["part"]
-        ax = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[a["axis"]]
+        ax = axis_of(a["axis"], cad_error)
         o = tuple(_mm(c) for c in a["about"]) if a.get("about") is not None else (0.0, 0.0, 0.0)
         deg = math.degrees(a["angle"].n)
         shape = p.shape.rotate(o, (o[0] + ax[0], o[1] + ax[1], o[2] + ax[2]), deg)
-        return part_val(shape)
+        m = turn_matrix(o, ax, a["angle"].n)
+
+        def turn(tool):
+            return tool.rotate(cq.Vector(*o), cq.Vector(o[0] + ax[0], o[1] + ax[1], o[2] + ax[2]), deg)
+
+        out = part_val(shape, {n: turned_feature(f, m, turn) for n, f in p.features.items()})
+        out.placed_from = moved_from(p, m, shape)
+        return out
     if op == "mirror":
         p = a["part"]
         m = p.shape.mirror(a["plane"].upper())
         keep = a.get("keep")
         if keep is None or keep:
-            return part_val(p.shape.union(m), dict(p.features))
+            return part_val(boolean(p.shape, m, "union"), dict(p.features))
         return part_val(m)
     if op == "circular":
         p = a["part"]
         n = _int(a["count"])
-        if n < 2:
-            raise cad_error("CAD_INVALID", f"a circular pattern needs at least 2 copies, found {n}")
-        ax = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[a.get("axis") or "z"]
-        shape = p.shape
-        for k in range(1, n):
-            shape = shape.union(p.shape.rotate((0, 0, 0), ax, 360.0 * k / n))
+        if n < 1:
+            raise cad_error("CAD_INVALID", f"a circular pattern needs at least 1 copy, found {n}")
+        ax = axis_of(a.get("axis") or "z", cad_error)
+        shape = _pattern(p.shape, [p.shape.rotate((0, 0, 0), ax, 360.0 * k / n) for k in range(1, n)], ax) if n > 1 else p.shape
         return part_val(shape, dict(p.features))
     if op == "linear":
         p = a["part"]
         n = _int(a["count"])
-        if n < 2:
-            raise cad_error("CAD_INVALID", f"a linear pattern needs at least 2 copies, found {n}")
+        if n < 1:
+            raise cad_error("CAD_INVALID", f"a linear pattern needs at least 1 copy, found {n}")
         step = tuple(_mm(c) for c in a["step"])
-        shape = p.shape
-        for k in range(1, n):
-            shape = shape.union(p.shape.translate((step[0] * k, step[1] * k, step[2] * k)))
+        shape = _pattern(p.shape, [p.shape.translate((step[0] * k, step[1] * k, step[2] * k)) for k in range(1, n)]) if n > 1 else p.shape
         return part_val(shape, dict(p.features))
     if op == "named":
         import re
@@ -612,6 +1062,7 @@ def run(op: str, a: dict, sketch_val, part_val, cad_error):
         p = a["part"]
         out = part_val(p.shape, dict(p.features), p.material)
         out.title = name
+        out.placed_from = p.placed_from
         return out
     if op == "cycloid_disc":
         n, pc, pd, e, w = _int(a["pins"]), _mm(a["pin_circle"]), _mm(a["pin"]), _mm(a["eccentricity"]), _mm(a["width"])
@@ -697,6 +1148,41 @@ def _hollow(solid, th: float, side: str, cq):
         kept = out.isValid() and len(out.Solids()) == 1 and 0 < out.Volume() <= solid.Volume() - taken + 1e-6 * solid.Volume()
         return out if kept else None
     except Exception:  # OCC's offset fails on shapes it cannot offset; the caller reports it
+        return None
+
+
+def hollow_by_faces(solid, th: float, side: str, cq):
+    """The solid less its inside, where Open CASCADE can offset neither the part's walls nor the part whole: each
+    face but the open ones is offset inward by th on its own, carried on past its edges until it meets the faces
+    next to it; the open faces are carried on as they are. Of the regions all those faces close, the inside is each
+    whose points lie inside the part and further than th from every face but the open ones. None when that leaves
+    no valid solid."""
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_IN
+
+    try:
+        sel = {"+x": ">X", "-x": "<X", "+y": ">Y", "-y": "<Y", "+z": ">Z", "-z": "<Z"}.get(side)
+        open_faces = cq.Workplane("XY").add(solid).faces(sel).vals() if sel else []
+        walls = [f for f in solid.Faces() if not any(f.isSame(o) for o in open_faces)]
+        faces = [_offset_carried(f.wrapped, -th) for f in walls] + [_carried_face(o.wrapped) for o in open_faces]
+        walls_shape = cq.Compound.makeCompound(walls).wrapped
+        part = BRepClass3d_SolidClassifier(solid.wrapped)
+        hollow = []
+        for c in _cells(faces):
+            q = _point_in(c)
+            if q is None:
+                continue
+            part.Perform(q, 1.0e-9)
+            if part.State() == TopAbs_IN and _distance(q, walls_shape) > th:
+                hollow.append(c)
+        if not hollow:
+            return None
+        taken = sum(cq.Shape.cast(c).Volume() for c in hollow)
+        out = solid.cut(_fused(hollow, cq))
+        kept = out.isValid() and len(out.Solids()) == 1 and \
+            0 < out.Volume() <= solid.Volume() - taken + 1e-6 * solid.Volume()
+        return out if kept else None
+    except Exception:  # OCC fails on faces it cannot offset or meet; the caller reports it
         return None
 
 
@@ -820,21 +1306,84 @@ def _wire(s, cq):
     return s.draw(cq.Workplane(plane(*getattr(s, "plane", ("xy", 0.0))))).val()
 
 
-def _swept_along(prof_s, path_s, part_val, cad_error, cq):
+def thin_wall(path_s, h: float, left: float, right: float, cad_error, cq):
+    """cad.extrude(path, height:, left:, right:): a wall of even thickness along an open path, as Onshape's thin
+    extrude and its thicken of an extruded surface make one. The path's wire is swept up its plane's normal by h
+    into a surface; the surface is moved `right` towards the path's right (seen from the side the normal points
+    to) and thickened by left + right towards its left, its faces offset exactly (Open CASCADE's offset)."""
+    from OCP.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.GeomAbs import GeomAbs_Intersection
+    from OCP.gp import gp_Vec
+
+    if left < 0 or right < 0 or left + right <= 0:
+        raise cad_error("CAD_INVALID", "a wall's left: and right: are not negative, and one of them is more than 0",
+                        help="cad.extrude(path, height: 20 mm, left: 2 mm)")
+    pl = plane(*getattr(path_s, "plane", ("xy", 0.0)))
+    wire = _wire(path_s, cq)
+    n = pl.zDir
+    sheet = BRepPrimAPI_MakePrism(wire.wrapped, gp_Vec(n.x * h, n.y * h, n.z * h)).Shape()
+    e0 = wire.Edges()[0]
+    at = e0.positionAt(0.0) + n * (h / 2)
+    probe = cq.Vertex.makeVertex(at.x, at.y, at.z)
+    face = min(cq.Shape.cast(sheet).Faces(), key=lambda f: f.distance(probe))
+    # +1 when the surface's faces face the path's left (n x the path's direction), else -1
+    sign = 1.0 if face.normalAt(at).dot(n.cross(e0.tangentAt(0.0))) > 0 else -1.0
+    why = "the offset failed"
+    try:  # the kernel signals an offset it cannot make with an exception, or by not being done
+        if right > 0:
+            moved = BRepOffsetAPI_MakeOffsetShape()
+            moved.PerformByJoin(sheet, -sign * right, 1.0e-7, BRepOffset_Skin, False, False, GeomAbs_Intersection)
+            sheet = moved.Shape() if moved.IsDone() else None
+        if sheet is not None:
+            mk = BRepOffset_MakeOffset()
+            mk.Initialize(sheet, sign * (left + right), 1.0e-7, BRepOffset_Skin, False, False, GeomAbs_Intersection, True)
+            mk.MakeOffsetShape()
+            solids = cq.Shape.cast(mk.Shape()).Solids() if mk.IsDone() else None
+            if solids is not None:
+                if len(solids) == 1 and solids[0].isValid() and solids[0].Volume() > 0:
+                    return solids[0]
+                why = "the result is not one solid"
+    except Exception:
+        pass
+    raise cad_error("CAD_OPERATION_FAILED", f"the wall along the path failed ({why})",
+                    help="the path must bend more gently than the wall is thick")
+
+
+def _swept_along(prof_s, path_s, part_val, cad_error, cq, scale=None, inside=None, outside=None):
     """cad.sweep(profile, along: path): the profile, where cad.on put it, swept along the path's wire as Onshape and
     SolidWorks sweep a sketch along a sketched path: the profile kept where it is (not moved to the path's start), its
     turn following the path (corrected Frenet), each sharp corner of the path mitred (or, where a mitre fails, rounded,
-    as Onshape does, or else the profile carried round as it is), and the ends capped: one solid."""
+    as Onshape does, or else the profile carried round as it is), and the ends capped: one solid. With scale: the
+    profile grows or shrinks evenly along the path's parameter to that size at its end (1 at the profile). With
+    inside: or outside: it is a thin sweep (sweep_wall)."""
     if path_s.kind != "path":
         raise cad_error("CAD_INVALID", "a sweep's along: is a cad.path (an open chain of lines, arcs and splines)",
                         help="cad.sweep(profile, along: cad.on(cad.path(start: [0 mm, 0 mm], segments: [...]), "
                              "plane: \"xy\"))")
+    if scale is not None and scale <= 0:
+        raise cad_error("CAD_INVALID", f"a sweep's scale: is more than 0, not {scale:g}",
+                        help="scale: 0.5 makes the profile half its size at the path's end")
+    thin = inside is not None or outside is not None
+    t_in, t_out = inside or 0.0, outside or 0.0
+    if thin and (t_in < 0 or t_out < 0 or t_in + t_out <= 0):
+        raise cad_error("CAD_INVALID", "a thin sweep's inside: and outside: are not negative, and one of them is more "
+                        "than 0", help="cad.sweep(profile, along: path, inside: 1 mm, outside: 1 mm)")
     ring, path = _wire(prof_s, cq), _wire(path_s, cq)
+    if scale is not None and len(path.Edges()) != 1:
+        raise cad_error("CAD_INVALID", f"a sweep with scale: follows a path of one segment, not {len(path.Edges())}",
+                        help="draw the path as one cad.spline, or sweep each segment on its own")
     last = None
     for corner in ("right", "round", "transformed"):
         try:
-            solid = cq.Solid.sweep(ring, [], path, True, False, None, corner)
-            if solid.isValid() and solid.Volume() > 0:
+            if thin:
+                solid = sweep_wall(ring, path, corner, scale, t_in, t_out, cq)
+            elif scale is None:
+                solid = cq.Solid.sweep(ring, [], path, True, False, None, corner)
+            else:
+                solid = cq.Shape.cast(_pipe(ring, path, corner, scale, True))
+            if solid is not None and solid.isValid() and solid.Volume() > 0:
                 return part_val(cq.Workplane("XY").newObject([solid]))
             last = "the result is not a valid solid"
         except Exception as err:  # the kernel signals a sweep it cannot make with an exception
@@ -842,6 +1391,301 @@ def _swept_along(prof_s, path_s, part_val, cad_error, cq):
     raise cad_error("CAD_OPERATION_FAILED", f"the sweep along the path failed ({last})",
                     help="the path must bend more gently than the profile is wide, and the profile should cross the "
                          "path's start")
+
+
+_CORNERS = {"right": "BRepBuilderAPI_RightCorner", "round": "BRepBuilderAPI_RoundCorner",
+            "transformed": "BRepBuilderAPI_Transformed"}
+
+
+def _pipe(ring, path, corner: str, scale, solid: bool):
+    """Open CASCADE's pipe shell of the profile's wire along the path's (corrected Frenet, the profile kept where
+    it is), scaled evenly along the path's one edge from 1 at its start to `scale` at its end when scale is given:
+    the solid with its ends capped, or the swept faces alone."""
+    import OCP.BRepBuilderAPI as bb
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
+    from OCP.Law import Law_Linear
+
+    mk = BRepOffsetAPI_MakePipeShell(path.wrapped)
+    mk.SetMode(False)
+    mk.SetTransitionMode(getattr(bb.BRepBuilderAPI_TransitionMode, _CORNERS[corner]))
+    if scale is None:
+        mk.Add(ring.wrapped, False, False)
+    else:
+        e = path.Edges()[0]
+        law = Law_Linear()
+        law.Set(e._bounds()[0], 1.0, e._bounds()[1], float(scale))
+        mk.SetLaw(ring.wrapped, law, False, False)
+    mk.Build()
+    if not mk.IsDone():
+        raise ValueError("the pipe could not be made")
+    if solid:
+        mk.MakeSolid()
+    return mk.Shape()
+
+
+def continued_bspline(s, d0: float, d1: float, along_u: bool = False):
+    """The B-spline surface s carried on past its v ends (its u ends when along_u) by d0 before its first parameter
+    and d1 after its last: each end span is continued as the same polynomial (rational) patch, by de Casteljau's
+    construction in homogeneous coordinates, so the surface is unchanged where it was and stays as smooth (and as
+    closed round a seam) as it was. Open CASCADE's own extension sets each row's length on its own and so opens a
+    seam; an offset of the surface then has a gap."""
+    from OCP.Geom import Geom_BSplineSurface
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal, TColStd_Array2OfReal
+    from OCP.gp import gp_Pnt
+
+    w = s.Copy()  # OCP hands the copy back as the B-spline it is
+    if along_u:
+        w.ExchangeUV()
+    q, nk = w.VDegree(), w.NbVKnots()
+    keep = [w.VMultiplicity(j) for j in range(1, nk + 1)]
+    if nk > 2:  # each end span a Bezier patch of its own
+        w.IncreaseVMultiplicity(2, q)
+        w.IncreaseVMultiplicity(w.NbVKnots() - 1, q)
+    nu, nv = w.NbUPoles(), w.NbVPoles()
+    vk = [w.VKnot(j) for j in range(1, w.NbVKnots() + 1)]
+    vm = [w.VMultiplicity(j) for j in range(1, w.NbVKnots() + 1)]
+
+    def left(pts, t):  # the first polygon of de Casteljau's at t (past the patch when t > 1)
+        cur, out = list(pts), [pts[0]]
+        while len(cur) > 1:
+            cur = [tuple(x + t * (y - x) for x, y in zip(a, b)) for a, b in zip(cur, cur[1:])]
+            out.append(cur[0])
+        return out
+
+    rows = []
+    for i in range(1, nu + 1):
+        h = []
+        for j in range(1, nv + 1):
+            p, wt = w.Pole(i, j), w.Weight(i, j)
+            h.append((p.X() * wt, p.Y() * wt, p.Z() * wt, wt))
+        if d1 > 0:
+            h[nv - q - 1:] = left(h[nv - q - 1:], (vk[-1] + d1 - vk[-2]) / (vk[-1] - vk[-2]))
+        if d0 > 0:  # one span only: it already runs on by d1
+            span = vk[1] - vk[0] + (d1 if len(vk) == 2 else 0.0)
+            h[:q + 1] = list(reversed(left(list(reversed(h[:q + 1])), (span + d0) / span)))
+        rows.append(h)
+    vk[0] -= d0
+    vk[-1] += d1
+    poles, wts = TColgp_Array2OfPnt(1, nu, 1, nv), TColStd_Array2OfReal(1, nu, 1, nv)
+    for i, h in enumerate(rows, 1):
+        for j, (x, y, z, wt) in enumerate(h, 1):
+            poles.SetValue(i, j, gp_Pnt(x / wt, y / wt, z / wt))
+            wts.SetValue(i, j, wt)
+    uk, um = TColStd_Array1OfReal(1, w.NbUKnots()), TColStd_Array1OfInteger(1, w.NbUKnots())
+    for i in range(1, w.NbUKnots() + 1):
+        uk.SetValue(i, w.UKnot(i))
+        um.SetValue(i, w.UMultiplicity(i))
+    vka, vma = TColStd_Array1OfReal(1, len(vk)), TColStd_Array1OfInteger(1, len(vk))
+    for j in range(len(vk)):
+        vka.SetValue(j + 1, vk[j])
+        vma.SetValue(j + 1, vm[j])
+    out = Geom_BSplineSurface(poles, wts, uk, vka, um, vma, w.UDegree(), q, w.IsUPeriodic(), False)
+    if nk > 2:  # the end knots back to what they were: exact, as the surface did not change
+        out.RemoveVKnot(out.NbVKnots() - 1, keep[-2], 1.0e-9)
+        out.RemoveVKnot(2, keep[1], 1.0e-9)
+    if along_u:
+        out.ExchangeUV()
+    return out
+
+
+EXTEND = 0.1  # how far a face is carried on past its edges to meet the faces next to it, of its parameters' range
+
+
+def _carried_face(f):
+    """The face's surface as a face carried on past its edges by EXTEND of each parameter's range (not round a
+    closed direction), for offsetting and meeting the faces next to it; a flat face as a square plane face, and a
+    cylinder or cone as itself (Open CASCADE measures those exactly, and their offsets, where it measures an offset
+    of a B-spline a few parts in 1e4 out)."""
+    import math
+
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepTools import BRepTools
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane
+    from OCP.GeomConvert import GeomConvert
+
+    surf = BRep_Tool.Surface_s(f)
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
+    kind = GeomAdaptor_Surface(surf).GetType()
+    if kind == GeomAbs_Plane:
+        du, dv = (u1 - u0) * EXTEND + (v1 - v0) * EXTEND, (u1 - u0) * EXTEND + (v1 - v0) * EXTEND
+        face = BRepBuilderAPI_MakeFace(surf, u0 - du, u1 + du, v0 - dv, v1 + dv, 1.0e-7).Face()
+    elif kind in (GeomAbs_Cylinder, GeomAbs_Cone):  # round the axis whole when the face goes all the way round
+        du, dv = (u1 - u0) * EXTEND, (v1 - v0) * EXTEND
+        whole = (u1 - u0) * (1 + 2 * EXTEND) >= 2 * math.pi - 1.0e-9
+        ua, ub = (u0, u0 + 2 * math.pi) if whole else (u0 - du, u1 + du)
+        face = BRepBuilderAPI_MakeFace(surf, ua, ub, v0 - dv, v1 + dv, 1.0e-7).Face()
+    else:
+        bs = GeomConvert.SurfaceToBSplineSurface_s(surf)
+        if not bs.IsUPeriodic() and not bs.IsUClosed():
+            r = bs.UKnot(bs.NbUKnots()) - bs.UKnot(1)
+            bs = continued_bspline(bs, r * EXTEND, r * EXTEND, along_u=True)
+        if not bs.IsVPeriodic() and not bs.IsVClosed():
+            r = bs.VKnot(bs.NbVKnots()) - bs.VKnot(1)
+            bs = continued_bspline(bs, r * EXTEND, r * EXTEND)
+        face = BRepBuilderAPI_MakeFace(bs, 1.0e-7).Face()
+    if f.Orientation() != face.Orientation():
+        face.Reverse()
+    return face
+
+
+def _offset_carried(f, d: float):
+    """The face carried on past its edges (_carried_face) and offset by d along its outward normal."""
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    face = _carried_face(f)
+    if d == 0:
+        return face
+    mk = BRepOffsetAPI_MakeOffsetShape()
+    mk.PerformBySimple(face, d)
+    if not mk.IsDone():
+        raise ValueError("a face could not be offset")
+    ex = TopExp_Explorer(mk.Shape(), TopAbs_FACE)
+    return TopoDS.Face_s(ex.Current())
+
+
+def _cells(faces: list) -> list:
+    """The closed regions the faces divide space into, as solids: the faces split where they meet (Open CASCADE's
+    general fuse), then every closed shell of the pieces, each piece taken both ways round, made a solid (its solid
+    builder, as its volume maker runs it). A region with no end (the space outside) has a negative volume and is
+    left out."""
+    from OCP.BOPAlgo import BOPAlgo_BuilderSolid
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_BuilderAlgo
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopTools import TopTools_ListOfShape
+
+    args = TopTools_ListOfShape()
+    for f in faces:
+        args.Append(f)
+    gf = BRepAlgoAPI_BuilderAlgo()
+    gf.SetArguments(args)
+    gf.Build()
+    if not gf.IsDone():
+        return []
+    pieces = TopTools_ListOfShape()
+    ex = TopExp_Explorer(gf.Shape(), TopAbs_FACE)
+    while ex.More():
+        for way in (TopAbs_FORWARD, TopAbs_REVERSED):
+            pieces.Append(ex.Current().Oriented(way))
+        ex.Next()
+    bs = BOPAlgo_BuilderSolid()
+    bs.SetShapes(pieces)
+    bs.Perform()
+    out = []
+    for c in bs.Areas():
+        props = GProp_GProps()
+        BRepGProp.VolumeProperties_s(c, props)
+        if props.Mass() > 0:
+            out.append(c)
+    return out
+
+
+def _point_in(solid):
+    """A point inside the solid: a little way in from the middle of one of its faces."""
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_IN
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    ex = TopExp_Explorer(solid, TopAbs_FACE)
+    cl = BRepClass3d_SolidClassifier(solid)
+    while ex.More():
+        f = TopoDS.Face_s(ex.Current())
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
+        g = BRepGProp_Face(f)
+        p, n = gp_Pnt(), gp_Vec()
+        g.Normal((u0 + u1) / 2, (v0 + v1) / 2, p, n)  # outward for the solid
+        if n.Magnitude() > 0:
+            n.Normalize()
+            for step in (1.0e-2, 1.0e-3, 1.0e-4):
+                q = gp_Pnt(p.X() - n.X() * step, p.Y() - n.Y() * step, p.Z() - n.Z() * step)
+                cl.Perform(q, 1.0e-9)
+                if cl.State() == TopAbs_IN:
+                    return q
+        ex.Next()
+    return None
+
+
+def _distance(p, shape) -> float:
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+    d = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(p).Vertex(), shape)
+    return d.Value() if d.IsDone() else float("inf")
+
+
+def _fused(solids: list, cq):
+    out = cq.Shape.cast(solids[0])
+    for s in solids[1:]:
+        out = out.fuse(cq.Shape.cast(s))
+    return out
+
+
+def sweep_wall(ring, path, corner: str, scale, t_in: float, t_out: float, cq):
+    """A thin sweep, as Onshape makes one: the profile's outline swept along the path into faces (scaled when scale
+    is given), each face offset square to itself by t_out outward and t_in inward, carried on past its edges until
+    the offsets meet, and cut off flat on the planes of the sweep's two end outlines. Of the regions those faces close,
+    the wall is each whose points lie no further from the swept faces than the side they are on allows."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.BRepTools import BRepTools
+    from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_WIRE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    mid = _pipe(ring, path, corner, scale, False)
+    full = cq.Shape.cast(_pipe(ring, path, corner, scale, True))  # tells the inside of the swept outline
+    inside = BRepClass3d_SolidClassifier(full.wrapped)
+    size = full.BoundingBox().DiagonalLength
+    faces = []
+    ex = TopExp_Explorer(mid, TopAbs_FACE)
+    while ex.More():
+        f = TopoDS.Face_s(ex.Current())
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
+        p, n = gp_Pnt(), gp_Vec()
+        BRepGProp_Face(f).Normal((u0 + u1) / 2, (v0 + v1) / 2, p, n)
+        n.Normalize()
+        step = 1.0e-3 * size
+        inside.Perform(gp_Pnt(p.X() + n.X() * step, p.Y() + n.Y() * step, p.Z() + n.Z() * step), 1.0e-9)
+        out = inside.State() != TopAbs_IN  # the face's normal points out of the swept outline
+        for d in sorted({t_out if out else t_in, -(t_in if out else t_out)}):
+            faces.append(_offset_carried(f, d))
+        ex.Next()
+    bounds = ShapeAnalysis_FreeBounds(mid, False, True, False).GetClosedWires()
+    wx = TopExp_Explorer(bounds, TopAbs_WIRE)
+    while wx.More():  # each end of the sweep: the plane its outline lies on
+        mk = BRepBuilderAPI_MakeFace(TopoDS.Wire_s(wx.Current()), True)
+        if not mk.IsDone():
+            raise ValueError("an end of the sweep is not flat")
+        pl = BRep_Tool.Surface_s(mk.Face())
+        faces.append(BRepBuilderAPI_MakeFace(pl, -2 * size, 2 * size, -2 * size, 2 * size, 1.0e-7).Face())
+        wx.Next()
+    wall = []
+    for c in _cells(faces):
+        q = _point_in(c)
+        if q is None:
+            continue
+        inside.Perform(q, 1.0e-9)
+        if _distance(q, mid) <= (t_in if inside.State() == TopAbs_IN else t_out):
+            wall.append(c)
+    if not wall:
+        raise ValueError("the offset faces close no wall")
+    return _fused(wall, cq)
 
 
 # the sketch's x direction on a face facing each way, so that seen from outside the face x runs to the right and y

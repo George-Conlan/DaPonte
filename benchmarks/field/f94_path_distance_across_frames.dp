@@ -1,0 +1,12 @@
+// bug: the distance from the robot to a path was taken between a pose in the odometry frame and points in the map frame
+// source: https://github.com/ros-navigation/navigation2/pull/4931
+// expect: FRAME_TRANSFORM_REQUIRED
+// how: each pose carries its frame, as a ROS PoseStamped does; Da Ponte checks it
+module bug {
+    frame map;
+    frame odom;
+    const robot = point(1 m, 0 m, 0 m, frame: odom);
+    const on_path = point(6 m, 0 m, 0 m, frame: map);
+    export const away = distance(robot, on_path);
+    export const ok = abs(away - 0.0 m) < 1e-06 m;
+}

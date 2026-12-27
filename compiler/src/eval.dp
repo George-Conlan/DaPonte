@@ -125,7 +125,10 @@ module eval {
     export record R { ev: Ev; v: val.Value; }
 
     /// Statements run: the state and the locals after them.
-    record S { ev: Ev; env: Map<Text, val.Value>; }
+    /// `flow` says how they ended: 0 at their end, 1 by `break`, 2 by `continue`, 3 by `return` (with `ret`).
+    record S { ev: Ev; env: Map<Text, val.Value>; flow: Int; ret: val.Value; }
+
+    fn plain(ev: Ev, env: Map<Text, val.Value>) -> S = S(ev: ev, env: env, flow: 0, ret: val.Value.empty);
 
     /// What the evaluation reads and never changes: the checked program, and how many tolerances each declaration
     /// writes (a source is labelled by its declaration, and by its place when there are several).
@@ -185,7 +188,7 @@ module eval {
         ast.Expr.index(span, obj, at) => index(cx, ev, obj, at, env, owner),
         ast.Expr.array(items) => listed(cx, ev, items, env, owner),
         ast.Expr.map(entries) => mapped(cx, ev, entries, env, owner),
-        ast.Expr.comprehension(span, elem, variable, low, high, items, cond) => comprehension(cx, ev, span, elem, variable, low, high, items, cond, env, owner),
+        ast.Expr.comprehension(span, elem, variable, low, high, items, cond, flat) => comprehension(cx, ev, span, elem, variable, low, high, items, cond, flat, env, owner),
         ast.Expr.unary(span, op, operand) => unary(cx, ev, span, op, operand, env, owner),
         ast.Expr.binary(span, op, left, right) => binary(cx, ev, span, op, left, right, env, owner),
         ast.Expr.toleranced(span, nominal, minus, plus) => toleranced(cx, ev, span, nominal, minus, plus, env, owner),
@@ -455,7 +458,7 @@ module eval {
     fn too_long(rg: Range) -> Bool = match rg.r.v { val.Value.flag(b) => b && len(rg.values) == 0, _ => false };
 
     fn comprehension(cx: Cx, ev0: Ev, span: ast.Span, elem: ast.Expr, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>,
-                     items: Option<ast.Expr>, cond: Option<ast.Expr>, env: Map<Text, val.Value>, owner: Text) -> R {
+                     items: Option<ast.Expr>, cond: Option<ast.Expr>, flat: Bool, env: Map<Text, val.Value>, owner: Text) -> R {
         const rg = range_of(cx, ev0, low, high, items, env, owner, "range");
         const paid = if bad(rg.r) { rg.r } else { charged(cx, rg.r.ev, if too_long(rg) { limit_of(cx, "loop_steps", max_steps) + 1 } else { len(rg.values) }, span, "check the list or range, or raise loop_steps under [limits] in daponte.toml") };
         var ev = paid.ev;
@@ -467,7 +470,7 @@ module eval {
                     const keep = match cond { some(c) => eval(cx, ev, c, inner, owner), none => done(ev, val.Value.flag(b: true)) };
                     const r = if bad(keep) || !val.bool_of(keep.v) { keep } else { eval(cx, keep.ev, elem, inner, owner) };
                     ev = r.ev;
-                    if !bad(r) && val.bool_of(keep.v) { out = out + [r.v]; }
+                    if !bad(r) && val.bool_of(keep.v) { out = out + (if flat { val.items_of(r.v) } else { [r.v] }); }
                 }
             }
         }
@@ -700,12 +703,19 @@ module eval {
     fn call(cx: Cx, ev: Ev, e: ast.Expr, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R = match get(cx.ck.at_refs, checker.at_key(span)) {
         some(q) => called(cx, ev, q, sym(cx, q).kind, span, callee, args, env, owner),
         none => match callee {
-            ast.Expr.name(ident) => if has(env, ident) { not_yet(ev, span, "a call of a local") } else { builtin(cx, ev, e, span, ident, args, env, owner) },
+            ast.Expr.name(ident) => if has(env, ident) || types.is_dom(type_of(cx, callee), "Fn") { value_call(cx, eval(cx, ev, callee, env, owner), span, args, env, owner) } else { builtin(cx, ev, e, span, ident, args, env, owner) },
             ast.Expr.member(obj, attr) => if has(cx.ck.at_ops, checker.at_key(span)) { std_op(cx, ev, span, match get(cx.ck.at_ops, checker.at_key(span)) { some(k) => k, none => "" }, args, env, owner) }
-                else if is_geometric(type_of(cx, obj)) { method(cx, ev, span, obj, attr, args, env, owner) } else { not_yet(ev, span, "the standard operation " + callee_attr(obj) + "." + attr) },
-            _ => not_yet(ev, span, "this call"),
+                else if is_geometric(type_of(cx, obj)) { method(cx, ev, span, obj, attr, args, env, owner) }
+                else if types.is_dom(type_of(cx, callee), "Fn") { value_call(cx, eval(cx, ev, callee, env, owner), span, args, env, owner) }
+                else { not_yet(ev, span, "the standard operation " + callee_attr(obj) + "." + attr) },
+            _ => if types.is_dom(type_of(cx, callee), "Fn") { value_call(cx, eval(cx, ev, callee, env, owner), span, args, env, owner) } else { not_yet(ev, span, "this call") },
         },
     };
+
+    /// A call of a function held as a value (a parameter, a constant, a field of type fn(A, B) -> R).
+    fn value_call(cx: Cx, f: R, span: ast.Span, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R =
+        if failed(f.ev) { f }
+        else { match f.v { val.Value.func(q) => fn_call(cx, f.ev, q, span, args, env, owner), _ => not_yet(f.ev, span, "a call of a local") } };
 
     fn called(cx: Cx, ev: Ev, q: Text, kind: Text, span: ast.Span, callee: ast.Expr, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R =
         if kind == "fn" { fn_call(cx, ev, q, span, args, env, owner) }
@@ -1228,14 +1238,18 @@ module eval {
     fn limit_of(cx: Cx, k: Text, default: Int) -> Int = match get(cx.ck.limits, k) { some(n) => n, none => default };
 
     /// A function's body run; debugged, it is a frame of its own, at its first statement (or the function).
-    fn framed(cx: Cx, ev: Ev, stmts: Array<ast.Stmt>, result: ast.Expr, call_env: Map<Text, val.Value>, q: Text) -> R {
+    fn framed(cx: Cx, ev: Ev, stmts: Array<ast.Stmt>, result: Option<ast.Expr>, call_env: Map<Text, val.Value>, q: Text) -> R {
         const at = if len(stmts) > 0 { stmt_start(stmts[0]) } else { checker.decl_span(sym(cx, q).decl).start };
         const inside = if debugging(ev) { Ev(ev, debug: [dap.push(ev.debug[0], q, file_at(cx, ev, at), line_at(cx.ck, at), call_env)]) } else { ev };
         const r = block_value(cx, exec(cx, inside, stmts, call_env, q, true), result, q);
         return if debugging(ev) && len(r.ev.debug) > 0 { R(ev: Ev(r.ev, debug: [dap.pop(r.ev.debug[0])]), v: r.v) } else { r };
     }
 
-    fn block_value(cx: Cx, s: S, result: ast.Expr, owner: Text) -> R = if failed(s.ev) { done(s.ev, val.Value.empty) } else { eval(cx, s.ev, result, s.env, owner) };
+    /// What a block gives: the value of a `return` met on the way, else of its final one.
+    fn block_value(cx: Cx, s: S, result: Option<ast.Expr>, owner: Text) -> R =
+        if failed(s.ev) { done(s.ev, val.Value.empty) }
+        else if s.flow == 3 { done(s.ev, s.ret) }
+        else { match result { some(r) => eval(cx, s.ev, r, s.env, owner), none => done(s.ev, val.Value.empty) } };
 
     fn record_made(cx: Cx, ev0: Ev, q: Text, args: Array<ast.Arg>, env: Map<Text, val.Value>, owner: Text) -> R {
         const declared = match get(cx.ck.records, q) { some(fs) => fs, none => [] };
@@ -1354,9 +1368,11 @@ module eval {
             else if n == "round" || n == "floor" || n == "ceil" { rounded(r.ev, a, n, span) }
             else if n == "abs" { absolute(r.ev, a, span) }
             else if n == "sqrt" { root(r.ev, a, span) }
+            else if n == "cbrt" { cube_root(r.ev, a, span) }
             else if n == "sin" { done(r.ev, val.number(val.qsin(a))) }
             else if n == "cos" { done(r.ev, val.number(val.qcos(a))) }
-            else if among(["tan", "asin", "acos", "atan", "exp", "ln"], n) { math_of(r.ev, a, n, span) }
+            else if among(["tan", "asin", "acos", "atan", "exp", "ln", "log10"], n) { math_of(r.ev, a, n, span) }
+            else if n == "log" { math_of(r.ev, a, "ln", span) }
             else if n == "radians" { done(r.ev, val.number(val.Q(a, dim: units.dimless, kind: "", unit: val.no_unit))) }
             else if among(kind_makers, n) { done(r.ev, val.number(val.Q(a, kind: n))) }
             else { not_yet(r.ev, span, n + "()") };
@@ -1396,20 +1412,28 @@ module eval {
 
 
 
+    /// The cube root: of a volume, a length. Negative values have one (cbrt(-8) is -2).
+    fn cube_root(ev: Ev, a: val.Q, span: ast.Span) -> R {
+        const r = cbrt(a.n);
+        return if a.n == 0.0 && len(a.c) > 0 { failure(ev, "TOLERANCE_PROPAGATION_UNSUPPORTED", span, "cbrt() is not differentiable at 0") }
+            else { checked_q(ev, val.Q(val.scalar(r), dim: val.third_dim(a.dim), c: if len(a.c) > 0 { val.tscale(a.c, 1.0 / (3.0 * r * r)) } else { val.no_bands }, iv: val.one_iv(a, "cbrt")), span) };
+    }
+
     fn math_of(ev: Ev, a: val.Q, n: Text, span: ast.Span) -> R {
         const x = a.n;
         const pi = 3.141592653589793;
-        const f = if n == "tan" { val.r_tan(x) } else if n == "asin" { val.r_asin(val.clamp(x)) } else if n == "acos" { val.r_acos(val.clamp(x)) } else if n == "atan" { val.r_atan(x) } else if n == "exp" { exp(x) } else { ln(if x > 0.0 { x } else { 1.0 }) };
+        const f = if n == "tan" { val.r_tan(x) } else if n == "asin" { val.r_asin(val.clamp(x)) } else if n == "acos" { val.r_acos(val.clamp(x)) } else if n == "atan" { val.r_atan(x) } else if n == "exp" { exp(x) } else if n == "log10" { log10(if x > 0.0 { x } else { 1.0 }) } else { ln(if x > 0.0 { x } else { 1.0 }) };
         const big = 1.0e308 * 10.0;
         const d = if n == "tan" { 1.0 / (val.r_cos(x) * val.r_cos(x)) }
             else if n == "asin" { if abs(x) < 1.0 { 1.0 / sqrt(1.0 - x * x) } else { big } }
             else if n == "acos" { if abs(x) < 1.0 { -1.0 / sqrt(1.0 - x * x) } else { -big } }
             else if n == "atan" { 1.0 / (1.0 + x * x) }
             else if n == "exp" { exp(x) }
+            else if n == "log10" { if x != 0.0 { 1.0 / (x * ln(10.0)) } else { big } }
             else if x != 0.0 { 1.0 / x } else { big };
         const angle = n == "asin" || n == "acos" || n == "atan";
         return if (n == "asin" || n == "acos") && abs(x) > 1.0 { failure(ev, "NUMERIC_DOMAIN", span, n + "(" + val.g_text(x) + "): the argument must be between -1 and 1") }
-            else if n == "ln" && x <= 0.0 { failure(ev, "NUMERIC_DOMAIN", span, "ln(" + val.g_text(x) + "): the argument must be positive") }
+            else if (n == "ln" || n == "log10") && x <= 0.0 { failure(ev, "NUMERIC_DOMAIN", span, n + "(" + val.g_text(x) + "): the argument must be positive") }
             else if n == "tan" && abs(val.r_cos(x)) < 1e-12 { failure(ev, "NUMERIC_DOMAIN", span, "tan of " + val.g_text(x * 180.0 / pi) + " deg is infinite") }
             else { checked_q(ev, val.Q(val.scalar(f), kind: if angle { "angle" } else { "" }, unit: if angle { units.lookup("deg") } else { val.no_unit },
                                    c: if len(a.c) > 0 { val.tscale(a.c, d) } else { val.no_bands }, iv: val.one_iv(a, n)), span) };
@@ -1711,17 +1735,21 @@ module eval {
         var ev = ev0;
         var env = env0;
         var declared: Array<Text> = [];
+        var flow = 0;
+        var ret = val.Value.empty;
         for st in stmts {
-            if !failed(ev) {
+            if !failed(ev) && flow == 0 {
                 if debugging(ev) { ev = stop_at(cx, Ev(ev, debug: [dap.at(ev.debug[0], line_at(cx.ck, stmt_start(st)), env)]), env); }
                 const s = step(cx, ev, st, env, owner);
                 ev = s.ev;
                 env = s.env;
+                flow = s.flow;
+                ret = s.ret;
                 declared = declared + (match st { ast.Stmt.local(name) => [name], _ => [] });
             }
         }
         if !keep { for n in declared { env = remove(env, n); } }
-        return S(ev: ev, env: env);
+        return S(ev: ev, env: env, flow: flow, ret: ret);
     }
 
     // ---------------------------------------------------------------- daponte debug
@@ -1737,7 +1765,8 @@ module eval {
     fn stmt_start(st: ast.Stmt) -> Int = match st {
         ast.Stmt.local(span) => span.start, ast.Stmt.assign(span) => span.start, ast.Stmt.loop(span) => span.start,
         ast.Stmt.branch(span) => span.start, ast.Stmt.require(span) => span.start, ast.Stmt.call(span) => span.start,
-        ast.Stmt.local_fn(span) => span.start,
+        ast.Stmt.local_fn(span) => span.start, ast.Stmt.while_loop(span) => span.start, ast.Stmt.returned(span) => span.start,
+        ast.Stmt.break_loop(span) => span.start, ast.Stmt.continue_loop(span) => span.start,
     };
 
     /// The file a place is in: the program's own, or a file loaded beside it.
@@ -1776,16 +1805,51 @@ module eval {
         ast.Stmt.loop(span, variable, low, high, items, body) => looped(cx, ev, span, variable, low, high, items, body, env, owner),
         ast.Stmt.branch(cond, then, otherwise) => branched(cx, eval(cx, ev, cond, env, owner), then, otherwise, env, owner),
         ast.Stmt.require(span, cond, why, code) => required(cx, eval(cx, ev, cond, env, owner), span, why, code, env, owner),
-        ast.Stmt.call(call) => S(ev: eval(cx, ev, call, env, owner).ev, env: env),
-        ast.Stmt.local_fn => S(ev: ev, env: env),
+        ast.Stmt.call(call) => plain(eval(cx, ev, call, env, owner).ev, env),
+        ast.Stmt.local_fn => plain(ev, env),
+        ast.Stmt.while_loop(span, cond, body) => repeated(cx, ev, span, cond, body, env, owner),
+        ast.Stmt.returned(value) => given_back(eval(cx, ev, value, env, owner), env),
+        ast.Stmt.break_loop => S(ev: ev, env: env, flow: 1, ret: val.Value.empty),
+        ast.Stmt.continue_loop => S(ev: ev, env: env, flow: 2, ret: val.Value.empty),
     };
 
-    fn declared_local(r: R, env: Map<Text, val.Value>, name: Text) -> S = S(ev: r.ev, env: if bad(r) { env } else { put(env, name, r.v) });
+    fn given_back(r: R, env: Map<Text, val.Value>) -> S = if bad(r) { plain(r.ev, env) } else { S(ev: r.ev, env: env, flow: 3, ret: r.v) };
+
+    /// `while cond { ... }`: each step is charged to the loop budget, so a loop that never ends stops at it.
+    fn repeated(cx: Cx, ev0: Ev, span: ast.Span, cond: ast.Expr, body: Array<ast.Stmt>, env0: Map<Text, val.Value>, owner: Text) -> S {
+        const most = limit_of(cx, "loop_steps", max_steps);
+        const help = "check the loop's condition, or raise loop_steps under [limits] in daponte.toml";
+        var ev = ev0;
+        var env = env0;
+        var going = true;
+        var flow = 0;
+        var ret = val.Value.empty;
+        for _k in 0..most + 1 {
+            if going && !failed(ev) {
+                const c = eval(cx, ev, cond, env, owner);
+                const paid = if bad(c) || !val.bool_of(c.v) { c } else { charged(cx, c.ev, 1, span, help) };
+                ev = paid.ev;
+                if bad(c) || !val.bool_of(c.v) || bad(paid) { going = false; }
+                else {
+                    const s = exec(cx, ev, body, env, owner, false);
+                    ev = s.ev;
+                    env = s.env;
+                    if s.flow == 1 { going = false; }
+                    if s.flow == 3 { going = false; flow = 3; ret = s.ret; }
+                }
+            }
+        }
+        // a library's loop is not charged: past the budget it stops here all the same
+        if going && !failed(ev) { ev = failure(ev, "EVAL_BUDGET_EXCEEDED", span, "loops ran more than " + val.grouped(most) + " iterations" + mechanics.note_mark + "the result is incomplete, not wrong: evaluation stopped at the budget (spec 20.4)" + mechanics.help_mark + help).ev; }
+        return S(ev: ev, env: env, flow: flow, ret: ret);
+    }
+
+    fn declared_local(r: R, env: Map<Text, val.Value>, name: Text) -> S = plain(r.ev, if bad(r) { env } else { put(env, name, r.v) });
 
     fn assigned(r: R, env: Map<Text, val.Value>, name: Text) -> S {
         const old = match get(env, name) { some(v) => v, none => val.Value.empty };
         const v = match old { val.Value.number(q) => match r.v { val.Value.number(q: n) => if q.kind != "" && n.kind == "" { val.number(val.Q(n, kind: q.kind)) } else { r.v }, _ => r.v }, _ => r.v };
-        return S(ev: r.ev, env: if bad(r) { env } else { put(env, name, v) });
+        return plain(r.ev, if bad(r) { env } else { put(env, name, v) });
     }
 
     fn looped(cx: Cx, ev: Ev, span: ast.Span, variable: Text, low: Option<ast.Expr>, high: Option<ast.Expr>, items: Option<ast.Expr>,
@@ -1794,29 +1858,34 @@ module eval {
         const paid = if bad(rg.r) { rg.r } else { charged(cx, rg.r.ev, if too_long(rg) { limit_of(cx, "loop_steps", max_steps) + 1 } else { len(rg.values) }, span, "check the loop bounds, or raise loop_steps under [limits] in daponte.toml") };
         var now = paid.ev;
         var env = env0;
+        var going = true;
+        var flow = 0;
+        var ret = val.Value.empty;
         if !bad(paid) {
             for v in rg.values {
-                if !failed(now) {
+                if !failed(now) && going {
                     const s = exec(cx, now, body, put(env, variable, v), owner, false);
                     now = s.ev;
                     env = s.env;
+                    if s.flow == 1 { going = false; }
+                    if s.flow == 3 { going = false; flow = 3; ret = s.ret; }
                 }
             }
         }
-        return S(ev: now, env: remove(env, variable));
+        return S(ev: now, env: remove(env, variable), flow: flow, ret: ret);
     }
 
     fn branched(cx: Cx, c: R, then: Array<ast.Stmt>, otherwise: Option<Array<ast.Stmt>>, env: Map<Text, val.Value>, owner: Text) -> S =
-        if bad(c) { S(ev: c.ev, env: env) }
+        if bad(c) { plain(c.ev, env) }
         else if val.bool_of(c.v) { exec(cx, c.ev, then, env, owner, false) }
-        else { match otherwise { some(o) => exec(cx, c.ev, o, env, owner, false), none => S(ev: c.ev, env: env) } };
+        else { match otherwise { some(o) => exec(cx, c.ev, o, env, owner, false), none => plain(c.ev, env) } };
 
     fn required(cx: Cx, c: R, span: ast.Span, why: ast.Expr, code: Option<Text>, env: Map<Text, val.Value>, owner: Text) -> S {
         const w = if bad(c) || val.bool_of(c.v) { c } else { eval(cx, c.ev, why, env, owner) };
         const at = user_call_site(cx, w.ev, span);
-        return if bad(c) || val.bool_of(c.v) { S(ev: c.ev, env: env) }
-            else if bad(w) { S(ev: w.ev, env: env) }
-            else { S(ev: failure(w.ev, match code { some(x) => x, none => "REQUIREMENT_FAILED" }, at, val.text_of(w.v, val.no_unit, -1, -1)).ev, env: env) };
+        return if bad(c) || val.bool_of(c.v) { plain(c.ev, env) }
+            else if bad(w) { plain(w.ev, env) }
+            else { plain(failure(w.ev, match code { some(x) => x, none => "REQUIREMENT_FAILED" }, at, val.text_of(w.v, val.no_unit, -1, -1)).ev, env) };
     }
 
     /// Where a requirement failed, for the one who called: the innermost call made from outside the standard library.
@@ -1850,7 +1919,7 @@ module eval {
 
     fn body_tols(b: ast.Body) -> Int = match b {
         ast.Body.expr(e) => tols(e),
-        ast.Body.block(stmts, result) => stmts_tols(stmts) + tols(result),
+        ast.Body.block(stmts, result) => stmts_tols(stmts) + opt_tols(result),
         ast.Body.nobody => 0,
     };
 
@@ -1864,6 +1933,10 @@ module eval {
         ast.Stmt.require(cond, why) => tols(cond) + tols(why),
         ast.Stmt.call(call) => tols(call),
         ast.Stmt.local_fn => 0,
+        ast.Stmt.while_loop(cond, body) => tols(cond) + stmts_tols(body),
+        ast.Stmt.returned(value) => tols(value),
+        ast.Stmt.break_loop => 0,
+        ast.Stmt.continue_loop => 0,
     };
 
     fn opt_tols(e: Option<ast.Expr>) -> Int = match e { some(x) => tols(x), none => 0 };
@@ -2089,7 +2162,7 @@ module eval {
         const cls = if failed(r.ev) { "" } else { match r.v { val.Value.thing(cls: c) => c, _ => "" } };
         const w = if cls == "Part" { with_solidworks(part_files(cx, q, r.v, stem, plain_formats(formats)), stem, formats, tagged(ck, q, file), runtime, cx.kicad.work) }
                   else if cls == "Assembly" { with_solidworks(asm.assembly_files(q, r.v, stem, plain_formats(formats), cx.cad, cx.mesh, cx.kicad.work), stem, formats,
-                                                              asm.solidworks_plan(r.v) + tagged(ck, q, file), runtime, cx.kicad.work) }
+                                                              asm.solidworks_plan(r.v, cx.cad) + tagged(ck, q, file), runtime, cx.kicad.work) }
                   else if cls == "CollisionView" || cls == "MeasuredView" { view_files(cx, q, r.v, stem) } else if cls == "Bom" { bom_files(q, r.v, stem) }
                   else if !failed(r.ev) && is_robot(r.v) { robot_files(q, mechanics.robot_of(r.v), stem) }
                   else if !failed(r.ev) && is_tree(r.v) { tree_files(q, r.v, stem) }
@@ -2143,7 +2216,30 @@ module eval {
     fn tagged(ck: checker.Ck, q: Text, file: Text) -> Array<Text> {
         const source = declared_in(ck, q, file);
         const dims = pull.dimensions(match io.read_text(source) { ok(t) => lexer.universal_newlines(t), err(_) => "" });
-        return ["global\t" + pull.sw_equation(d) for d in dims] + ["property\t" + source];
+        return ["global\t" + pull.sw_equation(d) for d in dims] + ["property\t" + source, "document\t" + document_name(join(split(q, "."), "_"), source)];
+    }
+
+    /// An assembly's SolidWorks file name (solidworks.document_name): its own, with its package's before it unless it
+    /// starts with that already. SolidWorks can't have two open documents of one name, and many projects have a `model`.
+    fn document_name(stem: Text, source: Text) -> Text {
+        const parts = split(join(split(source, "\\"), "/"), "/");
+        var name = "";
+        var found = false;
+        for n in 1..len(parts) {
+            const here = join([parts[k] for k in 0..(len(parts) - n)], "/");
+            const manifest = here + (if !io.exists(here + "/daponte.toml") && io.exists(here + "/veyra.toml") { "/veyra.toml" } else { "/daponte.toml" });
+            if !found && io.exists(manifest) {
+                found = true;
+                var section = "";
+                for line in split(match io.read_text(manifest) { ok(t) => lexer.universal_newlines(t), err(_) => "" }, "\n") {
+                    const l = trim(line);
+                    if starts_with(l, "[") { section = l; }
+                    const halves = split(l, "\"");
+                    if section == "[package]" && name == "" && len(halves) >= 3 && trim(join(split(halves[0], "="), "")) == "name" { name = halves[1]; }
+                }
+            }
+        }
+        return if name == "" || starts_with(stem, name) { stem } else { name + "_" + stem };
     }
 
     /// The formats Da Ponte writes itself: a SolidWorks request needs the STEP that SolidWorks imports.
@@ -2385,16 +2481,69 @@ module eval {
     /// The codes of an evaluation that says nothing either way: a test stopped by one is unknown, not failed.
     const inconclusive = ["SOLVER_INCONCLUSIVE", "EVAL_BUDGET_EXCEEDED", "CHOICE_UNRESOLVED", "CHOICE_BUDGET_EXCEEDED", "INTERNAL_ERROR"];
 
-    fn is_test(ck: checker.Ck, s: checker.Sym, q: Text) -> Bool =
-        s.kind == "const" && in_entry(ck, s) && any([a == "test" for a in checker.scope_of(ck, s.scope).annotations])
-        && match get(ck.types, q) { some(t) => types.is_opaque(t, "TestResult"), none => false };
+    /// A constant declared in one of the entry file's @test modules.
+    fn in_test_module(ck: checker.Ck, s: checker.Sym) -> Bool =
+        s.kind == "const" && in_entry(ck, s) && any([a == "test" for a in checker.scope_of(ck, s.scope).annotations]);
+
+    fn const_type(ck: checker.Ck, q: Text) -> types.Type = match get(ck.types, q) { some(t) => t, none => types.Type.error };
+
+    fn sym_of(ck: checker.Ck, q: Text) -> checker.Sym = match get(ck.symbols, q) {
+        some(s) => s,
+        none => checker.Sym(kind: "", name: "", qualified: "", exported: false, scope: "", decl: ast.Decl.frame(span: ast.Span(start: 0, end: 0), name: "", name_span: ast.Span(start: 0, end: 0), exported: false, kind: "", doc: none)),
+    };
+
+    fn is_test(ck: checker.Ck, s: checker.Sym, q: Text) -> Bool = in_test_module(ck, s) && holds_tests(const_type(ck, q));
+
+    /// True for a type that holds checks: TestResult, Bool, or a list or record with one inside (testing.holds_tests).
+    fn holds_tests(t: types.Type) -> Bool = match t {
+        types.Type.boolean => true,
+        types.Type.array(elem, known) => known && holds_tests(elem),
+        types.Type.rec(fields) => any([holds_tests(f.t) for f in fields]),
+        _ => types.is_opaque(t, "TestResult"),
+    };
+
+    /// The outcomes inside a test's value: a check, a Bool, or each element or field of a list or record that holds
+    /// them, named `all[2]` or `r.clear` (testing._flatten).
+    fn test_parts(name: Text, v: val.Value, t: types.Type) -> Array<Outcome> = match v {
+        val.Value.flag(b) => [Outcome(name: name, status: if b { "pass" } else { "fail" }, message: if b { "" } else { "is false" })],
+        val.Value.verdict(status, message) => [Outcome(name: name, status: status, message: message)],
+        val.Value.seq(items) => test_items(name, items, match t { types.Type.array(elem) => elem, _ => types.Type.error }),
+        val.Value.rec(names, fields) => test_fields(name, names, fields, t),
+        _ => [Outcome(name: name, status: "unknown", message: "the test gave no verdict")],
+    };
+
+    fn test_items(name: Text, items: Array<val.Value>, elem: types.Type) -> Array<Outcome> {
+        var out: Array<Outcome> = [];
+        for k in 0..len(items) { out = out + test_parts(name + "[" + text(k) + "]", items[k], elem); }
+        return out;
+    }
+
+    fn test_fields(name: Text, names: Array<Text>, fields: Array<val.Value>, t: types.Type) -> Array<Outcome> {
+        const none_declared: Array<types.FieldType> = [];
+        const declared = match t { types.Type.rec(fields: fts) => fts, _ => none_declared };
+        var out: Array<Outcome> = [];
+        for k in 0..len(names) {
+            const ft = [f.t for f in declared if f.name == names[k]];
+            if len(ft) > 0 && holds_tests(ft[0]) { out = out + test_parts(name + "." + names[k], fields[k], ft[0]); }
+        }
+        return out;
+    }
 
     /// daponte test (spec 9.5): each test constant of the entry file's @test modules worked out on its own, as testing.py
     /// does, so one failing test does not hide the others. Each outcome is printed as "@@test STATUS NAME", its
-    /// message, and "@@end". Something not worked out yet stops it, named (exit 3).
+    /// message, and "@@end"; each exported constant that is not a test as "@@skip NAME TYPE"; and "@@consts" when the
+    /// @test modules declare any constant (finding no test in them is then an error). Something not worked out yet
+    /// stops it, named (exit 3).
     export fn tests(ck: checker.Ck, cad_worker: Text, num_worker: Text, sim_worker: Text, mesh_worker: Text, kicad: sch.Kicad) -> Int {
         const got = test_outcomes(ck, cad_worker, num_worker, sim_worker, mesh_worker, kicad);
-        if len(got.refused) == 0 { for o in got.outcomes { io.print("@@test " + o.status + " " + o.name); io.print(o.message); io.print("@@end"); } }
+        if len(got.refused) == 0 {
+            for o in got.outcomes { io.print("@@test " + o.status + " " + o.name); io.print(o.message); io.print("@@end"); }
+            for q in ck.order {
+                const s = sym_of(ck, q);
+                if in_test_module(ck, s) && s.exported && !holds_tests(const_type(ck, q)) { io.print("@@skip " + q + " " + types.name(const_type(ck, q))); }
+            }
+            if any([in_test_module(ck, sym_of(ck, q)) for q in ck.order]) { io.print("@@consts"); }
+        }
         for d in got.refused { io.print_error(checker.placed(ck, d)); }
         return if len(got.refused) > 0 { 3 } else { 0 };
     }
@@ -2416,11 +2565,9 @@ module eval {
                 const r = constant(cx, start(), q);
                 const code = if failed(r.ev) { r.ev.error[0].code } else { "" };
                 if code == "NOT_EVALUATED" { refused = [r.ev.error[0]]; }
-                const status = if code != "" { if any([c == code for c in inconclusive]) { "unknown" } else { "fail" } }
-                    else { match r.v { val.Value.verdict(status) => status, _ => "unknown" } };
-                const message = if code != "" { code + ": " + r.ev.error[0].message }
-                    else { match r.v { val.Value.verdict(message) => message, _ => "the test gave no verdict" } };
-                outcomes = outcomes + [Outcome(name: q, status: status, message: message)];
+                const status = if any([c == code for c in inconclusive]) { "unknown" } else { "fail" };
+                outcomes = outcomes + (if code != "" { [Outcome(name: q, status: status, message: code + ": " + r.ev.error[0].message)] }
+                                       else { test_parts(q, r.v, const_type(ck, q)) });
             }
         }
         return Outcomes(outcomes: outcomes, refused: refused);

@@ -1,0 +1,16 @@
+/// A seven-spoke wheel whose smooth twin spokes Open CASCADE used to lose when it joined them: four of the seven pairs
+/// went missing and nothing was said (tests/test_lost_solids.py has the volumes they must come to).
+@cad module spokes {
+    import std.cad as cad;
+    const h = 120.5 mm;
+    const i = 240 mm;
+    /// one of a pair of spokes, on the side of the pair's middle that `side` says
+    fn arm(side: Scalar) -> Part = cad.loft([cad.on(cad.rounded_rect(28 mm, 34 mm, 7 mm, x: side * 12.6 mm, y: h - 66 mm), plane: "yz", at: 40 mm), cad.on(cad.rounded_rect(17 mm, 22 mm, 5 mm, x: side * 40 mm, y: h - 22 mm), plane: "yz", at: i - 10 mm)]);
+    const barrel = cad.revolve(cad.polygon([[i - 16 mm, -h], [i, -h], [i, h], [i - 9 mm, h], [i - 12 mm, h - 5 mm], [i - 22 mm, h - 10 mm], [i - 24 mm, h - 30 mm], [i - 12 mm, h - 44 mm], [i - 12 mm, -h + 34 mm], [i - 16 mm, -h + 16 mm]]));
+    const hub = cad.revolve(cad.polygon([[36 mm, h - 88 mm], [66 mm, h - 88 mm], [62 mm, h - 52 mm], [50 mm, h - 44 mm], [36 mm, h - 44 mm]]));
+    const pair = cad.union(arm(1.0), arm(-1.0));
+    export const spokes = cad.circular(pair, 7, axis: "z");
+    export const wheel = cad.union(cad.union(barrel, hub), spokes);
+    export const whole = cad.circular(cad.union(cad.union(pair, hub), barrel), 7, axis: "z");
+    export const one = cad.circular(pair, 1, axis: "z");
+}

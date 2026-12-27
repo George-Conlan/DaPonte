@@ -1,0 +1,10 @@
+// bug: the terrain height below the origin, down-positive, was negated before it was given to a function that takes it down-positive
+// source: https://github.com/ArduPilot/ardupilot/pull/32129
+// expect: TYPE_KIND_MISMATCH
+// how: terrain_d_m and init_pos_terrain_D_m are both down-positive by name; the minus sign turns the value up-positive
+module bug {
+    fn init_pos_terrain(d: Length<down>) -> Length<down> = d;
+    const terrain_d: Length<down> = -12 m;
+    export const kept = init_pos_terrain(-terrain_d);
+    export const ok = abs(kept + 12.0 m) < 1e-06 m;
+}

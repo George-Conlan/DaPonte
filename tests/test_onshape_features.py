@@ -483,17 +483,16 @@ class RealParts(unittest.TestCase):
                       src)
         self.assertAlmostEqual(c["volume"], 297373.72, places=1)
 
-    def test_a_loft_then_a_shell_finds_the_open_end(self):
-        """A circle lofted to an octagon, then shelled open at the octagon's end: the loft and the shell are
-        written; Open CASCADE cannot shell that lofted shape, so the rebuild is not used."""
-        t = Translator(real("loft3"), "cup", build=built)
-        try:
-            t.run()
-        except NotConverted:
-            pass
-        src = "\n".join(t.lines)
+    def test_a_loft_then_a_shell_rebuilds_face_by_face(self):
+        """A circle lofted to an octagon, then shelled open at the octagon's end. Open CASCADE can offset neither
+        the loft's walls nor the loft whole, so the shell offsets each face on its own; Onshape's inside faces are
+        approximations, so the check is by the faces (within 5 um) and the volume (to 1e-4)."""
+        src, c, done = of.translate(real("loft3"), FIX / "loft3.step", "cup", "cup")
+        self.assertIsNotNone(src, done)
         self.assertIn('const loft_1 = cad.loft([cad.on(sketch_1_split, plane: "xy"), cad.on(sketch_2, plane: "xy", at: 100 mm)])', src)
         self.assertIn('cad.shell(loft_1, thickness: shell_1_thickness, open: "+z")', src)
+        self.assertIn("every face within 5 um of Onshape's STEP", src)
+        self.assertLessEqual(c["near"], of.NEAR)
 
     def test_a_query_repeating_parts_of_earlier_strings_decodes(self):
         """Onshape numbers a dotted string's new parts as they come and does not number a repeated part again: the
@@ -508,7 +507,7 @@ class RealParts(unittest.TestCase):
         src, c, done = of.translate(real("draft1"), FIX / "draft1.step", "tray", "tray")
         self.assertIsNotNone(src, done)
         self.assertIn("const extrude_1_draft = 30 deg;  // the draft of Extrude 1", src)
-        self.assertIn("cad.extrude(sketch_1, height: extrude_1_depth, draft: extrude_1_draft)", src)
+        self.assertIn("cad.extrude(sketch_1, height: extrude_1_depth, draft: extrude_1_draft, closes: true)", src)
         self.assertAlmostEqual(c["volume"], 19179.2, delta=0.1)
 
     def test_a_drafted_cut_rebuilds(self):
@@ -516,7 +515,7 @@ class RealParts(unittest.TestCase):
         src, c, done = of.translate(real("draft3"), FIX / "draft3.step", "block", "block")
         self.assertIsNotNone(src, done)
         self.assertIn("translated from Onshape's feature list (8 features)", done)
-        self.assertIn("height: extrude_4_depth, draft: extrude_4_draft)", src)
+        self.assertIn("height: extrude_4_depth, draft: extrude_4_draft, closes: true)", src)
 
     def test_a_boolean_subtract_rebuilds(self):
         """A public Onshape part: a cylinder and a block made as two parts, then the cylinder cut from the block
@@ -534,10 +533,25 @@ class RealParts(unittest.TestCase):
         self.assertIn("cad.on(cad.path(start: [-9.215131 mm, 24.997133 mm], segments: [", src)
         self.assertIn('const paperclip = cad.sweep(cad.on(profile_sketch, plane: "yz"), along: paperclip_path);', src)
 
-    def test_a_thin_sweep_stops(self):
+    def test_a_thickened_surface_rebuilds(self):
+        """A public Onshape part: a spline and lines extruded as a surface and thickened into a wall, then a second
+        thicken cut from it. Onshape's offset surfaces are approximations, so the check is to 1e-5."""
+        for tag in ("thick1", "thick2"):
+            src, c, done = of.translate(real(tag), FIX / f"{tag}.step", "wall", "wall")
+            self.assertIsNotNone(src, done)
+            self.assertIn("a surface, made a solid by the thicken that takes it", src)
+            self.assertIn("cad.extrude(", src)
+
+    def test_a_thin_scaled_sweep_rebuilds(self):
+        """A public Onshape part: a circle swept along a spline to 0.7 of its size, as a 1 mm wall each side.
+        Onshape's STEP gives the wall's faces as offsets of a surface with a kink, which Open CASCADE's reader
+        drops, so they are read as B-splines; its swept faces are a few micrometres off the exact sweep."""
         src, c, done = of.translate(real("sweep3"), FIX / "sweep3.step", "s", "s")
-        self.assertIsNone(src)
-        self.assertIn("a thin sweep isn't translated yet", done)
+        self.assertIsNotNone(src, done)
+        self.assertIn("const sweep_1_scale = 0.7;  // the scale of Sweep 1 at the path's end", src)
+        self.assertIn("along: sweep_1_path, scale: sweep_1_scale, inside: sweep_1_thickness_1, outside: "
+                      "sweep_1_thickness_2)", src)
+        self.assertAlmostEqual(c["volume"], 5553.89, delta=0.01)
 
     def test_an_extrude_between_two_points_of_a_master_sketch(self):
         """The wheel module's first extrude starts at one corner of a rectangle in the master sketch it derives
@@ -978,6 +992,80 @@ class RoundTwo(unittest.TestCase):
                          "two")
         self.assertIn("angle: revolve_1_angle + revolve_1_angle_back", src)
 
+    # --- faces and edges a boolean changed
+    def test_an_extrude_up_to_a_cap_face_a_boolean_changed(self):
+        """The block's top is merged with a boss, so Onshape names it by the cap it came from (derivedFrom): the
+        post goes down to that cap's plane."""
+        a, ea = self.block()
+        b = Sk("SB", "Boss sketch", at_z(10)).rect("o", -3, -3, 3, 3)
+        c = Sk("SC", "Post sketch", at_z(25)).circle("p", (6, 6), 2)
+        post = extrude("EC", "Post", "SC", "1 mm", op="ADD", opposite=True, bound="UP_TO_FACE")
+        post["parameters"].append(queries("endBoundEntityFace", wrap(
+            "%B5$QueryM2Sb$derivedFromA2C0M5Sa$entityTypeBa$EntityTypeS4$FACESb$historyTypeS8$CREATIONS7$isStartF"
+            "Sb$operationIdB2$IdA1" + _s("EA.opExtrude") + "S9$queryTypeS8$CAP_FACEC0M3Sb$operationIdB2$IdA1"
+            + _s("EB.boolean.opBoolean") + "S9$queryTypeS5$MERGE")))
+        st = studio([a, b, c], [a.feature(), ea, b.feature(), extrude("EB", "Boss", "SB", "5 mm", op="ADD"),
+                                c.feature(), post])
+        src = self.check(st, cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).union(
+            cq.Workplane("XY").workplane(offset=10).rect(6, 6).extrude(5)).union(
+            cq.Workplane("XY").workplane(offset=10).center(6, 6).circle(2).extrude(15)))
+        self.assertIn("const post_depth = 15 mm;  // Post goes up to a face in Onshape", src)
+
+    def test_a_fillet_on_edges_a_cut_split_is_made_before_the_cut(self):
+        """A slot cut across the block's corner splits its vertical edge in two. The kernel cannot round the
+        pieces, so the edge is rounded before the cut and the cut is made again after it."""
+        a, ea = self.block(20, 20, 20)
+        s = Sk("SS", "Slot sketch", FRONT).rect("s", 8, 8, 14, 12)
+        cut = extrude("ES", "Slot", "SS", "30 mm", op="REMOVE", symmetric=True)
+        fl = edge_feature("fillet", "FL", "Corner", "3 mm", swept_query("SA", "b2.start", "EA"))
+        st = studio([a, s], [a.feature(), ea, s.feature(), cut, fl])
+        part = cq.Workplane("XY").box(20, 20, 20, centered=(True, True, False))
+        part = part.edges(cq.selectors.NearestToPointSelector((10, -10, 10))).fillet(3)
+        part = part.cut(cq.Workplane("XY").box(6, 30, 4, centered=False).translate((8, -15, 8)))
+        src = self.check(st, part)
+        self.assertIn('const corner_before_cut = cad.fillet(block, edges: cad.edges_at(points: [[10 mm, -10 mm, ', src)
+        self.assertIn("const corner = cad.cut(corner_before_cut, slot_cut);", src)
+
+    # --- surfaces and thicken
+    @staticmethod
+    def surface(fid, name, sk, curves, depth):
+        """A surface extruded from sketch curves, a blind distance, as the recorded thick1 writes one."""
+        return feature("extrude", fid, name, enum("bodyType", "SURFACE"), enum("operationType", "NEW"),
+                       queries("surfaceEntities", *[axis_query(sk, c) for c in curves]), enum("endBound", "BLIND"),
+                       boolean("oppositeDirection", False), qty("depth", depth))
+
+    @staticmethod
+    def thicken(fid, name, of_fid, t1, op="NEW", t2="0 mm", opposite=False):
+        return feature("thicken", fid, name, enum("operationType", op), queries("entities", body_query(of_fid)),
+                       boolean("midplane", False), qty("thickness1", t1), boolean("oppositeDirection", opposite),
+                       qty("thickness2", t2))
+
+    def test_a_thickened_surface_is_a_wall_along_its_path(self):
+        """Two lines extruded as a surface, then thickened 2 mm: a wall along the path the lines make. Which
+        side the wall grows on is Onshape's normal, which the check finds."""
+        a = Sk("SA", "Path", TOP).line("l1", (0, 0), (20, 0)).line("l2", (20, 0), (20, 15))
+        st = studio([a], [a.feature(), self.surface("ES", "Surface", "SA", ["l1", "l2"], "10 mm"),
+                          self.thicken("TH", "Thicken 1", "ES", "2 mm")])
+        box = lambda x0, y0, x1, y1: cq.Workplane("XY").box(x1 - x0, y1 - y0, 10, centered=False).translate(  # noqa: E731
+            (x0, y0, 0))
+        src = self.check(st, box(0, 0, 20, 2).union(box(18, 0, 20, 15)), "inner")
+        self.assertIn("// Surface: a surface, made a solid by the thicken that takes it", src)
+        self.assertRegex(src, r"cad\.extrude\(surface_path, height: surface_depth, (left|right): thicken_1_thickness\)")
+        self.check(st, box(0, -2, 22, 0).union(box(20, -2, 22, 15)), "out")
+
+    def test_a_thickened_surface_cut_from_a_block_splits_it(self):
+        """A wall cut through a block leaves two pieces of one part; each is checked against its own solid of
+        Onshape's STEP."""
+        a, ea = self.block()
+        b = Sk("SB", "Cut line", TOP).line("l", (0, -12), (0, 12))
+        st = studio([a, b], [a.feature(), ea, b.feature(), self.surface("ES", "Surface", "SB", ["l"], "10 mm"),
+                             self.thicken("TH", "Slot", "ES", "1 mm", op="REMOVE", t2="1 mm")])
+        part = cq.Workplane("XY").box(20, 20, 10, centered=(True, True, False)).cut(
+            cq.Workplane("XY").box(2, 30, 10, centered=(True, True, False)))
+        src = self.check(st, cq.Workplane().newObject(part.val().Solids()))
+        self.assertIn("cad.extrude(surface_path, height: surface_depth, left: ", src)
+        self.assertIn("const slot = cad.cut(block, slot_cut);", src)
+
     # --- shell
     def test_a_shell_open_at_the_top(self):
         a, ea = self.block()
@@ -1103,6 +1191,113 @@ class RoundTwo(unittest.TestCase):
                       "depth: counterbore_depth, counterbore: counterbore_counterbore, counterbore_depth: "
                       "counterbore_counterbore_depth, name: \"Counterbore\")", src)
         self.assertIn("countersink: countersink_countersink", src)
+
+    def test_hole_features_on_a_tilted_face(self):
+        """A block whose top slopes (a side profile on the Front plane, extruded both ways) drilled square into the
+        slope from a sketch on its plane: two through holes from one feature, and a blind counterbored one. Each is
+        written as cad.hole from its point along the plane's normal."""
+        side = Sk("SA", "Side", FRONT)
+        corners = [(-20, 0), (20, 0), (20, 10), (-20, 30)]
+        for i, eid in enumerate(("bottom", "right", "slope", "left")):
+            side.line(eid, corners[i], corners[(i + 1) % 4])
+        body = extrude("EA", "Wedge", "SA", "20 mm", symmetric=True)
+        r5 = math.sqrt(5)
+        x, y, n = (2 / r5, 0, -1 / r5), (0, 1, 0), (1 / r5, 0, 2 / r5)  # down the slope, across it, out of it
+        tilt = [x[0], y[0], n[0], 0, x[1], y[1], n[1], 0, x[2], y[2], n[2], 0.02, 0, 0, 0, 1]
+        pts = Sk("SP", "Slope points", tilt)
+        for pid, p in (("p1", (0, -5)), ("p2", (0, 5)), ("p3", (-10, 0))):
+            pts._pt(pid, p)
+        through = feature("hole", "H1", "Vent", enum("style", "SIMPLE"), enum("endStyle", "THROUGH"),
+                          qty("holeDiameter", "4 mm"), queries("locations", point_query("SP", "p1"),
+                                                               point_query("SP", "p2")))
+        bore = feature("hole", "H2", "Seat", enum("style", "C_BORE"), enum("endStyle", "BLIND"),
+                       qty("holeDiameter", "3 mm"), qty("holeDepth", "6 mm"), qty("tipAngle", "118 deg"),
+                       qty("cBoreDiameter", "6 mm"), qty("cBoreDepth", "2 mm"),
+                       queries("locations", point_query("SP", "p3")))
+        st = studio([side, pts], [side.feature(), body, pts.feature(), through, bore])
+        part = cq.Workplane("XZ").polyline(corners).close().extrude(10, both=True)
+        world = lambda p: tuple(20 * (i == 2) + p[0] * x[i] + p[1] * y[i] for i in range(3))  # noqa: E731
+        tip = 1.5 / math.tan(math.radians(59))
+        for p in ((0, -5), (0, 5)):
+            loc = cq.Location(cq.Plane(origin=world(p), xDir=x, normal=n))
+            part = part.cut(cq.Workplane().newObject([cq.Solid.makeCylinder(2, 60, cq.Vector(0, 0, -59)).moved(loc)]))
+        tool = cq.Solid.makeCylinder(1.5, 7, cq.Vector(0, 0, -6)).fuse(cq.Solid.makeCone(0, 1.5, tip, cq.Vector(0, 0, -6 - tip)))
+        tool = tool.fuse(cq.Solid.makeCylinder(3, 3, cq.Vector(0, 0, -2)))
+        loc = cq.Location(cq.Plane(origin=world((-10, 0)), xDir=x, normal=n))
+        part = part.cut(cq.Workplane().newObject([tool.moved(loc)]))
+        src = self.check(st, part)
+        along = "along: [-0.4472135955, 0, -0.894427191]"
+        self.assertIn(f'const vent = cad.hole(wedge, x: 0 mm, y: -5 mm, z: 20 mm, {along}, diameter: vent_diameter, '
+                      f'name: "Vent_1");', src)
+        self.assertIn(f'const vent_2 = cad.hole(vent, x: 0 mm, y: 5 mm, z: 20 mm, {along}, diameter: vent_diameter, '
+                      f'name: "Vent_2");', src)
+        self.assertIn('const seat = cad.hole(vent_2, x: -8.944272 mm, y: 0 mm, z: 24.472136 mm, ' + along, src)
+        self.assertIn('counterbore_depth: seat_counterbore_depth, name: "Seat");  // Onshape: Seat, drilled square '
+                      'into its tilted sketch plane', src)
+
+    # --- B-spline sketch curves (an offset spline: the sketch answer gives no shape, the feature list keeps one)
+    POLES = [(40, 0), (55, 10), (50, 25), (25, 45), (0, 30)]
+    KNOTS = (0, 0, 0, 0, 0.5, 1, 1, 1, 1)
+
+    def spline_sketch(self, t0, t1, shift=0.0):
+        """A plate bounded by two lines and the piece t0..t1 of a cubic B-spline the feature list keeps; its ends in
+        the solved sketch are moved by shift (mm), as when the sketch is solved again after the spline was drawn."""
+        from daponte.sketch_regions import bspline_at
+
+        bs = (3, self.KNOTS, ())
+        a, b = (bspline_at(self.POLES, bs, t) for t in (t0, t1))
+        a, b = (a[0] + shift, a[1]), (b[0] + shift, b[1])
+        sk = Sk("SA", "Plate", TOP)
+        sk.line("bottom", (0, 0), a).line("left", b, (0, 0))
+        sk._pt("w.start", a)
+        sk._pt("w.end", b)
+        sk.entities.append({"sketchEntityId": "w", "sketchEntityType": "skSplineSegment", "isConstruction": False})
+        f = sk.feature()
+        f["entities"] = [{"btType": "BTMSketchCurveSegment-155", "entityId": "w", "isConstruction": False,
+                          "startPointId": "w.start", "endPointId": "w.end", "startParam": t0, "endParam": t1,
+                          "geometry": {"btType": "BTCurveGeometrySpline-118", "degree": 3, "dimension": 2,
+                                       "isPeriodic": False, "isRational": False, "controlPointCount": len(self.POLES),
+                                       "controlPoints": [c / 1000 for p in self.POLES for c in p],
+                                       "knots": list(self.KNOTS)}}]
+        return sk, f, (a, b)
+
+    def test_a_b_spline_the_feature_list_keeps_is_drawn_trimmed(self):
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from OCP.Geom import Geom_BSplineCurve
+        from OCP.gp import gp_Pnt
+        from OCP.TColgp import TColgp_Array1OfPnt
+        from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+
+        poles = TColgp_Array1OfPnt(1, len(self.POLES))
+        for i, p in enumerate(self.POLES):
+            poles.SetValue(i + 1, gp_Pnt(p[0], p[1], 0))
+        knots, mults = TColStd_Array1OfReal(1, 3), TColStd_Array1OfInteger(1, 3)
+        for i, (k, m) in enumerate(((0, 4), (0.5, 1), (1, 4))):
+            knots.SetValue(i + 1, k)
+            mults.SetValue(i + 1, m)
+        full = Geom_BSplineCurve(poles, knots, mults, 3)
+        for t0, t1 in ((0.0, 1.0), (0.2, 0.85)):
+            with self.subTest(piece=(t0, t1)):
+                sk, f, (a, b) = self.spline_sketch(t0, t1)
+                st = studio([sk], [f, extrude("EA", "Slab", "SA", "4 mm")])
+                v = lambda p: cq.Vector(p[0], p[1], 0)  # noqa: E731
+                edges = [cq.Edge.makeLine(v((0, 0)), v(a)), cq.Edge(BRepBuilderAPI_MakeEdge(full, t0, t1).Edge()),
+                         cq.Edge.makeLine(v(b), v((0, 0)))]
+                face = cq.Face.makeFromWires(cq.Wire.assembleEdges(edges))
+                part = cq.Workplane("XY").newObject([cq.Solid.extrudeLinear(face, cq.Vector(0, 0, 4))])
+                src = self.check(st, part, f"s{int(t0 * 10)}")
+                self.assertIn("cad.bspline(to: [", src)
+                self.assertIn("poles: [[", src)
+                if t0 == 0.0:  # evenly spaced knots, the default, are left out
+                    self.assertIn("poles: [[55 mm, 10 mm], [50 mm, 25 mm], [25 mm, 45 mm]])", src)
+                else:
+                    self.assertIn("knots: [", src)
+                self.assertNotIn("degree:", src)  # 3 is the default
+
+    def test_a_b_spline_its_sketch_moved_off_stops(self):
+        sk, f, _ = self.spline_sketch(0.0, 1.0, shift=2.0)
+        r = Translator(studio([sk], [f, extrude("EA", "Slab", "SA", "4 mm")]), "p", build=built).run()
+        self.assertIn("Plate was solved again since its spline w was drawn", r.stopped)
 
     def test_a_hole_below_the_top_stops(self):
         a, ea = self.block()

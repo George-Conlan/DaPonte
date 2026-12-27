@@ -1,0 +1,5 @@
+module bug {
+    const resistor = (5 V - 2 V) / 10 mA;
+    const current = (5 V - 2 V) / resistor;
+    export const ok = abs(current - 10 mA) < 0.5 mA;
+}

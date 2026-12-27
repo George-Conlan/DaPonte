@@ -124,7 +124,8 @@ module onshape {
         const args = ["-sS", "-L", "-K", cfg, "-X", method, "-H", "Accept: " + accept, "-w", "\n%{http_code}"]
             + (if body != "" { ["-H", "Content-Type: application/json", "--data-binary", body] } else { [] })
             + (if save != "" { ["-o", save] } else { [] }) + [r.base + path];
-        const ran = match wrote { ok(_) => io.run("curl", args: args, limit: 300 s), err(why) => err(why) };
+        const curl = if io.env("DAPONTE_CURL") != "" { io.env("DAPONTE_CURL") } else { "curl" };  // a stand-in, in tests
+        const ran = match wrote { ok(_) => io.run(curl, args: args, limit: 300 s), err(why) => err(why) };
         const gone = io.remove(cfg);
         return match ran {
             ok(x) => answered(x.output, x.status, trim(x.errors), save),
@@ -188,6 +189,139 @@ module onshape {
         const t = tree_of(f.value, target);
         return sworks.Tree(step: target, features: t.features, problem: why);
     }
+
+    /// Each sketch's solved curves, in its own plane, and the plane (roadmap item 191i).
+    export fn sketches(r: Ref, work: Text) -> Got = got(call(r, "GET", studio_path(r) + "/sketches?includeGeometry=true", "", "", work));
+
+    /// The Part Studio's configuration inputs and their defaults.
+    export fn configuration(r: Ref, work: Text) -> Got =
+        got(call(r, "GET", "/elements/d/" + r.did + "/" + r.wvm + "/" + r.wvmid + "/e/" + r.eid + "/configuration", "", "", work));
+
+    fn unwrapped(v: json.Value) -> json.Value = match json.field(v, "message") { some(m) => m, none => v };
+
+    fn list_field(v: json.Value, name: Text) -> Array<json.Value> = json.items_of(match json.field(v, name) { some(x) => x, none => json.Value.null_value });
+
+    fn is_word_start(c: Text) -> Bool = contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c);
+
+    fn is_word_char(c: Text) -> Bool = is_word_start(c) || contains("0123456789", c);
+
+    fn word_end(t: Text, k: Int) -> Int = if k < len(t) && is_word_char(t[k]) { word_end(t, k + 1) } else { k };
+
+    /// The names after each # in an expression (`#([A-Za-z_]\w*)`).
+    fn hash_names(t: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        for k in 0..len(t) {
+            if t[k] == "#" && k + 1 < len(t) && is_word_start(t[k + 1]) { out = out + [slice(t, k + 1, word_end(t, k + 1))]; }
+        }
+        return out;
+    }
+
+    /// Whether an expression uses a #variable that no variable feature in the list sets: a configuration input.
+    export fn needs_configuration(features: json.Value) -> Bool {
+        var own: Array<Text> = [];
+        var used: Array<Text> = [];
+        for f0 in list_field(features, "features") {
+            const f = unwrapped(f0);
+            for p0 in list_field(f, "parameters") {
+                const p = unwrapped(p0);
+                if text_field(f, "featureType") == "assignVariable" && text_field(p, "parameterId") == "name" { own = own + [text_field(p, "value")]; }
+                used = used + hash_names(text_field(p, "expression"));
+            }
+            for c in list_field(f, "constraints") {
+                for p in list_field(unwrapped(c), "parameters") { used = used + hash_names(text_field(unwrapped(p), "expression")); }
+            }
+        }
+        return any([!any([o == u for o in own]) for u in used]);
+    }
+
+    fn hex24(s: Text, lead: Text) -> Bool = len(s) == 25 && s[0] == lead && all([contains("0123456789abcdef", s[i]) for i in 1..25]);
+
+    fn truthy(v: json.Value) -> Bool = match v {
+        json.Value.boolean(b) => b, json.Value.null_value => false, json.Value.string(t) => t != "", json.Value.number(n) => n != 0.0, _ => true,
+    };
+
+    /// A derived part the features take from another Part Studio: its feature's id and name and that studio.
+    export record DerivedRef { fid: Text; name: Text; ref: Ref; }
+
+    /// Each derived part the features take from another Part Studio. Onshape writes the reference as
+    /// d<document>::v<version>::e<element>::m<microversion>, or as e<element>::m<microversion> for a Part Studio of
+    /// the same document as `here`.
+    export fn derived_refs(features: json.Value, here: Ref) -> Array<DerivedRef> {
+        var out: Array<DerivedRef> = [];
+        for f in list_field(features, "features") {
+            const off = match json.field(f, "suppressed") { some(x) => truthy(x), none => false };
+            if text_field(f, "featureType") == "importDerived" && !off {
+                for p in list_field(f, "parameters") {
+                    if text_field(p, "parameterId") == "partStudio" {
+                        const ns = text_field(p, "namespace");
+                        const w = split(ns, "::");
+                        const fid = text_field(f, "featureId");
+                        const name = match json.field(f, "name") { some(x) => json.text_of(x), none => "derived" };
+                        if (len(w) == 3 || (len(w) == 4 && hex24(w[3], "m"))) && hex24(w[0], "d") && hex24(w[1], "v") && hex24(w[2], "e") {
+                            out = out + [DerivedRef(fid: fid, name: name, ref: Ref(here, did: slice(w[0], 1, 25), wvm: "v", wvmid: slice(w[1], 1, 25), eid: slice(w[2], 1, 25)))];
+                        } else if (len(w) == 1 || (len(w) == 2 && hex24(w[1], "m"))) && hex24(w[0], "e") && here.ok {
+                            out = out + [DerivedRef(fid: fid, name: name, ref: Ref(here, eid: slice(w[0], 1, 25)))];
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// A derived part's name as a file name: lower case, each run of other characters one underscore.
+    export fn slug(name: Text) -> Text {
+        const low = lowered(name);
+        var out = "";
+        var gap = false;
+        for i in 0..len(low) {
+            if contains("abcdefghijklmnopqrstuvwxyz0123456789", low[i]) { out = out + (if gap && out != "" { "_" } else { "" }) + low[i]; gap = false; } else { gap = true; }
+        }
+        return if out == "" { "derived" } else { out };
+    }
+
+    /// A derived part as the import got it: its STEP as the code names it and where it was saved, or (sketches_only)
+    /// the sketches of a studio that makes no solid.
+    export record DerivedGot { fid: Text; shown: Text; step: Text; sketches_only: Bool; sketches: json.Value; read_sketches: Bool; }
+
+    /// What `daponte import` reads of a Part Studio: its tree, its features, solved sketches and configuration (null
+    /// when the features use none), and each derived part's; why it could not (or "").
+    export record StudioGot { tree: sworks.Tree; features: json.Value; sketches: json.Value; configuration: json.Value; derived: Array<DerivedGot>; }
+
+    /// The Part Studio at `url` for `daponte import` (onshape.studio): its feature tree and what the feature
+    /// translator reads, with its STEP saved at `target`. Three or four requests, then the STEP export's, and for
+    /// each derived part one or two more.
+    export fn studio(url: Text, target: Text, work: Text) -> StudioGot {
+        const r = parse_url(url);
+        const f = if r.ok { features(r, work) } else { Got(value: json.Value.null_value, why: url + " is not an Onshape Part Studio URL (it should look like https://cad.onshape.com/documents/DOC/w/WORKSPACE/e/ELEMENT)") };
+        const sk = if f.why != "" { f } else { sketches(r, work) };
+        const cfg = if sk.why != "" { sk } else if needs_configuration(f.value) { configuration(r, work) } else { Got(value: json.Value.null_value, why: "") };
+        const why = if f.why != "" { f.why } else if sk.why != "" { sk.why } else if cfg.why != "" { cfg.why } else { step(r, target, work) };
+        var derived: Array<DerivedGot> = [];
+        const unix = join(split(target, "\\"), "/");
+        const parts = split(unix, "/");
+        const stem = match find(parts[len(parts) - 1], ".") { some(i) => slice(parts[len(parts) - 1], 0, i), none => parts[len(parts) - 1] };
+        const folder = slice(unix, 0, len(unix) - len(parts[len(parts) - 1]));
+        const near = if len(parts) >= 3 { parts[len(parts) - 3] + "/" + parts[len(parts) - 2] + "/" } else { folder };
+        if why == "" {
+            for d in derived_refs(f.value, r) {
+                const file = stem + "_" + slug(d.name) + ".step";
+                const listed = got(call(d.ref, "GET", "/parts/d/" + d.ref.did + "/" + d.ref.wvm + "/" + d.ref.wvmid + "/e/" + d.ref.eid, "", "", work));
+                const none_part = listed.why == "" && len(json.items_of(listed.value)) == 0 && !is_object_with_fields(listed.value);
+                if listed.why == "" && none_part {
+                    const s = sketches(d.ref, work);
+                    derived = derived + [DerivedGot(fid: d.fid, shown: "", step: "", sketches_only: true, sketches: s.value, read_sketches: s.why == "")];
+                } else if listed.why == "" {
+                    const sw = step(d.ref, folder + file, work);
+                    if sw == "" { derived = derived + [DerivedGot(fid: d.fid, shown: near + file, step: folder + file, sketches_only: false, sketches: json.Value.null_value, read_sketches: false)]; }
+                }
+            }
+        }
+        const t = tree_of(f.value, target);
+        return StudioGot(tree: sworks.Tree(step: target, features: t.features, problem: why), features: f.value, sketches: sk.value, configuration: cfg.value, derived: derived);
+    }
+
+    fn is_object_with_fields(v: json.Value) -> Bool = len(json.keys_of(v)) > 0;
 
     /// The renamed source and the renames: as sworks.named_from_tree, with Onshape's fillet and chamfer types.
     export fn named_from_tree(text: Text, t: sworks.Tree) -> sworks.Renamed = sworks.named_by(text, t, fillet_types, chamfer_types);

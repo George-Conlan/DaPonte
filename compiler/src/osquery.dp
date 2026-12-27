@@ -1,0 +1,860 @@
+/// What the Onshape feature translator (osfeatures.dp, onshape_features.py) reads from Onshape's answers: the
+/// queries a feature names its sketches, curves, edges, faces and parts with, the expressions its sizes are written
+/// in, and the solved sketches. A query Onshape serialized and compressed is opened up (inflate.dp); its strings
+/// are read in order, each part of a dotted string numbered as Onshape numbers them.
+module osquery {
+    import self.json as json;
+    import self.values as val;
+    import self.inflate as inflate;
+    import self.osregions as rg;
+
+    const pi = 3.141592653589793;
+
+    // ------------------------------------------------------------------------------------------- small helpers
+
+    export fn has_text(s: Text, part: Text) -> Bool = match find(s, part) { some(_) => true, none => false };
+
+    /// A field of a JSON object, or null.
+    export fn fld(v: json.Value, k: Text) -> json.Value = match json.field(v, k) { some(x) => x, none => json.Value.null_value };
+
+    export fn has_field(v: json.Value, k: Text) -> Bool = match json.field(v, k) { some(_) => true, none => false };
+
+    /// A field's text ("" when it is missing or not text).
+    export fn txt(v: json.Value, k: Text) -> Text = json.text_of(fld(v, k));
+
+    /// A field's text, or `d` when it is missing (Python's .get(k, d) of a text).
+    export fn txt_or(v: json.Value, k: Text, d: Text) -> Text = if has_field(v, k) { json.text_of(fld(v, k)) } else { d };
+
+    export fn items(v: json.Value, k: Text) -> Array<json.Value> = json.items_of(fld(v, k));
+
+    export fn number(v: json.Value) -> Scalar = match v { json.Value.number(n) => n, json.Value.boolean(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 };
+
+    export fn is_number(v: json.Value) -> Bool = match v { json.Value.number => true, _ => false };
+
+    /// Whether a value is true as Python's bool() reads it.
+    export fn truthy(v: json.Value) -> Bool = match v {
+        json.Value.null_value => false,
+        json.Value.boolean(b) => b,
+        json.Value.number(n) => n != 0.0,
+        json.Value.string(t) => t != "",
+        json.Value.array(items) => len(items) > 0,
+        json.Value.object(keys) => len(keys) > 0,
+    };
+
+    /// A feature or parameter as Onshape gives it, with or without a "message" around it.
+    export fn msg(v: json.Value) -> json.Value = match json.field(v, "message") { some(m) => m, none => v };
+
+    /// A feature's parameters by their parameterId (onshape_features._params).
+    export fn params(f: json.Value) -> Map<Text, json.Value> {
+        var out: Map<Text, json.Value> = [:];
+        for p0 in items(f, "parameters") {
+            const p = match p0 { json.Value.object => msg(p0), _ => json.empty_object() };
+            if has_field(p, "parameterId") { out = put(out, txt(p, "parameterId"), p); }
+        }
+        return out;
+    }
+
+    /// A parameter of the map, or an empty object.
+    export fn param(ps: Map<Text, json.Value>, k: Text) -> json.Value = match get(ps, k) { some(p) => p, none => json.empty_object() };
+
+    // -------------------------------------------------------------------------------------- numbers as written
+
+    /// A length in mm as written in the source: up to six decimals, no trailing zeros, no -0 (cad_import._num).
+    export fn num(x: Scalar) -> Text {
+        var s = val.py_fixed(x, 6);
+        for k in 0..7 { if ends_with(s, "0") { s = slice(s, 0, len(s) - 1); } }
+        if ends_with(s, ".") { s = slice(s, 0, len(s) - 1); }
+        return if abs(x) <= 5.0e-7 || s == "-0" || s == "" { "0" } else { s };
+    }
+
+    export fn mm(x: Scalar) -> Text = num(x) + " mm";
+
+    export fn pt(p: Array<Scalar>) -> Text = "[" + mm(p[0]) + ", " + mm(p[1]) + "]";
+
+    // ---------------------------------------------------------------------------------------------- names
+
+    fn is_word(c: Text) -> Bool {
+        const n = code(c);
+        return (n >= 97 && n <= 122) || (n >= 65 && n <= 90) || (n >= 48 && n <= 57) || c == "_";
+    }
+
+    fn is_digit(c: Text) -> Bool = code(c) >= 48 && code(c) <= 57;
+
+    fn lowered(s: Text) -> Text = join([if code(s[k]) >= 65 && code(s[k]) <= 90 { char(code(s[k]) + 32) } else { s[k] } for k in 0..len(s)], "");
+
+    /// Runs of characters that are not ASCII letters, digits or _ made one _, then _ stripped from both ends.
+    fn plain_word(name: Text) -> Text {
+        var out = "";
+        var gap = false;
+        for i in 0..len(name) {
+            if is_word(name[i]) { out = out + (if gap { "_" } else { "" }) + name[i]; gap = false; } else { gap = true; }
+        }
+        const tail = out + (if gap { "_" } else { "" });
+        var a = 0;
+        for k in 0..len(tail) { if a == k && tail[k] == "_" { a = k + 1; } }
+        var b = len(tail);
+        for k in 0..len(tail) { if b == len(tail) - k && len(tail) - 1 - k >= a && tail[len(tail) - 1 - k] == "_" { b = len(tail) - 1 - k; } }
+        return slice(tail, a, max(a, b));
+    }
+
+    const keywords = ["module", "import", "export", "const", "fn", "record", "enum", "as", "return", "true", "false",
+                      "choose", "var", "if", "else", "for", "while", "break", "continue", "match", "none", "in", "to", "tol", "with", "subject",
+                      "minimizing", "maximizing", "cad"];
+
+    /// A Da Ponte name for an Onshape name ("Extrude 1" -> extrude_1), before it is made unique.
+    fn ident_base(name: Text) -> Text {
+        const w = lowered(plain_word(name));
+        const s = if w == "" { "feature" } else { w };
+        const t = if is_digit(s[0]) { "f_" + s } else { s };
+        return if any([k == t for k in keywords]) { t + "_" } else { t };
+    }
+
+    /// A unique Da Ponte name for an Onshape name among `taken`: [the name] and `taken` with it.
+    export record Named { name: Text; taken: Map<Text, Bool>; }
+
+    export fn ident(name: Text, taken: Map<Text, Bool>) -> Named {
+        const base = ident_base(name);
+        var s = base;
+        var n = 2;
+        for k in 0..10000 { if has(taken, s) { s = base + "_" + text(n); n = n + 1; } }
+        return Named(name: s, taken: put(taken, s, true));
+    }
+
+    /// An Onshape feature's name as a Da Ponte feature name, which must be a plain name: "Fillet 1" -> Fillet_1.
+    export fn feature_name(name: Text) -> Text {
+        const w = plain_word(name);
+        const s = if w == "" { "feature" } else { w };
+        return if is_digit(s[0]) { "f_" + s } else { s };
+    }
+
+    /// Whether a text is a plain name ([A-Za-z_]\w*).
+    export fn is_name(t: Text) -> Bool = len(t) > 0 && !is_digit(t[0]) && all([is_word(t[i]) for i in 0..len(t)]);
+
+    // --------------------------------------------------------------------------------------------- queries
+
+    /// A query as Onshape serialized it: qCompressed(1.0, "%..." or "&N$<base64 zlib>") opened up, else as given.
+    export fn decoded(q: Text) -> Text {
+        const head = "qCompressed(1.0,\"";
+        const at = match find(q, head) { some(i) => i + len(head), none => -1 };
+        const close = if at < 0 { -1 } else { match find(q, "\"", at) { some(j) => j, none => -1 } };
+        const s = if close < 0 { "" } else { slice(q, at, close) };
+        const dollar = match find(s, "$") { some(j) => j, none => -1 };
+        const data = if dollar < 0 { "" } else { slice(s, dollar + 1, len(s)) };
+        const z = inflate.zlib(inflate.base64(data));
+        return if close < 0 { q }
+            else if starts_with(s, "&") { if z.ok { inflate.utf8(z.bytes) } else { "" } }
+            else { s };
+    }
+
+    fn hexv(c: Text) -> Int = match find("0123456789abcdef", c) { some(k) => k, none => -1 };
+
+    fn hex_end(t: Text, i: Int) -> Int {
+        var k = i;
+        for j in i..len(t) { if k == j && hexv(t[j]) >= 0 { k = j + 1; } }
+        return k;
+    }
+
+    fn hex_number(s: Text) -> Int {
+        var n = 0;
+        for i in 0..len(s) { n = n * 16 + hexv(s[i]); }
+        return n;
+    }
+
+    /// One token of a serialized query: its kind (S or B a string, T or F a flag, another letter for the rest)
+    /// and its text.
+    export record Token { kind: Text; value: Text; }
+
+    /// The parts of an S or B head at i: the hex lengths of its dot-separated parts (a leading - names an earlier
+    /// string), up to the $; `end` is -1 when there is none.
+    record Head { parts: Array<Text>; end: Int; }
+
+    fn string_head(t: Text, i: Int) -> Head {
+        var parts: Array<Text> = [];
+        var k = i;
+        var good = true;
+        var more = true;
+        for step in 0..len(t) {
+            if more && good {
+                const neg = k < len(t) && t[k] == "-";
+                const a = if neg { k + 1 } else { k };
+                const e = hex_end(t, a);
+                if e == a { good = false; }
+                else {
+                    parts = parts + [slice(t, k, e)];
+                    if e < len(t) && t[e] == "." { k = e + 1; } else { k = e; more = false; }
+                }
+            }
+        }
+        return if good && !more && k < len(t) && t[k] == "$" { Head(parts: parts, end: k + 1) } else { Head(parts: [], end: -1) };
+    }
+
+    /// The other tokens: a letter of RCMAD and a number (hex digits and points, an exponent).
+    fn other_end(t: Text, i: Int) -> Int {
+        const neg = i + 1 < len(t) && t[i + 1] == "-";
+        const a = if neg { i + 2 } else { i + 1 };
+        var k = a;
+        for j in a..len(t) { if k == j && (hexv(t[j]) >= 0 || t[j] == ".") { k = j + 1; } }
+        const sign = k + 1 < len(t) && (t[k + 1] == "-" || t[k + 1] == "+");
+        const d0 = if sign { k + 2 } else { k + 1 };
+        var d = d0;
+        for j in d0..len(t) { if d == j && is_digit(t[j]) { d = j + 1; } }
+        const exp = k < len(t) && (t[k] == "e" || t[k] == "E") && d > d0;
+        return if k == a { -1 } else if exp { d } else { k };
+    }
+
+    /// A query as tokens, in order (onshape_features.query_tokens), or why it is not one this version reads.
+    export record Tokens { toks: Array<Token>; why: Text; }
+
+    export fn query_tokens(text0: Text) -> Tokens {
+        const t = if starts_with(text0, "%") { slice(text0, 1, len(text0)) } else { text0 };
+        var table: Array<Text> = [];
+        var out: Array<Token> = [];
+        var i = 0;
+        var why = "";
+        for step in 0..len(t) + 1 {
+            if i < len(t) && why == "" {
+                const c = t[i];
+                const h = if c == "S" || c == "B" { string_head(t, i + 1) } else { Head(parts: [], end: -1) };
+                const o = if h.end < 0 && (c == "R" || c == "C" || c == "M" || c == "A" || c == "D") { other_end(t, i) } else { -1 };
+                if h.end >= 0 {
+                    var j = h.end;
+                    var parts: Array<Text> = [];
+                    const dotted = len(h.parts) > 1;
+                    for n in h.parts {
+                        if starts_with(n, "-") {
+                            const k = hex_number(slice(n, 1, len(n)));
+                            if k >= len(table) { if why == "" { why = "a query of a form not translated yet"; } }
+                            else { parts = parts + [table[k]]; }
+                        } else {
+                            const k = hex_number(n);
+                            const piece = slice(t, min(j, len(t)), min(j + k, len(t)));
+                            parts = parts + [piece];
+                            j = j + k;
+                            if dotted { table = table + [piece]; }
+                        }
+                    }
+                    const whole = join(parts, ".");
+                    table = table + [whole];
+                    out = out + [Token(kind: c, value: whole)];
+                    i = j;
+                } else if o >= 0 {
+                    out = out + [Token(kind: c, value: slice(t, i + 1, o))];
+                    i = o;
+                } else {
+                    out = out + [Token(kind: c, value: "")];
+                    i = i + 1;
+                }
+            }
+        }
+        return Tokens(toks: out, why: why);
+    }
+
+    /// The strings a serialized query writes out (type names left out), in order.
+    export record Strings { ss: Array<Text>; why: Text; }
+
+    export fn query_strings(q: Text) -> Strings {
+        const ts = query_tokens(decoded(q));
+        return Strings(ss: [x.value for x in ts.toks if x.kind == "S"], why: ts.why);
+    }
+
+    /// The first flag written after the string `key`: 1 true, 0 false, -1 none.
+    export fn flag_after(q: Text, key: Text) -> Int {
+        const ts = query_tokens(decoded(q)).toks;
+        var got = -1;
+        for j in 0..len(ts) - 1 {
+            if got < 0 && ts[j].kind == "S" && ts[j].value == key && (ts[j + 1].kind == "T" || ts[j + 1].kind == "F") { got = if ts[j + 1].kind == "T" { 1 } else { 0 }; }
+        }
+        return got;
+    }
+
+    /// Whether a string is an upper-case word ([A-Z][A-Z_]+).
+    export fn is_word_upper(s: Text) -> Bool {
+        const up = [code(s[i]) >= 65 && code(s[i]) <= 90 for i in 0..len(s)];
+        return len(s) >= 2 && up[0] && all([up[i] || s[i] == "_" for i in 1..len(s)]);
+    }
+
+    fn words_of(ss: Array<Text>) -> Array<Text> = [s for s in ss if is_word_upper(s)];
+
+    fn only(words: Array<Text>, allowed: Array<Text>) -> Bool = all([any([w == a for a in allowed]) for w in words]);
+
+    fn without(s: Text, suffix: Text) -> Text = slice(s, 0, len(s) - len(suffix));
+
+    // ---- the reader of literal queries (_Cursor)
+
+    record Cur { t: Text; i: Int; why: Text; }
+
+    fn lit(c: Cur, s: Text) -> Cur =
+        if c.why != "" { c } else if starts_with(slice(c.t, c.i, len(c.t)), s) { Cur(c, i: c.i + len(s)) } else { Cur(c, why: "an edge query of a form not translated yet") };
+
+    /// An S-string at the cursor: [the cursor after it] and its text.
+    record CurS { c: Cur; s: Text; }
+
+    fn cstring(c: Cur) -> CurS {
+        const ok = c.why == "" && c.i < len(c.t) && c.t[c.i] == "S";
+        const h = if ok { string_head(c.t, c.i + 1) } else { Head(parts: [], end: -1) };
+        const plain = h.end >= 0 && all([!starts_with(p, "-") for p in h.parts]);
+        var j = h.end;
+        var parts: Array<Text> = [];
+        for n in h.parts {
+            const k = hex_number(n);
+            parts = parts + [slice(c.t, min(j, len(c.t)), min(j + k, len(c.t)))];
+            j = j + k;
+        }
+        return if c.why != "" { CurS(c: c, s: "") } else if !plain { CurS(c: Cur(c, why: "an edge query of a form not translated yet"), s: "") }
+            else { CurS(c: Cur(c, i: j), s: join(parts, ".")) };
+    }
+
+    const entity_head = "Sa$entityTypeBa$EntityTypeS4$EDGESb$historyTypeS8$CREATIONSb$operationIdB2$IdA1";
+
+    /// The edge an extrude's cap made from one sketch curve: sketch, entity, extrude, start.
+    export record CapEdge { sketch: Text; entity: Text; extrude: Text; start: Bool; why: Text; }
+
+    export fn cap_edge(q: Text) -> CapEdge {
+        const c0 = lit(Cur(t: q, i: 0, why: ""), "%B5$QueryM6S12$disambiguationDataA1M2S12$disambiguationTypeS13$ORIGINAL_DEPENDENCYS9$originalsA1C0M5" + entity_head);
+        const op = cstring(c0);
+        const c1 = if op.c.why == "" && !ends_with(op.s, ".wireOp") { Cur(op.c, why: "an edge query of a form not translated yet") } else { op.c };
+        const ent = cstring(lit(c1, "S9$queryTypeSd$SKETCH_ENTITYSe$sketchEntityId"));
+        const c2 = lit(ent.c, "R4R5R6R7S7$isStart");
+        const start = if c2.why == "" && c2.i < len(q) { q[c2.i] } else { "" };
+        const ext = cstring(lit(Cur(c2, i: c2.i + 1), "R8CbA1"));
+        const c3 = if ext.c.why == "" && !ends_with(ext.s, ".opExtrude") { Cur(ext.c, why: "an edge query of a form not translated yet") } else { ext.c };
+        const c4 = lit(c3, "RbS8$");
+        const kind = if c4.why == "" { slice(q, c4.i, len(q)) } else { "" };
+        const why = if c4.why != "" { c4.why } else if !(start == "T" || start == "F") || kind != "CAP_EDGE" { "an edge query of a form not translated yet" } else { "" };
+        return if why != "" { CapEdge(sketch: "", entity: "", extrude: "", start: false, why: why) }
+            else { CapEdge(sketch: without(op.s, ".wireOp"), entity: ent.s, extrude: without(ext.s, ".opExtrude"), start: start == "T", why: "") };
+    }
+
+    /// The sketch feature and curve a query for one sketch curve names (a revolve's axis).
+    export record Entity { sketch: Text; entity: Text; why: Text; }
+
+    export fn sketch_entity(q: Text) -> Entity {
+        const op = cstring(lit(Cur(t: q, i: 0, why: ""), "%B5$QueryM5" + entity_head));
+        const ent = cstring(lit(op.c, "S9$queryTypeSd$SKETCH_ENTITYSe$sketchEntityId"));
+        const bad = !ends_with(op.s, ".wireOp") || ent.c.i != len(q);
+        return if ent.c.why != "" { Entity(sketch: "", entity: "", why: ent.c.why) }
+            else if bad { Entity(sketch: "", entity: "", why: "its axis is not a line of the sketch") } else { Entity(sketch: without(op.s, ".wireOp"), entity: ent.s, why: "") };
+    }
+
+    const region_words = ["TOPOLOGY", "ORDER", "IMPRINT", "INTERSECT", "SKETCH_ENTITY", "FACE", "EDGE", "VERTEX", "CREATION", "ORIGINAL_DEPENDENCY"];
+
+    /// A whole sketch's region query (query = qSketchRegion(id + "FID", true);): its sketch and the filter.
+    export record Whole { ok: Bool; fid: Text; filt: Bool; }
+
+    fn is_space(c: Text) -> Bool = c == " " || c == "\t" || c == "\n" || code(c) == 13 || code(c) == 12 || code(c) == 11;
+
+    fn skip_space(t: Text, i: Int) -> Int {
+        var k = i;
+        for j in i..len(t) { if k == j && is_space(t[j]) { k = j + 1; } }
+        return k;
+    }
+
+    export fn whole_region(q: Text) -> Whole {
+        const a = skip_space(q, 0);
+        const b = if starts_with(slice(q, a, len(q)), "query") { skip_space(q, a + 5) } else { -1 };
+        const c = if b >= 0 && b < len(q) && q[b] == "=" { skip_space(q, b + 1) } else { -1 };
+        const head = "qSketchRegion(id + \"";
+        const d = if c >= 0 && starts_with(slice(q, c, len(q)), head) { c + len(head) } else { -1 };
+        const e = if d >= 0 { match find(q, "\"", d) { some(j) => j, none => -1 } } else { -1 };
+        const rest = if e > d { slice(q, e + 1, len(q)) } else { "" };
+        const yes = starts_with(rest, ", true);");
+        const no = starts_with(rest, ", false);");
+        const tail = if yes { slice(rest, 8, len(rest)) } else if no { slice(rest, 9, len(rest)) } else { "x" };
+        const ok = e > d && d >= 0 && (yes || no) && skip_space(tail, 0) == len(tail);
+        return Whole(ok: ok, fid: if ok { slice(q, d, e) } else { "" }, filt: yes);
+    }
+
+    /// The sketch feature and the strings of a query for a sketch region picked by clicking it.
+    export record Pick { fid: Text; strings: Array<Text>; why: Text; }
+
+    export fn region_query(q: Text) -> Pick {
+        const st = query_strings(q);
+        const ss = st.ss;
+        const ops = unique_texts([without(s, if ends_with(s, ".wireOp") { ".wireOp" } else { ".imprint" }) for s in ss if ends_with(s, ".wireOp") || ends_with(s, ".imprint")]);
+        const bad_words = !only(words_of(ss), region_words);
+        const other_op = any([ends_with(s, "Op") && !ends_with(s, ".wireOp") for s in ss]);
+        const why = if st.why != "" { st.why }
+            else if !any([s == "FACE" for s in ss]) || !any([s == "SKETCH_ENTITY" for s in ss]) { "it takes faces, which aren't translated yet" }
+            else if len(ops) != 1 || bad_words || other_op { "it takes faces, which aren't translated yet" } else { "" };
+        return if why != "" { Pick(fid: "", strings: [], why: why) } else { Pick(fid: ops[0], strings: ss, why: "") };
+    }
+
+    /// Whether a query names sketch regions (whole sketches or picked regions), as an extrude's profile does.
+    export fn is_region(q: Text) -> Bool = whole_region(q).ok || region_query(q).why == "";
+
+    export fn unique_texts(xs: Array<Text>) -> Array<Text> {
+        var out: Array<Text> = [];
+        for x in xs { if !any([y == x for y in out]) { out = out + [x]; } }
+        return out;
+    }
+
+    /// The face an extrude's start or end cap made: its extrude, which cap, its sketch, and the query's strings.
+    export record CapFace { extrude: Text; start: Bool; sketch: Text; strings: Array<Text>; why: Text; }
+
+    export fn cap_face(q: Text) -> CapFace {
+        const st = query_strings(q);
+        const ss = st.ss;
+        const words = words_of(ss);
+        const exts = [s for s in ss if ends_with(s, ".opExtrude")];
+        const sketches = unique_texts([without(s, ".wireOp") for s in ss if ends_with(s, ".wireOp")]);
+        const start = flag_after(q, "isStart");
+        const bad = st.why != "" || !any([w == "CAP_FACE" for w in words]) || len(exts) != 1 || len(sketches) > 1 || start < 0
+            || !only(words, ["CAP_FACE", "FACE", "EDGE", "CREATION", "SKETCH_ENTITY", "ORIGINAL_DEPENDENCY"])
+            || any([ends_with(s, "Op") && !ends_with(s, ".wireOp") for s in ss]);
+        return if st.why != "" { CapFace(extrude: "", start: false, sketch: "", strings: [], why: st.why) }
+            else if bad { CapFace(extrude: "", start: false, sketch: "", strings: [], why: "it takes a face of a form not translated yet") }
+            else { CapFace(extrude: without(exts[0], ".opExtrude"), start: start == 1, sketch: if len(sketches) > 0 { sketches[0] } else { "" }, strings: ss, why: "") };
+    }
+
+    /// The extrude's start or end cap a face query names first when the face has since been changed by a boolean
+    /// (merged with another part's face, or cut), as onshape_features.derived_cap reads it. Its plane is the cap's.
+    export fn derived_cap(q: Text) -> CapFace {
+        const st = query_strings(q);
+        const ss = st.ss;
+        var at = -1;
+        for i in 0..len(ss) { if at < 0 && ss[i] == "CAP_FACE" { at = i; } }
+        const head = if at >= 0 { [ss[i] for i in 0..at] } else { ss };
+        const exts = [s for s in head if ends_with(s, ".opExtrude")];
+        const start = flag_after(q, "isStart");
+        const bad = len(ss) == 0 || ss[0] != "derivedFrom" || at < 0 || len(exts) != 1 || start < 0 || any([s == "SWEPT_FACE" for s in head])
+            || any([ends_with(s, ".opBoolean") for s in head]);
+        return if st.why != "" { CapFace(extrude: "", start: false, sketch: "", strings: [], why: st.why) }
+            else if bad { CapFace(extrude: "", start: false, sketch: "", strings: [], why: "it takes a face of a form not translated yet") }
+            else { CapFace(extrude: without(exts[0], ".opExtrude"), start: start == 1, sketch: "", strings: ss, why: "") };
+    }
+
+    /// The names of the fields of a serialized query.
+    const query_keys = ["disambiguationData", "disambiguationType", "originals", "entityType", "historyType", "operationId",
+                        "queryType", "sketchEntityId", "isStart", "derivedFrom", "entities", "order", "instanceName", "derivedFromFaces"];
+
+    fn is_key(s: Text) -> Bool = any([k == s for k in query_keys]);
+
+    /// The sketch feature and point a query for one sketch point names (a hole's location).
+    export fn sketch_point(q: Text) -> Entity {
+        const st = query_strings(q);
+        const ss = st.ss;
+        const sketches = [x for x in ss if ends_with(x, ".wireOp")];
+        const named = [x for x in ss if !any([x == y for y in sketches]) && !is_key(x) && !is_word_upper(x)];
+        const bad = st.why != "" || len(sketches) != 1 || len(named) != 1 || !only(words_of(ss), ["VERTEX", "CREATION", "SKETCH_ENTITY"]);
+        return if st.why != "" { Entity(sketch: "", entity: "", why: st.why) }
+            else if bad { Entity(sketch: "", entity: "", why: "a point query of a form not translated yet") } else { Entity(sketch: without(sketches[0], ".wireOp"), entity: named[0], why: "") };
+    }
+
+    /// The edge an extrude swept from one sketch point: sketch, point, extrude.
+    export record Swept { sketch: Text; entity: Text; extrude: Text; why: Text; }
+
+    export fn swept_edge(q: Text) -> Swept {
+        const st = query_strings(q);
+        const ss = st.ss;
+        const words = words_of(ss);
+        const exts = [s for s in ss if ends_with(s, ".opExtrude")];
+        const sketches = [s for s in ss if ends_with(s, ".wireOp")];
+        const named = [s for s in ss if !is_word_upper(s) && !any([s == x for x in exts + sketches]) && !is_key(s)];
+        const bad = st.why != "" || !any([w == "SWEPT_EDGE" for w in words]) || len(exts) != 1 || len(sketches) != 1 || len(named) != 1
+            || !only(words, ["SWEPT_EDGE", "EDGE", "VERTEX", "CREATION", "SKETCH_ENTITY", "ORIGINAL_DEPENDENCY"]);
+        return if st.why != "" { Swept(sketch: "", entity: "", extrude: "", why: st.why) }
+            else if bad { Swept(sketch: "", entity: "", extrude: "", why: "an edge query of a form not translated yet") }
+            else { Swept(sketch: without(sketches[0], ".wireOp"), entity: named[0], extrude: without(exts[0], ".opExtrude"), why: "") };
+    }
+
+    // -------------------------------------------------------------------------------------------- expressions
+
+    /// An evaluated Onshape expression: its value (mm, rad or plain), what it is, how Da Ponte writes it, whether it
+    /// is a plain number and unit (or a variable), which earns a named const; or why it cannot be read.
+    export record Value { v: Scalar; kind: Text; text: Text; plain: Bool; why: Text; }
+
+    /// A variable: its value, its kind and its Da Ponte name.
+    export record Var { v: Scalar; kind: Text; name: Text; }
+
+    /// A unit Onshape writes: its Da Ponte name ("" when Da Ponte has none), its factor to mm or rad, and whether it
+    /// is a length (else an angle); `found` false for any other word.
+    record Unit { dp: Text; factor: Scalar; length: Bool; found: Bool; }
+
+    fn unit_of(w: Text) -> Unit =
+        if w == "mm" || w == "millimeter" { Unit(dp: "mm", factor: 1.0, length: true, found: true) }
+        else if w == "cm" || w == "centimeter" { Unit(dp: "cm", factor: 10.0, length: true, found: true) }
+        else if w == "m" || w == "meter" { Unit(dp: "m", factor: 1000.0, length: true, found: true) }
+        else if w == "in" || w == "inch" { Unit(dp: "inch", factor: 25.4, length: true, found: true) }
+        else if w == "ft" || w == "foot" { Unit(dp: "ft", factor: 304.8, length: true, found: true) }
+        else if w == "yd" || w == "yard" { Unit(dp: "", factor: 914.4, length: true, found: true) }
+        else if w == "um" || w == "micron" { Unit(dp: "", factor: 0.001, length: true, found: true) }
+        else if w == "deg" || w == "degree" { Unit(dp: "deg", factor: pi / 180.0, length: false, found: true) }
+        else if w == "rad" || w == "radian" { Unit(dp: "rad", factor: 1.0, length: false, found: true) }
+        else { Unit(dp: "", factor: 0.0, length: false, found: false) };
+
+    fn is_alpha(c: Text) -> Bool = (code(c) >= 65 && code(c) <= 90) || (code(c) >= 97 && code(c) <= 122);
+
+    fn digits_end(t: Text, i: Int) -> Int {
+        var k = i;
+        for j in i..len(t) { if k == j && is_digit(t[j]) { k = j + 1; } }
+        return k;
+    }
+
+    /// Where an exponent ([eE][-+]?\d+) at i ends, or i when there is none.
+    fn exponent_end(t: Text, i: Int) -> Int {
+        const e = i < len(t) && (t[i] == "e" || t[i] == "E");
+        const s = if e && i + 1 < len(t) && (t[i + 1] == "-" || t[i + 1] == "+") { i + 2 } else { i + 1 };
+        const d = if e { digits_end(t, s) } else { s };
+        return if e && d > s { d } else { i };
+    }
+
+    /// Where a number (\d+\.?\d*(exp)? or \.\d+(exp)?) at i ends, or -1.
+    fn number_end(t: Text, i: Int) -> Int {
+        const a = digits_end(t, i);
+        const dot = a < len(t) && t[a] == ".";
+        const b = if a > i { (if dot { digits_end(t, a + 1) } else { a }) } else if dot { digits_end(t, a + 1) } else { -1 };
+        return if a > i { exponent_end(t, b) } else if b > a + 1 { exponent_end(t, b) } else { -1 };
+    }
+
+    fn name_end(t: Text, i: Int) -> Int {
+        var k = i;
+        for j in i..len(t) { if k == j && (is_alpha(t[j]) || t[j] == "_" || (j > i && is_digit(t[j]))) { k = j + 1; } }
+        return k;
+    }
+
+    /// The tokens of an expression (onshape_features._Expr's findall).
+    fn expr_tokens(t: Text) -> Array<Text> {
+        var out: Array<Text> = [];
+        var i = 0;
+        for step in 0..len(t) + 1 {
+            if i < len(t) {
+                const n = number_end(t, i);
+                const h = if t[i] == "#" && i + 1 < len(t) && (is_alpha(t[i + 1]) || t[i + 1] == "_") { name_end(t, i + 1) } else { -1 };
+                const w = if is_alpha(t[i]) || t[i] == "_" { name_end(t, i) } else { -1 };
+                if n > i { out = out + [slice(t, i, n)]; i = n; }
+                else if h > 0 { out = out + [slice(t, i, h)]; i = h; }
+                else if w > i { out = out + [slice(t, i, w)]; i = w; }
+                else if is_space(t[i]) { i = i + 1; }
+                else { out = out + [t[i]]; i = i + 1; }
+            }
+        }
+        return out;
+    }
+
+    /// A value with its dimension: lengths and angles as powers.
+    record Q { v: Scalar; l: Int; a: Int; why: Text; k: Int; }
+
+    fn qstop(k: Int, why: Text) -> Q = Q(v: 0.0, l: 0, a: 0, why: why, k: k);
+
+    fn peek(ts: Array<Text>, k: Int) -> Text = if k < len(ts) { ts[k] } else { "" };
+
+    fn could_not(ts: Array<Text>) -> Text = "an expression this version cannot read (" + join(ts, " ") + ")";
+
+    // a recursive descent: sum, product, power, unary, atom (each returns where it stopped)
+    fn e_sum(ts: Array<Text>, k0: Int, vars: Map<Text, Var>) -> Q {
+        var a = e_prod(ts, k0, vars);
+        for step in 0..len(ts) + 1 {
+            if a.why == "" && (peek(ts, a.k) == "+" || peek(ts, a.k) == "-") {
+                const op = peek(ts, a.k);
+                const b = e_prod(ts, a.k + 1, vars);
+                a = if b.why != "" { b } else if a.l != b.l || a.a != b.a { qstop(b.k, "an expression that adds a length to something else") }
+                    else { Q(v: if op == "+" { a.v + b.v } else { a.v - b.v }, l: a.l, a: a.a, why: "", k: b.k) };
+            }
+        }
+        return a;
+    }
+
+    fn e_mul(a: Q, b: Q, div: Bool) -> Q =
+        if b.why != "" { b }
+        else if div && b.v == 0.0 { qstop(b.k, "an expression that divides by zero") }
+        else if div { Q(v: a.v / b.v, l: a.l - b.l, a: a.a - b.a, why: "", k: b.k) }
+        else { Q(v: a.v * b.v, l: a.l + b.l, a: a.a + b.a, why: "", k: b.k) };
+
+    fn e_prod(ts: Array<Text>, k0: Int, vars: Map<Text, Var>) -> Q {
+        var a = e_power(ts, k0, vars);
+        var going = true;
+        for step in 0..len(ts) + 1 {
+            if going && a.why == "" {
+                const t = peek(ts, a.k);
+                if t == "*" || t == "/" { a = e_mul(a, e_power(ts, a.k + 1, vars), t == "/"); }
+                else if t != "" && unit_of(t).found { a = e_mul(a, e_atom(ts, a.k, vars), false); }  // "2 in" after a bracket: (3/4) in
+                else { going = false; }
+            }
+        }
+        return a;
+    }
+
+    fn e_power(ts: Array<Text>, k0: Int, vars: Map<Text, Var>) -> Q {
+        const a = e_unary(ts, k0, vars);
+        const b = if a.why == "" && peek(ts, a.k) == "^" { e_unary(ts, a.k + 1, vars) } else { a };
+        return if a.why != "" || peek(ts, a.k) != "^" { a }
+            else if b.why != "" { b }
+            else if b.l != 0 || b.a != 0 || a.l != 0 || a.a != 0 { qstop(b.k, "an expression that raises a quantity to a power") }
+            else { Q(v: a.v ^ b.v, l: 0, a: 0, why: "", k: b.k) };
+    }
+
+    fn e_unary(ts: Array<Text>, k0: Int, vars: Map<Text, Var>) -> Q {
+        const neg = peek(ts, k0) == "-";
+        const v = if neg { e_unary(ts, k0 + 1, vars) } else { e_atom(ts, if peek(ts, k0) == "+" { k0 + 1 } else { k0 }, vars) };
+        return if neg && v.why == "" { Q(v, v: -v.v) } else { v };
+    }
+
+    fn e_atom(ts: Array<Text>, k: Int, vars: Map<Text, Var>) -> Q {
+        const t = peek(ts, k);
+        const u = unit_of(t);
+        const vname = if starts_with(t, "#") { slice(t, 1, len(t)) } else { "" };
+        const inner = if t == "(" { e_sum(ts, k + 1, vars) } else { qstop(k, "") };
+        return if k >= len(ts) { qstop(k + 1, "an expression that ends too soon") }
+            else if t == "(" { if inner.why != "" { inner } else if peek(ts, inner.k) != ")" { qstop(inner.k + 1, "an expression with an unclosed bracket") } else { Q(inner, k: inner.k + 1) } }
+            else if u.found { Q(v: u.factor, l: if u.length { 1 } else { 0 }, a: if u.length { 0 } else { 1 }, why: "", k: k + 1) }
+            else if starts_with(t, "#") {
+                match get(vars, vname) {
+                    some(x) => Q(v: x.v, l: if x.kind == "length" { 1 } else { 0 }, a: if x.kind == "angle" { 1 } else { 0 }, why: "", k: k + 1),
+                    none => qstop(k + 1, "it uses the variable #" + vname + ", which this version cannot find"),
+                }
+            }
+            else if t == "PI" || t == "pi" { Q(v: pi, l: 0, a: 0, why: "", k: k + 1) }
+            else if number_end(t, 0) == len(t) && len(t) > 0 { Q(v: match parse_number(t) { some(x) => x, none => 0.0 }, l: 0, a: 0, why: "", k: k + 1) }
+            else { qstop(k + 1, could_not(ts)) };
+    }
+
+    /// The pieces of `\(?\s*NUMBER\s*\)?\s*\*?\s*LETTERS` matched whole: the number's text and the unit ("" when it
+    /// does not match). The exponent is tried taken and, when the rest fails that way, left out.
+    record Plain { number: Text; unit: Text; }
+
+    fn plain_with(t: Text, take_exp: Bool) -> Plain {
+        const a0 = if len(t) > 0 && t[0] == "(" { 1 } else { 0 };
+        const a = skip_space(t, a0);
+        const s = if a < len(t) && (t[a] == "+" || t[a] == "-") { a + 1 } else { a };
+        const d = digits_end(t, s);
+        const dot = d < len(t) && t[d] == ".";
+        const m0 = if d > s { (if dot { digits_end(t, d + 1) } else { d }) } else if dot && digits_end(t, d + 1) > d + 1 { digits_end(t, d + 1) } else { -1 };
+        const m = if m0 < 0 { -1 } else if take_exp { exponent_end(t, m0) } else { m0 };
+        const b = if m < 0 { -1 } else { skip_space(t, m) };
+        const c0 = if b >= 0 && b < len(t) && t[b] == ")" { b + 1 } else { b };
+        const c = if c0 < 0 { -1 } else { skip_space(t, c0) };
+        const e0 = if c >= 0 && c < len(t) && t[c] == "*" { c + 1 } else { c };
+        const e = if e0 < 0 { -1 } else { skip_space(t, e0) };
+        var f = e;
+        if e >= 0 { for j in e..len(t) { if f == j && is_alpha(t[j]) { f = j + 1; } } }
+        return if e >= 0 && f > e && f == len(t) { Plain(number: slice(t, a, m), unit: slice(t, e, f)) } else { Plain(number: "", unit: "") };
+    }
+
+    fn plain_number(t: Text) -> Plain {
+        const p = plain_with(t, true);
+        return if p.unit != "" { p } else { plain_with(t, false) };
+    }
+
+    /// `\(\s*(\d+)\s*/\s*(\d+)\s*\)\s*([A-Za-z]+)` matched whole: [numerator, denominator, unit] or [].
+    fn fraction(t: Text) -> Array<Text> {
+        const a = if len(t) > 0 && t[0] == "(" { skip_space(t, 1) } else { -1 };
+        const b = if a >= 0 { digits_end(t, a) } else { -1 };
+        const c = if b > a { skip_space(t, b) } else { -1 };
+        const d = if c >= 0 && c < len(t) && t[c] == "/" { skip_space(t, c + 1) } else { -1 };
+        const e = if d >= 0 { digits_end(t, d) } else { -1 };
+        const f = if e > d { skip_space(t, e) } else { -1 };
+        const g = if f >= 0 && f < len(t) && t[f] == ")" { skip_space(t, f + 1) } else { -1 };
+        var h = g;
+        if g >= 0 { for j in g..len(t) { if h == j && is_alpha(t[j]) { h = j + 1; } } }
+        return if g >= 0 && h > g && h == len(t) { [slice(t, a, b), slice(t, d, e), slice(t, g, h)] } else { [] };
+    }
+
+    fn lstrip_plus(s: Text) -> Text {
+        var a = 0;
+        for k in 0..len(s) { if a == k && s[k] == "+" { a = k + 1; } }
+        return slice(s, a, len(s));
+    }
+
+    /// An Onshape expression ("12 mm", "(3/4) in", "#Length", "2 * #r") as a Value of the kind wanted.
+    export fn evaluate(expression0: Text, vars: Map<Text, Var>, want: Text) -> Value {
+        const expression = trim(expression0);
+        const ts = expr_tokens(expression);
+        const q = e_sum(ts, 0, vars);
+        const why0 = if q.why != "" { q.why } else if q.k < len(ts) { could_not(ts) } else { "" };
+        const kind = if q.l == 1 && q.a == 0 { "length" } else if q.l == 0 && q.a == 1 { "angle" } else if q.l == 0 && q.a == 0 { "number" } else { "" };
+        const why = if why0 != "" { why0 }
+            else if kind == "number" && (want == "length" || want == "angle") { "the expression " + expression + " has no unit" }
+            else if kind != want { "the expression " + expression + " is not a " + want } else { "" };
+        const is_var = starts_with(expression, "#") && len(expression) > 1 && (is_alpha(expression[1]) || expression[1] == "_") && name_end(expression, 1) == len(expression);
+        const m = plain_number(expression);
+        const m2 = fraction(expression);
+        const um = unit_of(m.unit);
+        const um2 = if len(m2) == 3 { unit_of(m2[2]) } else { unit_of("") };
+        const fits = fn_fits(um, want);
+        const fits2 = len(m2) == 3 && fn_fits(um2, want);
+        const ratio = if fits2 { 1.0 * (match parse_number(m2[0]) { some(x) => x, none => 0.0 }) / (match parse_number(m2[1]) { some(x) => x, none => 1.0 }) } else { 0.0 };
+        return if why != "" { Value(v: 0.0, kind: want, text: "", plain: false, why: why) }
+            else if is_var { Value(v: q.v, kind: kind, text: match get(vars, slice(expression, 1, len(expression))) { some(x) => x.name, none => "" }, plain: true, why: "") }
+            else if m.unit != "" && fits { Value(v: q.v, kind: kind, text: lstrip_plus(m.number) + " " + um.dp, plain: true, why: "") }
+            else if fits2 { Value(v: q.v, kind: kind, text: num(ratio) + " " + um2.dp, plain: true, why: "") }
+            else if want == "length" { Value(v: q.v, kind: kind, text: mm(q.v), plain: false, why: "") }
+            else { Value(v: q.v, kind: kind, text: num(q.v * (180.0 / pi)) + " deg", plain: false, why: "") };
+    }
+
+    fn fn_fits(u: Unit, want: Text) -> Bool = u.found && u.dp != "" && ((want == "length" && u.length) || (want == "angle" && !u.length));
+
+    // ------------------------------------------------------------------------------------------------ sketches
+
+    /// One solved sketch: its feature id and name, its plane (16 numbers, row major, metres), its curves, its
+    /// constraints (from the feature list) and its named points (points and the ends of curves).
+    export record Sketch { fid: Text; name: Text; matrix: Array<Scalar>; curves: Array<rg.Curve>; constraints: Array<json.Value>;
+                           points: Map<Text, Array<Scalar>>; }
+
+    /// (origin mm, x direction, y direction, normal) of the sketch plane in the Part Studio.
+    export fn frame(sk: Sketch) -> Array<Array<Scalar>> {
+        const m = sk.matrix;
+        return [[m[3] * 1000.0, m[7] * 1000.0, m[11] * 1000.0], [m[0], m[4], m[8]], [m[1], m[5], m[9]], [m[2], m[6], m[10]]];
+    }
+
+    export fn world(sk: Sketch, p: Array<Scalar>, off: Array<Scalar>) -> Array<Scalar> {
+        const f = frame(sk);
+        return [f[0][i] + p[0] * f[1][i] + p[1] * f[2][i] + off[i] for i in 0..3];
+    }
+
+    export const zero3 = [0.0, 0.0, 0.0];
+
+    fn p2(d: json.Value) -> Array<Scalar> = [number(fld(d, "x")) * 1000.0, number(fld(d, "y")) * 1000.0];
+
+    fn no_curve(kind: Text, id: Text, con: Bool) -> rg.Curve =
+        rg.Curve(kind: kind, id: id, a: [0.0, 0.0], b: [0.0, 0.0], through: [0.0, 0.0], r: 0.0, centre: [0.0, 0.0], construction: con, pts: [], dirs: [], bs: []);
+
+    fn point_of(pts: Map<Text, Array<Scalar>>, id: Text) -> Array<Scalar> = match get(pts, id) { some(p) => p, none => [0.0, 0.0] };
+
+    /// mm: how far a B-spline's ends in the feature list may lie from the solved sketch's points
+    const spline_ends = 1.0e-4;
+
+    /// A sketch curve Onshape's sketch answer gives no shape for (an offset of a spline) from the B-spline the
+    /// feature list keeps for it: trimmed to the part the sketch uses, its ends put on the solved sketch's points
+    /// (onshape_features._bspline_curve). A sketch solved again since no longer lies there, and is not translated.
+    fn bspline_curve(e: json.Value, pts: Map<Text, Array<Scalar>>, cid: Text, con: Bool) -> rg.Curve {
+        const g = fld(e, "geometry");
+        const p = floor(number(fld(g, "degree")));
+        const n = floor(number(fld(g, "controlPointCount")));
+        const cp = [number(x) for x in items(g, "controlPoints")];
+        const ks = [number(x) for x in items(g, "knots")];
+        const dim = if has_field(g, "dimension") { floor(number(fld(g, "dimension"))) } else { 2 };
+        const shaped = !truthy(fld(g, "isPeriodic")) && dim == 2 && p >= 1 && len(cp) == 2 * n && len(ks) == n + p + 1;
+        const clamped = shaped && all([ks[i] == ks[0] for i in 0..p + 1]) && all([ks[len(ks) - 1 - i] == ks[len(ks) - 1] for i in 0..p + 1]);
+        const a = get(pts, txt(e, "startPointId"));
+        const b = get(pts, txt(e, "endPointId"));
+        const ends = match a { some(_) => match b { some(_) => true, none => false }, none => false };
+        const pa = point_of(pts, txt(e, "startPointId"));
+        const pb = point_of(pts, txt(e, "endPointId"));
+        const t0 = if has_field(e, "startParam") { number(fld(e, "startParam")) } else if len(ks) > 0 { ks[0] } else { 0.0 };
+        const t1 = if has_field(e, "endParam") { number(fld(e, "endParam")) } else if len(ks) > 0 { ks[len(ks) - 1] } else { 0.0 };
+        const piece = if clamped && ends && !truthy(fld(g, "isRational")) {
+                rg.bs_piece([[cp[2 * i] * 1000.0, cp[2 * i + 1] * 1000.0] for i in 0..n], [1.0 * p] + ks, max(t0, ks[0]), min(t1, ks[len(ks) - 1])) }
+            else { rg.Bs(pts: [], bs: []) };
+        const m = len(piece.pts);
+        const near = m > 0 && sqrt((piece.pts[0][0] - pa[0]) * (piece.pts[0][0] - pa[0]) + (piece.pts[0][1] - pa[1]) * (piece.pts[0][1] - pa[1])) <= spline_ends
+            && sqrt((piece.pts[m - 1][0] - pb[0]) * (piece.pts[m - 1][0] - pb[0]) + (piece.pts[m - 1][1] - pb[1]) * (piece.pts[m - 1][1] - pb[1])) <= spline_ends;
+        return if truthy(fld(g, "isRational")) { no_curve("rational spline", cid, con) }
+            else if !clamped { no_curve("closed or unclamped spline", cid, con) }
+            else if !ends { no_curve("spline without end points", cid, con) }
+            else if !near { no_curve("moved spline", cid, con) }
+            else { rg.Curve(no_curve("spline", cid, con), a: pa, b: pb, pts: [pa] + [piece.pts[i] for i in 1..m - 1] + [pb], bs: piece.bs) };
+    }
+
+    /// Each sketch feature's id -> Sketch, from GET .../sketches (solved geometry) and its constraints from the
+    /// feature list; a spline the sketch answer gives no shape for, from the B-spline the feature list keeps
+    /// (onshape_features.sketches_of).
+    export fn sketches_of(info: json.Value, features: json.Value) -> Map<Text, Sketch> {
+        var cons: Map<Text, Array<json.Value>> = [:];
+        var kept: Map<Text, Map<Text, json.Value>> = [:];
+        for f in items(features, "features") {
+            if starts_with(txt(f, "btType"), "BTMSketch") {
+                cons = put(cons, txt(f, "featureId"), items(f, "constraints"));
+                var mine: Map<Text, json.Value> = [:];
+                for e in items(f, "entities") { if starts_with(txt(fld(e, "geometry"), "btType"), "BTCurveGeometrySpline") { mine = put(mine, txt(e, "entityId"), e); } }
+                kept = put(kept, txt(f, "featureId"), mine);
+            }
+        }
+        var out: Map<Text, Sketch> = [:];
+        for s in items(info, "sketches") {
+            var pts: Map<Text, Array<Scalar>> = [:];
+            for e in items(s, "entities") { if txt(e, "sketchEntityType") == "skPoint" { pts = put(pts, txt(e, "sketchEntityId"), p2(fld(e, "position2d"))); } }
+            var curves: Array<rg.Curve> = [];
+            for e in items(s, "entities") {
+                const t = txt(e, "sketchEntityType");
+                const g = fld(e, "geometry");
+                const cid = txt(e, "sketchEntityId");
+                const con = truthy(fld(e, "isConstruction"));
+                if t == "skPoint" {}
+                else if t == "skLineSegment" { curves = curves + [rg.Curve(no_curve("line", cid, con), a: point_of(pts, txt(e, "startPointId")), b: point_of(pts, txt(e, "endPointId")))]; }
+                else if t == "skCircle" { curves = curves + [rg.Curve(no_curve("circle", cid, con), a: p2(fld(g, "center2d")), r: number(fld(g, "radius")) * 1000.0)]; }
+                else if t == "skArc" {
+                    const c = p2(fld(g, "center2d"));
+                    const r = number(fld(g, "radius")) * 1000.0;
+                    const sweep = number(fld(e, "endParameter")) - number(fld(e, "startParameter"));
+                    const a = point_of(pts, txt(e, "startPointId"));
+                    const b = point_of(pts, txt(e, "endPointId"));
+                    const a0 = val.r_atan2(a[1] - c[1], a[0] - c[0]);
+                    const mid = a0 + (if truthy(fld(g, "clockWise")) { -sweep } else { sweep }) / 2.0;
+                    if abs(abs(sweep) - 2.0 * pi) < 1.0e-9 { curves = curves + [rg.Curve(no_curve("circle", cid, con), a: c, r: r)]; }
+                    else { curves = curves + [rg.Curve(no_curve("arc", cid, con), a: a, b: b, through: [c[0] + r * val.r_cos(mid), c[1] + r * val.r_sin(mid)], r: r, centre: c)]; }
+                } else if t == "skInterpolatedSplineSegment" && len(items(g, "interpolationPoints2d")) > 0 && !truthy(fld(g, "isPeriodic"))
+                          && truthy(fld(g, "startDerivative2d")) && truthy(fld(g, "endDerivative2d")) {
+                    const ps = [p2(q) for q in items(g, "interpolationPoints2d")];
+                    const ds = [p2(fld(g, "startDerivative2d")), p2(fld(g, "endDerivative2d"))];
+                    const sp = if has_field(e, "startParameter") { number(fld(e, "startParameter")) } else { 0.0 };
+                    const ep = if has_field(e, "endParameter") { number(fld(e, "endParameter")) } else { 1.0 };
+                    if abs(sp) > 1.0e-9 || abs(ep - 1.0) > 1.0e-9 { curves = curves + [no_curve("trimmed spline", cid, con)]; }  // a piece of a longer spline
+                    else { curves = curves + [rg.Curve(no_curve("spline", cid, con), a: ps[0], b: ps[len(ps) - 1], pts: ps, dirs: ds)]; }
+                } else if t == "skSplineSegment" && has(match get(kept, txt(s, "featureId")) { some(m) => m, none => [:] }, cid) {
+                    const mine = match get(kept, txt(s, "featureId")) { some(m) => m, none => [:] };
+                    curves = curves + [bspline_curve(match get(mine, cid) { some(ke) => ke, none => json.empty_object() }, pts, cid, con)];
+                } else { curves = curves + [no_curve(if t == "" { "unknown" } else { t }, cid, con)]; }
+            }
+            const fid = txt(s, "featureId");
+            out = put(out, fid, Sketch(fid: fid, name: txt(s, "name"), matrix: [number(x) for x in items(s, "sketchMatrix")], curves: curves,
+                                       constraints: match get(cons, fid) { some(c) => c, none => [] }, points: pts));
+        }
+        return out;
+    }
+
+    /// Every named point of a studio's solved sketches, in the Part Studio (mm): {sketch feature id: {point id:
+    /// [x, y, z]}}. Onshape answers in one of two shapes (entities with position2d, or geomEntities with point).
+    export fn sketch_points(info: json.Value) -> Map<Text, Map<Text, Array<Scalar>>> {
+        var out: Map<Text, Map<Text, Array<Scalar>>> = [:];
+        for s in items(info, "sketches") {
+            const m0 = items(s, "sketchMatrix");
+            const m1 = if len(m0) > 0 { m0 } else { items(s, "transformMatrix") };
+            const m = [number(x) for x in m1];
+            if len(m) >= 12 {
+                var pts: Map<Text, Array<Scalar>> = [:];
+                for e in items(s, "entities") {
+                    if txt(e, "sketchEntityType") == "skPoint" && truthy(fld(e, "position2d")) {
+                        pts = put(pts, txt(e, "sketchEntityId"), [number(fld(fld(e, "position2d"), "x")), number(fld(fld(e, "position2d"), "y"))]);
+                    }
+                }
+                for e in items(s, "geomEntities") {
+                    if txt(e, "entityType") == "point" && truthy(fld(e, "point")) { pts = put(pts, txt(e, "id"), [number(x) for x in items(e, "point")]); }
+                }
+                var placed: Map<Text, Array<Scalar>> = [:];
+                for k in keys(pts) {
+                    const uv = match get(pts, k) { some(p) => p, none => [0.0, 0.0] };
+                    placed = put(placed, k, [1000.0 * (m[3 + 4 * i] + uv[0] * m[4 * i] + uv[1] * m[1 + 4 * i]) for i in 0..3]);
+                }
+                out = put(out, txt(s, "featureId"), placed);
+            }
+        }
+        return out;
+    }
+
+    /// (index, sign) when v lies along a coordinate axis; [] when it does not.
+    export fn axis_of(v: Array<Scalar>) -> Array<Scalar> {
+        var out: Array<Scalar> = [];
+        for i in 0..3 {
+            if len(out) == 0 && abs(abs(v[i]) - 1.0) < 1.0e-9 && all([abs(v[j]) < 1.0e-9 for j in 0..3 if j != i]) { out = [1.0 * i, if v[i] > 0.0 { 1.0 } else { -1.0 }]; }
+        }
+        return out;
+    }
+
+    fn round9(x: Scalar) -> Scalar = match parse_number(val.py_fixed(x, 9)) { some(v) => v + 0.0, none => x };
+
+    /// Where a sketch lies, as Onshape names its planes: "the Top plane", or a plane through a point.
+    export fn plane_name(sk: Sketch) -> Text {
+        const f = frame(sk);
+        const x = [round9(c) for c in f[1]];
+        const y = [round9(c) for c in f[2]];
+        const top = x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && y[0] == 0.0 && y[1] == 1.0 && y[2] == 0.0;
+        const front = x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && y[0] == 0.0 && y[1] == 0.0 && y[2] == 1.0;
+        const right = x[0] == 0.0 && x[1] == 1.0 && x[2] == 0.0 && y[0] == 0.0 && y[1] == 0.0 && y[2] == 1.0;
+        const name = if top { "Top" } else if front { "Front" } else if right { "Right" } else { "" };
+        const ax = axis_of(f[3]);
+        const at_origin = all([abs(c) < 1.0e-6 for c in f[0]]);
+        return if name != "" && at_origin { "the " + name + " plane" }
+            else if len(ax) > 0 { "a plane at " + ["x", "y", "z"][floor(ax[0])] + " = " + mm(f[0][floor(ax[0])]) }
+            else { "a tilted plane" };
+    }
+}

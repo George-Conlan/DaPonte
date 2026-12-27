@@ -54,7 +54,9 @@ module java {
 
     const no_seps: Array<Text> = [];
 
-    fn jname(q: Text) -> Text = join(split(q, "."), "__");
+    fn jname(q: Text) -> Text = device.cname(q);
+
+    fn safe(name: Text) -> Text = device.safe(name);
 
     fn failed(j: J) -> Bool = j.why != "" || j.defer;
 
@@ -100,7 +102,7 @@ module java {
         device.Ir.lit_msg(n) => JE(code: text(n), j: j),
         device.Ir.lit_int(n) => JE(code: text(n) + "L", j: j),
         device.Ir.lit_num(t, x: v) => JE(code: number(t, v), j: j),
-        device.Ir.local(name) => JE(code: name, j: j),
+        device.Ir.local(name) => JE(code: safe(name), j: j),
         device.Ir.global(q) => JE(code: jname(q), j: j),
         device.Ir.call(q, args) => if generic_fn(l.ck, q) { JE(code: "", j: refuse(j, "generic functions are not translated to Java yet")) }
             else { joined(l, j, args, jname(q) + "(", ")") },
@@ -113,10 +115,10 @@ module java {
         device.Ir.unop(t, op, operand) => wrap(ex(l, j, operand), if op == "-" && device.is_int(t) { "DaPonte.ineg(" } else { "(" + op }, ")"),
         device.Ir.cond(c, then, otherwise) => joined_by(l, j, [c, then, otherwise], "(", ")", [" ? ", " : "]),
         device.Ir.make_record(t, values) => made_record(l, typed(j, t), values),
-        device.Ir.get_field(obj, field) => wrap(ex(l, j, obj), "", "." + field),
+        device.Ir.get_field(obj, field) => wrap(ex(l, j, obj), "", "." + safe(field)),
         device.Ir.make_array(t, items) => made_array(l, j, t, items),
         device.Ir.get_index(obj, index) => joined(l, j, [obj, index], "DaPonte.at(", ")"),
-        device.Ir.variant(t, name) => JE(code: jname(device.enum_q(t)) + "." + name, j: j),
+        device.Ir.variant(t, name) => JE(code: jname(device.enum_q(t)) + "." + safe(name), j: j),
         device.Ir.make_option => JE(code: "", j: refuse(j, "MakeOption is not translated to Java yet")),
         device.Ir.make_result => JE(code: "", j: refuse(j, "MakeResult is not translated to Java yet")),
         device.Ir.match_expr => JE(code: "", j: refuse(j, "MatchExpr is not translated to Java yet")),
@@ -140,9 +142,9 @@ module java {
     }
 
     fn builtin_code(l: device.Low, j: J, t: types.Type, name: Text, args: Array<device.Ir>) -> JE {
-        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right", "min", "max"];
+        const table = ["sqrt", "abs", "sin", "cos", "pow", "tan", "asin", "acos", "atan", "atan2", "exp", "ln", "ipow", "round", "floor", "ceil", "shift_left", "shift_right", "min", "max", "log", "log10", "cbrt"];
         const java_names = ["Math.sqrt", "Math.abs", "Math.sin", "Math.cos", "Math.pow", "Math.tan", "Math.asin", "Math.acos", "Math.atan", "Math.atan2",
-                            "Math.exp", "Math.log", "DaPonte.ipow", "DaPonte.iround", "DaPonte.ifloor", "DaPonte.iceil", "DaPonte.ishl", "DaPonte.ishr", "Math.min", "Math.max"];
+                            "Math.exp", "Math.log", "DaPonte.ipow", "DaPonte.iround", "DaPonte.ifloor", "DaPonte.iceil", "DaPonte.ishl", "DaPonte.ishr", "Math.min", "Math.max", "Math.log", "Math.log10", "Math.cbrt"];
         const found = first([java_names[i] for i in 0..len(table) if table[i] == name]);
         return if name == "bit_and" || name == "bit_or" || name == "bit_xor" {
                 joined_by(l, j, args, "(", ")", [if name == "bit_and" { " & " } else if name == "bit_or" { " | " } else { " ^ " }]) }
@@ -180,11 +182,15 @@ module java {
     }
 
     fn statement(l: device.Low, j: J, s: device.St, ind: Text) -> JS = if failed(j) { JS(lines: [], j: j) } else { match s {
-        device.St.define(name, t, value, mutable) => defined(ex(l, typed(j, t).j, value), ind + (if mutable { "" } else { "final " }) + jtype(t) + " " + name + " = "),
-        device.St.assign(name, value) => defined(ex(l, j, value), ind + name + " = "),
-        device.St.range_loop(var_name, low, high, body) => ranged(l, J(j, tmp: j.tmp + 1), var_name, low, high, body, ind),
-        device.St.each_loop(var_name, t, items, body) => each(l, ex(l, typed(j, t).j, items), "for (final " + jtype(t) + " " + var_name + " : ", body, ind),
+        device.St.define(name, t, value, mutable) => defined(ex(l, typed(j, t).j, value), ind + (if mutable { "" } else { "final " }) + jtype(t) + " " + safe(name) + " = "),
+        device.St.assign(name, value) => defined(ex(l, j, value), ind + safe(name) + " = "),
+        device.St.range_loop(var_name, low, high, body) => ranged(l, J(j, tmp: j.tmp + 1), safe(var_name), low, high, body, ind),
+        device.St.each_loop(var_name, t, items, body) => each(l, ex(l, typed(j, t).j, items), "for (final " + jtype(t) + " " + safe(var_name) + " : ", body, ind),
         device.St.branch(cond, then, otherwise, has_else) => branched(l, ex(l, j, cond), then, otherwise, has_else, ind),
+        device.St.while_loop(cond, body) => each(l, ex(l, j, cond), "while (", body, ind),
+        device.St.returned(value) => defined(ex(l, j, value), ind + "return "),
+        device.St.break_loop => JS(lines: [ind + "break;"], j: j),
+        device.St.continue_loop => JS(lines: [ind + "continue;"], j: j),
     } };
 
     fn defined(r: JE, head: Text) -> JS = JS(lines: [head + r.code + ";"], j: r.j);
@@ -239,7 +245,7 @@ module java {
         var skipped: Array<Text> = [];
         var whys: Array<Text> = [];
         for q in l.enums {
-            out = out + ["    public enum " + jname(q) + " { " + join([v.name for v in device.variants_of(l.ck, q)], ", ") + " }", ""];
+            out = out + ["    public enum " + jname(q) + " { " + join([safe(v.name) for v in device.variants_of(l.ck, q)], ", ") + " }", ""];
         }
         for q in [r for r in l.records if has(l.record_types, r)] {
             const generic = match device.sym(l.ck, q).decl { ast.Decl.record_decl(tparams) => len(tparams) > 0, _ => false };
@@ -251,9 +257,9 @@ module java {
                 skipped = skipped + [q];
                 whys = whys + [r.why];
             } else {
-                out = out + ["    public static final class " + jname(q) + " {"] + ["        public final " + jtype(f.t) + " " + f.name + ";" for f in fields]
-                    + ["        public " + jname(q) + "(" + join([jtype(f.t) + " " + f.name for f in fields], ", ") + ") {"]
-                    + ["            this." + f.name + " = " + f.name + ";" for f in fields] + ["        }", "    }", ""];
+                out = out + ["    public static final class " + jname(q) + " {"] + ["        public final " + jtype(f.t) + " " + safe(f.name) + ";" for f in fields]
+                    + ["        public " + jname(q) + "(" + join([jtype(f.t) + " " + safe(f.name) for f in fields], ", ") + ") {"]
+                    + ["            this." + safe(f.name) + " = " + safe(f.name) + ";" for f in fields] + ["        }", "    }", ""];
             }
         }
         for q in l.consts {
@@ -277,7 +283,7 @@ module java {
             var r = J(j, why: if generic { "generic functions are not translated to Java yet" } else { "" });
             for p in ps { r = typed(r, p.t).j; }
             const body = statements(l, r, match get(l.fn_bodies, q) { some(x) => x, none => [] }, "        ");
-            const result = ex(l, body.j, match get(l.fn_results, q) { some(x) => x, none => device.Ir.nothing });
+            const result = match get(l.fn_results, q) { some(x) => ex(l, body.j, x), none => JE(code: "", j: body.j) };
             const ret = typed(result.j, device.ret_of(l, q));
             j = J(ret.j, why: "");
             if ret.j.why != "" {
@@ -285,8 +291,8 @@ module java {
                 whys = whys + [ret.j.why];
             } else {
                 out = out + (if doc == "" { [] } else { ["    /** " + split(doc, "\n")[0] + " */"] })
-                    + ["    public static " + ret.code + " " + jname(q) + "(" + join(["final " + jtype(p.t) + " " + p.name for p in ps], ", ") + ") {"]
-                    + body.lines + ["        return " + result.code + ";", "    }", ""];
+                    + ["    public static " + ret.code + " " + jname(q) + "(" + join(["final " + jtype(p.t) + " " + safe(p.name) for p in ps], ", ") + ") {"]
+                    + body.lines + (if has(l.fn_results, q) { ["        return " + result.code + ";"] } else { [] }) + ["    }", ""];
             }
         }
         for key in device.control_keys(l) {

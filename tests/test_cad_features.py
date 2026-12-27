@@ -264,6 +264,160 @@ class Edges(unittest.TestCase):
                         self.assertIn(why, got.errors)
                         self.assertIn(why, err.getvalue())
 
+    BSPLINES = ("    const wave = cad.outline(start: [0 mm, 0 mm], segments: [cad.line(to: [40 mm, 0 mm]),\n"
+                "        cad.bspline(to: [0 mm, 30 mm], poles: [[50 mm, 20 mm], [20 mm, 40 mm]])]);\n"
+                "    export const wave_v = cad.volume(cad.extrude(wave, 5 mm));\n"
+                "    export const lines_v = cad.volume(cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [\n"
+                "        cad.line(to: [40 mm, 0 mm]), cad.bspline(to: [0 mm, 30 mm], poles: [[40 mm, 30 mm]], degree: 1)]), 5 mm));\n"
+                "    export const quarter_v = cad.volume(cad.extrude(cad.outline(start: [10 mm, 0 mm], segments: [\n"
+                "        cad.bspline(to: [0 mm, 10 mm], poles: [[10 mm, 10 mm]], degree: 2, weights: [1, 0.7071067811865476, 1]),\n"
+                "        cad.line(to: [0 mm, 0 mm])]), 1 mm));\n"
+                "    export const knotted_v = cad.volume(cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [\n"
+                "        cad.line(to: [40 mm, 0 mm]), cad.bspline(to: [0 mm, 30 mm], poles: [[50 mm, 10 mm], [45 mm, 30 mm], [20 mm, 40 mm]],\n"
+                "        knots: [0, 0, 0, 0, 0.3, 1, 1, 1, 1]), cad.tangent(to: [-10 mm, 10 mm])]), 2 mm));\n"
+                '    export const side_v = cad.volume(cad.extrude(cad.on(wave, plane: "yz"), 5 mm));\n')
+    BAD_BSPLINES = (
+        ("poles: [[50 mm, 20 mm]], degree: 0", "a B-spline's degree must be 1 or more, found 0"),
+        ("poles: [[50 mm, 20 mm]]", "a B-spline of degree 3 needs at least 4 poles, its start and to: included; it has 3"),
+        ("poles: [[50 mm, 20 mm], [20 mm, 40 mm]], knots: [0, 0, 0, 0, 1, 1, 1]",
+         "a B-spline of degree 3 with 4 poles (its start and to: included) takes 8 knots; found 7"),
+        ("poles: [[50 mm, 20 mm], [20 mm, 40 mm]], knots: [0, 0, 0, 0.5, 1, 1, 1, 1]",
+         "a B-spline's first 4 knots must be equal, and so must its last 4"),
+        ("poles: [[50 mm, 20 mm], [45 mm, 30 mm], [20 mm, 40 mm]], knots: [0, 0, 0, 0, 0.6, 0.3, 1, 1, 1]",
+         "a B-spline's knots must never decrease"),
+        ("poles: [[50 mm, 20 mm], [20 mm, 40 mm]], weights: [1, 1, 1]",
+         "a B-spline with 4 poles (its start and to: included) takes 4 weights; found 3"),
+        ("poles: [[50 mm, 20 mm], [20 mm, 40 mm]], weights: [1, 0, 1, 1]", "a B-spline's weights must all be more than 0"),
+    )
+
+    def test_bsplines_from_poles_and_knots(self):
+        v = values(cad(self.BSPLINES.replace("export const side_v", "const side_v")))
+        self.assertAlmostEqual(v["parts.lines_v"].n * 1e9, 40 * 30 * 5, places=3)  # degree 1 is the poles' polygon
+        self.assertAlmostEqual(v["parts.quarter_v"].n * 1e9, math.pi * 100 / 4, places=4)  # an exact quarter circle
+        self.assertAlmostEqual(v["parts.wave_v"].n * 1e6, 5.925, places=3)
+        self.assertAlmostEqual(v["parts.knotted_v"].n * 1e6, 3.3064, places=3)
+
+    def test_bad_bsplines_are_cad_invalid(self):
+        for args, _why in self.BAD_BSPLINES:
+            with self.subTest(args=args):
+                src = cad("export const s = cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: [cad.line(to: [40 mm, 0 mm]),"
+                          f" cad.bspline(to: [0 mm, 30 mm], {args})]), 5 mm);")
+                self.assertEqual(codes(src, evaluate_too=True), ["CAD_INVALID"])
+
+    def test_both_compilers_make_the_same_bsplines(self):
+        """cad.bspline draws the same curve through the native CAD worker (Gmsh's B-spline) as through CadQuery, and
+        both compilers give the same CAD_INVALID errors; skipped when the native compiler is not built."""
+        import contextlib
+        import io
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from daponte import clibs, native
+        from daponte.cli import main as cli_main
+
+        exe = ".exe" if sys.platform == "win32" else ""
+        built = native.home() / native.key()
+        if not (shutil.which("g++") and clibs.occt_ready() and (built / f"daponte{exe}").is_file()
+                and (built / f"cadwork{exe}").is_file()):
+            self.skipTest("the native compiler and its CAD worker are not built")
+        head = "module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
+        cases = [("bsplines.dp", head + self.BSPLINES + "}\n}\n", None)]
+        for i, (args, why) in enumerate(self.BAD_BSPLINES):
+            cases.append((f"bad{i}.dp", head + "    export const s = cad.extrude(cad.outline(start: [0 mm, 0 mm], segments: ["
+                          f"cad.line(to: [40 mm, 0 mm]), cad.bspline(to: [0 mm, 30 mm], {args})]), 5 mm);\n}}\n}}\n", why))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text, why in cases:
+                f = Path(tmp) / name
+                f.write_text(text, encoding="utf-8")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli_main(["eval", "--python", str(f)])
+                got = native.evaluate(f)
+                with self.subTest(source=name):
+                    if why is None:
+                        self.assertEqual(code, 0, err.getvalue())
+                        self.assertEqual((got.code, got.out), (code, out.getvalue()), got.errors)
+                        self.assertIn("parts.quarter_v = 0.0785398 cm^3", got.out)
+                    else:
+                        self.assertNotEqual(got.code, 0)
+                        self.assertIn(why, got.errors)
+                        self.assertIn(why, err.getvalue())
+
+    WEDGE = ("    const block = cad.extrude(cad.rect(40 mm, 30 mm), 20 mm);\n"
+             "    const tilt = [0, -0.5, 0.8660254037844386];\n"
+             "    const cutter = cad.extrude(cad.on(cad.rect(100 mm, 100 mm), origin: [0 mm, 0 mm, 15 mm], x: [1, 0, 0], "
+             "normal: tilt), 50 mm);\n"
+             "    const wedge = cad.cut(block, cutter);\n"
+             "    const down = [0, 0.5, -0.8660254037844386];\n")
+    ALONG = ("    export const wedge_v = cad.volume(wedge);\n"
+             '    export const drilled_v = cad.volume(cad.hole(wedge, x: 5 mm, y: 0 mm, z: 15 mm, along: down, diameter: 4 mm, name: "vent"));\n'
+             "    export const sunk_v = cad.volume(cad.hole(wedge, x: -8 mm, y: 0 mm, z: 15 mm, along: down, diameter: 4 mm, "
+             'countersink: 8 mm, name: "sunk"));\n'
+             "    export const blind_v = cad.volume(cad.hole(wedge, x: 8 mm, y: 0 mm, z: 15 mm, along: down, diameter: 4 mm, "
+             'depth: 6 mm, counterbore: 7 mm, counterbore_depth: 2 mm, name: "blind"));\n')
+    BAD_ALONG = (
+        ("x: 5 mm, y: 0 mm, along: down", "hole 'h': z: and along: go together"),
+        ("x: 5 mm, y: 0 mm, z: 15 mm, along: [0, 0, 0]", "hole 'h': along: is [0, 0, 0], which has no direction"),
+        ('x: 5 mm, y: 0 mm, z: 15 mm, along: down, face: "+z"', "hole 'h' takes face: or along:, not both"),
+        ("x: 5 mm, y: 0 mm, z: 10 mm, along: down", "hole 'h' starts at (5, 0, 10) mm, but the part reaches"),
+        ("x: 5 mm, y: 0 mm, z: 30 mm, along: down", "mm off the part"),
+    )
+
+    def test_a_hole_drilled_along_a_direction(self):
+        v = values(cad(self.WEDGE + self.ALONG))
+        hole = math.pi * 4 * 15 / math.cos(math.radians(30))  # from the slope at y = 0 to the bottom
+        self.assertAlmostEqual((v["parts.wedge_v"].n - v["parts.drilled_v"].n) * 1e9, hole, delta=1.0)
+        self.assertLess(v["parts.sunk_v"].n, v["parts.drilled_v"].n)
+        self.assertLess(v["parts.drilled_v"].n, v["parts.blind_v"].n)
+        self.assertLess(v["parts.blind_v"].n, v["parts.wedge_v"].n)
+
+    def test_bad_holes_along_a_direction_are_errors(self):
+        for args, _why in self.BAD_ALONG:
+            with self.subTest(args=args):
+                src = cad(self.WEDGE + f'export const h = cad.hole(wedge, {args}, diameter: 4 mm, name: "h");')
+                self.assertEqual(len(codes(src, evaluate_too=True)), 1)
+
+    def test_both_compilers_drill_the_same_holes_along_a_direction(self):
+        """cad.hole with z: and along: drills the same hole in both compilers, with the same errors; skipped when the
+        native compiler is not built."""
+        import contextlib
+        import io
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from daponte import clibs, native
+        from daponte.cli import main as cli_main
+
+        exe = ".exe" if sys.platform == "win32" else ""
+        built = native.home() / native.key()
+        if not (shutil.which("g++") and clibs.occt_ready() and (built / f"daponte{exe}").is_file()
+                and (built / f"cadwork{exe}").is_file()):
+            self.skipTest("the native compiler and its CAD worker are not built")
+        head = "module t {\nexport @cad module parts {\n    import std.cad as cad;\n" + self.WEDGE
+        cases = [("along.dp", head + self.ALONG + "}\n}\n", None)]
+        for i, (args, why) in enumerate(self.BAD_ALONG):
+            cases.append((f"bad{i}.dp", head + f'    export const h = cad.hole(wedge, {args}, diameter: 4 mm, name: "h");\n}}\n}}\n', why))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text, why in cases:
+                f = Path(tmp) / name
+                f.write_text(text, encoding="utf-8")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli_main(["eval", "--python", str(f)])
+                got = native.evaluate(f)
+                with self.subTest(source=name):
+                    if why is None:
+                        self.assertEqual(code, 0, err.getvalue())
+                        self.assertEqual((got.code, got.out), (code, out.getvalue()), got.errors)
+                    else:
+                        self.assertNotEqual(got.code, 0)
+                        self.assertIn(why, got.errors)
+                        self.assertIn(why, err.getvalue())
+
     TILT = "[0, -0.5, 0.8660254037844386]"  # the xy plane's normal tilted 30 deg about x
 
     def test_a_sketch_on_a_plane_given_by_its_frame(self):
@@ -562,8 +716,190 @@ class PathSweeps(unittest.TestCase):
                         self.assertIn("parts.bar    = 1.44 cm^3", got.out)
                     else:
                         self.assertNotEqual(got.code, 0)
-                        self.assertIn("cad.extrude needs a closed sketch, and a cad.path is open", got.errors)
-                        self.assertIn("cad.extrude needs a closed sketch, and a cad.path is open", err.getvalue())
+                        self.assertIn("cad.extrude needs a closed sketch, or a cad.path with left: or right: (a wall)", got.errors)
+                        self.assertIn("cad.extrude needs a closed sketch, or a cad.path with left: or right: (a wall)", err.getvalue())
+
+
+# a 30 mm line up z for the scaled and thin sweeps, and the circle-to-octagon loft Onshape's loft3 shells
+RISE = "const rise = cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [0 mm, 30 mm])]), plane: \"xz\");\n"
+OCTAGON_CUP = ("const round = cad.outline(start: [-23.096988 mm, -9.567086 mm], segments: [\n"
+               "    cad.arc(to: [-9.567086 mm, -23.096988 mm], through: [-17.67767 mm, -17.67767 mm]),\n"
+               "    cad.arc(to: [9.567086 mm, -23.096988 mm], through: [0 mm, -25 mm]),\n"
+               "    cad.arc(to: [23.096988 mm, -9.567086 mm], through: [17.67767 mm, -17.67767 mm]),\n"
+               "    cad.arc(to: [23.096988 mm, 9.567086 mm], through: [25 mm, 0 mm]),\n"
+               "    cad.arc(to: [9.567086 mm, 23.096988 mm], through: [17.67767 mm, 17.67767 mm]),\n"
+               "    cad.arc(to: [-9.567086 mm, 23.096988 mm], through: [0 mm, 25 mm]),\n"
+               "    cad.arc(to: [-23.096988 mm, 9.567086 mm], through: [-17.67767 mm, 17.67767 mm]),\n"
+               "    cad.arc(to: [-23.096988 mm, -9.567086 mm], through: [-25 mm, 0 mm])]);\n"
+               "const octagon = cad.outline(start: [-20.710678 mm, -50 mm], segments: [\n"
+               "    cad.line(to: [20.710678 mm, -50 mm]), cad.line(to: [50 mm, -20.710678 mm]),\n"
+               "    cad.line(to: [50 mm, 20.710678 mm]), cad.line(to: [20.710678 mm, 50 mm]),\n"
+               "    cad.line(to: [-20.710678 mm, 50 mm]), cad.line(to: [-50 mm, 20.710678 mm]),\n"
+               "    cad.line(to: [-50 mm, -20.710678 mm]), cad.line(to: [-20.710678 mm, -50 mm])]);\n"
+               "const cup = cad.shell(cad.loft([cad.on(round, plane: \"xy\"), cad.on(octagon, plane: \"xy\", at: 100 mm)]), "
+               "thickness: 2.5 mm, open: \"+z\");\n")
+
+
+@unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
+class ScaledAndThinSweeps(unittest.TestCase):
+    """cad.sweep(profile, along: path, scale:, inside:, outside:): the profile grown or shrunk along the path, and
+    a thin sweep, a wall each side of the swept outline, as Onshape sweeps them."""
+
+    def volume(self, sweep: str) -> float:
+        return values(cad(RISE + f"export const vol = cad.volume({sweep});"))["parts.vol"].n * 1e9
+
+    def test_a_scaled_circle_along_a_line_is_a_cone(self):
+        vol = self.volume("cad.sweep(cad.on(cad.circle(5 mm), plane: \"xy\"), along: rise, scale: 0.5)")
+        self.assertAlmostEqual(vol, math.pi * 30 / 3 * (25 + 12.5 + 6.25), places=3)
+
+    def test_a_thin_sweep_is_a_tube(self):
+        vol = self.volume("cad.sweep(cad.on(cad.circle(5 mm), plane: \"xy\"), along: rise, inside: 1 mm, outside: 1 mm)")
+        self.assertAlmostEqual(vol, math.pi * (36 - 16) * 30, places=3)
+        vol = self.volume("cad.sweep(cad.on(cad.circle(5 mm), plane: \"xy\"), along: rise, outside: 2 mm)")
+        self.assertAlmostEqual(vol, math.pi * (49 - 25) * 30, places=3)
+
+    def test_wrong_scales_and_walls_are_refused(self):
+        two = ("cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [0 mm, 30 mm]), "
+               "cad.line(to: [10 mm, 30 mm])]), plane: \"xz\")")
+        for sweep in ("cad.sweep(cad.circle(5 mm), along: rise, scale: 0)",
+                      "cad.sweep(cad.circle(5 mm), along: rise, inside: -1 mm)",
+                      "cad.sweep(cad.circle(5 mm), along: rise, inside: 0 mm, outside: 0 mm)",
+                      f"cad.sweep(cad.circle(5 mm), along: {two}, scale: 0.5)",
+                      "cad.sweep(cad.circle(5 mm), path: [[0 mm, 0 mm, 0 mm], [0 mm, 0 mm, 9 mm]], scale: 0.5)"):
+            with self.subTest(sweep=sweep):
+                self.assertEqual(codes(cad(RISE + f"export const p = {sweep};"), evaluate_too=True), ["CAD_INVALID"])
+
+    def test_a_shell_open_wide_offsets_face_by_face(self):
+        """Open CASCADE can offset neither the cup's walls nor the cup whole; cad.shell then offsets each face on
+        its own (cad_shapes.hollow_by_faces)."""
+        v = values(cad(OCTAGON_CUP + "export const vol = cad.volume(cup);"))
+        self.assertAlmostEqual(v["parts.vol"].n * 1e9, 64756.96, delta=0.05)
+
+    def test_both_compilers_make_the_same_scaled_and_thin_sweeps(self):
+        """The native compiler sweeps, thins and shells as Python does (runtime/vy_occt.h); skipped when the
+        native compiler is not built."""
+        import contextlib
+        import io
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from daponte import clibs, native
+        from daponte.cli import main as cli_main
+
+        exe = ".exe" if sys.platform == "win32" else ""
+        built = native.home() / native.key()
+        if not (shutil.which("g++") and clibs.occt_ready() and (built / f"daponte{exe}").is_file()
+                and (built / f"cadwork{exe}").is_file()):
+            self.skipTest("the native compiler and its CAD worker are not built")
+        body = (RISE + OCTAGON_CUP
+                + "export const cone = cad.volume(cad.sweep(cad.on(cad.circle(5 mm), plane: \"xy\"), along: rise, scale: 0.5));\n"
+                "export const tube = cad.volume(cad.sweep(cad.on(cad.circle(5 mm), plane: \"xy\"), along: rise, inside: 1 mm, outside: 1 mm));\n"
+                "export const taper = cad.volume(cad.sweep(cad.on(cad.circle(5 mm), plane: \"xy\"), along: rise, scale: 0.7, inside: 1 mm, outside: 1 mm));\n"
+                "export const vol = cad.volume(cup);\n")
+        src = "module t {\nexport @cad module parts {\n    import std.cad as cad;\n    " + body.replace("\n", "\n    ") + "\n}\n}\n"
+        bad = {"zero.dp": ("cad.sweep(cad.circle(5 mm), along: rise, scale: 0)", "a sweep's scale: is more than 0, not 0"),
+               "walls.dp": ("cad.sweep(cad.circle(5 mm), along: rise, inside: -1 mm)",
+                            "a thin sweep's inside: and outside: are not negative, and one of them is more than 0"),
+               "points.dp": ("cad.sweep(cad.circle(5 mm), path: [[0 mm, 0 mm, 0 mm], [0 mm, 0 mm, 9 mm]], scale: 0.5)",
+                             "scale:, inside: and outside: go with a sweep along: a cad.path")}
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {"sweeps.dp": src}
+            for name, (sweep, _) in bad.items():
+                files[name] = ("module t {\nexport @cad module parts {\n    import std.cad as cad;\n    " + RISE
+                               + f"    export const p = {sweep};\n}}\n}}\n")
+            for name, text in files.items():
+                f = Path(tmp) / name
+                f.write_text(text, encoding="utf-8")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli_main(["eval", "--python", str(f)])
+                got = native.evaluate(f)
+                with self.subTest(source=name):
+                    if name == "sweeps.dp":
+                        self.assertEqual((got.code, got.out), (code, out.getvalue()), got.errors)
+                        self.assertIn("parts.tube", got.out)
+                    else:
+                        self.assertNotEqual(got.code, 0)
+                        self.assertIn(bad[name][1], got.errors)
+                        self.assertIn(bad[name][1], err.getvalue())
+
+
+FENCE = ("const fence_line = cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.line(to: [40 mm, 0 mm]), "
+         "cad.line(to: [40 mm, 25 mm])]), plane: \"xy\");\n")
+
+
+@unittest.skipUnless(std_cad.available(), "CadQuery is not installed")
+class PathWalls(unittest.TestCase):
+    """cad.extrude(path, height:, left:, right:): a wall of even thickness along an open path, as Onshape's thin
+    extrude and its thicken of an extruded surface make one."""
+
+    def box_and_volume(self, wall):
+        v = values(cad(FENCE + f"const w = {wall};\nexport const vol = cad.volume(w);\nexport const box = cad.bounds(w);"))
+        lo, hi = ([c.n * 1000 for c in corner] for corner in v["parts.box"])
+        return v["parts.vol"].n * 1e9, lo + hi
+
+    def test_a_wall_on_the_left_of_the_path(self):
+        # facing along the path from above, +y is on the left of the first line and -x of the second
+        vol, box = self.box_and_volume("cad.extrude(fence_line, height: 15 mm, left: 2 mm)")
+        self.assertAlmostEqual(vol, (40 * 2 + 2 * 23) * 15, places=3)
+        for got, want in zip(box, [0, 0, 0, 40, 25, 15]):
+            self.assertAlmostEqual(got, want, places=4)
+
+    def test_a_wall_on_the_right_and_one_on_both_sides(self):
+        vol, box = self.box_and_volume("cad.extrude(fence_line, height: 15 mm, right: 2 mm)")
+        self.assertAlmostEqual(vol, (42 * 2 + 2 * 25) * 15, places=3)
+        for got, want in zip(box, [0, -2, 0, 42, 25, 15]):
+            self.assertAlmostEqual(got, want, places=4)
+        vol, box = self.box_and_volume("cad.extrude(fence_line, height: 10 mm, left: 1 mm, right: 3 mm)")
+        self.assertAlmostEqual(vol, (43 * 4 + 4 * 24) * 10, places=3)
+        for got, want in zip(box, [0, -3, 0, 43, 25, 10]):
+            self.assertAlmostEqual(got, want, places=4)
+
+    def test_what_a_wall_takes(self):
+        for body in ("export const p = cad.extrude(fence_line, height: 5 mm);",
+                     "export const p = cad.extrude(cad.rect(10 mm, 10 mm), height: 5 mm, left: 1 mm);",
+                     "export const p = cad.extrude(fence_line, height: 5 mm, left: 1 mm, symmetric: true);",
+                     "export const p = cad.extrude(fence_line, height: 5 mm, left: 1 mm, draft: 2 deg);",
+                     "export const p = cad.extrude(fence_line, height: 5 mm, left: -1 mm);",
+                     "export const p = cad.extrude(fence_line, height: 5 mm, left: 0 mm, right: 0 mm);"):
+            with self.subTest(body=body):
+                self.assertEqual(codes(cad(FENCE + body), evaluate_too=True), ["CAD_INVALID"])
+
+    def test_both_compilers_make_the_same_walls(self):
+        """The native compiler makes a wall as Python does (Open CASCADE's prism and offsets, in runtime/vy_occt.h);
+        skipped when the native compiler is not built."""
+        import contextlib
+        import io
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from daponte import clibs, native
+        from daponte.cli import main as cli_main
+
+        exe = ".exe" if sys.platform == "win32" else ""
+        built = native.home() / native.key()
+        if not (shutil.which("g++") and clibs.occt_ready() and (built / f"daponte{exe}").is_file()
+                and (built / f"cadwork{exe}").is_file()):
+            self.skipTest("the native compiler and its CAD worker are not built")
+        src = ("module t {\nexport @cad module parts {\n    import std.cad as cad;\n    " + FENCE
+               + "    export const left = cad.volume(cad.extrude(fence_line, height: 15 mm, left: 2 mm));\n"
+               "    export const right = cad.bounds(cad.extrude(fence_line, height: 15 mm, right: 2 mm));\n"
+               "    const bent = cad.on(cad.path(start: [0 mm, 0 mm], segments: [cad.arc(to: [20 mm, 0 mm], through: [10 mm, 10 mm]), "
+               "cad.line(to: [30 mm, -5 mm])]), plane: \"yz\");\n"
+               "    export const bent_box = cad.bounds(cad.extrude(bent, height: 6 mm, left: 1.5 mm));\n}\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "walls.dp"
+            f.write_text(src, encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli_main(["eval", "--python", str(f)])
+            got = native.evaluate(f)
+            self.assertEqual((got.code, got.out), (code, out.getvalue()), got.errors)
+            self.assertIn("parts.left", got.out)
 
 
 if __name__ == "__main__":

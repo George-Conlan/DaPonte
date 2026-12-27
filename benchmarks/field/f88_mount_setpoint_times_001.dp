@@ -1,0 +1,9 @@
+// bug: a camera mount's commanded angle in degrees was multiplied by 0.01 before it was compared with the measured angle in degrees
+// source: https://github.com/mavlink/mavros/pull/2440
+// expect: correct
+module bug {
+    const commanded = 20 deg;
+    const measured = 20 deg;
+    export const error = commanded - measured;
+    export const ok = abs(error - 0.0 deg) < 1e-06 deg;
+}

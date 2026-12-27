@@ -310,6 +310,10 @@ class NativeCheck(unittest.TestCase):
             else:
                 os.environ["DAPONTE_CACHE"] = old
 
+    def test_right_units_for_the_wrong_thing(self):
+        f = ROOT / "tests" / "fixtures" / "wrong_kinds.dp"
+        self.assertEqual(native_check(f), python_check(f))
+
     def test_functions_inside_functions(self):
         for name, text in (("local.dp", LOCAL_FNS), ("local_mistakes.dp", LOCAL_FN_MISTAKES)):
             with self.subTest(source=name):
@@ -600,6 +604,73 @@ class NativeCheck(unittest.TestCase):
             with self.subTest("frames " + " ".join(extra)):
                 a, b = self.run_both(["impact", str(frames)] + extra)
                 self.assertEqual(a, b)
+
+    def test_impact_shows_a_changed_record_by_field_as_python_does(self):
+        """`daponte impact --to` in Da Ponte: a record that changes is shown field by field (nested records followed,
+        unchanged fields left out), in the text and in the JSON."""
+        from test_impact_json import RECORDS
+
+        sail = self.dir / "impact_records" / "sail.dp"
+        sail.parent.mkdir(parents=True)
+        sail.write_text(RECORDS, encoding="utf-8")
+        shown = []
+        for extra in (["density", "--to", "0.8"], ["density", "--to", "0.8", "--format", "json"], ["density", "--to", "0.7"]):
+            with self.subTest(" ".join(extra)):
+                a, b = self.run_both(["impact", str(sail)] + extra)
+                self.assertEqual(a, b)
+                shown.append(a[1])
+        self.assertIn("    sail.inner.area            7 m^2 → 8 m^2\n", shown[0])
+        self.assertIn('"name": "inner.area"', shown[1])
+        placed = self.dir / "impact_records" / "placed.dp"
+        placed.write_text("module m {\n    export @cad module parts {\n        import std.cad as cad;\n        import std.assembly as asm;\n"
+                          "        export const w = 10 mm;\n        export const plate = cad.extrude(cad.rect(w, w), 2 mm);\n"
+                          "        export const one = asm.place(plate, \"p1\", at: [20 mm, 0 mm, 0 mm]);\n"
+                          "        export const both = asm.assembly([one, asm.place(plate, \"p2\")]);\n    }\n}\n", encoding="utf-8")
+        a, b = self.run_both(["impact", str(placed), "w", "--to", "12 mm"])  # a placed part that changed shape changed
+        self.assertEqual(a, b)
+        self.assertIn("changed (3)", a[1])
+        from test_impact_json import UNRELATED_FAILURE
+
+        sail.write_text(UNRELATED_FAILURE, encoding="utf-8")
+        for extra in (["a"], ["a", "--format", "json"], ["a", "--to", "1 mm"]):  # without --to, `broken` is not needed
+            with self.subTest("unrelated " + " ".join(extra)):
+                a, b = self.run_both(["impact", str(sail)] + extra)
+                self.assertEqual(a, b)
+
+    def test_syntax_mistakes_get_the_help_python_gives(self):
+        """A common syntax mistake (def, let, struct, a for loop in parentheses, a record built with braces, +=,
+        elif...) is reported with the right syntax in its help line, natively as in Python."""
+        mistakes = {
+            "def": "module m {\n    def f(x: Int) -> Int = x;\n}\n",
+            "let": "module m {\n    let a = 3;\n}\n",
+            "struct": "module m {\n    struct P { x: Length; }\n}\n",
+            "assert": "module m {\n    @test module checks {\n        assert 1 < 2;\n    }\n}\n",
+            "for_at_top": "module m {\n    for i in 0..3 { }\n}\n",
+            "no_arrow": "module m {\n    fn f(x: Int): Int = x;\n}\n",
+            "no_type": "module m {\n    fn f(x) -> Int = 1;\n}\n",
+            "for_parens": "module m {\n    fn f(n: Int) -> Int {\n        var s = 0;\n        for (i in 0..n) { s = s + i; }\n        return s;\n    }\n}\n",
+            "for_equals": "module m {\n    fn f(n: Int) -> Int {\n        var s = 0;\n        for i = 0..n { s = s + i; }\n        return s;\n    }\n}\n",
+            "loop_list": "module m {\n    const xs = [for i in 0..3 { i }];\n}\n",
+            "comma_fields": "module m {\n    record P { x: Length, y: Length }\n}\n",
+            "brace_record": "module m {\n    record P { x: Length; }\n    const p = P { x: 1 mm };\n}\n",
+            "equals_arg": "module m {\n    record P { x: Length; }\n    const p = P(x = 1 mm);\n}\n",
+            "plus_equals": "module m {\n    fn f() -> Int {\n        var y = 0;\n        y += 2;\n        return y;\n    }\n}\n",
+            "elif": "module m {\n    fn f(x: Int) -> Int {\n        var y = 0;\n        if x > 0 { y = 1; } elif x < 0 { y = 2; }\n        return y;\n    }\n}\n",
+            "no_return": "module m {\n    fn f(x: Int) -> Int { x + 1 }\n}\n",
+            "import_file": "module m {\n    import \"geo.dp\";\n}\n",
+            "mega": "module m {\n    const w = 40 mm;\n    const a = 12 Mm;\n    const b = 12 [Mm/s];\n}\n",
+            "stars": "module m {\n    const a = 2 ** 3;\n}\n",
+            "pow": "module m {\n    const a = pow(2, 3);\n}\n",
+            "no_import": "module m {\n    @test module checks {\n        export const a = test.expect(1 < 2, \"x\");\n    }\n}\n",
+        }
+        for name, src in mistakes.items():
+            with self.subTest(name):
+                f = self.dir / "mistakes" / (name + ".dp")
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(src, encoding="utf-8")
+                a, b = self.run_both(["check", str(f)])
+                self.assertEqual(a, b)
+                self.assertIn("= help: ", a[2])
 
     def test_ros_messages_converted_as_python_converts_them(self):
         """`daponte ros-msg` in Da Ponte (rosmsg.dp): fields, lists fixed and unbounded, constants of every type, the
@@ -941,7 +1012,7 @@ class NativeCheck(unittest.TestCase):
                      "    export const p = cad.extrude(cad.offset(cad.circle(10 mm), -12 mm), 5 mm);\n}\n}\n", encoding="utf-8")
         a, b = self.run_both(["eval", str(f)])
         self.assertEqual(a, b)
-        self.assertIn("Null TopoDS_Shape object", a[2])
+        self.assertIn("an inset of 12 mm closes this outline up. It can be inset by less than 10 mm", a[2])
 
     def test_drafts_of_concave_and_rounded_outlines_made_as_python_makes_them(self):
         """Extrudes with draft in Da Ponte of outlines with corners turned inward (where Open CASCADE's draft prism rounds
@@ -961,10 +1032,10 @@ class NativeCheck(unittest.TestCase):
             self.assertIn(want, a[1])
         # drafted until the outline vanishes: a pyramid, a roof with a ridge, a cone
         f.write_text("module t {\nexport @cad module parts {\n    import std.cad as cad;\n"
-                     "    export const a = cad.extrude(cad.rect(10 mm, 10 mm), 20 mm, draft: 30 deg);\n"
-                     "    export const b = cad.extrude(cad.rect(10 mm, 6 mm), 20 mm, draft: 30 deg);\n"
-                     "    export const c = cad.extrude(cad.circle(5 mm), 20 mm, draft: 30 deg);\n"
-                     "    export const d = cad.extrude(cad.polygon([[0 mm, 0 mm], [10 mm, 0 mm], [5 mm, 8 mm]]), 20 mm, draft: 30 deg);\n}\n}\n",
+                     "    export const a = cad.extrude(cad.rect(10 mm, 10 mm), 20 mm, draft: 30 deg, closes: true);\n"
+                     "    export const b = cad.extrude(cad.rect(10 mm, 6 mm), 20 mm, draft: 30 deg, closes: true);\n"
+                     "    export const c = cad.extrude(cad.circle(5 mm), 20 mm, draft: 30 deg, closes: true);\n"
+                     "    export const d = cad.extrude(cad.polygon([[0 mm, 0 mm], [10 mm, 0 mm], [5 mm, 8 mm]]), 20 mm, draft: 30 deg, closes: true);\n}\n}\n",
                      encoding="utf-8")
         a, b = self.run_both(["eval", str(f)])
         self.assertEqual(a, b)
@@ -1239,7 +1310,7 @@ class NativeCheck(unittest.TestCase):
         from daponte import std_cad
 
         if std_cad.available():  # without CadQuery both stop at @cad, which the line above compares
-            self.assertIn("shelling to a 1.5 mm wall failed", a[2])
+            self.assertIn("volume 2.73271 cm^3", a[1])  # a filleted loft, which neither could hollow out before 0.8.2
 
     def test_laser_cuts_along_splines_measured_as_python_measures_them(self):
         """A laser job with a part whose top has a spline edge: in Da Ponte its cut is measured along the paths the mesh
@@ -1849,7 +1920,10 @@ class NativeCheck(unittest.TestCase):
                 self.assertEqual(got.code, 0, got.errors)
                 self.assertEqual(out.read_text(encoding="utf-8"), format_source(f.read_text(encoding="utf-8"), str(f)))
         messy = self.dir / "messy.dp"
-        messy.write_text("module m{\n\texport const a=[1,2 ,3];   // c\n\n\n  fn f(x:Int)->Int=-x+ 1;\n}\n", encoding="utf-8")
+        messy.write_text("module m{\n\texport const a=[1,2 ,3];   // c\n\n\n  fn f(x:Int)->Int=-x+ 1;\n"
+                         "  fn g(n: Int) -> Int {\n    for i in(n - 1) .. (n+2) { }\n    for k in [1,2] { }\n"
+                         "    for j in xs[0] .. n { }\n    return n ^ 2 + (n+1) ^ -1;\n  }\n"
+                         "  const q = choose in [1 mm,2 mm] minimizing -q;\n  const area = 3 cm ^ 2;\n}\n", encoding="utf-8")
         self.assertEqual(native.fmt(messy, "messy.dp", out).code, 0)
         self.assertEqual(out.read_text(encoding="utf-8"), format_source(messy.read_text(encoding="utf-8")))
         broken = self.dir / "broken_syntax.dp"

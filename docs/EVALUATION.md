@@ -26,32 +26,33 @@ most people write it and with Python at its best (the pint units library)?
 **Current result.** See [`benchmarks/RESULTS.md`](../benchmarks/RESULTS.md) and
 [`benchmarks/MUTATION.md`](../benchmarks/MUTATION.md):
 
-- Written fixtures: Da Ponte 18/18 before running, no false alarms on 14 corrected twins; Python with pint 11/18 (6
-  only when the faulty line ran); plain Python 2/18.
-- Real projects: Da Ponte 14/15, pint 5/15, plain Python 0/15. Six of these are every bug in the published ROBUST
-  dataset of ROS bugs that a checker could catch from the program alone ([`benchmarks/ROBUST.md`](../benchmarks/ROBUST.md)
-  lists all 35 of its physics and geometry bugs); two of the six, a rounded pi, were caught only after the
-  ANGLE_NEAR_PI warning was added for them (item 192c). The up-positive height mixed with a down-positive
-  velocity is caught once each value is declared the way its source measures it (`Length<up>`,
-  `LinearSpeed<down>`, item 192a); its corrected version passes. Two ROS bugs that converted an angle by hand
-  (`* 180 / pi` on a value already in radians) are caught by a warning (item 192b), and their corrected versions
-  pass. Da Ponte still misses a unit misread from a datasheet: no checker can know it.
-- Mutation: 1016 of 1016 caught by the checker. The first run caught 96.9% and found a real hole (a bare number
-  in a list of angles read as radians), now fixed in both checkers.
+- Written fixtures: Da Ponte 55 of 70 before running, no false alarms on 66 corrected twins. Python with pint 21 of 70
+  (15 only when the faulty line ran). Plain Python 3 of 70. Ten of the 70 are accidents that happened, and Da Ponte
+  catches or prevents five of those.
+- Real projects: Da Ponte 70 of 99, pint 49, plain Python 0. No false alarms on 54 corrected twins. On the first 15 it
+  was 14; on the 84 added on 2026-12-27, under a rule written down first, it is 56. Most of the 29 misses are signs of
+  values that have no direction to declare (an angle, an angular velocity, a plain number).
+- Six of the 99 are every bug in the published ROBUST dataset of ROS bugs that a checker could catch from the program
+  alone ([`benchmarks/ROBUST.md`](../benchmarks/ROBUST.md) lists all 35 of its physics and geometry bugs). Two of the
+  six, a rounded pi, were caught only after the ANGLE_NEAR_PI warning was added for them (item 192c).
+- Mutation: 28,592 of 32,162 planted mistakes caught by the checker alone (88.9%), on the first run of this version, and
+  28,602 after the holes it found were closed. A unit left off or a unit of another dimension was caught 11,276 times of
+  11,288 on the first run and 11,278 after. Two kinds are counted apart, a unit of the wrong size and a wrong sign: 11 of 5,969. The first version (2026-12-17) caught 985 of 1,016 on
+  its first run and found a real hole, a bare number in a list of angles read as radians, now fixed in both checkers.
 
 **Threats to validity**, to repeat wherever the result is quoted:
 
 - The written fixtures were written by the people who built Da Ponte. The real-project bugs and the mutations answer
-  this in part, but the real-project set is small (9) and drawn from flight-control and ROS code.
-- On real unit bugs Da Ponte and pint tie: once units are written down, either catches unit mistakes. Da Ponte's one
-  extra real bug needs the directions written down too, as units are; code that leaves them off gets no help with
-  signs. Da Ponte's lead is in
-  checking before anything runs, kinds that share units (torque and energy, rev/s and rad/s), frames, tolerances
-  and domain rules (wiring), not in units alone.
-- Mutation shows the checker refuses broken units in working code; it cannot show a mistake of the right
-  dimension at the wrong scale (`120 mm` for `120 m`), which no units system catches.
+  this in part, but the real-project set is drawn mostly from flight-control and ROS code (72 of 99 from ArduPilot,
+  PX4 and MAVROS), and its search words favour the mistakes a title names.
+- On plain unit bugs Da Ponte and pint nearly tie: once units are written down, either catches them. Da Ponte's 21 extra
+  real bugs are ones that share units or are not about units: a frame, a sign, an angle converted by hand. The signs need
+  directions written down too, as units are; code that leaves them off gets no help with signs. Da Ponte's other lead
+  is in checking before anything runs, in tolerances and in domain rules such as wiring.
+- Mutation shows the checker refuses broken units in working code; a mistake of the right dimension at
+  the wrong scale (`120 mm` for `120 m`) goes through nearly every time, as it does in any units system.
 
-**Next:** more real-project bugs from robot-arm and ROS code, and fixtures written by people who have not seen
+**Next:** more real-project bugs from robot-arm code, and fixtures written by people who have not seen
 Da Ponte's checker.
 
 ## Experiment B: the forearm revision (needs M2–M3 and the real arm)

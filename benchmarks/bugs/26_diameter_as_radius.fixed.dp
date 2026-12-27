@@ -1,0 +1,5 @@
+module bug {
+    const shaft = 8 mm;                       // diameter
+    const stress = 2000 N / (pi * shaft * shaft / 4);
+    export const ok = stress > 30 MPa;
+}

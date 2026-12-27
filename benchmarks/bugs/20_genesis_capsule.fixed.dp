@@ -1,0 +1,5 @@
+module bug {
+    fn parachute(braking: Acceleration<backward>) -> Bool = braking > 3 [m/s^2] * 9.81;
+    const switch_reads: Acceleration<backward> = 300 [m/s^2];
+    export const opens = parachute(switch_reads);
+}

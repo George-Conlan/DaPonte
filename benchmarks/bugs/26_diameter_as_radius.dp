@@ -1,0 +1,8 @@
+// bug: a shaft's diameter used as its radius, so the area is four times too big and the stress four times too small
+// expect: missed
+// why: a radius and a diameter are both lengths
+module bug {
+    const shaft = 8 mm;                       // diameter
+    const stress = 2000 N / (pi * shaft * shaft);
+    export const ok = stress > 30 MPa;       // the real figure is 39.8 MPa
+}

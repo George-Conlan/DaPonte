@@ -1,0 +1,10 @@
+// the fix: bring the robot's pose into the map frame first
+module bug {
+    frame map;
+    frame odom;
+    const robot = point(1 m, 0 m, 0 m, frame: odom);
+    const on_path = point(6 m, 0 m, 0 m, frame: map);
+    const odom_to_map = transform(from: odom, to: map, rotation: rot_z(0 deg), translation: vector(5 m, 0 m, 0 m, frame: map));
+    export const away = distance(odom_to_map.apply(robot), on_path);
+    export const ok = abs(away - 0.0 m) < 1e-06 m;
+}

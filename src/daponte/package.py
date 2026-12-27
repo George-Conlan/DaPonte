@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 
 from .diagnostics import Diagnostic, Severity
+from .source import named, source_files
 
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # the earliest zip timestamp: archives do not depend on when they were made
 
@@ -77,7 +78,7 @@ def check(root: Path) -> tuple[list[Diagnostic], list[str]]:
     if pkg.entry is None:
         problem("PACKAGE_INCOMPLETE", "[package] declares no entry file", help='add entry = "src/lib.dp"')
         return out, info
-    sources = sorted(pkg.source_root.rglob("*.dp")) if pkg.source_root.is_dir() else []
+    sources = sorted(source_files(pkg.source_root)) if pkg.source_root.is_dir() else []
     entry_result = None
     for f in sources:
         r = check_file(f)
@@ -113,7 +114,7 @@ def check(root: Path) -> tuple[list[Diagnostic], list[str]]:
     if pkg.targets:
         info.append(f"{len(pkg.targets)} target(s) resolved")
     from . import testing
-    test_files = sorted({f for r in (pkg.source_root, root / "tests") if r.is_dir() for f in r.rglob("*.dp")})
+    test_files = sorted({f for r in (pkg.source_root, root / "tests") if r.is_dir() for f in source_files(r)})
     ran = 0
     for f in test_files:
         r = check_file(f)
@@ -126,7 +127,7 @@ def check(root: Path) -> tuple[list[Diagnostic], list[str]]:
                         help="run `daponte test` for details; unknown is not a pass")
     if ran:
         info.append(f"{ran} test(s) run")
-    if (root / deps.LOCK_FILE).is_file():
+    if (root / named(root, deps.LOCK_FILE)).is_file():
         _, pkgs, _, _ = deps.resolve_all(root)
         for _, msg, dev in deps.verify(root, list(pkgs.values())):
             if not dev:
@@ -148,12 +149,12 @@ def pack_files(root: Path) -> list[Path]:
 
     pkg = Loader().read_manifest(root)
     files: set[Path] = set()
-    for name in ("daponte.toml", "daponte.lock", "daponte.choices", "README.md", "README.txt", "README", "LICENSE",
+    for name in ("daponte.toml", "daponte.lock", "daponte.choices", "veyra.toml", "veyra.lock", "veyra.choices", "README.md", "README.txt", "README", "LICENSE",
                  "LICENSE.txt", "LICENSE.md"):
         if (root / name).is_file():
             files.add(root / name)
     if pkg.source_root.is_dir():
-        files |= set(pkg.source_root.rglob("*.dp"))
+        files |= set(source_files(pkg.source_root))
     for a in pkg.asset_roots:
         files |= {p for p in a.rglob("*") if p.is_file()}
     return sorted(files, key=lambda p: p.relative_to(root).as_posix())

@@ -1,0 +1,8 @@
+// bug: a shaft for a 10 mm bearing drawn as +0.02/-0 where the fit needs +0/-0.02, so it does not go in
+// expect: missed
+// why: both are valid tolerances; it shows only if the fit is written down as a requirement, which the author forgot
+module bug {
+    const shaft = 10 mm + 0.02 mm - 0 mm tol;
+    const bore = 10 mm + 0.01 mm - 0 mm tol;
+    export const ok = upper(shaft) < 10.005 mm;
+}

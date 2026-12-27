@@ -1,0 +1,10 @@
+// bug: the bed-tramming screen showed the reference corner minus this corner, so a high corner looked low
+// source: https://github.com/MarlinFirmware/Marlin/pull/28413
+// expect: missed
+// why: both signs of this quantity are legal, and it carries no direction in the type; the mistake is in the formula
+module bug {
+    const reference = 0.10 mm;
+    const corner = 0.25 mm;
+    export const deviation = reference - corner;
+    export const ok = abs(deviation - 0.15 mm) < 1e-06 mm;
+}

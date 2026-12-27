@@ -1,0 +1,9 @@
+// bug: a variance of an angle was turned into a variance of a rate by dividing by the time step once instead of twice
+// source: https://github.com/PX4/PX4-Autopilot/pull/18307
+// expect: TYPE_UNIT_MISMATCH
+// how: a rate's variance is in rad^2/s^2; dividing once gives rad^2/s
+module bug {
+    fn gyro_bias_variance(p: [rad^2], dt: Time) -> [rad^2/s^2] = p / dt;
+    export const variance = gyro_bias_variance(0.0001 [rad^2], 10 ms) / 1 [rad^2/s^2];
+    export const ok = abs(variance - 1.0) < 1e-06;
+}

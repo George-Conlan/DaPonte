@@ -1,0 +1,10 @@
+// bug: the vertical speed in the FrSky telemetry field, which is positive up, was filled with the down velocity of the NED frame
+// source: https://github.com/ArduPilot/ardupilot/pull/5324
+// expect: TYPE_KIND_MISMATCH
+// how: velNED.z is declared down-positive and the field up-positive, as the comments in the code say
+module bug {
+    fn vertical_field(climb: LinearSpeed<up>) -> LinearSpeed<up> = climb;
+    const vel_ned_z: LinearSpeed<down> = -3 [m/s];     // climbing at 3 m/s
+    export const sent = vertical_field(vel_ned_z);
+    export const ok = abs(sent - 3.0 [m/s]) < 1e-06 [m/s];
+}

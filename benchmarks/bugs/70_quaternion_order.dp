@@ -1,0 +1,7 @@
+// bug: a quaternion from a ROS message, x y z w, given to a function that takes w first
+// expect: missed
+// why: the four numbers have no units; Da Ponte lets them be given by name but also takes them in order, which is a weak spot worth closing
+module bug {
+    const turned = quaternion(0, 0, 0.7071067811865476, 0.7071067811865476);   // 90° about z, as x y z w
+    export const ok = abs(turned.w - 0.7071067811865476) < 0.001;
+}

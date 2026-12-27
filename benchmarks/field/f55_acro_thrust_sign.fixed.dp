@@ -1,0 +1,6 @@
+// the fix: minus
+module bug {
+    const thrust_setpoint = 0.6;
+    export const thrust_body_z = -thrust_setpoint;
+    export const ok = abs(thrust_body_z + 0.6) < 1e-06;
+}
